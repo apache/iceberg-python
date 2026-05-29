@@ -1505,6 +1505,15 @@ table.manage_snapshots().create_branch(
 ).commit()
 ```
 
+Replace an existing branch to point to another snapshot. The retention settings are preserved:
+
+```python
+table.manage_snapshots().replace_branch(
+    branch_name="dev",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing branch:
 
 ```python
