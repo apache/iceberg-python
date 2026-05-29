@@ -1476,6 +1476,15 @@ table.manage_snapshots().create_tag(
 ).commit()
 ```
 
+Replace an existing tag to point to another snapshot. The max reference age is preserved:
+
+```python
+table.manage_snapshots().replace_tag(
+    tag_name="v1.0.0",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing tag:
 
 ```python
