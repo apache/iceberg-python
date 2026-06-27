@@ -97,6 +97,7 @@ gcp-auth = ["google-auth>=2.4.0"]
 entra-auth = ["azure-identity>=1.25.1"]
 geoarrow = ["geoarrow-types>=0.3.0"]
 encryption = ["cryptography>=42.0.0"]
+datasketches = ["datasketches>=3.4.0"]
 
 [dependency-groups]
 dev = [
@@ -126,6 +127,7 @@ dev = [
     "ipykernel>=6.29.0",
     "ty==1.0.0",
     "datafusion>=53",
+    "datasketches>=3.4.0",
 ]
 coverage = ["coverage[toml]>=7.4.2"]
 # for mkdocs
