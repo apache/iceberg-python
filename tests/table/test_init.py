@@ -3742,3 +3742,10 @@ def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Ca
     result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
     assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
     assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
+
+
+def test_set_properties_invalid_format_version_rejected(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    for invalid in ("3.0", "three", "-1"):
+        with pytest.raises(ValueError, match="Invalid format-version"):
+            transaction.set_properties({"format-version": invalid})
