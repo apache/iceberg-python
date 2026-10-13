@@ -1480,6 +1480,11 @@ class ManifestListWriter(ABC):
         self._writer.__exit__(exc_type, exc_value, traceback)
         return
 
+    @property
+    def next_row_id(self) -> int | None:
+        """The table's `next-row-id` after this snapshot; None for formats without row lineage."""
+        return None
+
     @abstractmethod
     def prepare_manifest(self, manifest_file: ManifestFile) -> ManifestFile: ...
 

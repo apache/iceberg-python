@@ -1794,7 +1794,7 @@ def test_write_manifest_list_v3_assigns_first_row_id(compression: AvroCompressio
             writer.add_manifests([unassigned_data, preserved_data, deletes, second_unassigned_data])
 
         # 1000 + (100 + 25) + (5): assigned manifests advance by added + existing rows
-        assert writer.next_row_id == 1130  # type: ignore[attr-defined]
+        assert writer.next_row_id == 1130
 
         _verify_metadata_with_fastavro(
             path,
@@ -1950,7 +1950,7 @@ def test_write_manifest_v3_carries_first_row_id(compression: AvroCompressionCode
             first_row_id=1000,
         ) as list_writer:
             list_writer.add_manifests([manifest_file])
-        assert list_writer.next_row_id == 1000  # type: ignore[attr-defined]
+        assert list_writer.next_row_id == 1000
 
         with open(path, "rb") as f:
             records = list(fastavro.reader(f))

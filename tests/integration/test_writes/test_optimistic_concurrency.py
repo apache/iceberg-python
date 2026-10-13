@@ -71,7 +71,7 @@ def test_conflict_append_delete(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("format_version", [1, 2])
+@pytest.mark.parametrize("format_version", [1, 2, 3])
 def test_conflict_append_append(
     spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table, format_version: int
 ) -> None:
@@ -82,3 +82,9 @@ def test_conflict_append_append(
 
     tbl1.append(arrow_table_with_null)
     tbl2.append(arrow_table_with_null)
+
+    if format_version >= 3:
+        # the retried append reassigns its first-row-id from the refreshed next-row-id, after the rows of tbl1
+        num_rows = len(arrow_table_with_null)
+        snapshots = session_catalog.load_table(identifier).snapshots()
+        assert [(s.first_row_id, s.added_rows) for s in snapshots] == [(i * num_rows, num_rows) for i in range(3)]
