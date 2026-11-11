@@ -463,6 +463,30 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     table.append(pyarrow_table)
 
 
+def test_scan_mixed_dictionary_and_plain_string_batches(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b"])}))
+
+    scanned = table.scan().to_arrow()
+    assert scanned.schema.field("s").type == pa.string()
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b"]
+
+
+def test_scan_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a", "b"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b", "c"]).dictionary_encode()}))
+
+    scanned = table.scan().to_arrow()
+    assert pa.types.is_dictionary(scanned.schema.field("s").type)
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b", "b", "c"]
+
+
 @pytest.mark.parametrize(
     "schema,expected",
     [

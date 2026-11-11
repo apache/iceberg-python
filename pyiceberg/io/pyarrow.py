@@ -2041,6 +2041,39 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
     return deletes_per_file
 
 
+def _decode_mixed_dictionary_columns(tables: list[pa.Table], dictionary_columns: tuple[str, ...]) -> list[pa.Table]:
+    """Decode dictionary-encoded columns only in tables whose encoding differs from other tables.
+
+    Files with dictionary-encoded columns and files with plain columns produce different batch
+    schemas, which cannot be concatenated. Decoding only the columns where the tables disagree
+    gives the batches one logical schema, while columns that are dictionary-encoded in every
+    table, and columns requested as dictionaries, stay as they are.
+    """
+    mixed_columns = {
+        field.name
+        for field in tables[0].schema
+        if field.name not in dictionary_columns
+        and len({pa.types.is_dictionary(table.schema.field(field.name).type) for table in tables}) > 1
+    }
+    if not mixed_columns:
+        return tables
+
+    return [
+        table.cast(
+            pa.schema(
+                (
+                    field.with_type(field.type.value_type)
+                    if field.name in mixed_columns and pa.types.is_dictionary(field.type)
+                    else field
+                    for field in table.schema
+                ),
+                metadata=table.schema.metadata,
+            )
+        )
+        for table in tables
+    ]
+
+
 class ArrowScan:
     _table_metadata: TableMetadata
     _io: FileIO
@@ -2130,9 +2163,9 @@ class ArrowScan:
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
-        result = pa.concat_tables(
-            (pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)), promote_options="permissive"
-        )
+        tables = [pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)]
+        tables = _decode_mixed_dictionary_columns(tables, self._dictionary_columns)
+        result = pa.concat_tables(tables, promote_options="permissive")
 
         return result
 
