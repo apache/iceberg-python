@@ -1503,6 +1503,8 @@ class ReplaceTableTransaction(Transaction):
 
         Unlike Java, the current schema, spec or sort order is also asserted when a new one is added: the
         catalogs in PyIceberg keep the IDs assigned by the client, so a concurrent addition would reuse the ID.
+        When data is written, main is also asserted: the new snapshot has no parent, so a concurrent commit
+        would otherwise make the table's last sequence number go backwards.
 
         Returns:
             The table with the updates applied.
@@ -1523,6 +1525,8 @@ class ReplaceTableTransaction(Transaction):
                 requirements += (AssertDefaultSpecId(default_spec_id=base.default_spec_id),)
             if AddSortOrderUpdate in update_types:
                 requirements += (AssertDefaultSortOrderId(default_sort_order_id=base.default_sort_order_id),)
+            if self._snapshot_producers:
+                requirements += (AssertRefSnapshotId(ref=MAIN_BRANCH, snapshot_id=base.current_snapshot_id),)
             try:
                 try:
                     self._table._do_commit(updates=self._updates, requirements=requirements)  # pylint: disable=W0212
