@@ -1604,8 +1604,19 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
             return StringType()
         elif pa.types.is_date32(primitive):
             return DateType()
-        elif isinstance(primitive, pa.Time64Type) and primitive.unit == "us":
-            return TimeType()
+        elif isinstance(primitive, pa.Time64Type):
+            if primitive.unit == "us":
+                return TimeType()
+            elif primitive.unit == "ns":
+                if self._downcast_ns_timestamp_to_us:
+                    logger.warning("Iceberg does not yet support 'ns' time precision. Downcasting to 'us'.")
+                    return TimeType()
+                else:
+                    raise TypeError(
+                        "Iceberg does not yet support 'ns' time precision. "
+                        "Use 'downcast-ns-timestamp-to-us-on-write' configuration property to automatically "
+                        "downcast 'ns' to 'us' on write.",
+                    )
         elif pa.types.is_timestamp(primitive):
             primitive = cast(pa.TimestampType, primitive)
             if primitive.unit in ("s", "ms", "us"):
@@ -2274,6 +2285,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                             return values.cast(target_type, safe=False)
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
+                    raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
+                elif field.field_type == TimestamptzNanoType():
+                    # Writers label UTC differently (e.g. "+00:00"); relabel so files can be concatenated
+                    if (
+                        pa.types.is_timestamp(target_type)
+                        and target_type.tz == "UTC"
+                        and pa.types.is_timestamp(values.type)
+                        and values.type.unit == "ns"
+                        and (values.type.tz in UTC_ALIASES or values.type.tz is None)
+                    ):
+                        return values.cast(target_type)
+                    raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
+                elif field.field_type == TimeType():
+                    if pa.types.is_time(target_type) and pa.types.is_time(values.type):
+                        # Downcasting of nanoseconds to microseconds
+                        if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
+                            return values.cast(target_type, safe=False)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif isinstance(field.field_type, (IntegerType, LongType)):
                     # Cast smaller integer types to target type for cross-platform compatibility
@@ -3316,6 +3344,11 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "compression": compression_codec,
         "compression_level": compression_level,
+        "write_page_index": property_as_bool(
+            properties=table_properties,
+            property_name=TableProperties.PARQUET_PAGE_INDEX_ENABLED,
+            default=TableProperties.PARQUET_PAGE_INDEX_ENABLED_DEFAULT,
+        ),
         "data_page_size": property_as_int(
             properties=table_properties,
             property_name=TableProperties.PARQUET_PAGE_SIZE_BYTES,
@@ -3369,6 +3402,15 @@ def _dataframe_to_data_files(
         property_name=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
         default=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT,
     )
+    # Cast view types to large_string and large_binary. PyArrow cannot yet
+    # filter on view types or combine them with the string and binary columns
+    # of other data files, so a table written with them could not be scanned
+    # with a filter or deleted from. This cast can be removed once PyArrow
+    # supports both.
+    arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
+    if arrow_schema != df.schema:
+        df = df.cast(arrow_schema)
+
     name_mapping = table_metadata.schema().name_mapping
     downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
     task_schema = pyarrow_to_schema(
@@ -3450,11 +3492,6 @@ def _determine_partitions(
     - Then we produce a set of partitions by filtering on each of the combinations
     - We combine the chunks to create a copy to avoid GIL congestion on the original table
     """
-    # PyArrow has no group by, filter or take kernels for view types, so replace them with their large counterparts
-    arrow_schema = visit_pyarrow(arrow_table.schema, _ConvertViewTypes())
-    if arrow_schema != arrow_table.schema:
-        arrow_table = arrow_table.cast(arrow_schema)
-
     # Assign unique names to columns where the partition transform has been applied
     # to avoid conflicts with the data columns
     partition_fields: list[str] = []
