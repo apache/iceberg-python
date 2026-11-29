@@ -26,13 +26,14 @@ def truncate_upper_bound_text_string(value: str, trunc_length: int | None) -> st
             if to_inc == 0x10FFFF:
                 # no code point above this exists, try incrementing the previous one
                 continue
-            if 0xD7FF <= to_inc <= 0xDFFF:
-                # U+D800..U+DFFF are lone surrogates and cannot be encoded as UTF-8, so the
-                # next valid scalar value after U+D7FF is U+E000, like Java's UnicodeUtil
+            if to_inc == 0xD7FF:
+                # the successor is the lone surrogate U+D800, which is not a Unicode scalar
+                # value; the next scalar is U+E000, like Java's UnicodeUtil
                 chars[i] = "\ue000"
             else:
                 chars[i] = chr(to_inc + 1)
-            return "".join(chars)
+            # drop the code points after the incremented position, like Java's setLength
+            return "".join(chars[: len(chars) + i + 1])
         return None  # didn't find a valid upper bound
     return result
 

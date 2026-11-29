@@ -14,6 +14,8 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from pyiceberg.conversions import to_bytes
+from pyiceberg.types import StringType
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 
@@ -40,12 +42,12 @@ def test_upper_bound_string_truncation_skips_lone_surrogate_range() -> None:
     value = "ab" + chr(0xD7FF) + "x"
     bound = truncate_upper_bound_text_string(value, 3)
     assert bound == "ab" + chr(0xE000)
-    # the bound must survive serialization into the manifest
-    bound.encode("utf-8")
+    # the bound must survive the manifest serialization path that crashed
+    to_bytes(StringType(), bound)
 
 
-def test_upper_bound_string_truncation_d7ff_after_max_code_point() -> None:
+def test_upper_bound_string_truncation_walks_back_past_max_code_point() -> None:
     # the last code point has no successor (U+10FFFF), so the previous position is
-    # incremented, and there the same lone-surrogate rule applies
-    value = chr(0x10FFFF) + chr(0xD7FF) + "x"
-    assert truncate_upper_bound_text_string(value, 2) == chr(0x10FFFF) + chr(0xE000)
+    # incremented and the code points after it are dropped, like Java's setLength
+    value = chr(0xD7FF) + chr(0x10FFFF) + "x"
+    assert truncate_upper_bound_text_string(value, 2) == chr(0xE000)
