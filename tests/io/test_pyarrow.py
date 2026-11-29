@@ -81,7 +81,15 @@ from pyiceberg.expressions import (
     Or,
 )
 from pyiceberg.expressions.literals import literal
-from pyiceberg.io import ADLS_ACCOUNT_NAME, S3_RETRY_STRATEGY_IMPL, S3_SSL_CA_CERT, InputStream, OutputStream, load_file_io
+from pyiceberg.io import (
+    ADLS_ACCOUNT_NAME,
+    S3_ALLOW_DELAYED_OPEN,
+    S3_RETRY_STRATEGY_IMPL,
+    S3_SSL_CA_CERT,
+    InputStream,
+    OutputStream,
+    load_file_io,
+)
 from pyiceberg.io.pyarrow import (
     ICEBERG_SCHEMA,
     PYARROW_PARQUET_FIELD_ID_KEY,
@@ -467,6 +475,51 @@ def test_pyarrow_s3_ssl_ca_cert_requires_supported_pyarrow_version() -> None:
 
         with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required"):
             PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+
+@pytest.mark.parametrize("value, expected", [("true", True), ("false", False)])
+def test_pyarrow_s3_allow_delayed_open(value: str, expected: bool) -> None:
+    session_properties: Properties = {S3_ALLOW_DELAYED_OPEN: value}
+
+    with (
+        patch("pyiceberg.io.pyarrow.pa.__version__", "21.0.0"),
+        patch("pyarrow.fs.S3FileSystem") as mock_s3fs,
+        patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver,
+    ):
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        assert mock_s3fs.call_args.kwargs["allow_delayed_open"] is expected
+
+
+def test_pyarrow_s3_allow_delayed_open_not_set_by_default() -> None:
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties={"s3.region": "us-east-1"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        assert "allow_delayed_open" not in mock_s3fs.call_args.kwargs
+
+
+def test_pyarrow_oss_allow_delayed_open() -> None:
+    with (
+        patch("pyiceberg.io.pyarrow.pa.__version__", "21.0.0"),
+        patch("pyarrow.fs.S3FileSystem") as mock_s3fs,
+    ):
+        PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"oss://warehouse/{uuid.uuid4()}")
+
+        assert mock_s3fs.call_args.kwargs["allow_delayed_open"] is True
+
+
+def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> None:
+    with (
+        patch("pyiceberg.io.pyarrow.pa.__version__", "20.0.0"),
+        patch("pyarrow.fs.S3FileSystem"),
+        patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver,
+    ):
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+
+        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
+            PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:
