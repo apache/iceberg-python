@@ -97,6 +97,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _nan_safe_conjuncts,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -4845,6 +4846,15 @@ def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir:
             )
             actual_ids = [value for batch in result_batches for value in batch.column(0).to_pylist()]
             assert actual_ids == expected_ids, f"{iceberg_type}: {row_filter}"
+
+
+def test_nan_safe_conjuncts_keeps_only_nan_safe_conjuncts() -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
+    row_filter = bind(table_schema, And(IsNaN("x"), EqualTo("id", 0)), case_sensitive=True)
+    assert _nan_safe_conjuncts(row_filter) == bind(table_schema, EqualTo("id", 0), case_sensitive=True)
+    assert _nan_safe_conjuncts(bind(table_schema, IsNaN("x"), case_sensitive=True)) is AlwaysTrue()
 
 
 @pytest.mark.parametrize(
