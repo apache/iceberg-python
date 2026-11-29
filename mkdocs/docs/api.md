@@ -161,7 +161,7 @@ To create a table using a pyarrow schema:
 import pyarrow as pa
 
 schema = pa.schema([
-        pa.field("foo", pa.string(), nullable=True),
+        pa.field("foo", pa.string(), nullable=True, metadata={"doc": "Description of foo"}),
         pa.field("bar", pa.int32(), nullable=False),
         pa.field("baz", pa.bool_(), nullable=True),
 ])
@@ -171,6 +171,8 @@ catalog.create_table(
     schema=schema,
 )
 ```
+
+With a PyArrow schema, a column's description is read only from the `doc` key in the field's metadata and stored as the field's `doc` in the Iceberg schema. [`union_by_name`](#union-by-name) reads the same key, and reading a table back into PyArrow sets it on each field that has a description.
 
 Another API to create a table is using the `create_table_transaction`. This follows the same APIs when making updates to a table. This is a friendly API for both setting the partition specification and sort-order, because you don't have to deal with field-IDs.
 
