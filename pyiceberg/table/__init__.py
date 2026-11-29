@@ -2983,7 +2983,15 @@ class ManifestGroupPlanner:
 
     @cached_property
     def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+        # Capture the inputs instead of `self`. A bound method stored on the planner would make the planner and its
+        # `io` part of a reference cycle, so they would only be freed when the cycle collector runs.
+        table_metadata, row_filter, case_sensitive = self.table_metadata, self.row_filter, self.case_sensitive
+
+        def build_partition_projection(spec_id: int) -> BooleanExpression:
+            project = inclusive_projection(table_metadata.schema(), table_metadata.specs()[spec_id], case_sensitive)
+            return project(row_filter)
+
+        return KeyDefaultDict(build_partition_projection)
 
     def plan_manifest_entries(self, manifests: Iterable[ManifestFile]) -> Iterator[list[ManifestEntry]]:
         """Filter the given manifests using partition summaries and read the matching manifest entries.
@@ -3103,10 +3111,6 @@ class ManifestGroupPlanner:
             )
             for data_entry in data_entries
         ]
-
-    def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
-        project = inclusive_projection(self.table_metadata.schema(), self.table_metadata.specs()[spec_id], self.case_sensitive)
-        return project(self.row_filter)
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         spec = self.table_metadata.specs()[spec_id]
