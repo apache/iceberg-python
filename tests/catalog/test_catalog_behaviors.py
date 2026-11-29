@@ -47,7 +47,7 @@ from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform
+from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier
 from pyiceberg.types import BooleanType, DoubleType, IntegerType, LongType, NestedField, StringType
 
@@ -1583,6 +1583,42 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
+
+
+def test_append_to_table_with_multiple_partition_fields_on_one_column(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "name", StringType(), required=False))
+    data = pa.Table.from_pydict({"id": [1, 2, 13], "name": ["a", "b", "c"]}, schema=schema_to_pyarrow(schema))
+
+    tbl = catalog.create_table(
+        identifier=f"default.bucket_and_truncate_{catalog.name}",
+        schema=schema,
+        partition_spec=PartitionSpec(
+            PartitionField(source_id=1, field_id=1000, transform=BucketTransform(4), name="id_bucket"),
+            PartitionField(source_id=1, field_id=1001, transform=TruncateTransform(10), name="id_trunc"),
+        ),
+    )
+    tbl.append(data)
+
+    assert {(task.file.partition[0], task.file.partition[1]) for task in tbl.scan().plan_files()} == {(0, 0), (1, 10)}
+    assert tbl.scan(row_filter="id = 13").to_arrow()["name"].to_pylist() == ["c"]
+
+    # Format version 1 keeps a removed partition field as a void transform of the same column
+    tbl = catalog.create_table(
+        identifier=f"default.replaced_bucket_v1_{catalog.name}",
+        schema=schema,
+        partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=BucketTransform(4), name="id_bucket")),
+        properties={"format-version": "1"},
+    )
+    tbl.append(data)
+    with tbl.update_spec() as update:
+        update.remove_field("id_bucket")
+        update.add_field("id", BucketTransform(8), "id_bucket_8")
+    tbl.append(data)
+
+    new_spec_files = [task.file for task in tbl.scan().plan_files() if task.file.spec_id == tbl.spec().spec_id]
+    assert {(file.partition[0], file.partition[1]) for file in new_spec_files} == {(None, 4), (None, 5)}
+    assert sorted(tbl.scan().to_arrow()["name"].to_pylist()) == ["a", "a", "b", "b", "c", "c"]
 
 
 def _table_with_null_partition(catalog: Catalog, name: str, partition_spec: PartitionSpec) -> Table:
