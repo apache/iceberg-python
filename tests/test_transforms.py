@@ -1701,22 +1701,36 @@ def test_bucket_pyarrow_transforms(
     assert expected == transform.pyarrow_transform(source_type)(input_arr)
 
 
-def test_pyarrow_transform_decodes_dictionary_arrays() -> None:
-    transform: Transform[Any, Any] = BucketTransform(num_buckets=8)
-    plain = pa.array(["a", "b", None])
+@pytest.mark.parametrize(
+    "transform, source_type, plain",
+    [
+        pytest.param(IdentityTransform(), StringType(), pa.array(["a", "b", None]), id="identity"),
+        pytest.param(VoidTransform(), StringType(), pa.array(["a", "b", None]), id="void"),
+        pytest.param(BucketTransform(num_buckets=8), StringType(), pa.array(["a", "b", None]), id="bucket"),
+        pytest.param(TruncateTransform(width=2), StringType(), pa.array(["abc", "def", None]), id="truncate"),
+        pytest.param(YearTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="year"),
+        pytest.param(MonthTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="month"),
+        pytest.param(DayTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="day"),
+        pytest.param(
+            HourTransform(),
+            TimestampType(),
+            pa.array([datetime(2020, 1, 1), datetime(2021, 6, 1), None]),
+            id="hour",
+        ),
+    ],
+)
+def test_pyarrow_transform_decodes_dictionary_arrays(
+    transform: Transform[Any, Any], source_type: PrimitiveType, plain: pa.Array
+) -> None:
+    transform_func = transform.pyarrow_transform(source_type)
     encoded = plain.dictionary_encode()
 
-    assert (
-        transform.pyarrow_transform(StringType())(encoded).to_pylist()
-        == transform.pyarrow_transform(StringType())(plain).to_pylist()
-    )
+    assert transform_func(encoded).to_pylist() == transform_func(plain).to_pylist()
 
-    chunked_encoded = pa.chunked_array([encoded, pa.array(["c"]).dictionary_encode()])
-    chunked_plain = pa.chunked_array([plain, pa.array(["c"])])
-    assert (
-        transform.pyarrow_transform(StringType())(chunked_encoded).to_pylist()
-        == transform.pyarrow_transform(StringType())(chunked_plain).to_pylist()
-    )
+    chunked_plain = pa.chunked_array([plain.slice(0, 1), plain.slice(1)])
+    chunked_encoded = pa.chunked_array([chunk.dictionary_encode() for chunk in chunked_plain.iterchunks()])
+
+    assert transform_func(chunked_encoded).to_pylist() == transform_func(chunked_plain).to_pylist()
 
 
 def test_bucket_pyarrow_void_transform() -> None:
