@@ -15,17 +15,21 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=protected-access,unused-argument,redefined-outer-name
+import gc
 import json
 import logging
 import math
 import os
+import pickle
 import struct
 import sys
 import tempfile
 import uuid
 import warnings
+import weakref
 import zlib
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -4566,7 +4570,7 @@ def test_pyarrow_file_io_pickle_round_trip_keeps_cache_and_refcounting() -> None
 
     restored = pickle.loads(pickle.dumps(file_io))
     assert isinstance(restored.fs_by_scheme("file", None), LocalFileSystem)
-    assert restored.fs_by_scheme.cache_info().currsize == 1
+    assert restored.fs_by_scheme.cache_info().currsize == 1  # type: ignore
 
     with _cycle_collector_disabled():
         restored_ref = weakref.ref(restored)
