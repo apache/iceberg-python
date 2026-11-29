@@ -2774,6 +2774,8 @@ def _file_parquet_path_to_id_mapping(parquet_metadata: pq.FileMetaData, file_sch
             `_check_pyarrow_schema_compatible`.
     """
     # The leaf fields of the file schema are in the same depth-first order as the parquet columns.
+    # Note: `column(pos).path` spells the list element `item`, while `path_in_schema` (used for
+    # the stats lookup) spells it `element`; the mapping is keyed by the file's own paths on purpose.
     field_ids = [pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())]
     paths = [parquet_metadata.schema.column(pos).path for pos in range(parquet_metadata.num_columns)]
     return dict(zip(paths, field_ids, strict=True))
