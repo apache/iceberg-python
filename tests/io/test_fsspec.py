@@ -66,6 +66,30 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
             pytest.fail("Failed to write to file without parent directory")
 
 
+def test_fsspec_delete_does_not_expand_glob(fsspec_fileio: FsspecFileIO) -> None:
+    """Test delete removes only the named file when the name contains glob characters"""
+    with tempfile.TemporaryDirectory() as tmpdirname:
+        for name in ("data-1.parquet", "data-2.parquet", "data-[12].parquet"):
+            with open(f"{tmpdirname}/{name}", "wb") as f:
+                f.write(b"foo")
+
+        fsspec_fileio.delete(f"{tmpdirname}/data-[12].parquet")
+
+        assert sorted(os.listdir(tmpdirname)) == ["data-1.parquet", "data-2.parquet"]
+
+
+def test_fsspec_delete_preserves_query_and_fragment(fsspec_fileio: FsspecFileIO) -> None:
+    """Test delete passes the location to rm_file without parsing its query or fragment"""
+    fs = mock.Mock(spec=AbstractFileSystem)
+    location = "s3://bucket/data.parquet?versionId=1#fragment"
+
+    with mock.patch.object(fsspec_fileio, "_get_fs_from_uri", return_value=fs):
+        fsspec_fileio.delete(location)
+
+    fs.rm_file.assert_called_once_with(location)
+    fs.rm.assert_not_called()
+
+
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
     """Test that filesystem instances are cached per-thread by `FsspecFileIO.get_fs`"""
     fs_instances: list[AbstractFileSystem] = []

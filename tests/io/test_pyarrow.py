@@ -407,6 +407,18 @@ def test_deleting_hdfs_file_not_found() -> None:
         assert "Cannot delete file, does not exist:" in str(exc_info.value)
 
 
+def test_deleting_s3_file_preserves_query_and_fragment() -> None:
+    """Test delete keeps a query or fragment as part of the object key instead of dropping it"""
+    for name in ("data.parquet?versionId=1", "data.parquet#1"):
+        s3fs_mock = MagicMock()
+
+        with patch.object(PyArrowFileIO, "_initialize_fs") as submocked:
+            submocked.return_value = s3fs_mock
+            PyArrowFileIO().delete(f"s3://foo/{name}")
+
+        s3fs_mock.delete_file.assert_called_once_with(f"foo/{name}")
+
+
 def test_pyarrow_s3_session_properties() -> None:
     session_properties: Properties = {
         "s3.endpoint": "http://localhost:9000",
