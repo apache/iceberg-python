@@ -25,3 +25,27 @@ def test_upper_bound_string_truncation() -> None:
 def test_upper_bound_binary_truncation() -> None:
     assert truncate_upper_bound_binary_string(b"\x01\x02\x03", 2) == b"\x01\x03"
     assert truncate_upper_bound_binary_string(b"\xff\xff\x00", 2) is None
+
+
+def test_upper_bound_string_truncation_increments_whole_code_point() -> None:
+    # U+1F7FF is a single code point; the increment must advance it as a whole to U+1F800,
+    # mirroring Java's truncateStringUpperBoundIncrementsSurrogatePair
+    value = "ab" + chr(0x1F7FF) + "x"
+    assert truncate_upper_bound_text_string(value, 3) == "ab" + chr(0x1F800)
+
+
+def test_upper_bound_string_truncation_skips_lone_surrogate_range() -> None:
+    # the successor of U+D7FF is the lone surrogate U+D800, which is not a Unicode scalar
+    # value and cannot be encoded as UTF-8; the next scalar, U+E000, is the tightest bound
+    value = "ab" + chr(0xD7FF) + "x"
+    bound = truncate_upper_bound_text_string(value, 3)
+    assert bound == "ab" + chr(0xE000)
+    # the bound must survive serialization into the manifest
+    bound.encode("utf-8")
+
+
+def test_upper_bound_string_truncation_d7ff_after_max_code_point() -> None:
+    # the last code point has no successor (U+10FFFF), so the previous position is
+    # incremented, and there the same lone-surrogate rule applies
+    value = chr(0x10FFFF) + chr(0xD7FF) + "x"
+    assert truncate_upper_bound_text_string(value, 2) == chr(0x10FFFF) + chr(0xE000)

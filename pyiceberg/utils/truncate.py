@@ -22,14 +22,17 @@ def truncate_upper_bound_text_string(value: str, trunc_length: int | None) -> st
         chars = [*result]
 
         for i in range(-1, -len(result) - 1, -1):
-            try:
-                to_inc = ord(chars[i])
-                # will raise exception if the highest unicode code is reached
-                _next = chr(to_inc + 1)
-                chars[i] = _next
-                return "".join(chars)
-            except ValueError:
-                pass
+            to_inc = ord(chars[i])
+            if to_inc == 0x10FFFF:
+                # no code point above this exists, try incrementing the previous one
+                continue
+            if 0xD7FF <= to_inc <= 0xDFFF:
+                # U+D800..U+DFFF are lone surrogates and cannot be encoded as UTF-8, so the
+                # next valid scalar value after U+D7FF is U+E000, like Java's UnicodeUtil
+                chars[i] = "\ue000"
+            else:
+                chars[i] = chr(to_inc + 1)
+            return "".join(chars)
         return None  # didn't find a valid upper bound
     return result
 
