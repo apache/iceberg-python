@@ -585,6 +585,22 @@ def test_update_table_spec_then_revert(test_catalog: Catalog, test_schema: Schem
 
 @pytest.mark.integration
 @pytest.mark.parametrize("test_catalog", CATALOGS)
+def test_remove_properties_already_removed_by_concurrent_commit(
+    test_catalog: Catalog, test_schema: Schema, table_name: str, database_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog.create_namespace(database_name)
+    table = test_catalog.create_table(identifier, test_schema, properties={"a": "1", "b": "2"})
+
+    transaction = table.transaction().remove_properties("a", "b")
+    test_catalog.load_table(identifier).transaction().remove_properties("a").commit_transaction()
+    transaction.commit_transaction()
+
+    assert test_catalog.load_table(identifier).properties == {}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("test_catalog", CATALOGS)
 def test_register_table(test_catalog: Catalog, table_schema_nested: Schema, table_name: str, database_name: str) -> None:
     identifier = (database_name, table_name)
 
