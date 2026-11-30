@@ -18,8 +18,10 @@ from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pyarrow as pa
 import pytest
 
+from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import (
     NoSuchSnapshotRefError,
     NotAncestorError,
@@ -29,7 +31,7 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.metadata import TableMetadataUtil
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
-from pyiceberg.table.update import SetSnapshotRefUpdate, TableRequirement, TableUpdate
+from pyiceberg.table.update import RemoveSnapshotRefUpdate, SetSnapshotRefUpdate, TableRequirement, TableUpdate
 
 # The two snapshots in the table_v2 fixture: CHILD's parent is PARENT.
 PARENT_SNAPSHOT_ID = 3051729675574597004
@@ -80,6 +82,79 @@ def table_v2_main_behind(example_table_metadata_v2: dict[str, Any]) -> Table:
         io=PyArrowFileIO(),
         catalog=MagicMock(),
     )
+
+
+def test_create_ref_rejects_existing_name(table_v2: Table) -> None:
+    table_v2.catalog = MagicMock()
+
+    # "test" is a tag in the fixture; neither kind may take an existing name.
+    with pytest.raises(ValueError, match="Ref test already exists"):
+        table_v2.manage_snapshots().create_branch(snapshot_id=CHILD_SNAPSHOT_ID, branch_name="test")
+    with pytest.raises(ValueError, match="Ref test already exists"):
+        table_v2.manage_snapshots().create_tag(snapshot_id=CHILD_SNAPSHOT_ID, tag_name="test")
+
+    table_v2.catalog.commit_table.assert_not_called()
+    assert table_v2.metadata.refs["test"].snapshot_id == PARENT_SNAPSHOT_ID
+
+
+def test_create_ref_rejects_name_staged_earlier_in_chain(table_v2: Table) -> None:
+    table_v2.catalog = MagicMock()
+    ms = table_v2.manage_snapshots().create_branch(snapshot_id=PARENT_SNAPSHOT_ID, branch_name="dev")
+
+    with pytest.raises(ValueError, match="Ref dev already exists"):
+        ms.create_branch(snapshot_id=CHILD_SNAPSHOT_ID, branch_name="dev")
+    with pytest.raises(ValueError, match="Ref dev already exists"):
+        ms.create_tag(snapshot_id=CHILD_SNAPSHOT_ID, tag_name="dev")
+
+    table_v2.catalog.commit_table.assert_not_called()
+
+
+def test_remove_ref_rejects_main_missing_and_wrong_kind(table_v2_main_behind: Table) -> None:
+    table_v2_main_behind.catalog = MagicMock()
+    ms = table_v2_main_behind.manage_snapshots()
+
+    with pytest.raises(ValueError, match="Cannot remove main branch"):
+        ms.remove_branch("main")
+    with pytest.raises(NoSuchSnapshotRefError, match="Branch does not exist: missing"):
+        ms.remove_branch("missing")
+    with pytest.raises(SnapshotRefTypeError, match="Ref test is a tag, not a branch"):
+        ms.remove_branch("test")
+    with pytest.raises(NoSuchSnapshotRefError, match="Tag does not exist: missing"):
+        ms.remove_tag("missing")
+    with pytest.raises(SnapshotRefTypeError, match="Ref audit is a branch, not a tag"):
+        ms.remove_tag("audit")
+
+    table_v2_main_behind.catalog.commit_table.assert_not_called()
+
+
+def test_remove_then_create_same_name_in_one_chain(table_v2_main_behind: Table) -> None:
+    table = table_v2_main_behind
+    mock_catalog = MagicMock()
+    mock_catalog.commit_table.return_value = _mock_commit_response(table)
+    table.catalog = mock_catalog
+
+    table.manage_snapshots().remove_branch("audit").create_branch(snapshot_id=PARENT_SNAPSHOT_ID, branch_name="audit").commit()
+
+    updates = _get_updates(mock_catalog)
+    assert [type(update) for update in updates] == [RemoveSnapshotRefUpdate, SetSnapshotRefUpdate]
+    assert isinstance(updates[1], SetSnapshotRefUpdate)
+    assert updates[1].snapshot_id == PARENT_SNAPSHOT_ID
+
+
+def test_remove_then_create_same_name_as_other_kind_in_one_chain(table_v2_main_behind: Table) -> None:
+    table = table_v2_main_behind
+    mock_catalog = MagicMock()
+    mock_catalog.commit_table.return_value = _mock_commit_response(table)
+    table.catalog = mock_catalog
+
+    # "test" is a tag; once removed in the chain the name is free for a branch.
+    table.manage_snapshots().remove_tag("test").create_branch(snapshot_id=CHILD_SNAPSHOT_ID, branch_name="test").commit()
+
+    updates = _get_updates(mock_catalog)
+    assert [type(update) for update in updates] == [RemoveSnapshotRefUpdate, SetSnapshotRefUpdate]
+    assert isinstance(updates[1], SetSnapshotRefUpdate)
+    assert updates[1].type == SnapshotRefType.BRANCH
+    assert updates[1].snapshot_id == CHILD_SNAPSHOT_ID
 
 
 def test_set_current_snapshot_basic(table_v2: Table) -> None:
@@ -512,3 +587,110 @@ class TestFastForwardRetentionCases:
         assert feature_updates[1].max_ref_age_ms == 5000
         assert feature_updates[1].max_snapshot_age_ms == 6000
         assert feature_updates[1].min_snapshots_to_keep == 7
+
+
+def test_branch_write_preserves_retention(catalog_with_warehouse: Catalog) -> None:
+    """Writing to a branch keeps the retention policy it was created with."""
+    catalog_with_warehouse.create_namespace("branch_retention")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    tbl = catalog_with_warehouse.create_table("branch_retention.tbl", schema=schema)
+    tbl.append(pa.table({"id": [1]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("branch_retention.tbl")
+
+    snapshot_id = tbl.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    tbl.manage_snapshots().create_branch(
+        snapshot_id=snapshot_id,
+        branch_name="audit",
+        max_ref_age_ms=86400000,
+        max_snapshot_age_ms=3600000,
+        min_snapshots_to_keep=5,
+    ).commit()
+
+    for i in range(3):
+        tbl = catalog_with_warehouse.load_table("branch_retention.tbl")
+        tbl.append(pa.table({"id": [i + 2]}, schema=schema), branch="audit")
+
+    ref = catalog_with_warehouse.load_table("branch_retention.tbl").metadata.refs["audit"]
+    assert ref.max_ref_age_ms == 86400000
+    assert ref.max_snapshot_age_ms == 3600000
+    assert ref.min_snapshots_to_keep == 5
+
+
+def test_branch_write_without_retention_stays_unset(catalog_with_warehouse: Catalog) -> None:
+    """A branch created without a retention policy does not gain one from a write."""
+    catalog_with_warehouse.create_namespace("branch_no_retention")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    tbl = catalog_with_warehouse.create_table("branch_no_retention.tbl", schema=schema)
+    tbl.append(pa.table({"id": [1]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("branch_no_retention.tbl")
+
+    snapshot_id = tbl.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    tbl.manage_snapshots().create_branch(snapshot_id=snapshot_id, branch_name="plain").commit()
+
+    tbl = catalog_with_warehouse.load_table("branch_no_retention.tbl")
+    tbl.append(pa.table({"id": [2]}, schema=schema), branch="plain")
+
+    ref = catalog_with_warehouse.load_table("branch_no_retention.tbl").metadata.refs["plain"]
+    assert ref.max_ref_age_ms is None
+    assert ref.max_snapshot_age_ms is None
+    assert ref.min_snapshots_to_keep is None
+
+
+def test_rollback_preserves_retention(catalog_with_warehouse: Catalog) -> None:
+    """Moving a ref keeps its retention policy; rollback and set_current_snapshot move main."""
+    catalog_with_warehouse.create_namespace("rollback_retention")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    tbl = catalog_with_warehouse.create_table("rollback_retention.tbl", schema=schema)
+    tbl.append(pa.table({"id": [1]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("rollback_retention.tbl")
+    first = tbl.metadata.current_snapshot_id
+    assert first is not None
+
+    tbl.append(pa.table({"id": [2]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("rollback_retention.tbl")
+    head = tbl.metadata.current_snapshot_id
+    assert head is not None
+
+    with tbl.transaction() as tx:
+        tx._stage(
+            *tx._set_ref_snapshot(
+                snapshot_id=head,
+                ref_name="main",
+                type=SnapshotRefType.BRANCH,
+                max_ref_age_ms=99999,
+                max_snapshot_age_ms=1234,
+                min_snapshots_to_keep=7,
+            )
+        )
+
+    tbl = catalog_with_warehouse.load_table("rollback_retention.tbl")
+    assert tbl.metadata.refs["main"].min_snapshots_to_keep == 7
+    tbl.manage_snapshots().rollback_to_snapshot(first).commit()
+
+    ref = catalog_with_warehouse.load_table("rollback_retention.tbl").metadata.refs["main"]
+    assert ref.snapshot_id == first
+    assert ref.max_ref_age_ms == 99999
+    assert ref.max_snapshot_age_ms == 1234
+    assert ref.min_snapshots_to_keep == 7
+
+
+def test_rollback_without_retention_stays_unset(catalog_with_warehouse: Catalog) -> None:
+    """A ref with no retention policy does not gain one from being moved."""
+    catalog_with_warehouse.create_namespace("rollback_plain")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    tbl = catalog_with_warehouse.create_table("rollback_plain.tbl", schema=schema)
+    tbl.append(pa.table({"id": [1]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("rollback_plain.tbl")
+    first = tbl.metadata.current_snapshot_id
+    assert first is not None
+
+    tbl.append(pa.table({"id": [2]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("rollback_plain.tbl")
+    tbl.manage_snapshots().rollback_to_snapshot(first).commit()
+
+    ref = catalog_with_warehouse.load_table("rollback_plain.tbl").metadata.refs["main"]
+    assert ref.max_ref_age_ms is None
+    assert ref.max_snapshot_age_ms is None
+    assert ref.min_snapshots_to_keep is None

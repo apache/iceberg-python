@@ -14,13 +14,16 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 import boto3
 import pyarrow as pa
 import pytest
+from botocore.credentials import AssumeRoleCredentialFetcher
 from moto import mock_aws
 
+from pyiceberg.catalog import _get_aws_session_with_assumed_role
 from pyiceberg.catalog.glue import GLUE_CONNECTION_S3_TABLES, GlueCatalog
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
@@ -142,13 +145,20 @@ def test_create_v1_table(
     catalog_name = "glue"
     test_catalog = GlueCatalog(catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(namespace=database_name, properties={"location": f"s3://{BUCKET_NAME}/{database_name}.db"})
-    table = test_catalog.create_table((database_name, table_name), table_schema_nested, properties={"format-version": "1"})
+    table = test_catalog.create_table(
+        (database_name, table_name), table_schema_nested, properties={"format-version": "1", "enabled": True}
+    )
     assert table.format_version == 1
 
     table_info = _glue.get_table(
         DatabaseName=database_name,
         Name=table_name,
     )
+    assert table_info["Table"]["Parameters"] == {
+        "table_type": "ICEBERG",
+        "metadata_location": table.metadata_location,
+        "enabled": "true",
+    }
 
     storage_descriptor = table_info["Table"]["StorageDescriptor"]
     columns = storage_descriptor["Columns"]
@@ -762,6 +772,135 @@ def test_passing_unified_session_properties_to_glue() -> None:
 
 
 @mock_aws
+def test_glue_assume_role_with_unified_role_properties() -> None:
+    role_arn = "arn:aws:iam::123456789012:role/my-glue-role"
+    session_properties: Properties = {
+        "client.role-arn": role_arn,
+        "client.role-session-name": "my-session",
+        "client.region": "us-east-1",
+    }
+
+    with mock.patch(
+        "pyiceberg.catalog.glue._get_aws_session_with_assumed_role",
+        wraps=_get_aws_session_with_assumed_role,
+    ) as mock_assume_role:
+        GlueCatalog("glue", **session_properties)
+
+    mock_assume_role.assert_called_once_with(
+        session=mock.ANY,
+        role_arn=role_arn,
+        role_session_name="my-session",
+        region_name="us-east-1",
+    )
+
+
+@mock_aws
+def test_glue_assume_role_prefixed_properties_take_precedence() -> None:
+    session_properties: Properties = {
+        "glue.role-arn": "arn:aws:iam::123456789012:role/glue-specific-role",
+        "glue.role-session-name": "glue-session",
+        "client.role-arn": "arn:aws:iam::123456789012:role/unified-role",
+        "client.role-session-name": "unified-session",
+        "client.region": "us-east-1",
+    }
+
+    with mock.patch(
+        "pyiceberg.catalog.glue._get_aws_session_with_assumed_role",
+        wraps=_get_aws_session_with_assumed_role,
+    ) as mock_assume_role:
+        GlueCatalog("glue", **session_properties)
+
+    mock_assume_role.assert_called_once_with(
+        session=mock.ANY,
+        role_arn="arn:aws:iam::123456789012:role/glue-specific-role",
+        role_session_name="glue-session",
+        region_name="us-east-1",
+    )
+
+
+@mock_aws
+def test_glue_assume_role_properties_take_precedence_over_role_properties() -> None:
+    session_properties: Properties = {
+        "client.assume-role.arn": "arn:aws:iam::123456789012:role/assume-role",
+        "client.assume-role.session-name": "assume-role-session",
+        "client.role-arn": "arn:aws:iam::123456789012:role/role",
+        "client.role-session-name": "role-session",
+        "client.region": "us-east-1",
+    }
+
+    with mock.patch(
+        "pyiceberg.catalog.glue._get_aws_session_with_assumed_role",
+        wraps=_get_aws_session_with_assumed_role,
+    ) as mock_assume_role:
+        GlueCatalog("glue", **session_properties)
+
+    mock_assume_role.assert_called_once_with(
+        session=mock.ANY,
+        role_arn="arn:aws:iam::123456789012:role/assume-role",
+        role_session_name="assume-role-session",
+        region_name="us-east-1",
+    )
+
+
+@mock_aws
+def test_glue_no_role_arn_does_not_assume_role() -> None:
+    with mock.patch("pyiceberg.catalog.glue._get_aws_session_with_assumed_role") as mock_assume_role:
+        GlueCatalog("glue", **{"client.region": "us-east-1"})
+
+    mock_assume_role.assert_not_called()
+
+
+@mock_aws
+def test_get_aws_session_with_assumed_role_returns_temporary_credentials() -> None:
+    base_session = boto3.Session(
+        aws_access_key_id="base-access-key",
+        aws_secret_access_key="base-secret-key",
+        region_name="us-east-1",
+    )
+
+    assumed_session = _get_aws_session_with_assumed_role(
+        session=base_session,
+        role_arn="arn:aws:iam::123456789012:role/my-role",
+        role_session_name="test-session",
+        region_name="us-east-1",
+    )
+
+    credentials = assumed_session.get_credentials()
+    assert credentials is not None
+    # Temporary credentials from STS AssumeRole always carry a session token.
+    assert credentials.token is not None
+    assert assumed_session.region_name == "us-east-1"
+
+
+@mock_aws
+def test_glue_assume_role_credentials_are_refreshed_before_expiry() -> None:
+    catalog = GlueCatalog(
+        "glue",
+        **{"client.role-arn": "arn:aws:iam::123456789012:role/my-glue-role", "client.region": "us-east-1"},
+    )
+    credentials = catalog.glue._request_signer._credentials
+    now = datetime.now(UTC)
+
+    with mock.patch.object(
+        AssumeRoleCredentialFetcher,
+        "_get_credentials",
+        autospec=True,
+        side_effect=AssumeRoleCredentialFetcher._get_credentials,
+    ) as mock_assume_role:
+        catalog.list_namespaces()
+        assert mock_assume_role.call_count == 1
+
+        # moto issues one-hour credentials: 48 minutes later they are inside botocore's 15-minute refresh window.
+        later = now + timedelta(minutes=48)
+        with (
+            mock.patch("botocore.credentials._local_now", return_value=later),
+            mock.patch.object(credentials, "_time_fetcher", return_value=later),
+        ):
+            catalog.list_namespaces()
+        assert mock_assume_role.call_count == 2
+
+
+@mock_aws
 def test_commit_table_update_schema(
     _glue: boto3.client,
     _bucket_initialize: None,
@@ -1122,12 +1261,14 @@ def test_create_table_s3tables(
     test_catalog = GlueCatalog("s3tables", client=None, **{"s3.endpoint": moto_endpoint_url})
     _create_s3tables_database(test_catalog, database_name)
 
-    table = test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested, properties={"format-version": "2"})
     assert table.name() == identifier
     assert table.location() == f"s3://{S3TABLES_WAREHOUSE_LOCATION}/{database_name}/{table_name}"
     assert table.metadata_location.startswith(f"s3://{S3TABLES_WAREHOUSE_LOCATION}/{database_name}/{table_name}/metadata/00000-")
     assert table.metadata_location.endswith(".metadata.json")
     assert test_catalog._parse_metadata_version(table.metadata_location) == 0
+    parameters = test_catalog.glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Parameters"]
+    assert parameters == {"table_type": "ICEBERG", "metadata_location": table.metadata_location}
 
 
 @mock_aws
