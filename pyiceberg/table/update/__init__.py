@@ -378,7 +378,8 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 
     properties = dict(base_metadata.properties)
     for key in update.removals:
-        properties.pop(key)
+        # Ignore keys that aren't set, since a concurrent commit may have removed them
+        properties.pop(key, None)
 
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
