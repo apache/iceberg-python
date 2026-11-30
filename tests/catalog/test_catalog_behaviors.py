@@ -31,6 +31,7 @@ from pydantic_core import ValidationError
 from pytest_lazy_fixtures import lf
 from sqlalchemy.exc import IntegrityError
 
+from pyiceberg import exceptions
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -415,6 +416,30 @@ def test_register_existing_table(catalog: Catalog, test_table_identifier: Identi
     catalog.register_table(test_table_identifier, metadata_location)
     with pytest.raises(TableAlreadyExistsError):
         catalog.register_table(test_table_identifier, metadata_location)
+
+
+def test_register_table_with_unreadable_metadata(
+    catalog: Catalog, test_table_identifier: Identifier, metadata_location: str, tmp_path: Path
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    missing_location = tmp_path / "00000-missing.metadata.json"
+    malformed_location = tmp_path / "00000-malformed.metadata.json"
+    malformed_location.write_text("{}")
+    # A failed registration leaves no table behind, so the name can be registered again
+    for location, error in [(missing_location, FileNotFoundError), (malformed_location, exceptions.ValidationError)]:
+        with pytest.raises(error):
+            catalog.register_table(test_table_identifier, str(location))
+        assert not catalog.table_exists(test_table_identifier)
+        assert catalog.list_tables(namespace) == []
+
+    table = catalog.register_table(test_table_identifier, metadata_location)
+    assert table.metadata_location == metadata_location
+
+    # An existing name still raises TableAlreadyExistsError when the new metadata cannot be read
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.register_table(test_table_identifier, str(missing_location))
+    assert catalog.load_table(test_table_identifier).metadata_location == metadata_location
 
 
 # Load table tests
