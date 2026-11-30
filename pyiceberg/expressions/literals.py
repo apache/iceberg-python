@@ -24,9 +24,9 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal, localcontext
+from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
-from math import isfinite, isnan
+from math import isfinite, isinf, isnan
 from typing import Any, Generic
 from uuid import UUID
 
@@ -165,7 +165,7 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, str):
         return StringLiteral(value)
     elif isinstance(value, UUID):
-        return UUIDLiteral(value.bytes)
+        return UUIDLiteral(value)
     elif isinstance(value, bytes):
         return BinaryLiteral(value)
     elif isinstance(value, Decimal):
@@ -401,17 +401,17 @@ def _float_to_decimal(value: float, type_var: DecimalType) -> Literal[Decimal]:
     """Convert a float to a decimal column, or return the sentinel when the value is outside the column range."""
     if not isfinite(value):
         raise ValueError(f"Could not convert {value} into a {type_var}, value is not finite")
-    # A context wide enough for the column precision, so a long value neither raises nor rounds in the range checks
-    with localcontext() as ctx:
-        ctx.prec = type_var.precision + 2
+    # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
+    shortest = Decimal(str(value))
+    # Quantize needs a context precision that covers every digit of the result, which can exceed the default 28 digits
+    with localcontext(prec=max(getcontext().prec, type_var.precision + 2)):
         step = Decimal((0, (1,), -type_var.scale))
         limit = Decimal(10) ** (type_var.precision - type_var.scale)
-        exact = Decimal(value)
-        if exact >= limit:
+        if shortest >= limit:
             return DecimalAboveMax(limit - step)
-        if exact <= -limit:
+        if shortest <= -limit:
             return DecimalBelowMin(step - limit)
-        rounded = exact.quantize(step, rounding=ROUND_HALF_UP)
+        rounded = shortest.quantize(step, rounding=ROUND_HALF_UP)
         # Rounding can carry a value just below the limit up to it, as 9999999.996 to 10000000.00
         if rounded >= limit:
             return DecimalAboveMax(limit - step)
@@ -480,6 +480,8 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
+        if isinf(self.value):
+            return FloatLiteral(self.value)
         if FloatType.max < self.value:
             return FloatAboveMax()
         elif FloatType.min > self.value:
@@ -645,12 +647,16 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: IntegerType) -> Literal[int]:
         try:
             number = _parse_numeric_string(self.value)
+            # Check the fractional part before the range check, mirroring
+            # DecimalLiteral: a fractional value is not representable at all,
+            # so it raises instead of returning AboveMax/BelowMin
+            value_int = _to_integral(number, type_var)
 
-            if IntegerType.max < number:
+            if IntegerType.max < value_int:
                 return IntAboveMax()
-            elif IntegerType.min > number:
+            elif IntegerType.min > value_int:
                 return IntBelowMin()
-            return LongLiteral(int(number))
+            return LongLiteral(value_int)
         except (ArithmeticError, OverflowError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -658,12 +664,13 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: LongType) -> Literal[int]:
         try:
             long_value = _parse_numeric_string(self.value)
-            if LongType.max < long_value:
+            value_long = _to_integral(long_value, type_var)
+            if LongType.max < value_long:
                 return LongAboveMax()
-            elif LongType.min > long_value:
+            elif LongType.min > value_long:
                 return LongBelowMin()
             else:
-                return LongLiteral(int(long_value))
+                return LongLiteral(value_long)
         except (ArithmeticError, OverflowError, TypeError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -690,8 +697,8 @@ class StringLiteral(Literal[str]):
         return TimestampLiteral(timestamptz_to_micros(self.value))
 
     @to.register(UUIDType)
-    def _(self, _: UUIDType) -> Literal[bytes]:
-        return UUIDLiteral(UUID(self.value).bytes)
+    def _(self, _: UUIDType) -> Literal[UUID]:
+        return UUIDLiteral(UUID(self.value))
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
@@ -735,26 +742,26 @@ class StringLiteral(Literal[str]):
         return f"literal({repr(self.value)})"
 
 
-class UUIDLiteral(Literal[bytes]):
-    def __init__(self, value: bytes) -> None:
-        super().__init__(value, bytes)
+class UUIDLiteral(Literal[UUID]):
+    def __init__(self, value: UUID) -> None:
+        super().__init__(value, UUID)
 
     @model_serializer
     def ser_model(self) -> UUID:
-        return UUID(bytes=self.root)
+        return self.root
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
         raise TypeError(f"Cannot convert UUIDLiteral into {type_var}")
 
     @to.register(UUIDType)
-    def _(self, _: UUIDType) -> Literal[bytes]:
+    def _(self, _: UUIDType) -> Literal[UUID]:
         return self
 
     @to.register(FixedType)
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(type_var) == UUID_BYTES_LENGTH:
-            return FixedLiteral(self.value)
+            return FixedLiteral(self.value.bytes)
         else:
             raise TypeError(
                 f"Cannot convert UUIDLiteral into {type_var}, different length: {len(type_var)} <> {UUID_BYTES_LENGTH}"
@@ -762,7 +769,7 @@ class UUIDLiteral(Literal[bytes]):
 
     @to.register(BinaryType)
     def _(self, _: BinaryType) -> Literal[bytes]:
-        return BinaryLiteral(self.value)
+        return BinaryLiteral(self.value.bytes)
 
 
 class FixedLiteral(Literal[bytes]):
@@ -791,9 +798,9 @@ class FixedLiteral(Literal[bytes]):
         return BinaryLiteral(self.value)
 
     @to.register(UUIDType)
-    def _(self, type_var: UUIDType) -> Literal[bytes]:
+    def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
-            return UUIDLiteral(self.value)
+            return UUIDLiteral(UUID(bytes=self.value))
         else:
             raise TypeError(
                 f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {UUID_BYTES_LENGTH}"
@@ -826,9 +833,9 @@ class BinaryLiteral(Literal[bytes]):
             )
 
     @to.register(UUIDType)
-    def _(self, type_var: UUIDType) -> Literal[bytes]:
+    def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
-            return UUIDLiteral(self.value)
+            return UUIDLiteral(UUID(bytes=self.value))
         else:
             raise TypeError(
                 f"Cannot convert BinaryLiteral into {type_var}, different length: {UUID_BYTES_LENGTH} <> {len(self.value)}"
