@@ -2428,6 +2428,13 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         if isinstance(map_array, pa.MapArray) and key_result is not None and value_result is not None:
             key_result = self._cast_if_needed(map_type.key_field, key_result)
             value_result = self._cast_if_needed(map_type.value_field, value_result)
+            # Map keys are never null, but filtering can give them an all-valid validity buffer, and PyArrow aborts when
+            # casting a map whose keys have one: https://github.com/apache/arrow/issues/51029
+            key_type = key_result.type
+            if not pa.types.is_nested(key_type) and not pa.types.is_dictionary(key_type) and key_result.buffers()[0] is not None:
+                key_result = pa.Array.from_buffers(
+                    key_type, len(key_result), [None, *key_result.buffers()[1:]], 0, key_result.offset
+                )
             arrow_field = pa.map_(
                 self._construct_field(map_type.key_field, key_result.type),
                 self._construct_field(map_type.value_field, value_result.type),

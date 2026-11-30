@@ -4695,6 +4695,33 @@ def test_append_map_with_struct_keys(catalog: InMemoryCatalog) -> None:
     assert table.scan().to_arrow().to_pylist() == arrow_table.to_pylist()
 
 
+def test_filtered_batch_reader_and_upsert_of_maps(catalog: InMemoryCatalog) -> None:
+    # The row filter gives the map keys an all-valid validity bitmap, which must not abort the cast in
+    # to_arrow_batch_reader, that upsert also uses (https://github.com/apache/arrow/issues/51029)
+    catalog.create_namespace("default")
+    cases: list[tuple[pa.DataType, list[Any]]] = [
+        (pa.int64(), [1, 2, 3]),
+        (pa.struct([("x", pa.int64())]), [{"x": 1}, {"x": 2}, {"x": 3}]),
+        (pa.map_(pa.string(), pa.int64()), [[("p", 1)], [("q", 2)], [("q", 3)]]),
+    ]
+    for i, (value_type, values) in enumerate(cases):
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("m", pa.map_(pa.string(), value_type))])
+        rows: list[dict[str, Any]] = [
+            {"id": 1, "m": [("a", values[0])]},
+            {"id": 2, "m": [("b", values[1]), ("c", None)]},
+            {"id": 3, "m": None},
+        ]
+        updated = {"id": 2, "m": [("b", values[2])]}
+        table = catalog.create_table(f"default.test_filtered_batch_reader_and_upsert_of_maps_{i}", schema=schema)
+        table.append(pa.Table.from_pylist(rows, schema=schema))
+
+        assert table.scan(row_filter="id = 2").to_arrow_batch_reader().read_all().to_pylist() == [rows[1]]
+
+        result = table.upsert(pa.Table.from_pylist([updated], schema=schema), join_cols=["id"])
+        assert (result.rows_updated, result.rows_inserted) == (1, 0)
+        assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == [rows[0], updated, rows[2]]
+
+
 def test_append_lists_and_maps_of_ns_temporals(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
     # Nested values are downcast like a top-level column: 1 s + 1 us + 1 ns is stored as 1 s + 1 us
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")
