@@ -27,6 +27,7 @@ from fastavro import block_reader, reader, writer
 
 import pyiceberg.avro.file as avro
 from pyiceberg.avro.codecs.deflate import DeflateCodec
+from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
 from pyiceberg.avro.file import DEFAULT_SYNC_INTERVAL, AvroFileHeader
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
@@ -62,6 +63,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
+from pyiceberg.utils import zstd
 from pyiceberg.utils.schema_conversion import AvroSchemaConversion
 
 
@@ -691,3 +693,41 @@ def test_avro_output_file_tell_includes_buffered_records() -> None:
             out.write_block([manifest_entry(0)])
 
             assert out.tell() > after_header
+
+
+def test_zstd_without_backend_raises_on_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(zstd, "_compress", None)
+    monkeypatch.setattr(zstd, "_decompress", None)
+
+    with pytest.raises(ImportError, match="Zstandard support not installed"):
+        ZStandardCodec.compress(b"hello iceberg")
+
+
+def test_zstd_roundtrip() -> None:
+    data = b"hello iceberg" * 100
+    compressed, size = ZStandardCodec.compress(data)
+
+    assert size == len(compressed)
+    assert ZStandardCodec.decompress(compressed) == data
+    assert zstd.decompress(zstd.compress(data)) == data
+
+
+def test_zstd_decompress_truncated_frame() -> None:
+    compressed, _ = ZStandardCodec.compress(b"hello iceberg" * 100)
+
+    with pytest.raises(zstd.ZstdError):
+        ZStandardCodec.decompress(compressed[:-1])
+
+
+def test_zstd_decompress_empty_input() -> None:
+    with pytest.raises(zstd.ZstdError):
+        ZStandardCodec.decompress(b"")
+
+
+def test_zstd_decompress_concatenated_frames() -> None:
+    first, _ = ZStandardCodec.compress(b"first")
+    second, _ = ZStandardCodec.compress(b"second")
+
+    assert ZStandardCodec.decompress(first + second) == b"firstsecond"
+    with pytest.raises(zstd.ZstdError):
+        ZStandardCodec.decompress(first + second[:-1])

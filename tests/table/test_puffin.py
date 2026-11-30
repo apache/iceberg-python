@@ -16,11 +16,11 @@
 # under the License.
 import subprocess
 import sys
+from importlib.util import find_spec
 from os import path
 
 import pytest
 
-from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
 from pyiceberg.table.puffin import PuffinFile
 from pyiceberg.utils import zstd
 
@@ -87,33 +87,14 @@ def test_read_two_blobs_uncompressed() -> None:
     )
 
 
-def test_zstd_roundtrip() -> None:
-    data = b"hello iceberg" * 100
-    compressed, size = ZStandardCodec.compress(data)
-
-    assert size == len(compressed)
-    assert ZStandardCodec.decompress(compressed) == data
-    assert zstd.decompress(zstd.compress(data)) == data
-
-
 def test_zstd_without_backend_raises_on_use(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(zstd, "_compress", None)
     monkeypatch.setattr(zstd, "_decompress", None)
-
-    with pytest.raises(ImportError, match="Zstandard support not installed"):
-        ZStandardCodec.compress(b"hello iceberg")
 
     puffin_bytes = _open_file("v1/sample-metric-data-compressed-zstd.bin")
     pf = PuffinFile(puffin_bytes)
     with pytest.raises(ImportError, match="Zstandard support not installed"):
         pf.get_blob_payload(pf.footer.blobs[0])
-
-
-def test_zstd_decompress_truncated_frame() -> None:
-    compressed, _ = ZStandardCodec.compress(b"hello iceberg" * 100)
-
-    with pytest.raises(Exception, match="incomplete|truncated|ZstdError|error|end-of-stream"):
-        ZStandardCodec.decompress(compressed[:-1])
 
 
 def test_imports_without_zstd_backend() -> None:
@@ -141,10 +122,27 @@ def test_imports_without_zstd_backend() -> None:
     assert "import-ok-raise-on-use" in result.stdout
 
 
-def test_zstd_decompress_concatenated_frames() -> None:
-    first, _ = ZStandardCodec.compress(b"first")
-    second, _ = ZStandardCodec.compress(b"second")
+def test_zstd_fallback_when_stdlib_missing() -> None:
+    if find_spec("zstandard") is None:
+        pytest.skip("zstandard is not installed")
 
-    assert ZStandardCodec.decompress(first + second) == b"firstsecond"
-    with pytest.raises(Exception, match="incomplete|truncated|ZstdError|error|end-of-stream"):
-        ZStandardCodec.decompress(first + second[:-1])
+    script = (
+        "import sys\n"
+        "from importlib.abc import MetaPathFinder\n"
+        "class Blocker(MetaPathFinder):\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name in ('compression', 'compression.zstd'):\n"
+        "            raise ImportError(f'No module named {name}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Blocker())\n"
+        "import zstandard\n"
+        "from pyiceberg.utils import zstd\n"
+        "assert zstd.ZstdError is zstandard.ZstdError\n"
+        "data = b'hello iceberg' * 100\n"
+        "assert zstd.decompress(zstd.compress(data)) == data\n"
+        "print('fallback-roundtrip-ok')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert "fallback-roundtrip-ok" in result.stdout
