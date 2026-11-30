@@ -18,13 +18,19 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from typing import Any
+
+from pyiceberg.utils.transient import _TransientStateMixin
 
 
-class ContentCache:
+class ContentCache(_TransientStateMixin):
     """Cache file contents by location, bounded by total size and by entry age.
+
+    Scan planning reads manifests from several threads, so every public method holds a lock.
 
     Args:
         max_total_bytes: The maximum number of bytes to keep across all entries.
@@ -32,6 +38,8 @@ class ContentCache:
         expiration_interval_ms: Entries older than this are treated as absent.
         clock: Returns the current time in seconds, replaced in tests.
     """
+
+    _transient_attrs = ("_lock",)
 
     def __init__(
         self,
@@ -46,39 +54,53 @@ class ContentCache:
         self._clock = clock
         self._entries: OrderedDict[str, tuple[bytes, float]] = OrderedDict()
         self._total_bytes = 0
+        self._init_transient()
+
+    def _init_transient(self) -> None:
+        self._lock = threading.Lock()
 
     def get(self, location: str) -> bytes | None:
         """Return the cached bytes for a location, or None when absent or expired."""
-        entry = self._entries.get(location)
-        if entry is None:
-            return None
+        with self._lock:
+            entry = self._entries.get(location)
+            if entry is None:
+                return None
 
-        data, inserted_at = entry
-        if self._clock() - inserted_at >= self.expiration_interval_seconds:
-            self._remove(location)
-            return None
+            data, inserted_at = entry
+            if self._clock() - inserted_at >= self.expiration_interval_seconds:
+                self._remove(location)
+                return None
 
-        self._entries.move_to_end(location)
-        return data
+            self._entries.move_to_end(location)
+            return data
 
     def put(self, location: str, data: bytes) -> None:
         """Cache the bytes for a location, evicting the least recently used entries when needed."""
         if len(data) > self.max_content_length or len(data) > self.max_total_bytes or self.max_content_length <= 0:
             return
 
-        self._remove(location)
-        self._purge_expired()
-        while self._entries and self._total_bytes + len(data) > self.max_total_bytes:
-            _, (evicted, _) = self._entries.popitem(last=False)
-            self._total_bytes -= len(evicted)
+        with self._lock:
+            self._remove(location)
+            self._purge_expired()
+            while self._entries and self._total_bytes + len(data) > self.max_total_bytes:
+                _, (evicted, _) = self._entries.popitem(last=False)
+                self._total_bytes -= len(evicted)
 
-        self._entries[location] = (data, self._clock())
-        self._total_bytes += len(data)
+            self._entries[location] = (data, self._clock())
+            self._total_bytes += len(data)
 
     def clear(self) -> None:
         """Remove every entry."""
-        self._entries.clear()
-        self._total_bytes = 0
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the entries and byte count as of one moment, without the lock."""
+        with self._lock:
+            state = super().__getstate__()
+            state["_entries"] = self._entries.copy()
+            return state
 
     def _remove(self, location: str) -> None:
         entry = self._entries.pop(location, None)

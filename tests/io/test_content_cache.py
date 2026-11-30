@@ -14,6 +14,11 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import pickle
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -28,6 +33,7 @@ from pyiceberg.io import (
     IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT,
 )
 from pyiceberg.io.content_cache import ContentCache
+from pyiceberg.io.fsspec import FsspecFileIO
 from pyiceberg.io.pyarrow import PyArrowFileIO
 
 
@@ -95,6 +101,75 @@ def test_cache_expires_entries() -> None:
     clock.now = 1.0
 
     assert cache.get("a") is None
+
+
+def test_cache_is_thread_safe() -> None:
+    # Too small for all files and short-lived, so entries are evicted and expire while other threads read them
+    cache = ContentCache(max_total_bytes=160, max_content_length=10, expiration_interval_ms=5)
+
+    def read_through_cache() -> None:
+        for i in range(4_000):
+            location = f"manifest-{i % 50}.avro"
+            if cache.get(location) is None:
+                cache.put(location, b"1234")
+
+    def clear_cache() -> None:
+        for _ in range(400):
+            cache.clear()
+            time.sleep(0.0005)
+
+    switch_interval = sys.getswitchinterval()
+    # Switch threads often, so the cache operations of the threads interleave
+    sys.setswitchinterval(1e-6)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            futures = [executor.submit(task) for task in (read_through_cache, read_through_cache, clear_cache)]
+            for future in futures:
+                future.result()
+    finally:
+        sys.setswitchinterval(switch_interval)
+
+
+def test_cache_is_kept_when_file_io_is_pickled() -> None:
+    properties = {IO_MANIFEST_CACHE_ENABLED: "true"}
+    for file_io in (PyArrowFileIO(properties), FsspecFileIO(properties)):
+        cache = file_io.content_cache
+        assert cache is not None
+        cache.put("a", b"123")
+
+        restored = pickle.loads(pickle.dumps(file_io)).content_cache
+
+        assert restored is not None
+        assert restored.get("a") == b"123"
+
+
+def test_cache_is_consistent_when_pickled_during_updates() -> None:
+    cache = ContentCache(max_total_bytes=160, max_content_length=10, expiration_interval_ms=60_000)
+    stop = threading.Event()
+
+    def update_cache() -> None:
+        i = 0
+        while not stop.is_set():
+            cache.put(f"manifest-{i % 50}.avro", b"1234")
+            i += 1
+            if i % 100 == 0:
+                cache.clear()
+
+    switch_interval = sys.getswitchinterval()
+    # Switch threads often, so pickling interleaves with the updates
+    sys.setswitchinterval(1e-6)
+    updater = threading.Thread(target=update_cache)
+    updater.start()
+    try:
+        restored = [pickle.loads(pickle.dumps(cache)) for _ in range(2_000)]
+    finally:
+        stop.set()
+        updater.join()
+        sys.setswitchinterval(switch_interval)
+
+    for copy in restored:
+        assert copy._total_bytes == sum(len(data) for data, _ in copy._entries.values())
+        assert copy._total_bytes <= 160
 
 
 def test_manifest_list_is_read_once(catalog: Catalog) -> None:
