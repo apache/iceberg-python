@@ -14,15 +14,16 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import subprocess
-import sys
-from importlib.util import find_spec
+import importlib
 from os import path
+from unittest.mock import patch
 
 import pytest
 
+from pyiceberg.avro.codecs import zstandard_codec
+from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
 from pyiceberg.table.puffin import PuffinFile
-from pyiceberg.utils import zstd
+from pyiceberg.utils import _zstd
 
 
 def _open_file(file: str) -> bytes:
@@ -87,62 +88,28 @@ def test_read_two_blobs_uncompressed() -> None:
     )
 
 
-def test_zstd_without_backend_raises_on_use(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(zstd, "_compress", None)
-    monkeypatch.setattr(zstd, "_decompress", None)
+def test_zstd_without_backend_raises_on_use() -> None:
+    try:
+        with patch.dict("sys.modules", {"compression": None, "compression.zstd": None, "zstandard": None}):
+            importlib.reload(_zstd)
+            importlib.reload(zstandard_codec)
 
-    puffin_bytes = _open_file("v1/sample-metric-data-compressed-zstd.bin")
-    pf = PuffinFile(puffin_bytes)
-    with pytest.raises(ImportError, match="Zstandard support not installed"):
-        pf.get_blob_payload(pf.footer.blobs[0])
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                _zstd.compress(b"hello iceberg")
 
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                _zstd.decompress(b"hello iceberg")
 
-def test_imports_without_zstd_backend() -> None:
-    script = (
-        "import sys\n"
-        "from importlib.abc import MetaPathFinder\n"
-        "class Blocker(MetaPathFinder):\n"
-        "    def find_spec(self, name, path=None, target=None):\n"
-        "        if name == 'zstandard' or name.startswith('zstandard.') or name in ('compression', 'compression.zstd'):\n"
-        "            raise ImportError(f'No module named {name}')\n"
-        "        return None\n"
-        "sys.meta_path.insert(0, Blocker())\n"
-        "import pyiceberg.manifest\n"
-        "from pyiceberg.avro.codecs import ZStandardCodec\n"
-        "from pyiceberg.table.puffin import PuffinFile\n"
-        "try:\n"
-        "    ZStandardCodec.compress(b'hi')\n"
-        "    raise SystemExit('expected ImportError')\n"
-        "except ImportError:\n"
-        "    print('import-ok-raise-on-use')\n"
-    )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                ZStandardCodec.compress(b"hello iceberg")
 
-    assert result.returncode == 0, result.stderr
-    assert "import-ok-raise-on-use" in result.stdout
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                ZStandardCodec.decompress(b"hello iceberg")
 
-
-def test_zstd_fallback_when_stdlib_missing() -> None:
-    if find_spec("zstandard") is None:
-        pytest.skip("zstandard is not installed")
-
-    script = (
-        "import sys\n"
-        "from importlib.abc import MetaPathFinder\n"
-        "class Blocker(MetaPathFinder):\n"
-        "    def find_spec(self, name, path=None, target=None):\n"
-        "        if name in ('compression', 'compression.zstd'):\n"
-        "            raise ImportError(f'No module named {name}')\n"
-        "        return None\n"
-        "sys.meta_path.insert(0, Blocker())\n"
-        "import zstandard\n"
-        "from pyiceberg.utils import zstd\n"
-        "assert zstd.ZstdError is zstandard.ZstdError\n"
-        "data = b'hello iceberg' * 100\n"
-        "assert zstd.decompress(zstd.compress(data)) == data\n"
-        "print('fallback-roundtrip-ok')\n"
-    )
-    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
-
-    assert result.returncode == 0, result.stderr
-    assert "fallback-roundtrip-ok" in result.stdout
+            puffin_bytes = _open_file("v1/sample-metric-data-compressed-zstd.bin")
+            pf = PuffinFile(puffin_bytes)
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                pf.get_blob_payload(pf.footer.blobs[0])
+    finally:
+        importlib.reload(_zstd)
+        importlib.reload(zstandard_codec)

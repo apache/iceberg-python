@@ -14,12 +14,14 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+import importlib
 import inspect
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -63,7 +65,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
-from pyiceberg.utils import zstd
+from pyiceberg.utils import _zstd
 from pyiceberg.utils.schema_conversion import AvroSchemaConversion
 
 
@@ -695,12 +697,17 @@ def test_avro_output_file_tell_includes_buffered_records() -> None:
             assert out.tell() > after_header
 
 
-def test_zstd_without_backend_raises_on_use(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(zstd, "_compress", None)
-    monkeypatch.setattr(zstd, "_decompress", None)
+def test_zstd_fallback_when_stdlib_missing() -> None:
+    zstandard = pytest.importorskip("zstandard")
 
-    with pytest.raises(ImportError, match="Zstandard support not installed"):
-        ZStandardCodec.compress(b"hello iceberg")
+    try:
+        with patch.dict("sys.modules", {"compression": None, "compression.zstd": None}):
+            importlib.reload(_zstd)
+            assert _zstd.ZstdError is zstandard.ZstdError
+            data = b"hello iceberg" * 100
+            assert _zstd.decompress(_zstd.compress(data)) == data
+    finally:
+        importlib.reload(_zstd)
 
 
 def test_zstd_roundtrip() -> None:
@@ -709,18 +716,18 @@ def test_zstd_roundtrip() -> None:
 
     assert size == len(compressed)
     assert ZStandardCodec.decompress(compressed) == data
-    assert zstd.decompress(zstd.compress(data)) == data
+    assert _zstd.decompress(_zstd.compress(data)) == data
 
 
 def test_zstd_decompress_truncated_frame() -> None:
     compressed, _ = ZStandardCodec.compress(b"hello iceberg" * 100)
 
-    with pytest.raises(zstd.ZstdError):
+    with pytest.raises(_zstd.ZstdError):
         ZStandardCodec.decompress(compressed[:-1])
 
 
 def test_zstd_decompress_empty_input() -> None:
-    with pytest.raises(zstd.ZstdError):
+    with pytest.raises(_zstd.ZstdError):
         ZStandardCodec.decompress(b"")
 
 
@@ -729,5 +736,5 @@ def test_zstd_decompress_concatenated_frames() -> None:
     second, _ = ZStandardCodec.compress(b"second")
 
     assert ZStandardCodec.decompress(first + second) == b"firstsecond"
-    with pytest.raises(zstd.ZstdError):
+    with pytest.raises(_zstd.ZstdError):
         ZStandardCodec.decompress(first + second[:-1])

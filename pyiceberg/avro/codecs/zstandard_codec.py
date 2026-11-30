@@ -17,15 +17,15 @@
 from __future__ import annotations
 
 from pyiceberg.avro.codecs.codec import Codec
-from pyiceberg.utils import zstd
+from pyiceberg.utils import _zstd
 
 
 class ZStandardCodec(Codec):
     @staticmethod
     def compress(data: bytes) -> tuple[bytes, int]:
-        compressed_data = zstd.compress(data)
+        compressed_data = _zstd.compress(data)
         return compressed_data, len(compressed_data)
 
     @staticmethod
     def decompress(data: bytes) -> bytes:
-        return zstd.decompress(data)
+        return _zstd.decompress(data)

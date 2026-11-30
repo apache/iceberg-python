@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from pyiceberg.typedef import IcebergBaseModel
-from pyiceberg.utils import zstd as _zstd
+from pyiceberg.utils import _zstd
 from pyiceberg.utils.deprecated import deprecated
 
 if TYPE_CHECKING:
