@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -30,6 +29,7 @@ from sqlalchemy import (
     String,
     create_engine,
     delete,
+    func,
     insert,
     select,
     text,
@@ -577,35 +577,41 @@ class SqlCatalog(MetastoreCatalog):
         namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
 
+        # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
+        # so the prefix is also compared with "=", which follows the same rules as the exact lookups
+        prefix = f"{namespace}."
         with Session(self.engine) as session:
             stmt = (
-                select(IcebergTables.table_namespace)
+                select(IcebergTables)
                 .where(
                     IcebergTables.catalog_name == self.name,
                     (IcebergTables.table_namespace == namespace)
-                    | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
-                .distinct()
+                .limit(1)
             )
-            if self._contains_namespace(session.scalars(stmt), namespace):
+            result = session.execute(stmt).all()
+            if result:
                 return True
             stmt = (
-                select(IcebergNamespaceProperties.namespace)
+                select(IcebergNamespaceProperties)
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
                     (IcebergNamespaceProperties.namespace == namespace)
-                    | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
-                .distinct()
+                .limit(1)
             )
-            if self._contains_namespace(session.scalars(stmt), namespace):
+            result = session.execute(stmt).all()
+            if result:
                 return True
         return False
-
-    @staticmethod
-    def _contains_namespace(candidates: Iterable[str], namespace: str) -> bool:
-        # LIKE is case-insensitive on some backends (e.g. SQLite), so re-check the prefix match
-        return any(candidate == namespace or candidate.startswith(f"{namespace}.") for candidate in candidates)
 
     @override
     def create_namespace(self, namespace: str | Identifier, properties: Properties = EMPTY_DICT) -> None:
