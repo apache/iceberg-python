@@ -26,10 +26,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 
-def _zstd_decompress(data: bytes) -> bytes:
-    return _zstd.decompress(data)
-
-
 # Short for: Puffin Fratercula arctica, version 1
 MAGIC_BYTES = b"PFA1"
 
@@ -78,7 +74,7 @@ class PuffinFile:
         if blob.compression_codec is None:
             return raw
         elif blob.compression_codec == "zstd":
-            return _zstd_decompress(raw)
+            return _zstd.decompress(raw)
         else:
             raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
 

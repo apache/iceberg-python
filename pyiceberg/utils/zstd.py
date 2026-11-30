@@ -30,38 +30,51 @@ _NOT_INSTALLED = "Zstandard support not installed, please install using `pip ins
 
 _compress: Callable[[bytes], bytes] | None = None
 _decompress: Callable[[bytes], bytes] | None = None
+ZstdError: type[Exception]
 
 if sys.version_info >= (3, 14):
     try:
-        from compression import zstd
+        from compression import zstd as _stdlib_zstd
 
-        _compress = zstd.compress
-        _decompress = zstd.decompress
+        _compress = _stdlib_zstd.compress
+        _decompress = _stdlib_zstd.decompress
+        ZstdError = _stdlib_zstd.ZstdError
     except ImportError:
         pass
 
 if _compress is None or _decompress is None:
     try:
-        from zstandard import ZstdCompressor, ZstdDecompressor, ZstdError
+        from zstandard import ZstdCompressor, ZstdDecompressor
+        from zstandard import ZstdError as _ZstdError
 
         def _compress_with_zstandard(data: bytes) -> bytes:
             return ZstdCompressor().compress(data)
 
         def _decompress_with_zstandard(data: bytes) -> bytes:
+            if not data:
+                raise _ZstdError("Compressed data ended before the end-of-stream marker was reached")
             uncompressed = bytearray()
             remaining = data
             while remaining:
                 decompressor = ZstdDecompressor().decompressobj()
                 uncompressed.extend(decompressor.decompress(remaining))
                 if not decompressor.eof:
-                    raise ZstdError("Zstandard frame is incomplete or truncated")
+                    raise _ZstdError("Zstandard frame is incomplete or truncated")
                 remaining = decompressor.unused_data
             return bytes(uncompressed)
 
         _compress = _compress_with_zstandard
         _decompress = _decompress_with_zstandard
+        ZstdError = _ZstdError
     except ImportError:
         pass
+
+if _compress is None or _decompress is None:
+
+    class _NoBackendZstdError(Exception):
+        """Placeholder so ZstdError exists when no zstd backend is installed."""
+
+    ZstdError = _NoBackendZstdError
 
 
 def compress(data: bytes) -> bytes:
