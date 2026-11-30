@@ -1804,6 +1804,18 @@ def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     return result
 
 
+class _ConvertToStorageTypes(_ConvertViewTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
+
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    """
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        if isinstance(primitive, pa.BaseExtensionType):
+            return primitive.storage_type
+        return primitive
+
+
 class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
     """
     Converts PyArrowSchema to Iceberg Schema with all -1 ids.
