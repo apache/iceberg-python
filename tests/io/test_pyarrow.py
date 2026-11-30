@@ -1792,7 +1792,7 @@ def test_missing_nested_field_under_null_struct_reads_as_null(tmpdir: str) -> No
 
 
 def test_missing_nested_field_under_renamed_null_struct(tmpdir: str) -> None:
-    """A struct renamed from old.pt to new.pt is matched by field ID, so its NULL row reads the added field as NULL."""
+    """A struct renamed from old.pt to new.pt and a column named a.b are matched by field ID, not split on the dot."""
     table_schema = Schema(
         NestedField(1, "id", LongType(), required=False),
         NestedField(
@@ -1804,6 +1804,7 @@ def test_missing_nested_field_under_renamed_null_struct(tmpdir: str) -> None:
             ),
             required=False,
         ),
+        NestedField(5, "a.b", IntegerType(), required=False),
     )
     arrow_schema = pa.schema(
         [
@@ -1813,9 +1814,10 @@ def test_missing_nested_field_under_renamed_null_struct(tmpdir: str) -> None:
                 pa.struct([pa.field("a", pa.int32(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]),
                 metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
             ),
+            pa.field("a.b", pa.int32(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "5"}),
         ]
     )
-    arrow_table = pa.table({"id": [1, 2, 3], "old.pt": [{"a": 1}, None, {"a": 2}]}, schema=arrow_schema)
+    arrow_table = pa.table({"id": [1, 2, 3], "old.pt": [{"a": 1}, None, {"a": 2}], "a.b": [1, 2, 3]}, schema=arrow_schema)
     data_file = _write_table_to_data_file(f"{tmpdir}/renamed_nested_default.parquet", arrow_schema, arrow_table)
     table_metadata = _v3_table_metadata(tmpdir, table_schema)
     dv = _write_deletion_vector(tmpdir, data_file, [0])
@@ -1823,6 +1825,8 @@ def test_missing_nested_field_under_renamed_null_struct(tmpdir: str) -> None:
     for row_filter, rows in [
         ("new.pt.c = 5", [1, 3]),
         ("new.pt.c IS NULL", [2]),
+        ("new.pt.a = 1", [1]),
+        ("a.b = 1", [1]),
     ]:
         assert _scan_ids(table_metadata, data_file, row_filter, set()) == rows, row_filter
         assert _scan_ids(table_metadata, data_file, row_filter, {dv}) == [row for row in rows if row != 1], row_filter
@@ -1834,9 +1838,24 @@ def test_missing_fields_absent_from_file_read_as_null(tmpdir: str) -> None:
         NestedField(1, "id", LongType(), required=False),
         NestedField(2, "d", IntegerType(), required=False),
         NestedField(3, "pt", StructType(NestedField(4, "c", IntegerType(), required=False, initial_default=5)), required=False),
+        NestedField(
+            5,
+            "rq",
+            StructType(NestedField(6, "x", IntegerType(), required=False), NestedField(7, "c2", IntegerType(), required=False)),
+            required=True,
+        ),
     )
-    arrow_schema = pa.schema([pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})])
-    arrow_table = pa.table({"id": [1, 2, 3]}, schema=arrow_schema)
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "rq",
+                pa.struct([pa.field("x", pa.int32(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "6"})]),
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "5"},
+            ),
+        ]
+    )
+    arrow_table = pa.table({"id": [1, 2, 3], "rq": [{"x": 1}, {"x": 1}, {"x": 1}]}, schema=arrow_schema)
     data_file = _write_table_to_data_file(f"{tmpdir}/no_pt.parquet", arrow_schema, arrow_table)
     table_metadata = _v3_table_metadata(tmpdir, table_schema)
 
@@ -1845,6 +1864,9 @@ def test_missing_fields_absent_from_file_read_as_null(tmpdir: str) -> None:
         ("pt.c IS NULL", [1, 2, 3]),
         ("NOT (pt.c > 4)", []),
         ("NOT (d IS NULL)", []),
+        # Without an optional struct ancestor, NOT keeps its result on a missing field; Java returns the same rows
+        ("NOT (d > 4)", [1, 2, 3]),
+        ("NOT (rq.c2 > 4)", [1, 2, 3]),
     ]:
         assert _scan_ids(table_metadata, data_file, row_filter, set()) == rows, row_filter
 
