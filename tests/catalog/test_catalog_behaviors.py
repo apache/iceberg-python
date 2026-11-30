@@ -1286,7 +1286,7 @@ def test_load_namespace_properties_non_existing_namespace(catalog: Catalog) -> N
 def test_load_empty_namespace_properties(catalog: Catalog, test_namespace: Identifier) -> None:
     catalog.create_namespace(test_namespace)
     listed_properties = catalog.load_namespace_properties(test_namespace)
-    assert listed_properties == {"exists": "true"}
+    assert listed_properties == {}
 
 
 # List namespaces tests
@@ -1365,7 +1365,23 @@ def test_update_namespace_properties_removes_all_properties(catalog: Catalog, te
     assert update_report.removed == ["comment"]
     assert catalog.namespace_exists(test_namespace)
     assert test_namespace in catalog.list_namespaces(test_namespace[:-1])
-    assert catalog.load_namespace_properties(test_namespace) == {"exists": "true"}
+    assert catalog.load_namespace_properties(test_namespace) == {}
+
+
+def test_namespace_rejects_reserved_exists_property(catalog: Catalog, test_namespace: Identifier) -> None:
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.create_namespace(test_namespace, {"exists": "false"})
+    assert not catalog.namespace_exists(test_namespace)
+
+    catalog.create_namespace(test_namespace, {"comment": "this is a test description"})
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.update_namespace_properties(test_namespace, updates={"exists": "false"})
+
+    update_report = catalog.update_namespace_properties(test_namespace, removals={"exists", "comment"})
+    assert update_report.removed == ["comment"]
+    assert update_report.missing == ["exists"]
+    assert catalog.namespace_exists(test_namespace)
+    assert catalog.load_namespace_properties(test_namespace) == {}
 
 
 def test_update_namespace_metadata_raises_error_when_namespace_does_not_exist(
