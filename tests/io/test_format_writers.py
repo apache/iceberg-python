@@ -107,6 +107,22 @@ def test_nan_value_counts(format_model: FileFormatModel, tmp_path: Path) -> None
     assert stats.nan_value_counts == {2: 2, 3: 3, 4: 0, 6: 2, 8: 4, 11: 3}
 
 
+def test_nan_value_counts_skip_values_below_null_struct(format_model: FileFormatModel, tmp_path: Path) -> None:
+    """A NaN value below a null struct is not written, so it is not counted."""
+    nan = float("nan")
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "x", DoubleType(), required=False)), required=False))
+    arrow_schema = schema_to_pyarrow(schema)
+    struct = pa.StructArray.from_arrays(
+        [pa.array([nan, 1.0])], fields=list(arrow_schema.field("s").type), mask=pa.array([True, False])
+    )
+    file_path = str(tmp_path / f"test.{format_model.file_extension()}")
+    writer = format_model.create_writer(PyArrowFileIO().new_output(file_path), schema, {})
+    writer.write(pa.Table.from_arrays([struct], schema=arrow_schema))
+    stats = writer.close()
+
+    assert stats.nan_value_counts == {2: 0}
+
+
 def test_context_manager_caches_result(
     format_model: FileFormatModel, table_schema_simple: Schema, arrow_table_simple: pa.Table, tmp_path: Path
 ) -> None:

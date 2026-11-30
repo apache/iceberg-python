@@ -2833,6 +2833,88 @@ def parquet_path_to_id_mapping(
     return result
 
 
+class _ArrowVisibleValuesAccessor(ArrowAccessor):
+    """Partner accessor that only returns the child values that are visible through the parent array.
+
+    ArrowAccessor returns the full child arrays, which can hold values outside of a slice or below a
+    null parent. Those values are not written to the file, so they are left out here.
+    """
+
+    def field_partner(self, partner_struct: pa.Array | None, field_id: int, _: str) -> pa.Array | None:
+        if not isinstance(partner_struct, (pa.StructArray, pa.RecordBatch)):
+            return super().field_partner(partner_struct, field_id, _)
+
+        try:
+            name = self.file_schema.find_field(field_id).name
+        except ValueError:
+            return None
+
+        if isinstance(partner_struct, pa.RecordBatch):
+            index = partner_struct.schema.get_field_index(name)
+            return partner_struct.column(index) if index >= 0 else None
+
+        index = partner_struct.type.get_field_index(name)
+        # struct_field also applies the validity of the parent struct
+        return pc.struct_field(partner_struct, [index]) if index >= 0 else None
+
+    def list_element_partner(self, partner_list: pa.Array | None) -> pa.Array | None:
+        return (
+            partner_list.flatten() if isinstance(partner_list, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) else None
+        )
+
+    def map_key_partner(self, partner_map: pa.Array | None) -> pa.Array | None:
+        entries = self._map_entries(partner_map)
+        return entries.field(0) if entries is not None else None
+
+    def map_value_partner(self, partner_map: pa.Array | None) -> pa.Array | None:
+        entries = self._map_entries(partner_map)
+        return entries.field(1) if entries is not None else None
+
+    @staticmethod
+    def _map_entries(partner_map: pa.Array | None) -> pa.StructArray | None:
+        if not isinstance(partner_map, pa.MapArray):
+            return None
+        # flatten has no kernel for maps, so the map is read as a list of its entries
+        entries_type = pa.list_(pa.struct([partner_map.type.key_field, partner_map.type.item_field]))
+        return partner_map.cast(entries_type).flatten()
+
+
+class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
+    """Count the non-null NaN values of the float and double fields, including nested fields."""
+
+    def __init__(self, field_ids: set[int]) -> None:
+        self._field_ids = field_ids
+        self._field_id_stack: list[int] = []
+        self.nan_value_counts: dict[int, int] = {}
+
+    def before_field(self, field: NestedField, field_partner: pa.Array | None) -> None:
+        self._field_id_stack.append(field.field_id)
+
+    def after_field(self, field: NestedField, field_partner: pa.Array | None) -> None:
+        self._field_id_stack.pop()
+
+    def schema(self, schema: Schema, schema_partner: pa.Array | None, struct_result: None) -> None:
+        return None
+
+    def struct(self, struct: StructType, struct_partner: pa.Array | None, field_results: builtins.list[None]) -> None:
+        return None
+
+    def field(self, field: NestedField, field_partner: pa.Array | None, field_result: None) -> None:
+        return None
+
+    def list(self, list_type: ListType, list_partner: pa.Array | None, element_result: None) -> None:
+        return None
+
+    def map(self, map_type: MapType, map_partner: pa.Array | None, key_result: None, value_result: None) -> None:
+        return None
+
+    def primitive(self, primitive: PrimitiveType, primitive_partner: pa.Array | None) -> None:
+        field_id = self._field_id_stack[-1]
+        if field_id in self._field_ids and primitive_partner is not None and pa.types.is_floating(primitive_partner.type):
+            count = pc.sum(pc.is_nan(primitive_partner), min_count=0).as_py()
+            self.nan_value_counts[field_id] = self.nan_value_counts.get(field_id, 0) + count
+
+
 def _nan_value_counts_from_arrow(
     table: pa.Table, schema: Schema, stats_columns: dict[int, StatisticsCollector]
 ) -> dict[int, int]:
@@ -2856,31 +2938,15 @@ def _nan_value_counts_from_arrow(
         for field_id, stats_col in stats_columns.items()
         if isinstance(stats_col.iceberg_type, (FloatType, DoubleType)) and stats_col.mode != MetricsMode(MetricModeTypes.NONE)
     }
-    nan_value_counts: dict[int, int] = {}
     if not nan_field_ids:
-        return nan_value_counts
+        return {}
 
-    def count(field_id: int, field_type: IcebergType, array: pa.Array) -> None:
-        if isinstance(field_type, StructType):
-            for nested_field in field_type.fields:
-                if array.type.get_field_index(nested_field.name) >= 0:
-                    # struct_field also applies the validity of the parent struct
-                    count(nested_field.field_id, nested_field.field_type, pc.struct_field(array, nested_field.name))
-        elif isinstance(field_type, ListType):
-            count(field_type.element_id, field_type.element_type, array.flatten())
-        elif isinstance(field_type, MapType):
-            entries = array.cast(pa.list_(pa.struct([array.type.key_field, array.type.item_field]))).flatten()
-            count(field_type.key_id, field_type.key_type, entries.field(0))
-            count(field_type.value_id, field_type.value_type, entries.field(1))
-        elif field_id in nan_field_ids and pa.types.is_floating(array.type):
-            nan_value_counts[field_id] = nan_value_counts.get(field_id, 0) + pc.sum(pc.is_nan(array), min_count=0).as_py()
+    visitor = _NanValueCountVisitor(nan_field_ids)
+    accessor = _ArrowVisibleValuesAccessor(schema)
+    for batch in table.to_batches():
+        visit_with_partner(schema, batch, visitor, accessor)
 
-    for field in schema.fields:
-        if table.schema.get_field_index(field.name) >= 0:
-            for chunk in table.column(field.name).chunks:
-                count(field.field_id, field.field_type, chunk)
-
-    return nan_value_counts
+    return visitor.nan_value_counts
 
 
 def data_file_statistics_from_parquet_metadata(
