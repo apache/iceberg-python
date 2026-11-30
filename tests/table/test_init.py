@@ -1231,7 +1231,8 @@ def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> N
 
     new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
 
-    assert base_metadata == new_metadata_no_removal
+    assert new_metadata_no_removal.properties == base_metadata.properties
+    assert new_metadata_no_removal.last_updated_ms > base_metadata.last_updated_ms
 
     new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
 

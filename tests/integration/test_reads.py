@@ -326,7 +326,7 @@ def test_hive_native_properties_cannot_be_deleted_via_iceberg(catalog: Catalog) 
     # Verify the HMS-native property is NOT visible in Iceberg
     assert "hms_native_prop" not in table.properties
 
-    # Attempt to remove the HMS-native property via Iceberg - this is a no-op
+    # Removing the HMS-native property via Iceberg leaves it in place,
     # because the property is not tracked in Iceberg metadata (not visible to Iceberg)
     table.transaction().remove_properties("hms_native_prop").commit_transaction()
 
@@ -334,7 +334,7 @@ def test_hive_native_properties_cannot_be_deleted_via_iceberg(catalog: Catalog) 
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
         assert hive_table.parameters.get("hms_native_prop") == "native_value", (
-            "HMS-native property should still exist since Iceberg removal is a no-op!"
+            "HMS-native property should still exist since Iceberg doesn't track it!"
         )
 
     # Now SET the same property via Iceberg (this makes it tracked in Iceberg metadata)
