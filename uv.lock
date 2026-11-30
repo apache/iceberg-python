@@ -4625,7 +4625,7 @@ requires-dist = [
     { name = "thrift", marker = "extra == 'hive'", specifier = ">=0.13.0" },
     { name = "thrift", marker = "extra == 'hive-kerberos'", specifier = ">=0.13.0" },
     { name = "thrift-sasl", marker = "extra == 'hive-kerberos'", specifier = ">=0.4.3" },
-    { name = "zstandard", marker = "python_full_version < '3.14'", specifier = ">=0.13.0" },
+    { name = "zstandard", marker = "python_full_version < '3.14'", specifier = ">=0.19.0" },
 ]
 provides-extras = ["pyarrow", "pandas", "duckdb", "ray", "bodo", "daft", "polars", "snappy", "hive", "hive-kerberos", "s3fs", "glue", "adlfs", "dynamodb", "bigquery", "sql-postgres", "sql-sqlite", "gcsfs", "rest-sigv4", "hf", "pyiceberg-core", "datafusion", "gcp-auth", "entra-auth", "geoarrow", "encryption"]
 
