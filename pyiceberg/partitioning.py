@@ -237,7 +237,7 @@ class PartitionSpec(IcebergBaseModel):
         for field in self.fields:
             if source_field := schema_ids.get(field.source_id):
                 result_type = field.transform.result_type(source_field.field_type)
-                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=source_field.required))
+                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=False))
             else:
                 # Since the source field has been drop we cannot determine the type
                 nested_fields.append(NestedField(field.field_id, field.name, UnknownType()))
