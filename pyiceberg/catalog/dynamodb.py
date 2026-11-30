@@ -226,7 +226,10 @@ class DynamoDbCatalog(MetastoreCatalog):
         try:
             self._put_dynamo_item(
                 item=_get_create_table_item(
-                    database_name=database_name, table_name=table_name, properties=properties, metadata_location=metadata_location
+                    database_name=database_name,
+                    table_name=table_name,
+                    properties=metadata.properties,
+                    metadata_location=metadata_location,
                 ),
                 condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
             )
@@ -704,7 +707,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             DYNAMODB_COL_NAMESPACE,
             DYNAMODB_COL_CREATED_AT,
         ]:
-            if prop not in table_dict.keys():
+            if prop not in table_dict:
                 raise NoSuchPropertyException(f"Iceberg required property {prop} is missing: {dynamo_table_item}")
 
         table_type = table_dict[_add_property_prefix(TABLE_TYPE)]
