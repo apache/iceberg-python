@@ -3507,7 +3507,8 @@ def _determine_partitions(
         if full_field_name is None:
             raise ValueError(f"Could not find column name for field ID: {partition.source_id}")
         field_array = _get_field_from_arrow_table(arrow_table, full_field_name)
-        # The writer downcasts ns timestamps after the partition values are computed, so partition on the microseconds
+        # The writer downcasts ns timestamps and times after the partition values are computed, so partition on the
+        # microseconds
         if (
             downcast_ns_timestamp_to_us
             and isinstance(source_field.field_type, (TimestampType, TimestamptzType))
@@ -3515,6 +3516,13 @@ def _determine_partitions(
             and field_array.type.unit == "ns"
         ):
             field_array = field_array.cast(pa.timestamp("us", tz=field_array.type.tz), safe=False)
+        elif (
+            downcast_ns_timestamp_to_us
+            and isinstance(source_field.field_type, TimeType)
+            and isinstance(field_array.type, pa.Time64Type)
+            and field_array.type.unit == "ns"
+        ):
+            field_array = field_array.cast(pa.time64("us"), safe=False)
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(field_array)
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):

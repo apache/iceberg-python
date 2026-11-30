@@ -4329,6 +4329,25 @@ def test_append_partitioned_ns_timestamp_downcast(monkeypatch: pytest.MonkeyPatc
         assert {task.file.partition[0]: task.file.record_count for task in table.scan().plan_files()} == expected, transform
 
 
+def test_append_partitioned_ns_time_downcast(monkeypatch: pytest.MonkeyPatch, catalog: InMemoryCatalog) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.ns_time_downcast",
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "t", TimeType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), name="t_part")),
+    )
+    # Stored as [1, 1, 3600000001, null] us: 1000 and 1500 ns share 1 us, and 3600000001500 ns is alone in its us
+    values = [1000, 1500, 3600000001500, None]
+    table.append(pa.table({"id": pa.array(range(4), pa.int64()), "t": pa.array(values, pa.time64("ns"))}))
+
+    rows = table.scan().to_arrow().sort_by("id")
+    assert rows.column("id").to_pylist() == [0, 1, 2, 3]
+    assert rows.column("t").cast(pa.int64()).to_pylist() == [1, 1, 3600000001, None]
+    partitions = {task.file.partition[0]: task.file.record_count for task in table.scan().plan_files()}
+    assert partitions == {1: 2, 3600000001: 1, None: 1}
+
+
 def test_determine_partitions_native_ns_timestamp_is_not_downcast() -> None:
     # v3 nanosecond sources keep their precision, so day(-1 ns) stays -1 even with the downcast flag on
     for source_type, tz in [(TimestampNanoType(), None), (TimestamptzNanoType(), "UTC")]:
