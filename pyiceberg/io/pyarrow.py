@@ -2120,7 +2120,7 @@ class ArrowScan:
         batches = self.to_record_batches(tasks)
         if not self._projected_schema.fields:
             # pa.concat_tables drops the rows of tables without columns
-            return pa.Table.from_batches(batches, schema=arrow_schema)
+            return pa.Table.from_batches(batches, schema=self._arrow_schema)
 
         try:
             first_batch = next(batches)
