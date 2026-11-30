@@ -1467,11 +1467,10 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         tables: list[Identifier] = []
-        page_token: str | None = "" if page_size is not None else None
+        page_token: str = ""
 
         while True:
-            if page_token is not None:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
             response = self._session.get(url, params=params)
             try:
                 response.raise_for_status()
@@ -1608,11 +1607,10 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         views: list[Identifier] = []
-        page_token: str | None = "" if page_size is not None else None
+        page_token: str = ""
 
         while True:
-            if page_token is not None:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
 
             response = self._session.get(url, params=params)
             try:
@@ -1732,14 +1730,13 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         namespaces: list[Identifier] = []
-        page_token: str | None = "" if page_size is not None else None
+        page_token: str = ""
 
         while True:
             if namespace_tuple:
                 # Query parameters are URL-encoded by requests, so the parts must not be quoted here as well
                 params["parent"] = self._namespace_separator.join(namespace_tuple)
-            if page_token is not None:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
             response = self._session.get(self.url(Endpoints.list_namespaces), params=params)
 
             try:
