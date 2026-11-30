@@ -190,7 +190,6 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
-    strtobool,
 )
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
@@ -495,10 +494,10 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
 
         client_kwargs: dict[str, Any] = {
             "endpoint_override": self.properties.get(S3_ENDPOINT),
-            "access_key": get_first_property_value(self.properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
-            "secret_key": get_first_property_value(self.properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
-            "session_token": get_first_property_value(self.properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN),
-            "region": get_first_property_value(self.properties, S3_REGION, AWS_REGION),
+            "access_key": get_first_property_value(self.properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID) or None,
+            "secret_key": get_first_property_value(self.properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY) or None,
+            "session_token": get_first_property_value(self.properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN) or None,
+            "region": get_first_property_value(self.properties, S3_REGION, AWS_REGION) or None,
             "force_virtual_addressing": property_as_bool(self.properties, S3_FORCE_VIRTUAL_ADDRESSING, True),
         }
 
@@ -519,8 +518,8 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
         ):
             client_kwargs["session_name"] = session_name
 
-        if s3_anonymous := self.properties.get(S3_ANONYMOUS):
-            client_kwargs["anonymous"] = strtobool(s3_anonymous)
+        if self.properties.get(S3_ANONYMOUS) is not None:
+            client_kwargs["anonymous"] = property_as_bool(self.properties, S3_ANONYMOUS, False)
 
         self._set_tls_ca_file_path(client_kwargs)
         self._set_allow_delayed_open(client_kwargs)
@@ -530,7 +529,7 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
     def _initialize_s3_fs(self, netloc: str | None) -> FileSystem:
         from pyarrow.fs import S3FileSystem
 
-        provided_region = get_first_property_value(self.properties, S3_REGION, AWS_REGION)
+        provided_region = get_first_property_value(self.properties, S3_REGION, AWS_REGION) or None
 
         # Do this when we don't provide the region at all, or when we explicitly enable it
         if provided_region is None or property_as_bool(self.properties, S3_RESOLVE_REGION, False) is True:
@@ -547,9 +546,9 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
 
         client_kwargs: dict[str, Any] = {
             "endpoint_override": self.properties.get(S3_ENDPOINT),
-            "access_key": get_first_property_value(self.properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
-            "secret_key": get_first_property_value(self.properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
-            "session_token": get_first_property_value(self.properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN),
+            "access_key": get_first_property_value(self.properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID) or None,
+            "secret_key": get_first_property_value(self.properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY) or None,
+            "session_token": get_first_property_value(self.properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN) or None,
             "region": bucket_region,
         }
 
@@ -578,8 +577,8 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
         ):
             client_kwargs["retry_strategy"] = retry_instance
 
-        if s3_anonymous := self.properties.get(S3_ANONYMOUS):
-            client_kwargs["anonymous"] = strtobool(s3_anonymous)
+        if self.properties.get(S3_ANONYMOUS) is not None:
+            client_kwargs["anonymous"] = property_as_bool(self.properties, S3_ANONYMOUS, False)
 
         self._set_tls_ca_file_path(client_kwargs)
         self._set_allow_delayed_open(client_kwargs)

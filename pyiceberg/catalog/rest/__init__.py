@@ -1135,12 +1135,12 @@ class RestCatalog(Catalog):
                 max_retries = property_as_int(self._properties, SIGV4_MAX_RETRIES, SIGV4_MAX_RETRIES_DEFAULT)
                 super().__init__(max_retries=max_retries)
                 self._boto_session = boto3.Session(
-                    profile_name=get_first_property_value(self._properties, AWS_PROFILE_NAME),
-                    region_name=get_first_property_value(self._properties, AWS_REGION),
+                    profile_name=get_first_property_value(self._properties, AWS_PROFILE_NAME) or None,
+                    region_name=get_first_property_value(self._properties, AWS_REGION) or None,
                     botocore_session=self._properties.get(BOTOCORE_SESSION),
-                    aws_access_key_id=get_first_property_value(self._properties, AWS_ACCESS_KEY_ID),
-                    aws_secret_access_key=get_first_property_value(self._properties, AWS_SECRET_ACCESS_KEY),
-                    aws_session_token=get_first_property_value(self._properties, AWS_SESSION_TOKEN),
+                    aws_access_key_id=get_first_property_value(self._properties, AWS_ACCESS_KEY_ID) or None,
+                    aws_secret_access_key=get_first_property_value(self._properties, AWS_SECRET_ACCESS_KEY) or None,
+                    aws_session_token=get_first_property_value(self._properties, AWS_SESSION_TOKEN) or None,
                 )
 
             def add_headers(self, request: PreparedRequest, **kwargs: Any) -> None:  # pylint: disable=W0613
