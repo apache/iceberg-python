@@ -922,10 +922,15 @@ def _literal_arrow_type(iceberg_type: IcebergType, values: Iterable[Any]) -> pa.
 
     A decimal literal can have more digits than the column, e.g. 1000.00 for decimal(5, 2),
     so the precision is widened to hold every literal. The scale always stays the column's.
+    Past the 38 digits of decimal128, e.g. 1 for decimal(38, 38), the literal is a decimal256
+    (up to 76 digits), which Arrow compares with the decimal128 column by value.
     """
     if isinstance(iceberg_type, DecimalType):
         digits = [len(value.as_tuple().digits) for value in values if isinstance(value, Decimal)]
-        return pa.decimal128(max([iceberg_type.precision, *digits]), iceberg_type.scale)
+        precision = max([iceberg_type.precision, *digits])
+        if precision > 38:
+            return pa.decimal256(precision, iceberg_type.scale)
+        return pa.decimal128(precision, iceberg_type.scale)
     return visit(iceberg_type, _ConvertToArrowSchema())
 
 
