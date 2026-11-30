@@ -130,7 +130,7 @@ from pyiceberg.table.deletion_vector import (
 )
 from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
-from pyiceberg.table.name_mapping import create_mapping_from_schema
+from pyiceberg.table.name_mapping import NameMapping, create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
 from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
@@ -1333,11 +1333,19 @@ def file_map(schema_map: Schema, tmpdir: str) -> str:
 
 
 def project(
-    schema: Schema, files: list[str], expr: BooleanExpression | None = None, table_schema: Schema | None = None
+    schema: Schema,
+    files: list[str],
+    expr: BooleanExpression | None = None,
+    table_schema: Schema | None = None,
+    name_mapping: NameMapping | None = None,
 ) -> pa.Table:
     def _set_spec_id(datafile: DataFile) -> DataFile:
         datafile.spec_id = 0
         return datafile
+
+    properties: dict[str, str] = {}
+    if name_mapping is not None:
+        properties[TableProperties.DEFAULT_NAME_MAPPING] = name_mapping.model_dump_json()
 
     return ArrowScan(
         table_metadata=TableMetadataV2(
@@ -1346,6 +1354,7 @@ def project(
             format_version=2,
             schemas=[table_schema or schema],
             partition_specs=[PartitionSpec()],
+            properties=properties,
         ),
         io=PyArrowFileIO(),
         projected_schema=schema,
@@ -3442,6 +3451,53 @@ def test_schema_mismatch_additional_field_without_id(table_schema_simple: Schema
         ValueError, match=r"PyArrow table contains more columns: country. Update the schema first \(hint, use union_by_name\)."
     ):
         _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
+@pytest.mark.parametrize(
+    "key_metadata, value_metadata, use_name_mapping",
+    [
+        ({"PARQUET:field_id": "2"}, None, False),
+        ({"PARQUET:field_id": "2"}, None, True),
+        (None, {"PARQUET:field_id": "3"}, False),
+        (None, {"PARQUET:field_id": "3"}, True),
+    ],
+)
+def test_projection_map_with_id_on_key_or_value_only(
+    tmpdir: str,
+    key_metadata: dict[str, str] | None,
+    value_metadata: dict[str, str] | None,
+    use_name_mapping: bool,
+) -> None:
+    # A map with an ID only on its key or only on its value is kept and read by
+    # position, like Java. A name mapping does not change the result once the file has IDs.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(key_id=2, key_type=StringType(), value_id=3, value_type=IntegerType(), value_required=False),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata=key_metadata),
+                    pa.field("value", pa.int32(), metadata=value_metadata),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[("k", 1)], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/partial-map-ids.parquet", arrow_schema, table)
+    name_mapping = table_schema.name_mapping if use_name_mapping else None
+    result = project(table_schema, [file], name_mapping=name_mapping)
+    assert result["foo"].to_pylist() == [[("k", 1)], [], None]
 
 
 def test_projection_partial_field_ids(tmpdir: str) -> None:

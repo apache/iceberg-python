@@ -1307,8 +1307,9 @@ def pyarrow_to_schema(
         downcast_ns_timestamp_to_us: Downcast nanosecond timestamps to microseconds.
         format_version: The Iceberg table format version.
         prune_fields_without_ids: If some fields have field IDs, drop the ones that do not
-            (including lists and maps with an element, key, or value without one) instead of
-            falling back to the name mapping, like the Java Parquet reader does. Only meant for
+            (including lists whose element has no ID) instead of falling back to the name
+            mapping, like the Java Parquet reader does. A map is kept when either its key or
+            its value has an ID, and key and value are matched by position. Only meant for
             reading data files. Writes keep the stricter check, so extra columns are rejected
             instead of silently dropped.
     """
@@ -1354,11 +1355,16 @@ def _field_has_any_ids(field: pa.Field) -> bool:
 def _prune_fields_without_ids(schema: pa.Schema) -> pa.Schema:
     """Drop fields without a field ID, so only the columns with IDs are read.
 
-    A list is dropped when its element has no ID, and a map when its key or value has none,
-    since neither can be represented in Iceberg without them. A struct whose children all
-    get dropped is dropped as well.
+    A list is dropped when its element has no ID. A map is kept when its key or
+    value has an ID, including when only one side has one, matching Java's
+    PruneColumns.map; key and value are later matched by position. A struct
+    whose children all get dropped is dropped as well.
     """
     fields = [pruned for field in schema if (pruned := _prune_field_without_id(field)) is not None]
+    # Placeholders let _ConvertToIceberg convert a kept map whose key or value has no ID.
+    # Projection matches map key and value by position, not by these IDs.
+    ids = itertools.count(-1, -1)
+    fields = [_assign_missing_field_ids(field, ids) for field in fields]
     return pa.schema(fields, metadata=schema.metadata)
 
 
@@ -1386,13 +1392,116 @@ def _prune_type_without_ids(arrow_type: pa.DataType) -> pa.DataType | None:
             return pa.list_(element_field, arrow_type.list_size)
         return pa.list_(element_field)
     elif isinstance(arrow_type, pa.MapType):
-        key_field = _prune_field_without_id(arrow_type.key_field)
-        value_field = _prune_field_without_id(arrow_type.item_field)
-        if key_field is None or value_field is None:
-            # Keeping a map without its value (or key) would change its type, so drop the whole map
+        # Like Java's PruneColumns.map: keep the whole map when either child has any ID.
+        # TypeWithSchemaVisitor (and ArrowAccessor) later match key and value by position.
+        if not _field_has_any_ids(arrow_type.key_field) and not _field_has_any_ids(arrow_type.item_field):
             return None
+        key_field = _keep_map_child(arrow_type.key_field)
+        value_field = _keep_map_child(arrow_type.item_field)
         return pa.map_(key_field, value_field, keys_sorted=arrow_type.keys_sorted)
     return arrow_type
+
+
+def _keep_map_child(field: pa.Field) -> pa.Field:
+    """Keep a map key or value so the map can be matched by position.
+
+    If this side has an ID, still prune nested fields without one. If pruning
+    would drop the type, or this side itself has no ID, leave the field as-is;
+    missing IDs are filled in after the map is kept.
+    """
+    if _get_field_id(field) is None:
+        return field
+    pruned_type = _prune_type_without_ids(field.type)
+    if pruned_type is None:
+        return field
+    return field.with_type(pruned_type)
+
+
+def _assign_missing_field_ids(field: pa.Field, ids: Iterator[int]) -> pa.Field:
+    """Assign placeholder field IDs to any field that does not already have one."""
+    metadata = dict(field.metadata or {})
+    if _get_field_id(field) is None:
+        metadata[PYARROW_PARQUET_FIELD_ID_KEY] = str(next(ids)).encode()
+    new_type = _assign_missing_type_ids(field.type, ids)
+    return pa.field(field.name, new_type, nullable=field.nullable, metadata=metadata or None)
+
+
+def _assign_missing_type_ids(arrow_type: pa.DataType, ids: Iterator[int]) -> pa.DataType:
+    if pa.types.is_struct(arrow_type):
+        children = [_assign_missing_field_ids(arrow_type.field(i), ids) for i in range(arrow_type.num_fields)]
+        return pa.struct(children)
+    elif isinstance(arrow_type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)):
+        element_field = _assign_missing_field_ids(arrow_type.value_field, ids)
+        if isinstance(arrow_type, pa.LargeListType):
+            return pa.large_list(element_field)
+        if isinstance(arrow_type, pa.FixedSizeListType):
+            return pa.list_(element_field, arrow_type.list_size)
+        return pa.list_(element_field)
+    elif isinstance(arrow_type, pa.MapType):
+        key_field = _assign_missing_field_ids(arrow_type.key_field, ids)
+        value_field = _assign_missing_field_ids(arrow_type.item_field, ids)
+        return pa.map_(key_field, value_field, keys_sorted=arrow_type.keys_sorted)
+    return arrow_type
+
+
+def _align_map_key_value_ids(file_schema: Schema, table_schema: Schema) -> Schema:
+    """Match file map key/value IDs to the table schema by position.
+
+    Java's TypeWithSchemaVisitor pairs a file map's key and value with the table
+    map's key and value by position, not by field ID. After pruning, a file map
+    may have a placeholder ID on the side that had no field ID; rewriting those
+    IDs here lets projection and filters find the table fields on the file schema.
+    """
+    aligned = _align_iceberg_type(file_schema.as_struct(), table_schema.as_struct())
+    if not isinstance(aligned, StructType) or aligned == file_schema.as_struct():
+        return file_schema
+    return Schema(
+        *aligned.fields,
+        schema_id=file_schema.schema_id,
+        identifier_field_ids=list(file_schema.identifier_field_ids),
+    )
+
+
+def _align_iceberg_type(file_type: IcebergType, table_type: IcebergType) -> IcebergType:
+    if isinstance(file_type, MapType) and isinstance(table_type, MapType):
+        return MapType(
+            key_id=table_type.key_id,
+            key_type=_align_iceberg_type(file_type.key_type, table_type.key_type),
+            value_id=table_type.value_id,
+            value_type=_align_iceberg_type(file_type.value_type, table_type.value_type),
+            value_required=file_type.value_required,
+        )
+    if isinstance(file_type, ListType) and isinstance(table_type, ListType):
+        return ListType(
+            element_id=file_type.element_id,
+            element_type=_align_iceberg_type(file_type.element_type, table_type.element_type),
+            element_required=file_type.element_required,
+        )
+    if isinstance(file_type, StructType) and isinstance(table_type, StructType):
+        table_fields = {field.field_id: field for field in table_type.fields}
+        fields: list[NestedField] = []
+        changed = False
+        for field in file_type.fields:
+            table_field = table_fields.get(field.field_id)
+            if table_field is None:
+                fields.append(field)
+                continue
+            new_type = _align_iceberg_type(field.field_type, table_field.field_type)
+            if new_type is field.field_type or new_type == field.field_type:
+                fields.append(field)
+            else:
+                changed = True
+                fields.append(
+                    NestedField(
+                        field_id=field.field_id,
+                        name=field.name,
+                        field_type=new_type,
+                        required=field.required,
+                        doc=field.doc,
+                    )
+                )
+        return StructType(*fields) if changed else file_type
+    return file_type
 
 
 def _pyarrow_to_schema_without_ids(
@@ -1971,6 +2080,7 @@ def _task_to_record_batches(
             format_version=format_version,
             prune_fields_without_ids=True,
         )
+        file_schema = _align_map_key_value_ids(file_schema, table_schema)
 
         # Apply column projection rules: https://iceberg.apache.org/spec/#column-projection
         projected_missing_fields = _get_column_projection_values(
