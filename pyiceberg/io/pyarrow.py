@@ -3519,7 +3519,9 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
             partition_array = partition_array.cast(partition_array.type.storage_type)
         arrow_table = arrow_table.append_column(name, partition_array)
 
-    unique_partition_fields = arrow_table.select(partition_fields).group_by(partition_fields).aggregate([])
+    # group_by cannot combine chunks with different dictionaries (https://github.com/apache/arrow/issues/14955);
+    # combine_chunks unifies them, and unlike unify_dictionaries keeps a shared dictionary that fills its index type
+    unique_partition_fields = arrow_table.select(partition_fields).combine_chunks().group_by(partition_fields).aggregate([])
 
     for unique_partition in unique_partition_fields.to_pylist():
         partition_key = PartitionKey(
