@@ -151,6 +151,12 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         new_schema: Schema | pa.Schema,
         format_version: TableVersion = 2,
     ) -> UpdateSchema:
+        """Merge new_schema into the existing schema by field name.
+
+        Raises:
+            ValueError: When case_sensitive is False and a field lookup searches an existing struct
+                containing two fields with the same lower-case name.
+        """
         from pyiceberg.catalog import Catalog
 
         visit_with_partner(
@@ -467,6 +473,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValidationError(f"Cannot change column type: {field.field_type} is not a primitive")
 
             if not self._allow_incompatible_changes and field.field_type != field_type:
+                # promote() is the one place for the allowed type changes. It also allows string <-> binary and
+                # fixed(16) -> uuid, which are not in the spec, see the comments there.
                 try:
                     promote(field.field_type, field_type)
                 except ResolveError as e:
