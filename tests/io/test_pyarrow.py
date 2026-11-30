@@ -4695,6 +4695,38 @@ def test_append_map_with_struct_keys(catalog: InMemoryCatalog) -> None:
     assert table.scan().to_arrow().to_pylist() == arrow_table.to_pylist()
 
 
+def test_append_lists_and_maps_of_ns_temporals(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Nested values are downcast like a top-level column: 1 s + 1 us + 1 ns is stored as 1 s + 1 us
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")
+    catalog.create_namespace("default")
+    value_ns = 1_000_001_001
+    for i, (value_type, stored) in enumerate(
+        [
+            (pa.timestamp("ns"), datetime(1970, 1, 1, 0, 0, 1, 1)),
+            (pa.timestamp("ns", tz="UTC"), datetime(1970, 1, 1, 0, 0, 1, 1, tzinfo=UTC)),
+            (pa.time64("ns"), time(0, 0, 1, 1)),
+        ]
+    ):
+        arrow_table = pa.table(
+            {
+                "list": pa.array([[value_ns, None], None], pa.list_(value_type)),
+                "large_list": pa.array([[value_ns, None], None], pa.large_list(value_type)),
+                "fixed_size_list": pa.array([[value_ns, None], None], pa.list_(value_type, 2)),
+                "map": pa.array([[(value_ns, value_ns)], None], pa.map_(value_type, value_type)),
+            }
+        )
+        table = catalog.create_table(f"default.test_append_lists_and_maps_of_ns_temporals_{i}", schema=arrow_table.schema)
+
+        table.append(arrow_table)
+
+        assert table.scan().to_arrow().to_pydict() == {
+            "list": [[stored, None], None],
+            "large_list": [[stored, None], None],
+            "fixed_size_list": [[stored, None], None],
+            "map": [[(stored, stored)], None],
+        }
+
+
 @skip_if_pyarrow_too_old
 @pytest.mark.parametrize("scheme", ["abfs", "abfss", "wasb", "wasbs"])
 def test_adls_account_name_from_location(scheme: str) -> None:

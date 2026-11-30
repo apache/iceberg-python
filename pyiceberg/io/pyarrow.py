@@ -2399,6 +2399,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     def list(self, list_type: ListType, list_array: pa.Array | None, value_array: pa.Array | None) -> pa.Array | None:
         if isinstance(list_array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) and value_array is not None:
             list_initializer = pa.large_list if isinstance(list_array, pa.LargeListArray) else pa.list_
+            value_array = self._cast_if_needed(list_type.element_field, value_array)
             # Rebuild the list around the projected values, so the cast below does not cast the unprojected children.
             # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists.
             # A fixed-size list has no offsets buffer, so keep its validity buffer and list size instead.
@@ -2416,7 +2417,6 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 list_array.offset,
                 [value_array],
             )
-            value_array = self._cast_if_needed(list_type.element_field, value_array)
             arrow_field = list_initializer(self._construct_field(list_type.element_field, value_array.type))
             return list_array.cast(arrow_field)
         else:
