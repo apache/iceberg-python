@@ -36,7 +36,7 @@ from requests_mock import Mocker
 from pyiceberg.catalog.rest import Capability, LoadCredentialsResponse, RestCatalog
 from pyiceberg.catalog.rest.credential_provider import REFRESH_CREDENTIALS_ENABLED, CredentialsProvider
 from pyiceberg.catalog.rest.scan_planning import StorageCredential
-from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, FileIO
+from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, S3_ALLOW_DELAYED_OPEN, FileIO
 from pyiceberg.io.fsspec import FsspecFileIO
 from pyiceberg.io.pyarrow import PyArrowFileIO, schema_to_pyarrow
 from pyiceberg.table import Table
@@ -289,14 +289,24 @@ def test_catalog_credentials_do_not_leak_outside_matching_prefix(
 
 
 def test_rotated_credentials_replace_optional_backend_properties(
-    backend: _Backend, clock: _Clock, requests_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]
+    backend: _Backend,
+    clock: _Clock,
+    requests_mock: Mocker,
+    example_table_metadata_with_snapshot_v1: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     initial = backend.credential(clock)
     endpoint_property = "s3.endpoint" if backend.scheme == "s3" else "gcs.service.host"
     initial.config[endpoint_property] = "http://old.example"
+    supports_delayed_open = backend.implementation == ARROW_FILE_IO and backend.scheme == "s3"
+    if supports_delayed_open:
+        monkeypatch.setattr(pa, "__version__", "21.0.0")
+        initial.config[S3_ALLOW_DELAYED_OPEN] = "true"
     table = _load_table(backend, requests_mock, example_table_metadata_with_snapshot_v1, [initial])
     with table.io.new_output(backend.location).create() as output_stream:
         output_stream.write(b"before")
+    if supports_delayed_open:
+        assert backend.storage.constructions[-1]["allow_delayed_open"] is True
     clock.now += 30
     backend.storage.token = "rotated"
     requests_mock.get(
@@ -308,6 +318,7 @@ def test_rotated_credentials_replace_optional_backend_properties(
     kwargs = backend.storage.constructions[-1]
     if backend.implementation == ARROW_FILE_IO:
         assert kwargs.get("endpoint_override") is None
+        assert "allow_delayed_open" not in kwargs
     elif backend.scheme == "s3":
         assert kwargs["client_kwargs"].get("endpoint_url") is None
     else:

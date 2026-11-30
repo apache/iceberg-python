@@ -107,7 +107,7 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, NullableList, NullableProperties, Properties
 from pyiceberg.types import transform_dict_value_to_str
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
@@ -385,8 +385,8 @@ _RETRY_ARGS = {
 class TableResponse(IcebergBaseModel):
     metadata_location: str | None = Field(alias="metadata-location", default=None)
     metadata: TableMetadata
-    config: Properties = Field(default_factory=dict)
-    storage_credentials: list[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
+    config: NullableProperties = Field(default_factory=dict)
+    storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
     labels: Labels = Field(default_factory=Labels)
 
 
@@ -397,7 +397,7 @@ class LoadCredentialsResponse(IcebergBaseModel):
 class ViewResponse(IcebergBaseModel):
     metadata_location: str = Field(..., alias="metadata-location")
     metadata: ViewMetadata
-    config: Properties = Field(default_factory=dict)
+    config: NullableProperties = Field(default_factory=dict)
     labels: Labels = Field(default_factory=Labels)
 
 
@@ -450,8 +450,8 @@ class RegisterViewRequest(IcebergBaseModel):
 
 
 class ConfigResponse(IcebergBaseModel):
-    defaults: Properties | None = Field(default_factory=dict)
-    overrides: Properties | None = Field(default_factory=dict)
+    defaults: NullableProperties = Field(default_factory=dict)
+    overrides: NullableProperties = Field(default_factory=dict)
     endpoints: set[Endpoint] | None = Field(default=None)
     idempotency_key_lifetime: str | None = Field(alias="idempotency-key-lifetime", default=None)
 
@@ -470,14 +470,7 @@ class ListNamespaceResponse(IcebergBaseModel):
 
 class NamespaceResponse(IcebergBaseModel):
     namespace: Identifier = Field()
-    properties: Properties = Field(default_factory=dict)
-
-    @field_validator("properties", mode="before")
-    @classmethod
-    def replace_none_with_dict(cls, v: Any) -> Properties:
-        if v is None:
-            return {}
-        return v
+    properties: NullableProperties = Field(default_factory=dict)
 
 
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
@@ -928,7 +921,7 @@ class RestCatalog(Catalog):
         tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
         return PlannedScanResult(
             tasks=tasks,
-            storage_credentials=list(response.storage_credentials or []),
+            storage_credentials=response.storage_credentials,
             plan_id=response.plan_id,
         )
 
