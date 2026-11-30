@@ -2636,6 +2636,44 @@ def test_build_partition_predicate_with_nan_and_null(table_v2: Table) -> None:
     assert expr == And(IsNaN("a"), IsNull("b"), EqualTo("c", 1.0))
 
 
+def test_write_null_partition_value_of_required_field_in_null_struct(catalog: Catalog) -> None:
+    """A required field inside a NULL optional struct is NULL, and so is its partition value."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    address = StructType(NestedField(3, "zip", LongType(), required=True))
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "address", address, required=False))
+    rows = pa.Table.from_pylist([{"id": 1, "address": {"zip": 94107}}, {"id": 2, "address": None}], schema=schema.as_arrow())
+    for field in [
+        PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="zip"),
+        PartitionField(source_id=3, field_id=1000, transform=BucketTransform(4), name="zip_bucket"),
+    ]:
+        table = catalog.create_table(f"default.{field.name}", schema=schema, partition_spec=PartitionSpec(field))
+
+        table.append(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+        # The overwrite also rewrites the manifest entry that holds the NULL partition value
+        table.overwrite(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+
+
+def test_append_after_removing_v1_partition_field_on_required_column(catalog: Catalog) -> None:
+    """A v1 table keeps a removed partition field as a void transform, which always produces NULL."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "category", StringType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.v1_void", schema=schema, partition_spec=spec, properties={"format-version": "1"})
+    table.append(pa.Table.from_pylist([{"id": 1, "category": "a"}], schema=schema.as_arrow()))
+    with table.update_spec() as update:
+        update.remove_field("category")
+    assert isinstance(table.spec().fields[0].transform, VoidTransform)
+
+    table.append(pa.Table.from_pylist([{"id": 2, "category": "b"}], schema=schema.as_arrow()))
+    assert table.scan().to_arrow().sort_by("id").to_pylist() == [{"id": 1, "category": "a"}, {"id": 2, "category": "b"}]
+
+
 def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> None:
     """Delete a data file without projecting its already-transformed partition value again."""
     import pyarrow as pa
