@@ -27,7 +27,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.manifest import DataFile, DataFileContent
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.table.inspect import InspectTable, _readable_bound
+from pyiceberg.table.inspect import InspectTable, _from_pylist, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
@@ -168,6 +168,15 @@ def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCa
         readable_metrics = metadata_table.to_pydict()["readable_metrics"][0]
         assert readable_metrics["l"]["lower_bound"] is None
         assert readable_metrics["m"]["upper_bound"] is None
+
+
+def test_from_pylist_casts_uuid_inside_plain_and_fixed_size_lists() -> None:
+    # PyIceberg schemas only produce large_list, but a hand-built schema with the other list kinds must work too
+    schema = pa.schema([pa.field("l", pa.list_(pa.uuid())), pa.field("f", pa.list_(pa.uuid(), 1))])
+    value = uuid.UUID(int=4)
+    table = _from_pylist([{"l": [value.bytes], "f": [value.bytes]}], schema)
+    assert table.schema == schema
+    assert table.to_pydict() == {"l": [[value]], "f": [[value]]}
 
 
 def test_inspect_partitions_and_files_render_uuid_partition(catalog: InMemoryCatalog, tmp_path: PosixPath) -> None:

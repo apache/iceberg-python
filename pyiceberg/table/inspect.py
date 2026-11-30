@@ -51,6 +51,10 @@ def _storage_type(data_type: pa.DataType) -> pa.DataType:
         return data_type.storage_type
     if pa.types.is_struct(data_type):
         return pa.struct([_storage_field(field) for field in data_type])
+    if pa.types.is_fixed_size_list(data_type):
+        return pa.list_(_storage_field(data_type.value_field), data_type.list_size)
+    if pa.types.is_list(data_type):
+        return pa.list_(_storage_field(data_type.value_field))
     if pa.types.is_large_list(data_type):
         return pa.large_list(_storage_field(data_type.value_field))
     if pa.types.is_map(data_type):
