@@ -3219,9 +3219,6 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     elif isinstance(value, float) and math.isnan(value):
         return pc.is_nan(pc.field(partition_field_name))
     elif isinstance(value, float) and value == 0.0:
-     # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
-      field = pc.field(partition_field_name)
-      return (field == value) & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))
         # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
         field = pc.field(partition_field_name)
         return (field == value) & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))
