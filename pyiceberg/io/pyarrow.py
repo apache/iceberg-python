@@ -758,13 +758,6 @@ class PyArrowFileIO(FileIO):
         scheme, netloc, path = self.parse_location(str_location, self.properties)
         fs = self.fs_by_scheme(scheme, netloc)
 
-        if not _is_local_path(str_location):
-            parsed = urlparse(str_location)
-            if parsed.query:
-                path = f"{path}?{parsed.query}"
-            if parsed.fragment:
-                path = f"{path}#{parsed.fragment}"
-
         try:
             fs.delete_file(path)
         except FileNotFoundError:
