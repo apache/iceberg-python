@@ -3438,6 +3438,7 @@ def _get_field_from_arrow_table(
 
     Follow the target schema's parent IDs and resolve each name in input_schema, matching the writer.
     A name can contain dots (e.g., "some.id"), so a nested field's full name cannot be split into these names.
+    When an optional field on the path is missing from input_schema, return the nulls that the writer stores.
 
     Args:
         arrow_table: The Arrow table containing the field
@@ -3449,18 +3450,25 @@ def _get_field_from_arrow_table(
         The field as a PyArrow Array
 
     Raises:
-        ValueError: If a field ID on the path is missing from either schema
+        ValueError: If a field ID on the path is missing from schema, or a required one from input_schema
         KeyError: If the field path cannot be resolved
     """
     source_schema = input_schema if input_schema is not None else schema
     # Match ArrowAccessor: follow the target's parent IDs using each field's input name.
-    names = [source_schema.find_field(field_id).name]
-    parent_id = schema._lazy_id_to_parent.get(field_id)
-    while parent_id is not None:
-        names.append(source_schema.find_field(parent_id).name)
-        parent_id = schema._lazy_id_to_parent.get(parent_id)
+    field_ids = [field_id]
+    while (parent_id := schema._lazy_id_to_parent.get(field_ids[-1])) is not None:
+        field_ids.append(parent_id)
+    names: list[str] = []
+    for current_id in reversed(field_ids):
+        if current_id not in source_schema._lazy_id_to_field and schema.find_field(current_id).optional:
+            # The writer stores nulls for a missing optional field and the fields nested in it
+            field_type = schema.find_field(field_id).field_type
+            # The truncate kernel has no large_binary support: https://github.com/apache/iceberg-rust/issues/3119
+            arrow_type = pa.binary() if isinstance(field_type, BinaryType) else schema_to_pyarrow(field_type)
+            return pa.nulls(len(arrow_table), type=arrow_type)
+        names.append(source_schema.find_field(current_id).name)
 
     # Get the column from the table (e.g., "bar" for "bar.baz") and navigate into its structs
-    column_name, *nested_names = reversed(names)
+    column_name, *nested_names = names
     field_array = arrow_table[column_name]
     return pc.struct_field(field_array, nested_names) if nested_names else field_array

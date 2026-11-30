@@ -3462,6 +3462,19 @@ def test_partition_for_nested_field_with_dotted_names() -> None:
     }
 
 
+def test_append_without_optional_binary_partition_source(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.missing_binary", schema=pa.schema([("id", pa.int64()), ("data", pa.binary())]))
+    with tbl.update_spec() as update:
+        update.add_field("data", TruncateTransform(3), "p")
+
+    tbl.append(pa.table({"id": [1]}))
+
+    assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": None}]
+    assert [task.file.partition[0] for task in tbl.scan().plan_files()] == [None]
+    assert tbl.scan(row_filter="data IS NULL").to_arrow().num_rows == 1
+
+
 def test_partition_for_deep_nested_field() -> None:
     schema = Schema(
         NestedField(

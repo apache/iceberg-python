@@ -810,6 +810,39 @@ def test_partition_values_follow_writer_struct_path(catalog: Catalog) -> None:
     assert tbl.scan(row_filter=f"s.x = '{value}'").to_arrow().to_pylist() == written_rows
 
 
+def test_append_without_optional_partition_source_columns(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    table_schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("region", pa.string()),
+            ("shipping", pa.struct([("country", pa.string()), ("zip", pa.string())])),
+            ("billing", pa.struct([("country", pa.string())])),
+        ]
+    )
+    # The input has no region and billing columns, and its shipping struct has no country field
+    input_schema = pa.schema([("id", pa.int64()), ("shipping", pa.struct([("zip", pa.string())]))])
+    df = pa.Table.from_pylist([{"id": 1, "shipping": {"zip": "1011"}}, {"id": 2, "shipping": None}], schema=input_schema)
+    expected = [
+        {"id": 1, "region": None, "shipping": {"country": None, "zip": "1011"}, "billing": None},
+        {"id": 2, "region": None, "shipping": None, "billing": None},
+    ]
+    sources = ["region", "shipping.country", "billing.country"]
+    transforms: list[IdentityTransform[str] | BucketTransform[str]] = [IdentityTransform(), BucketTransform(4)]
+    cases = [(source_name, transform) for source_name in sources for transform in transforms]
+    for i, (source_name, transform) in enumerate(cases):
+        tbl = catalog.create_table(f"default.missing_partition_source_{i}", schema=table_schema)
+        with tbl.update_spec() as update:
+            update.add_field(source_name, transform, "p")
+
+        tbl.append(df)
+
+        # The writer stores nulls for the missing columns, so the rows are in the null partition
+        assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == expected, (source_name, transform)
+        assert [task.file.partition[0] for task in tbl.scan().plan_files()] == [None], (source_name, transform)
+        assert tbl.scan(row_filter=f"{source_name} IS NULL").to_arrow().num_rows == 2, (source_name, transform)
+
+
 def test_append_table(catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier) -> None:
     namespace = Catalog.namespace_from(test_table_identifier)
     catalog.create_namespace(namespace)
