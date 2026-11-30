@@ -710,8 +710,12 @@ class SetPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundSetPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
-        literal_set = self.literals
-        return self.as_bound(bound_term, {lit.to(bound_term.ref().field.field_type) for lit in literal_set})  # type: ignore
+        bound_literals = {lit.to(bound_term.ref().field.field_type) for lit in self.literals}
+        # A literal outside the column type matches no row, so it is left out of the set
+        in_range = {lit for lit in bound_literals if not isinstance(lit, (AboveMax, BelowMin))}
+        if self.literals and not in_range:
+            return AlwaysFalse() if isinstance(self, In) else AlwaysTrue()
+        return self.as_bound(bound_term, in_range)  # type: ignore
 
     def __str__(self) -> str:
         """Return the string representation of the SetPredicate class."""

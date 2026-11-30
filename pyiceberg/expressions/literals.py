@@ -24,7 +24,7 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from functools import singledispatchmethod
 from math import isfinite, isnan
 from typing import Any, Generic
@@ -371,6 +371,55 @@ class LongLiteral(Literal[int]):
             return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
 
 
+class DecimalAboveMax(AboveMax[Decimal], Singleton):
+    def __init__(self, max_value: Decimal) -> None:
+        super().__init__(max_value, Decimal)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError("Cannot change the type of DecimalAboveMax")
+
+    @to.register(DecimalType)
+    def _(self, _: DecimalType) -> Literal[Decimal]:
+        return self
+
+
+class DecimalBelowMin(BelowMin[Decimal], Singleton):
+    def __init__(self, min_value: Decimal) -> None:
+        super().__init__(min_value, Decimal)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError("Cannot change the type of DecimalBelowMin")
+
+    @to.register(DecimalType)
+    def _(self, _: DecimalType) -> Literal[Decimal]:
+        return self
+
+
+def _float_to_decimal(value: float, type_var: DecimalType) -> Literal[Decimal]:
+    """Convert a float to a decimal column, or return the sentinel when the value is outside the column range."""
+    if not isfinite(value):
+        raise ValueError(f"Could not convert {value} into a {type_var}, value is not finite")
+    # A context wide enough for the column precision, so a long value neither raises nor rounds in the range checks
+    with localcontext() as ctx:
+        ctx.prec = type_var.precision + 2
+        step = Decimal((0, (1,), -type_var.scale))
+        limit = Decimal(10) ** (type_var.precision - type_var.scale)
+        exact = Decimal(value)
+        if exact >= limit:
+            return DecimalAboveMax(limit - step)
+        if exact <= -limit:
+            return DecimalBelowMin(step - limit)
+        rounded = exact.quantize(step, rounding=ROUND_HALF_UP)
+        # Rounding can carry a value just below the limit up to it, as 9999999.996 to 10000000.00
+        if rounded >= limit:
+            return DecimalAboveMax(limit - step)
+        if rounded <= -limit:
+            return DecimalBelowMin(step - limit)
+        return DecimalLiteral(rounded)
+
+
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         super().__init__(value, float)
@@ -414,9 +463,7 @@ class FloatLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        return DecimalLiteral(Decimal(self.value).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return _float_to_decimal(self.value, type_var)
 
 
 class DoubleLiteral(Literal[float]):
@@ -441,9 +488,7 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        return DecimalLiteral(Decimal(self.value).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return _float_to_decimal(self.value, type_var)
 
     @to.register(IntegerType)
     @to.register(LongType)

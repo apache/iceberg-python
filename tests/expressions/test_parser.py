@@ -205,6 +205,32 @@ def test_bind_numeric_literals() -> None:
         bind(schema, parser.parse("lng = 1.5e0"), case_sensitive=True)
 
 
+def test_bind_out_of_range_numeric_literals() -> None:
+    schema = Schema(
+        NestedField(1, "dec", DecimalType(9, 2), required=False),
+        NestedField(2, "lng", LongType(), required=False),
+    )
+    for expression, expected in [
+        ("dec = 1e10", AlwaysFalse()),
+        ("dec = -1e30", AlwaysFalse()),
+        ("dec < 1e30", AlwaysTrue()),
+        ("dec > -1e30", AlwaysTrue()),
+        # 9999999.996 rounds up to 10000000.00, which is above the column maximum 9999999.99
+        ("dec <= 9.999999996e6", AlwaysTrue()),
+        ("dec > 9.999999996e6", AlwaysFalse()),
+        ("dec in (1e30)", AlwaysFalse()),
+        ("dec not in (1e30)", AlwaysTrue()),
+        ("lng = 1e19", AlwaysFalse()),
+        ("lng < 1e19", AlwaysTrue()),
+    ]:
+        assert bind(schema, parser.parse(expression), case_sensitive=True) == expected, expression
+
+    # A value outside the column range is left out of an IN list, so the other values still match
+    assert bind(schema, parser.parse("lng in (1e19, 7)"), case_sensitive=True) == bind(
+        schema, parser.parse("lng = 7"), case_sensitive=True
+    )
+
+
 def test_simple_and() -> None:
     assert And(GreaterThanOrEqual("foo", 5), LessThan("foo", 10)) == parser.parse("5 <= foo and foo < 10")
 
