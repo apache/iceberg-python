@@ -653,15 +653,20 @@ def test_rollback_preserves_retention(catalog_with_warehouse: Catalog) -> None:
     head = tbl.metadata.current_snapshot_id
     assert head is not None
 
-    tbl.manage_snapshots().create_branch(
-        snapshot_id=head,
-        branch_name="main",
-        max_ref_age_ms=99999,
-        max_snapshot_age_ms=1234,
-        min_snapshots_to_keep=7,
-    ).commit()
+    with tbl.transaction() as tx:
+        tx._stage(
+            *tx._set_ref_snapshot(
+                snapshot_id=head,
+                ref_name="main",
+                type=SnapshotRefType.BRANCH,
+                max_ref_age_ms=99999,
+                max_snapshot_age_ms=1234,
+                min_snapshots_to_keep=7,
+            )
+        )
 
     tbl = catalog_with_warehouse.load_table("rollback_retention.tbl")
+    assert tbl.metadata.refs["main"].min_snapshots_to_keep == 7
     tbl.manage_snapshots().rollback_to_snapshot(first).commit()
 
     ref = catalog_with_warehouse.load_table("rollback_retention.tbl").metadata.refs["main"]
