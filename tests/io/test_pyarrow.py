@@ -97,7 +97,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
-    _nan_safe_conjuncts,
+    _nan_safe_filter,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -4825,7 +4825,7 @@ def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir:
             (NotEqualTo("x", 5.0), [0]),
             (NotIn("x", {5.0, 6.0}), [0]),
             (And(IsNaN("x"), EqualTo("id", 0)), [0]),
-            (Or(IsNaN("x"), EqualTo("id", 2)), [0, 2]),
+            (Or(IsNaN("x"), EqualTo("id", 7)), [0]),
             (NotNaN("x"), [1, 2]),
             (Not(NotNaN("x")), [0]),
             (Not(EqualTo("x", 5.0)), [0]),
@@ -4848,13 +4848,17 @@ def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir:
             assert actual_ids == expected_ids, f"{iceberg_type}: {row_filter}"
 
 
-def test_nan_safe_conjuncts_keeps_only_nan_safe_conjuncts() -> None:
+def test_nan_safe_filter_keeps_only_nan_safe_predicates() -> None:
     from pyiceberg.expressions.visitors import bind
 
     table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
     row_filter = bind(table_schema, And(IsNaN("x"), EqualTo("id", 0)), case_sensitive=True)
-    assert _nan_safe_conjuncts(row_filter) == bind(table_schema, EqualTo("id", 0), case_sensitive=True)
-    assert _nan_safe_conjuncts(bind(table_schema, IsNaN("x"), case_sensitive=True)) is AlwaysTrue()
+    assert _nan_safe_filter(row_filter) == bind(table_schema, EqualTo("id", 0), case_sensitive=True)
+    assert _nan_safe_filter(bind(table_schema, IsNaN("x"), case_sensitive=True)) is AlwaysTrue()
+    # Or keeps its branches, so the id predicates of both branches can still prune row groups
+    row_filter = bind(table_schema, Or(And(IsNaN("x"), EqualTo("id", 7)), EqualTo("id", 8)), case_sensitive=True)
+    assert _nan_safe_filter(row_filter) == bind(table_schema, Or(EqualTo("id", 7), EqualTo("id", 8)), case_sensitive=True)
+    assert _nan_safe_filter(bind(table_schema, Or(IsNaN("x"), EqualTo("id", 8)), case_sensitive=True)) is AlwaysTrue()
 
 
 @pytest.mark.parametrize(

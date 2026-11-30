@@ -1857,13 +1857,17 @@ def _has_nan_sensitive_predicate(expr: BooleanExpression) -> bool:
     )
 
 
-def _nan_safe_conjuncts(expr: BooleanExpression) -> BooleanExpression:
-    """Return the top-level conjuncts that pyarrow can prune on without dropping NaN rows, joined with AND.
+def _nan_safe_filter(expr: BooleanExpression) -> BooleanExpression:
+    """Return a weaker form of the expression that pyarrow can prune on without dropping NaN rows.
 
-    The expression must be bound and already rewritten by `rewrite_not`, because `Not` nodes are not inspected.
+    Each NaN-sensitive predicate is replaced by AlwaysTrue, and the And/Or structure is kept, so the result is
+    implied by the expression. The expression must be bound and already rewritten by `rewrite_not`, because `Not`
+    nodes are not inspected.
     """
     if isinstance(expr, And):
-        return And(_nan_safe_conjuncts(expr.left), _nan_safe_conjuncts(expr.right))
+        return And(_nan_safe_filter(expr.left), _nan_safe_filter(expr.right))
+    if isinstance(expr, Or):
+        return Or(_nan_safe_filter(expr.left), _nan_safe_filter(expr.right))
     return AlwaysTrue() if _has_nan_sensitive_predicate(expr) else expr
 
 
@@ -1929,10 +1933,10 @@ def _task_to_record_batches(
             pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
             if not _has_nan_sensitive_predicate(bound_file_filter):
                 scanner_filter = pyarrow_filter
-            elif (nan_safe_filter := _nan_safe_conjuncts(bound_file_filter)) is not AlwaysTrue():
+            elif (nan_safe_filter := _nan_safe_filter(bound_file_filter)) is not AlwaysTrue():
                 # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
-                # a NaN-sensitive conjunct (https://github.com/apache/arrow/issues/51491). Only the other
-                # conjuncts are pushed down.
+                # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
+                # filter that cannot drop such rows are pushed down.
                 scanner_filter = expression_to_pyarrow(nan_safe_filter, file_schema)
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
