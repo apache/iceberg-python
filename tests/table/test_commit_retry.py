@@ -1024,7 +1024,7 @@ def test_validate_concurrency_skips_when_commit_window_is_empty(catalog: Catalog
     producer._validate_concurrency()
 
 
-def test_validate_concurrency_marks_missing_starting_snapshot(catalog: Catalog) -> None:
+def test_commit_window_keeps_missing_starting_snapshot_id(catalog: Catalog) -> None:
     """CommitWindow.resolve should record a starting snapshot the refreshed metadata does not expose."""
     catalog.create_namespace("default")
     schema = _test_schema()
@@ -1133,6 +1133,33 @@ def test_delete_retry_without_starting_snapshot_succeeds(catalog: Catalog) -> No
 
     result = catalog.load_table("default.hidden_history_delete_test").scan().to_arrow()
     assert sorted(result.column("x").to_pylist()) == [2, 3, 10, 20, 30]
+
+
+def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog: Catalog) -> None:
+    """A delete still detects a conflicting commit when the starting snapshot is hidden."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_conflict_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_delete_conflict_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_conflict_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_conflict_test")
+
+    tbl1.delete("x == 1")
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        with pytest.raises(ValidationException, match="Deleted data files were found matching the filter"):
+            tbl2.delete("x == 1")
 
 
 def test_delete_retry_without_history_raises_validation_exception(catalog: Catalog) -> None:

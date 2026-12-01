@@ -177,9 +177,9 @@ def test_deleted_data_files(
         result = list(
             _deleted_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
                 partition_set=None,
             )
         )
@@ -208,9 +208,9 @@ def test_deleted_data_files(
         result = list(
             _deleted_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
                 partition_set=None,
             )
         )
@@ -232,9 +232,9 @@ def test_validate_deleted_data_files_raises_on_conflict(
         with pytest.raises(ValidationException):
             _validate_deleted_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
 
@@ -263,9 +263,9 @@ def test_validate_data_files_exist_raises_on_conflict_in_nan_partition(
         with pytest.raises(ValidationException, match="Data files were concurrently deleted"):
             _validate_data_files_exist(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_files={data_file()},
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
 
@@ -313,9 +313,9 @@ def test_validate_added_data_files_conflicting_count(
         result = list(
             _added_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=boundary_snapshot.snapshot_id,
+                parent_snapshot_id=boundary_snapshot.snapshot_id,
                 partition_set=None,
             )
         )
@@ -367,9 +367,9 @@ def test_validate_added_data_files_non_conflicting_count(
         result = list(
             _added_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
                 partition_set=None,
             )
         )
@@ -391,9 +391,9 @@ def test_validate_added_data_files_raises_on_conflict(
         with pytest.raises(ValidationException):
             _validate_added_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
 
@@ -438,9 +438,9 @@ def test_added_delete_files_non_conflicting_count(
     ):
         dfi = _added_delete_files(
             table=table,
-            parent_snapshot=newest_snapshot,
+            starting_snapshot=newest_snapshot,
             data_filter=None,
-            starting_snapshot_id=oldest_snapshot.snapshot_id,
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
             partition_set=None,
         )
 
@@ -499,9 +499,9 @@ def test_added_delete_files_conflicting_count(
     ):
         dfi = _added_delete_files(
             table=table,
-            parent_snapshot=newest_snapshot,
+            starting_snapshot=newest_snapshot,
             data_filter=None,
-            starting_snapshot_id=oldest_snapshot.snapshot_id,
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
             partition_set=None,
         )
 
@@ -552,10 +552,10 @@ def test_added_delete_files_case_insensitive_filter(
     ):
         dfi = _added_delete_files(
             table=table,
-            parent_snapshot=newest_snapshot,
+            starting_snapshot=newest_snapshot,
             data_filter=data_filter,
             partition_set=None,
-            starting_snapshot_id=oldest_snapshot.snapshot_id,
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
             case_sensitive=False,
         )
         assert not dfi.is_empty()
@@ -564,20 +564,20 @@ def test_added_delete_files_case_insensitive_filter(
         with pytest.raises(ValidationException):
             _validate_no_new_delete_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=data_filter,
                 partition_set=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
                 case_sensitive=False,
             )
 
         with pytest.raises(ValueError, match="Could not find field with name X"):
             _added_delete_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=data_filter,
                 partition_set=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
 
@@ -592,10 +592,10 @@ def test_validate_no_new_delete_files_raises_on_conflict(
         with pytest.raises(ValidationException):
             _validate_no_new_delete_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_filter=None,
                 partition_set=None,
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
 
@@ -612,7 +612,7 @@ def test_validate_no_new_delete_files_for_data_files_raises_on_conflict(
         with pytest.raises(ValidationException):
             _validate_no_new_deletes_for_data_files(
                 table=table,
-                parent_snapshot=newest_snapshot,
+                starting_snapshot=newest_snapshot,
                 data_files={mocked_data_file},
-                starting_snapshot_id=oldest_snapshot.snapshot_id,
+                parent_snapshot_id=oldest_snapshot.snapshot_id,
             )

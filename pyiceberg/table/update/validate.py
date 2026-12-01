@@ -147,20 +147,20 @@ def _filter_manifest_entries(
 
 def _deleted_data_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
     partition_set: dict[int, set[Record]] | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> Iterator[ManifestEntry]:
     """Find deleted data files matching a filter since a starting snapshot.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Expression used to find deleted data files
         partition_set: dict of {spec_id: set[partition]} to filter on
-        starting_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+        parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     Returns:
@@ -169,8 +169,8 @@ def _deleted_data_files(
     # if there is no current table state, no files have been deleted
     manifests, snapshot_ids = _validation_history(
         table,
-        starting_snapshot_id,
-        parent_snapshot,
+        parent_snapshot_id,
+        starting_snapshot,
         VALIDATE_DATA_FILES_EXIST_OPERATIONS,
         ManifestContent.DATA,
     )
@@ -185,22 +185,22 @@ def _deleted_data_files(
 
 def _validate_deleted_data_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> None:
     """Validate that no files matching a filter have been deleted from the table since a starting snapshot.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Expression used to find deleted data files
-        starting_snapshot_id: Snapshot id current at the start of the operation
+        parent_snapshot_id: Snapshot id current at the start of the operation
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _deleted_data_files(table, parent_snapshot, data_filter, None, starting_snapshot_id, case_sensitive)
+    conflicting_entries = _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
     if any(conflicting_entries):
         conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries}
         raise ValidationException(f"Deleted data files were found matching the filter for snapshots {conflicting_snapshots}!")
@@ -208,17 +208,17 @@ def _validate_deleted_data_files(
 
 def _validate_data_files_exist(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_files: set[DataFile],
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
 ) -> None:
     """Validate that explicitly replaced data files have not been concurrently deleted.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_files: Data files that must still exist
-        starting_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+        parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
     """
     partition_set: dict[int, set[Record]] = defaultdict(set)
     for data_file in data_files:
@@ -226,7 +226,7 @@ def _validate_data_files_exist(
 
     conflicting_paths = {
         entry.data_file.file_path
-        for entry in _deleted_data_files(table, parent_snapshot, None, partition_set, starting_snapshot_id)
+        for entry in _deleted_data_files(table, starting_snapshot, None, partition_set, parent_snapshot_id)
         if entry.data_file in data_files
     }
     if conflicting_paths:
@@ -235,20 +235,20 @@ def _validate_data_files_exist(
 
 def _added_data_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
     partition_set: dict[int, set[Record]] | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> Iterator[ManifestEntry]:
     """Return manifest entries for data files added between the starting snapshot and parent snapshot.
 
     Args:
         table: Table to get the history from
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Optional filter to match data files
         partition_set: Optional set of partitions to match data files
-        starting_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+        parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     Returns:
@@ -256,8 +256,8 @@ def _added_data_files(
     """
     manifests, snapshot_ids = _validation_history(
         table,
-        starting_snapshot_id,
-        parent_snapshot,
+        parent_snapshot_id,
+        starting_snapshot,
         VALIDATE_ADDED_DATA_FILES_OPERATIONS,
         ManifestContent.DATA,
     )
@@ -270,20 +270,20 @@ def _added_data_files(
 
 def _added_delete_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
     partition_set: dict[int, set[Record]] | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> DeleteFileIndex:
     """Return matching delete files that have been added to the table since a starting snapshot.
 
     Args:
         table: Table to get the history from
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Optional filter to match data files
         partition_set: Optional set of partitions to match data files
-        starting_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+        parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     Returns:
@@ -293,7 +293,7 @@ def _added_delete_files(
         return DeleteFileIndex()
 
     manifests, snapshot_ids = _validation_history(
-        table, starting_snapshot_id, parent_snapshot, VALIDATE_ADDED_DELETE_FILES_OPERATIONS, ManifestContent.DELETES
+        table, parent_snapshot_id, starting_snapshot, VALIDATE_ADDED_DELETE_FILES_OPERATIONS, ManifestContent.DELETES
     )
 
     dfi = DeleteFileIndex()
@@ -327,22 +327,22 @@ def _starting_sequence_number(table: Table, starting_snapshot_id: int | None) ->
 
 def _validate_added_data_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> None:
     """Validate that no files matching a filter have been added to the table since a starting snapshot.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Expression used to find added data files
-        starting_snapshot_id: Snapshot id current at the start of the operation
+        parent_snapshot_id: Snapshot id current at the start of the operation
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _added_data_files(table, parent_snapshot, data_filter, None, starting_snapshot_id, case_sensitive)
+    conflicting_entries = _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
     if any(conflicting_entries):
         conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries if entry.snapshot_id is not None}
         raise ValidationException(f"Added data files were found matching the filter for snapshots {conflicting_snapshots}!")
@@ -350,23 +350,23 @@ def _validate_added_data_files(
 
 def _validate_no_new_delete_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_filter: BooleanExpression | None,
     partition_set: dict[int, set[Record]] | None,
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
     case_sensitive: bool = True,
 ) -> None:
     """Validate no new delete files matching a filter have been added to the table since starting a snapshot.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_filter: Expression used to find added data files
         partition_set: Dictionary of partition spec to set of partition records
-        starting_snapshot_id: Snapshot id current at the start of the operation
+        parent_snapshot_id: Snapshot id current at the start of the operation
         case_sensitive: Whether the data filter binds column names case-sensitively
     """
-    deletes = _added_delete_files(table, parent_snapshot, data_filter, partition_set, starting_snapshot_id, case_sensitive)
+    deletes = _added_delete_files(table, starting_snapshot, data_filter, partition_set, parent_snapshot_id, case_sensitive)
 
     if deletes.is_empty():
         return
@@ -379,25 +379,25 @@ def _validate_no_new_delete_files(
 
 def _validate_no_new_deletes_for_data_files(
     table: Table,
-    parent_snapshot: Snapshot,
+    starting_snapshot: Snapshot,
     data_files: set[DataFile],
-    starting_snapshot_id: int | None,
+    parent_snapshot_id: int | None,
 ) -> None:
     """Validate no new delete files must be applied for data files that have been added to the table since a starting snapshot.
 
     Args:
         table: Table to validate
-        parent_snapshot: Ending snapshot on the branch being validated
+        starting_snapshot: Ending snapshot on the branch being validated
         data_files: data files to validate have no new deletes
-        starting_snapshot_id: Snapshot id current at the start of the operation
+        parent_snapshot_id: Snapshot id current at the start of the operation
     """
     # If there is no current state, or no files has been added
     if table.format_version < 2:
         return
 
     # The data files are rewritten in full, so a delete file outside the operation's filter still applies to them
-    deletes = _added_delete_files(table, parent_snapshot, None, None, starting_snapshot_id)
-    seq_num = _starting_sequence_number(table, starting_snapshot_id)
+    deletes = _added_delete_files(table, starting_snapshot, None, None, parent_snapshot_id)
+    seq_num = _starting_sequence_number(table, parent_snapshot_id)
 
     # Fail to any delete file found that applies to files written in or before the starting snapshot
     for data_file in data_files:

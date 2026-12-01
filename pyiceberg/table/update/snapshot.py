@@ -112,13 +112,13 @@ class CommitWindow:
     head: The branch HEAD snapshot after metadata refresh (inclusive upper bound).
     """
 
+    base_id: int | None
     head: Snapshot | None
-    base_id: int | None = None
 
     @classmethod
     def resolve(cls, metadata: TableMetadata, base_id: int | None, branch: str | None) -> CommitWindow:
         """Resolve a CommitWindow from metadata, starting snapshot ID, and target branch."""
-        return cls(head=metadata.snapshot_by_name(branch), base_id=base_id)
+        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch))
 
     def is_empty(self) -> bool:
         """Return True if no concurrent commits occurred (validation can be skipped).
