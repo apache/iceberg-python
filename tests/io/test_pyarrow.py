@@ -3462,6 +3462,27 @@ def test_schema_downcast(table_schema_simple: Schema) -> None:
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_schema_compatible_with_name_mapping(table_schema_simple: Schema) -> None:
+    # The table renamed "foo" (field ID 1) to "qux", and the columns have no field IDs.
+    renamed_schema = Schema(NestedField(1, "qux", StringType(), required=False), *table_schema_simple.fields[1:])
+    other_schema = pa.schema(
+        (
+            pa.field("foo", pa.string(), nullable=True),
+            pa.field("bar", pa.int32(), nullable=False),
+            pa.field("baz", pa.bool_(), nullable=True),
+        )
+    )
+
+    file_schema = _check_pyarrow_schema_compatible(
+        renamed_schema, other_schema, name_mapping=create_mapping_from_schema(table_schema_simple)
+    )
+    assert file_schema.find_field("foo").field_id == 1
+
+    # Without a name mapping, the columns are matched by the names of the requested schema.
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: foo"):
+        _check_pyarrow_schema_compatible(renamed_schema, other_schema)
+
+
 def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_path: str) -> None:
     # Each file is valid for its table, but its column paths differ from the table's names.
     nested_schema = Schema(
@@ -3545,6 +3566,48 @@ def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_pat
         table = catalog.load_table(identifier)
         assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == rows
         assert dict(table.inspect.files().to_pylist()[0]["value_counts"]) == value_counts
+
+
+def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # The files have no field IDs. The first add_files stores the table's name mapping, and the renames
+    # keep the old names in it, so a file that still uses them is matched the way the scan reads it.
+    catalog.create_namespace("default")
+    identifier = "default.add_files_table_name_mapping"
+    catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "name", StringType(), required=False),
+            NestedField(3, "address", StructType(NestedField(4, "zip", LongType(), required=False)), required=False),
+        ),
+    )
+    file_schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("name", pa.string()), pa.field("address", pa.struct([pa.field("zip", pa.int64())]))]
+    )
+    file_locs = []
+    for row_id, name, zip_code in [(1, "a", 98101), (2, "b", 10001), (3, "c", 94105)]:
+        file_loc = f"{tmp_path}/{row_id}.parquet"
+        pq.write_table(pa.table({"id": [row_id], "name": [name], "address": [{"zip": zip_code}]}, schema=file_schema), file_loc)
+        file_locs.append(file_loc)
+
+    catalog.load_table(identifier).add_files(file_locs[:1])
+    with catalog.load_table(identifier).update_schema() as update:
+        update.rename_column("name", "full_name")
+        update.rename_column("address.zip", "postal_code")
+    catalog.load_table(identifier).add_files(file_locs[1:2])
+
+    table = catalog.load_table(identifier)
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": 1, "full_name": "a", "address": {"postal_code": 98101}},
+        {"id": 2, "full_name": "b", "address": {"postal_code": 10001}},
+    ]
+    assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 4: 1}] * 2
+
+    # The mapping keeps the names of a dropped column too, but they no longer match a column of the table.
+    with table.update_schema() as update:
+        update.delete_column("full_name")
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: name"):
+        catalog.load_table(identifier).add_files(file_locs[2:])
 
 
 def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCatalog, tmp_path: str) -> None:
