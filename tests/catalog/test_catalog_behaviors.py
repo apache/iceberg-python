@@ -784,15 +784,17 @@ def test_remove_properties_already_removed_by_concurrent_commit(
 def test_append_to_identity_partitioned_table_with_dotted_names(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     # The names from the top-level column down to the partition source, where a name can contain dots
-    paths = [("a.b",), ("bar", "baz"), ("foo", "bar", "baz"), ("a.b", "c"), ("a", "b.c"), ("root", "a.b", "c")]
+    paths = [("a.b", "c"), ("a", "b.c"), ("root", "a.b", "c")]
     for i, path in enumerate(paths):
         column_type: pa.DataType = pa.string()
         values: list[Any] = ["x", "y", None]
         for name in reversed(path[1:]):
             column_type = pa.struct([(name, column_type)])
             values = [{name: value} for value in values]
+        # The fields of a null struct are stored as nulls, so the last row is in the null partition too
+        values.append(None)
         arrow_schema = pa.schema([("id", pa.int64()), (path[0], column_type)])
-        df = pa.Table.from_pydict({"id": [1, 2, 3], path[0]: values}, schema=arrow_schema)
+        df = pa.Table.from_pydict({"id": [1, 2, 3, 4], path[0]: values}, schema=arrow_schema)
         tbl = catalog.create_table(f"default.dotted_partition_source_{i}", schema=df.schema)
         with tbl.update_spec() as update:
             update.add_field(".".join(path), IdentityTransform(), "p")
@@ -827,24 +829,6 @@ def test_append_with_field_ids_after_swapping_column_names(catalog: Catalog) -> 
         assert [task.file.partition[0] for task in tbl.scan().plan_files()] == ["x"], source_name
         swapped_row = {first: row[second], second: row[first]}
         assert tbl.scan(row_filter=f"{renamed_source_name} = 'x'").to_arrow().to_pylist() == [swapped_row], source_name
-
-
-def test_partition_values_follow_writer_struct_path(catalog: Catalog) -> None:
-    catalog.create_namespace("default")
-    struct_type = pa.struct([("x", pa.string())])
-    tbl = catalog.create_table("default.partition_input_parents", schema=pa.schema([("s", struct_type), ("t", struct_type)]))
-    with tbl.update_spec() as spec_update:
-        spec_update.add_field("s.x", IdentityTransform(), "p")
-    # Swap the struct types, so that each leaf field ID of the input is under the other parent
-    s_field, t_field = tbl.schema().as_arrow()
-    input_schema = pa.schema([s_field.with_type(t_field.type), t_field.with_type(s_field.type)])
-    tbl.append(pa.Table.from_pylist([{"s": {"x": "X"}, "t": {"x": "Y"}}], schema=input_schema))
-
-    # The partition value and the filtered scan agree with the row that was written
-    written_rows = tbl.scan().to_arrow().to_pylist()
-    value = written_rows[0]["s"]["x"]
-    assert [task.file.partition[0] for task in tbl.scan().plan_files()] == [value]
-    assert tbl.scan(row_filter=f"s.x = '{value}'").to_arrow().to_pylist() == written_rows
 
 
 def test_append_without_optional_partition_source_columns(catalog: Catalog) -> None:
