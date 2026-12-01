@@ -1632,7 +1632,7 @@ partition_statistics_file = table.maintenance.compute_partition_statistics(snaps
 
 If the snapshot already has a partition statistics file, that file is returned and nothing is written. Otherwise the statistics are computed from the manifests of the snapshot, without reusing the file of an earlier snapshot, and `total_record_count` is left empty.
 
-Format version 3 tables, UUID partition fields and tables whose `write.format.default` is not Parquet are not supported yet.
+Format version 3 tables, UUID partition fields and tables whose `write.format.default` is not Parquet are not supported yet. Historical partition fields that share a name under different field IDs raise `ValueError`.
 
 ### Snapshot Expiration
 

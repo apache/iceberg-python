@@ -375,21 +375,32 @@ def test_compute_partition_statistics_after_dropping_partition_source_column(cat
     catalog.create_namespace("default")
     schema = Schema(NestedField(1, "a", LongType()), NestedField(2, "b", StringType()), NestedField(3, "id", LongType()))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a"))
-    table = catalog.create_table("default.test_compute_partition_statistics_dropped", schema=schema, partition_spec=spec)
-    table.append(pa.Table.from_pylist([{"a": a, "b": "x", "id": 1} for a in [1, 2, 2]], schema=table.schema().as_arrow()))
+    # Merging the manifests of a spec whose source column was dropped writes an unreadable manifest, a separate bug
+    properties = {"commit.manifest-merge.enabled": "false"}
+    table = catalog.create_table(
+        "default.test_compute_partition_statistics_dropped", schema=schema, partition_spec=spec, properties=properties
+    )
+    table.append(pa.Table.from_pylist([{"a": 1, "b": "x", "id": 1}], schema=table.schema().as_arrow()))
+    table.append(
+        pa.Table.from_pylist([{"a": 2, "b": "x", "id": 2}, {"a": 2, "b": "x", "id": 3}], schema=table.schema().as_arrow())
+    )
     table.update_spec().remove_field("a").add_identity("b").commit()
     table.update_schema().delete_column("a").commit()
-    table.append(pa.Table.from_pylist([{"b": "y", "id": 3}], schema=table.schema().as_arrow()))
+    table.append(pa.Table.from_pylist([{"b": "y", "id": 4}], schema=table.schema().as_arrow()))
 
     statistics_file = table.maintenance.compute_partition_statistics()
     assert statistics_file is not None
 
     # The field of the dropped column stays in the partition type, so the partitions a=1 and a=2 keep their own rows
+    first, second, third = [(snapshot.timestamp_ms, snapshot.snapshot_id) for snapshot in table.snapshots()]
     rows = _read_partition_statistics(table, statistics_file)
-    assert [(row["spec_id"], row["partition"], row["data_record_count"]) for row in rows] == [
-        (1, {"a": None, "b": "y"}, 1),
-        (0, {"a": 1, "b": None}, 1),
-        (0, {"a": 2, "b": None}, 2),
+    assert [
+        (row["spec_id"], row["partition"], row["data_record_count"], (row["last_updated_at"], row["last_updated_snapshot_id"]))
+        for row in rows
+    ] == [
+        (1, {"a": None, "b": "y"}, 1, third),
+        (0, {"a": 1, "b": None}, 1, first),
+        (0, {"a": 2, "b": None}, 2, second),
     ]
 
 
