@@ -110,6 +110,7 @@ from pyiceberg.io import (
     HDFS_PORT,
     HDFS_USER,
     S3_ACCESS_KEY_ID,
+    S3_ALLOW_DELAYED_OPEN,
     S3_ANONYMOUS,
     S3_CONNECT_TIMEOUT,
     S3_ENDPOINT,
@@ -479,6 +480,16 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
                 )
             client_kwargs["tls_ca_file_path"] = tls_ca_file_path
 
+    def _set_allow_delayed_open(self, client_kwargs: dict[str, Any]) -> None:
+        if self.properties.get(S3_ALLOW_DELAYED_OPEN) is not None:
+            min_pyarrow_version_supporting_allow_delayed_open = (21, 0)
+            if tuple(map(int, pa.__version__.split(".")[:2])) < min_pyarrow_version_supporting_allow_delayed_open:
+                raise ImportError(
+                    "pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open support, "
+                    f"but found version {pa.__version__}."
+                )
+            client_kwargs["allow_delayed_open"] = property_as_bool(self.properties, S3_ALLOW_DELAYED_OPEN, False)
+
     def _initialize_oss_fs(self) -> FileSystem:
         from pyarrow.fs import S3FileSystem
 
@@ -512,6 +523,7 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
             client_kwargs["anonymous"] = strtobool(s3_anonymous)
 
         self._set_tls_ca_file_path(client_kwargs)
+        self._set_allow_delayed_open(client_kwargs)
 
         return S3FileSystem(**client_kwargs)
 
@@ -570,6 +582,7 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
             client_kwargs["anonymous"] = strtobool(s3_anonymous)
 
         self._set_tls_ca_file_path(client_kwargs)
+        self._set_allow_delayed_open(client_kwargs)
 
         return S3FileSystem(**client_kwargs)
 
@@ -1604,8 +1617,19 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
             return StringType()
         elif pa.types.is_date32(primitive):
             return DateType()
-        elif isinstance(primitive, pa.Time64Type) and primitive.unit == "us":
-            return TimeType()
+        elif isinstance(primitive, pa.Time64Type):
+            if primitive.unit == "us":
+                return TimeType()
+            elif primitive.unit == "ns":
+                if self._downcast_ns_timestamp_to_us:
+                    logger.warning("Iceberg does not yet support 'ns' time precision. Downcasting to 'us'.")
+                    return TimeType()
+                else:
+                    raise TypeError(
+                        "Iceberg does not yet support 'ns' time precision. "
+                        "Use 'downcast-ns-timestamp-to-us-on-write' configuration property to automatically "
+                        "downcast 'ns' to 'us' on write.",
+                    )
         elif pa.types.is_timestamp(primitive):
             primitive = cast(pa.TimestampType, primitive)
             if primitive.unit in ("s", "ms", "us"):
@@ -2275,6 +2299,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
+                elif field.field_type == TimestamptzNanoType():
+                    # Writers label UTC differently (e.g. "+00:00"); relabel so files can be concatenated
+                    if (
+                        pa.types.is_timestamp(target_type)
+                        and target_type.tz == "UTC"
+                        and pa.types.is_timestamp(values.type)
+                        and values.type.unit == "ns"
+                        and (values.type.tz in UTC_ALIASES or values.type.tz is None)
+                    ):
+                        return values.cast(target_type)
+                    raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
+                elif field.field_type == TimeType():
+                    if pa.types.is_time(target_type) and pa.types.is_time(values.type):
+                        # Downcasting of nanoseconds to microseconds
+                        if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
+                            return values.cast(target_type, safe=False)
+                    raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif isinstance(field.field_type, (IntegerType, LongType)):
                     # Cast smaller integer types to target type for cross-platform compatibility
                     # Only allow widening conversions (smaller bit width to larger)
@@ -2867,6 +2908,27 @@ def _nan_value_counts_from_arrow(table: pa.Table, stats_columns: dict[int, Stati
     return nan_value_counts
 
 
+def _file_parquet_path_to_id_mapping(parquet_metadata: pq.FileMetaData, file_schema: Schema) -> dict[str, int]:
+    """
+    Compute the mapping of the parquet column paths of a file to the Iceberg IDs of its columns.
+
+    Unlike `parquet_path_to_id_mapping`, the paths are the ones stored in the file, so a list element keeps
+    the name that the file gives it. The IDs come from the schema of the file, so a column keeps its ID
+    when the table has renamed it.
+
+    Args:
+        parquet_metadata (pyarrow.parquet.FileMetaData): The metadata of the parquet file.
+        file_schema (pyiceberg.schema.Schema): The Iceberg schema of the file, as returned by
+            `_check_pyarrow_schema_compatible`.
+    """
+    # The leaf fields of the file schema are in the same depth-first order as the parquet columns.
+    # Note: `column(pos).path` spells the list element `item`, while `path_in_schema` (used for
+    # the stats lookup) spells it `element`; the mapping is keyed by the file's own paths on purpose.
+    field_ids = [pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())]
+    paths = [parquet_metadata.schema.column(pos).path for pos in range(parquet_metadata.num_columns)]
+    return dict(zip(paths, field_ids, strict=True))
+
+
 def data_file_statistics_from_parquet_metadata(
     parquet_metadata: pq.FileMetaData,
     stats_columns: dict[int, StatisticsCollector],
@@ -3222,11 +3284,14 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
-) -> None:
+) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+
+    Returns:
+        The Iceberg schema of `provided_schema`, with the field IDs of its columns.
 
     Raises:
         ValueError: If the schemas are not compatible.
@@ -3250,6 +3315,7 @@ def _check_pyarrow_schema_compatible(
             "Update the schema first (hint, use union_by_name)."
         ) from e
     _check_schema_compatible(requested_schema, provided_schema)
+    return provided_schema
 
 
 def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_paths: Iterator[str]) -> Iterator[DataFile]:
@@ -3266,12 +3332,20 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+
+    stats_columns = compute_statistics_plan(schema, table_metadata.properties)
+    parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
+    if additional_paths := sorted(path for path, field_id in parquet_column_mapping.items() if field_id not in stats_columns):
+        raise ValueError(
+            f"PyArrow table contains more columns: {', '.join(additional_paths)}. "
+            "Update the schema first (hint, use union_by_name)."
+        )
 
     statistics = data_file_statistics_from_parquet_metadata(
         parquet_metadata=parquet_metadata,
-        stats_columns=compute_statistics_plan(schema, table_metadata.properties),
-        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+        stats_columns=stats_columns,
+        parquet_column_mapping=parquet_column_mapping,
     )
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
@@ -3316,6 +3390,11 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "compression": compression_codec,
         "compression_level": compression_level,
+        "write_page_index": property_as_bool(
+            properties=table_properties,
+            property_name=TableProperties.PARQUET_PAGE_INDEX_ENABLED,
+            default=TableProperties.PARQUET_PAGE_INDEX_ENABLED_DEFAULT,
+        ),
         "data_page_size": property_as_int(
             properties=table_properties,
             property_name=TableProperties.PARQUET_PAGE_SIZE_BYTES,
@@ -3369,6 +3448,15 @@ def _dataframe_to_data_files(
         property_name=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
         default=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT,
     )
+    # Cast view types to large_string and large_binary. PyArrow cannot yet
+    # filter on view types or combine them with the string and binary columns
+    # of other data files, so a table written with them could not be scanned
+    # with a filter or deleted from. This cast can be removed once PyArrow
+    # supports both.
+    arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
+    if arrow_schema != df.schema:
+        df = df.cast(arrow_schema)
+
     name_mapping = table_metadata.schema().name_mapping
     downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
     task_schema = pyarrow_to_schema(
@@ -3443,11 +3531,6 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
     - Then we produce a set of partitions by filtering on each of the combinations
     - We combine the chunks to create a copy to avoid GIL congestion on the original table
     """
-    # PyArrow has no group by, filter or take kernels for view types, so replace them with their large counterparts
-    arrow_schema = visit_pyarrow(arrow_table.schema, _ConvertViewTypes())
-    if arrow_schema != arrow_table.schema:
-        arrow_table = arrow_table.cast(arrow_schema)
-
     # Assign unique names to columns where the partition transform has been applied
     # to avoid conflicts with the data columns
     partition_fields: list[str] = []

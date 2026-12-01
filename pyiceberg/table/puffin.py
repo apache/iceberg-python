@@ -16,14 +16,15 @@
 # under the License.
 from typing import TYPE_CHECKING
 
-import zstandard
 from pydantic import Field
 
 from pyiceberg.typedef import IcebergBaseModel
+from pyiceberg.utils import _zstd
 from pyiceberg.utils.deprecated import deprecated
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
 
 # Short for: Puffin Fratercula arctica, version 1
 MAGIC_BYTES = b"PFA1"
@@ -73,7 +74,7 @@ class PuffinFile:
         if blob.compression_codec is None:
             return raw
         elif blob.compression_codec == "zstd":
-            return zstandard.ZstdDecompressor().decompress(raw)
+            return _zstd.decompress(raw)
         else:
             raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
 
