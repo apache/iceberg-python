@@ -61,6 +61,9 @@ jobs:
     - name: Run linters
       if: matrix.python == '3.11'
       run: make lint
+    - name: Run type checker
+      if: matrix.python == '3.11'
+      run: make typecheck
     - name: Run unit tests with coverage
       run: COVERAGE=1 make test
     - name: Generate coverage report (85%) # Coverage threshold should only increase over time — never decrease it!

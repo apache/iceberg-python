@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-.PHONY: help install install-uv check-license lint \
+.PHONY: help install install-uv check-license lint typecheck \
         test test-integration test-integration-setup test-integration-exec test-integration-cleanup test-integration-rebuild \
         test-s3 test-adls test-gcs test-coverage coverage-report test test-notebook\
         docs-serve docs-build notebook notebook-infra \
@@ -96,6 +96,9 @@ check-license: ## Check license headers
 
 lint: ## Run code linters via prek (pre-commit hooks)
 	uv run $(PYTHON_ARG) prek run -a
+
+typecheck: ## Run the ty type checker
+	uv run $(PYTHON_ARG) ty check --exit-zero-on-warning
 
 # ===============
 # Testing Section
