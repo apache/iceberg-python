@@ -3573,6 +3573,7 @@ def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_pat
 def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalog, tmp_path: str) -> None:
     # The files have no field IDs. The first add_files stores the table's name mapping, and the renames
     # keep the old names in it, so a file that still uses them is matched the way the scan reads it.
+    # The short names of the list of structs, like address.zip, must not count as a second column.
     catalog.create_namespace("default")
     identifier = "default.add_files_table_name_mapping"
     catalog.create_table(
@@ -3580,41 +3581,39 @@ def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalo
         schema=Schema(
             NestedField(1, "id", LongType(), required=False),
             NestedField(2, "name", StringType(), required=False),
-            NestedField(3, "address", StructType(NestedField(4, "zip", LongType(), required=False)), required=False),
+            NestedField(3, "address", ListType(4, StructType(NestedField(5, "zip", LongType())), element_required=False)),
         ),
     )
-    file_schema = pa.schema(
-        [pa.field("id", pa.int64()), pa.field("name", pa.string()), pa.field("address", pa.struct([pa.field("zip", pa.int64())]))]
-    )
+    file_schema = pa.schema([("id", pa.int64()), ("name", pa.string()), ("address", pa.list_(pa.struct([("zip", pa.int64())])))])
     file_locs = []
     for row_id, name, zip_code in [(1, "a", 98101), (2, "b", 10001), (3, "c", 94105)]:
         file_loc = f"{tmp_path}/{row_id}.parquet"
-        pq.write_table(pa.table({"id": [row_id], "name": [name], "address": [{"zip": zip_code}]}, schema=file_schema), file_loc)
+        pq.write_table(pa.table({"id": [row_id], "name": [name], "address": [[{"zip": zip_code}]]}, schema=file_schema), file_loc)
         file_locs.append(file_loc)
 
     catalog.load_table(identifier).add_files(file_locs[:1])
     with catalog.load_table(identifier).update_schema() as update:
         update.rename_column("name", "full_name")
-        update.rename_column("address.zip", "postal_code")
+        update.rename_column("address.element.zip", "postal_code")
     catalog.load_table(identifier).add_files(file_locs[1:2])
 
     table = catalog.load_table(identifier)
     assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == [
-        {"id": 1, "full_name": "a", "address": {"postal_code": 98101}},
-        {"id": 2, "full_name": "b", "address": {"postal_code": 10001}},
+        {"id": 1, "full_name": "a", "address": [{"postal_code": 98101}]},
+        {"id": 2, "full_name": "b", "address": [{"postal_code": 10001}]},
     ]
-    assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 4: 1}] * 2
+    assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 5: 1}] * 2
 
     # Both the old and the new name of a column in one file, in either order, resolve to one field ID, like a field ID
     # that a file has twice. Such files are rejected.
     old_name, new_name = pa.field("name", pa.string()), pa.field("full_name", pa.string())
-    both_zips = pa.field("address", pa.struct([pa.field("zip", pa.int64()), pa.field("postal_code", pa.int64())]))
+    both_zips = pa.field("address", pa.list_(pa.struct([("zip", pa.int64()), ("postal_code", pa.int64())])))
     id_2 = {"PARQUET:field_id": "2"}
     for i, (columns, error) in enumerate(
         [
             ([old_name, new_name], "2: full_name, name"),
             ([new_name, old_name], "2: full_name, name"),
-            ([both_zips], "4: address.postal_code, address.zip"),
+            ([both_zips], "5: address.element.postal_code, address.element.zip"),
             ([old_name.with_metadata(id_2), new_name.with_metadata(id_2)], "2: full_name, name"),
         ]
     ):
@@ -3629,6 +3628,19 @@ def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalo
         update.delete_column("full_name")
     with pytest.raises(ValueError, match="PyArrow table contains more columns: name"):
         catalog.load_table(identifier).add_files(file_locs[2:])
+
+    # A stored mapping that lacks a column of the table cannot resolve that column, so the file is rejected.
+    incomplete = catalog.create_table(
+        "default.add_files_incomplete_name_mapping",
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "name", StringType(), required=False)),
+        properties={TableProperties.DEFAULT_NAME_MAPPING: '[{"field-id": 1, "names": ["id"]}]'},
+    )
+    file_loc = f"{tmp_path}/incomplete.parquet"
+    pq.write_table(pa.table({"id": [1], "name": ["a"]}), file_loc)
+    metadata = incomplete.metadata
+    with pytest.raises(ValueError):
+        incomplete.add_files([file_loc])
+    assert catalog.load_table("default.add_files_incomplete_name_mapping").metadata == metadata
 
 
 def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCatalog, tmp_path: str) -> None:
