@@ -131,13 +131,27 @@ def test_from_configuration_files_keeps_scalars_as_strings(
 ) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
-        file.write("max-workers: 4\nlegacy-current-snapshot-id: yes\nsample-rate: 1.0\n")
+        file.write(
+            "max-workers: 4\n"
+            "legacy-current-snapshot-id: yes\n"
+            "sample-rate: 1.0\n"
+            "country: NO\n"
+            "null-val: null\n"
+            "tilde-val: ~\n"
+            "empty-val:\n"
+            "date-val: 2024-01-01\n"
+        )
 
     monkeypatch.setenv("PYICEBERG_HOME", config_path)
     config = Config()
     assert config.config["max-workers"] == "4"
     assert config.config["legacy-current-snapshot-id"] == "yes"
     assert config.config["sample-rate"] == "1.0"
+    assert config.config["country"] == "NO"
+    assert config.config["null-val"] == "null"
+    assert config.config["tilde-val"] == "~"
+    assert config.config["empty-val"] == ""
+    assert config.config["date-val"] == "2024-01-01"
     assert config.get_int("max-workers") == 4
     assert config.get_bool("legacy-current-snapshot-id")
 

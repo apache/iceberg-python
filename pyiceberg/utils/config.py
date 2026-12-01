@@ -19,6 +19,11 @@ import os
 
 import yaml
 
+try:
+    from yaml import CBaseLoader as _YamlLoader
+except ImportError:
+    from yaml import BaseLoader as _YamlLoader  # type: ignore[assignment]
+
 from pyiceberg.typedef import UTF8, FrozenDict, RecursiveDict
 from pyiceberg.types import strtobool
 
@@ -79,7 +84,7 @@ class Config:
                 if os.path.isfile(path):
                     with open(path, encoding=UTF8) as f:
                         yml_str = f.read()
-                    file_config = yaml.load(yml_str, Loader=yaml.BaseLoader)
+                    file_config = yaml.load(yml_str, Loader=_YamlLoader)
                     if not isinstance(file_config, dict):
                         # An empty or comment-only document parses as None
                         return None
