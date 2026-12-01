@@ -243,7 +243,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # update tracking for moves, by the path as passed in and by the name in the schema, which can differ
         parent_name = self._schema.find_column_name(parent_id)
-        for added_name in (full_name, f"{parent_name}.{name}" if parent_name else name):
+        for added_name in (full_name, f"{parent_name}.{name}" if parent_name is not None else name):
             self._added_name_to_id[added_name if self._case_sensitive else added_name.lower()] = new_id
         self._id_to_parent[new_id] = parent_name or ""
 

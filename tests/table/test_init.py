@@ -913,6 +913,17 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
         NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
     )
 
+    # A field added to a struct named "" is named ".z" in the schema, so "z" is still the top-level column
+    schema = Schema(NestedField(1, "", StructType(NestedField(2, "x", IntegerType()))), NestedField(3, "z", IntegerType()))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("", "z"), StringType())
+    update.move_first("z")
+
+    assert update._apply().as_struct() == StructType(  # pylint: disable=W0212
+        NestedField(3, "z", IntegerType()),
+        NestedField(1, "", StructType(NestedField(2, "x", IntegerType()), NestedField(4, "z", StringType()))),
+    )
+
 
 def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) -> None:
     schema = Schema(
