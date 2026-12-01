@@ -2389,7 +2389,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         return pa.StructArray.from_arrays(
             arrays=field_arrays,
             fields=pa.struct(fields),
-            # Avoid unknown null counts for non-null map keys: https://github.com/apache/arrow/issues/51029
+            # A validity bitmap on struct map keys aborts PyArrow: https://github.com/apache/arrow/issues/51029
             mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) and struct_array.null_count else None,
         )
 
@@ -2428,8 +2428,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         if isinstance(map_array, pa.MapArray) and key_result is not None and value_result is not None:
             key_result = self._cast_if_needed(map_type.key_field, key_result)
             value_result = self._cast_if_needed(map_type.value_field, value_result)
-            # Map keys are never null, but filtering can give them an all-valid validity buffer, and PyArrow aborts when
-            # casting a map whose keys have one: https://github.com/apache/arrow/issues/51029
+            # Temporary fix until PyArrow 26 is the minimum supported version (https://github.com/apache/arrow/issues/51029):
+            # map keys are never null, but filtering can give them a validity bitmap, and casting such a map aborts PyArrow
             key_type = key_result.type
             if not pa.types.is_nested(key_type) and not pa.types.is_dictionary(key_type) and key_result.buffers()[0] is not None:
                 key_result = pa.Array.from_buffers(
