@@ -199,6 +199,8 @@ def test_bind_numeric_literals() -> None:
     for expression, expected in [
         ("dec = 1e3", DecimalLiteral(Decimal("1000.00"))),
         ("dec > 2.5e-1", DecimalLiteral(Decimal("0.25"))),
+        # A double rounds half-up to the column scale, like Java's DoubleLiteral.to(DECIMAL)
+        ("dec <= 5e-3", DecimalLiteral(Decimal("0.01"))),
         ("dec = 12.34", DecimalLiteral(Decimal("12.34"))),
         ("lng = 1e3", LongLiteral(1000)),
         ("lng = 7", LongLiteral(7)),
