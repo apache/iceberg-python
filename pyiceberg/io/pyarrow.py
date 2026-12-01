@@ -141,6 +141,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.partitioning import PartitionFieldValue, PartitionKey, PartitionSpec
 from pyiceberg.schema import (
+    Accessor,
     PartnerAccessor,
     PreOrderSchemaVisitor,
     Schema,
@@ -3494,7 +3495,11 @@ def _dataframe_to_data_files(
         )
     else:
         partitions = _determine_partitions(
-            spec=table_metadata.spec(), schema=table_metadata.schema(), arrow_table=df, input_schema=task_schema
+            spec=table_metadata.spec(),
+            schema=table_metadata.schema(),
+            arrow_table=df,
+            input_schema=task_schema,
+            downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
         )
         yield from write_file(
             io=io,
@@ -3520,12 +3525,16 @@ class _TablePartition:
 
 
 def _determine_partitions(
-    spec: PartitionSpec, schema: Schema, arrow_table: pa.Table, input_schema: Schema | None = None
+    spec: PartitionSpec,
+    schema: Schema,
+    arrow_table: pa.Table,
+    input_schema: Schema | None = None,
+    downcast_ns_timestamp_to_us: bool = False,
 ) -> Iterable[_TablePartition]:
     """Based on the iceberg table partition spec, filter the arrow table into partitions with their keys.
 
-    The source columns are found by field ID in input_schema, the Iceberg schema of the arrow table (schema if not
-    given), whose names can differ from schema, e.g. when the arrow table has field IDs from before a rename.
+    The source columns are projected the way write_file does, by field ID in input_schema (the Iceberg schema of the
+    arrow table, schema if not given), so the partition values are computed from the values that are written.
 
     Example:
     Input:
@@ -3547,9 +3556,19 @@ def _determine_partitions(
             name = f"_{name}"
         partition_fields.append(name)
 
+    source_schema = prune_columns(schema, {field.source_id for field in spec.fields}, select_full_types=False)
+    input_schema = input_schema if input_schema is not None else schema
+    source_batches = [
+        _to_requested_schema(source_schema, input_schema, batch, downcast_ns_timestamp_to_us)
+        for batch in arrow_table.to_batches()
+    ]
+    if not source_batches:
+        return
+    sources = pa.Table.from_batches(source_batches)
+
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
-        field_array = _get_field_from_arrow_table(arrow_table, schema, partition.source_id, input_schema)
+        field_array = _get_field_from_arrow_table(sources, source_schema, partition.source_id)
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(field_array)
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
@@ -3595,28 +3614,15 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     return pc.field(partition_field_name) == value
 
 
-def _get_field_from_arrow_table(
-    arrow_table: pa.Table, schema: Schema, field_id: int, input_schema: Schema | None = None
-) -> pa.Array:
-    """Get a field, which can be nested in structs, from an Arrow table the way the writer does.
+def _get_field_from_arrow_table(arrow_table: pa.Table, schema: Schema, field_id: int) -> pa.Array:
+    """Get a field, which can be nested in structs, from an Arrow table that has the layout of schema.
 
-    Like ArrowAccessor in the writer, follow the field's struct path in schema and take each field on it by the name
-    that its ID has in input_schema, which can differ from schema and contain dots.
-
-    Args:
-        arrow_table: The Arrow table containing the field
-        schema: The Iceberg table schema
-        field_id: The ID of the field
-        input_schema: The Iceberg schema of the Arrow table, if different from schema
-
-    Returns:
-        The field as a PyArrow Array, or the nulls that the writer stores when a field on its path is missing
+    The field is found by position, like Java's Accessors, so the names on its path can contain dots.
     """
-    source_schema = input_schema if input_schema is not None else schema
-    field_ids = [field_id]
-    while (parent_id := schema._lazy_id_to_parent.get(field_ids[-1])) is not None:
-        field_ids.append(parent_id)
-    if any(current_id not in source_schema._lazy_id_to_field for current_id in field_ids):
-        return pa.nulls(len(arrow_table), type=schema_to_pyarrow(schema.find_type(field_id)))
-    column_name, *nested_names = [source_schema.find_field(current_id).name for current_id in reversed(field_ids)]
-    return pc.struct_field(arrow_table[column_name], nested_names) if nested_names else arrow_table[column_name]
+    positions: list[int] = []
+    accessor: Accessor | None = schema.accessor_for_field(field_id)
+    while accessor is not None:
+        positions.append(accessor.position)
+        accessor = accessor.inner
+    column, *nested = positions
+    return pc.struct_field(arrow_table.column(column), nested) if nested else arrow_table.column(column)
