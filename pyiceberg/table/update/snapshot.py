@@ -57,6 +57,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -152,6 +153,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     _uncommitted_manifests: list[str]
     _written_manifest_lists: list[str]
     _isolation_operation: Operation
+    _retry_validator: Callable[[], None] | None
 
     def __init__(
         self,
@@ -186,6 +188,16 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._case_sensitive = True
         self._commit_window = None
         self._isolation_operation: Operation = Operation.DELETE
+        self._retry_validator = None
+
+    def _set_retry_validator(self, validator: Callable[[], None]) -> None:
+        self._retry_validator = validator
+
+    def _validate_concurrency(self) -> None:
+        """Validate retry-specific invariants and conflicts with concurrent changes."""
+        if self._retry_validator is not None:
+            self._retry_validator()
+        self._validate_concurrent_changes()
 
     def _validate_target_branch(self, branch: str | None) -> str | None:
         # if branch is none, write will be written into a staging snapshot
@@ -333,8 +345,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             attempt=0,
             commit_uuid=self.commit_uuid,
         )
-        location_provider = self._transaction._table.location_provider()
-        manifest_list_file_path = location_provider.new_metadata_location(file_name)
+        manifest_list_file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifest_lists.append(manifest_list_file_path)
 
         with write_manifest_list(
@@ -370,6 +381,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                 (),
             )
         else:
+            existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
             return (
                 (
                     add_snapshot_update,
@@ -378,6 +390,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                         parent_snapshot_id=self._parent_snapshot_id,
                         ref_name=self._target_branch,
                         type=SnapshotRefType.BRANCH,
+                        max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+                        max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+                        min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                     ),
                 ),
                 (
@@ -411,11 +426,15 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
     def new_manifest_output(self) -> OutputFile:
-        location_provider = self._transaction._table.location_provider()
         file_name = _new_manifest_file_name(num=next(self._manifest_num_counter), commit_uuid=self.commit_uuid)
-        file_path = location_provider.new_metadata_location(file_name)
+        file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifests.append(file_path)
         return self._io.new_output(file_path)
+
+    def _location_provider(self) -> LocationProvider:
+        # Use the metadata of the transaction, as for data files, in case it changed the location or properties
+        table_metadata = self._transaction.table_metadata
+        return load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
 
     def fetch_manifest_entry(self, manifest: ManifestFile, discard_deleted: bool = True) -> list[ManifestEntry]:
         return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)
@@ -468,7 +487,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._manifest_num_counter = itertools.count(0)
         self.commit_uuid = uuid.uuid4()
 
-    def _validate_concurrency(self) -> None:
+    def _validate_concurrent_changes(self) -> None:
         """Validate that concurrent changes do not conflict with this operation.
 
         Uses the CommitWindow to determine which catalog commits to validate against.
@@ -690,7 +709,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
 
 
 class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
-    def _validate_concurrency(self) -> None:
+    def _validate_concurrent_changes(self) -> None:
         """Skip validation; appends do not conflict with other operations."""
 
     def _existing_manifests(self) -> list[ManifestFile]:
@@ -1240,10 +1259,14 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         if self._transaction.table_metadata.snapshot_by_id(target_snapshot_id) is None:
             raise ValueError(f"Cannot set current snapshot to unknown snapshot id: {target_snapshot_id}")
 
+        existing_ref = self._transaction.table_metadata.refs.get(MAIN_BRANCH)
         update, requirement = self._transaction._set_ref_snapshot(
             snapshot_id=target_snapshot_id,
             ref_name=MAIN_BRANCH,
             type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+            max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+            min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
         )
         self._transaction._stage(update, requirement)
         return self

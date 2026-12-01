@@ -47,9 +47,18 @@ from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform
-from pyiceberg.typedef import Identifier
-from pyiceberg.types import BooleanType, DoubleType, IntegerType, LongType, NestedField, StringType
+from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+from pyiceberg.typedef import Identifier, Record
+from pyiceberg.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    LongType,
+    NestedField,
+    StringType,
+    TimestampNanoType,
+    UnknownType,
+)
 
 
 # Name parsing tests
@@ -197,6 +206,20 @@ def test_create_table_default_sort_order(
     assert table.sort_order().order_id == 0, "Order ID must match"
     assert table.sort_order().is_unsorted is True, "Order must be unsorted"
     catalog.drop_table(test_table_identifier)
+
+
+def test_create_v1_tables_with_shared_properties(catalog: Catalog, table_schema_nested: Schema) -> None:
+    catalog.create_namespace("default")
+    properties = {"format-version": "1", "owner": "etl"}
+    catalog.create_table("default.first", table_schema_nested, properties=properties)
+    catalog.create_table_if_not_exists("default.first", table_schema_nested, properties=properties)
+    catalog.create_table("default.second", table_schema_nested, properties=properties)
+    catalog.create_table_transaction("default.third", table_schema_nested, properties=properties).commit_transaction()
+
+    tables = [catalog.load_table(f"default.{name}") for name in ("first", "second", "third")]
+    assert [table.format_version for table in tables] == [1, 1, 1]
+    assert [table.properties for table in tables] == [{"owner": "etl"}] * 3
+    assert properties == {"format-version": "1", "owner": "etl"}
 
 
 def test_create_v1_table(catalog: Catalog, table_schema_nested: Schema, test_table_identifier: Identifier) -> None:
@@ -741,6 +764,20 @@ def test_table_properties_raise_for_none_value(
     assert "None type is not a supported value in properties: property_name" in str(exc_info.value)
 
 
+def test_remove_properties_already_removed_by_concurrent_commit(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1", "b": "2"})
+
+    transaction = table.transaction().remove_properties("a", "b")
+    catalog.load_table(test_table_identifier).transaction().remove_properties("a").commit_transaction()
+    transaction.commit_transaction()
+
+    assert catalog.load_table(test_table_identifier).properties == {}
+
+
 # Append table
 
 
@@ -958,6 +995,71 @@ def test_table_metadata_legacy_invalid_compression_codec_on_commit(
     table.transaction().remove_properties(TableProperties.METADATA_COMPRESSION).commit_transaction()
     assert table.metadata_location != legacy_location
     assert table.metadata_location.endswith(".metadata.json")
+
+
+def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
+    catalog.create_namespace_if_not_exists("default")
+    schema = Schema(NestedField(1, "ID", LongType(), required=False), NestedField(2, "id", LongType(), required=False))
+    table = catalog.create_table("default.case_variants", schema=schema)
+    # A case-insensitive union fails on the table's ID and id, and the table is left unchanged
+    # An id-only schema adds nothing, so only the struct lookup can raise here
+    id_only = Schema(NestedField(1, "id", LongType(), required=False))
+    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
+        with table.update_schema(case_sensitive=False) as update:
+            update.union_by_name(id_only)
+    assert catalog.load_table("default.case_variants").schema() == schema
+
+    # The case-sensitive union matches id exactly and adds name
+    incoming = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "name", StringType(), required=False))
+    with table.update_schema() as update:
+        update.union_by_name(incoming)
+    assert [field.name for field in catalog.load_table("default.case_variants").schema().fields] == ["ID", "id", "name"]
+
+    # Without a collision, a case-insensitive union still matches the existing column
+    single_schema = Schema(NestedField(1, "ID", LongType(), required=False))
+    single = catalog.create_table("default.single", schema=single_schema)
+    with single.update_schema(case_sensitive=False) as update:
+        update.union_by_name(Schema(NestedField(1, "id", LongType(), required=False)))
+    assert catalog.load_table("default.single").schema() == single_schema
+
+    # The same collision inside a struct column fails the union, and the table is left unchanged
+    profile = Schema(
+        NestedField(2, "ID", LongType(), required=False),
+        NestedField(3, "id", LongType(), required=False),
+    ).as_struct()
+    nested_schema = Schema(NestedField(1, "profile", profile, required=False))
+    nested = catalog.create_table("default.nested_variants", schema=nested_schema)
+    incoming_profile = Schema(NestedField(4, "id", LongType(), required=False)).as_struct()
+    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
+        with nested.update_schema(case_sensitive=False) as update:
+            update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
+    assert catalog.load_table("default.nested_variants").schema() == nested_schema
+
+
+def test_transaction_writes_manifests_to_staged_metadata_path(
+    catalog: Catalog,
+    test_table_identifier: Identifier,
+    table_schema_simple: Schema,
+    warehouse: Path,
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(identifier=test_table_identifier, schema=table_schema_simple)
+    metadata_path = f"file://{warehouse}/custom/path"
+    df = pa.Table.from_pydict(
+        {"foo": ["a"], "bar": [1], "baz": [True]},
+        schema=schema_to_pyarrow(table_schema_simple),
+    )
+
+    with table.transaction() as txn:
+        txn.set_properties({TableProperties.WRITE_METADATA_PATH: metadata_path})
+        txn.append(df)
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.manifest_list.startswith(metadata_path)
+    assert all(manifest.manifest_path.startswith(metadata_path) for manifest in snapshot.manifests(table.io))
+    assert table.metadata_location.startswith(metadata_path)
 
 
 @pytest.mark.parametrize("format_version", [1, 2])
@@ -1306,6 +1408,15 @@ def test_update_namespace_properties(catalog: Catalog, test_namespace: Identifie
     }
 
 
+def test_update_namespace_properties_removes_all_properties(catalog: Catalog, test_namespace: Identifier) -> None:
+    catalog.create_namespace(test_namespace, {"comment": "this is a test description"})
+    update_report = catalog.update_namespace_properties(test_namespace, removals={"comment"})
+    assert update_report.removed == ["comment"]
+    assert catalog.namespace_exists(test_namespace)
+    assert test_namespace in catalog.list_namespaces(test_namespace[:-1])
+    assert catalog.load_namespace_properties(test_namespace) == {"exists": "true"}
+
+
 def test_update_namespace_metadata_raises_error_when_namespace_does_not_exist(
     catalog: Catalog, test_namespace: Identifier, test_table_properties: dict[str, str]
 ) -> None:
@@ -1368,6 +1479,19 @@ def test_drop_namespace_raises_error_when_namespace_not_empty(
     catalog.create_table(test_table_identifier, table_schema_nested)
     with pytest.raises(NamespaceNotEmptyError, match=f"Namespace {'.'.join(namespace)} is not empty"):
         catalog.drop_namespace(namespace)
+
+
+def test_drop_namespace_raises_error_when_namespace_has_child_namespaces(catalog: Catalog, test_namespace: Identifier) -> None:
+    child_namespace = test_namespace + ("child",)
+    catalog.create_namespace(test_namespace)
+    catalog.create_namespace(child_namespace)
+    with pytest.raises(NamespaceNotEmptyError, match=f"Namespace {'.'.join(test_namespace)} is not empty. 1 namespaces exist."):
+        catalog.drop_namespace(test_namespace)
+    assert catalog.namespace_exists(test_namespace)
+    assert catalog.namespace_exists(child_namespace)
+    catalog.drop_namespace(child_namespace)
+    catalog.drop_namespace(test_namespace)
+    assert not catalog.namespace_exists(test_namespace)
 
 
 # RecordBatchReader streaming append/overwrite tests
@@ -1452,6 +1576,23 @@ def test_overwrite_record_batch_reader(catalog: Catalog) -> None:
     assert len(tbl.scan().to_arrow()) == total_rows
 
 
+def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.overwrite_history", schema=pa.schema([("x", pa.int64())]))
+    table.append(pa.table({"x": [1]}))
+    table.overwrite(pa.table({"x": [2]}))
+
+    append, delete, overwrite = table.snapshots()
+    assert [snapshot.summary.operation for snapshot in (append, delete, overwrite) if snapshot.summary] == [
+        Operation.APPEND,
+        Operation.DELETE,
+        Operation.APPEND,
+    ]
+    # The delete and the append are committed together, so the table was never empty
+    for tbl in (table, catalog.load_table("default.overwrite_history")):
+        assert [entry.snapshot_id for entry in tbl.history()] == [append.snapshot_id, overwrite.snapshot_id]
+
+
 def test_append_record_batch_reader_to_partitioned_table_raises(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_record_batch_reader_partitioned_{catalog.name}"
@@ -1475,8 +1616,56 @@ def test_append_invalid_input_type_raises(catalog: Catalog) -> None:
     identifier = f"default.append_invalid_input_{catalog.name}"
     pa_table = _simple_arrow_table()
     tbl = catalog.create_table(identifier=identifier, schema=pa_table.schema)
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader"):
+    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not an arrow object")
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.reject_v3_types_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+        tbl.update_schema().add_column("ts", TimestampNanoType()).commit()
+    with pytest.raises(ValueError, match="unknown is only supported in 3 or higher"):
+        tbl.update_schema().add_column("u", UnknownType()).commit()
+
+    assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_commit_checks_format_version(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.commit_checks_format_version_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    # The check runs while building the updates, before they reach the table metadata
+    update = tbl.update_schema().add_column("ts", TimestampNanoType())
+    with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+        update._commit()
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.reject_initial_default_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    with pytest.raises(ValueError, match="Non-null initial-default for d is only supported in 3 or higher"):
+        tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
 
 
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
@@ -1500,6 +1689,44 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
+
+
+def test_append_with_partition_fields_on_one_source_column(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "a", LongType(), required=False), NestedField(2, "b", StringType(), required=False))
+    tables = [
+        catalog.create_table(
+            f"default.bucket_and_truncate_{catalog.name}",
+            schema,
+            partition_spec=PartitionSpec(
+                PartitionField(source_id=1, field_id=1000, transform=BucketTransform(4), name="a_bucket"),
+                PartitionField(source_id=1, field_id=1001, transform=TruncateTransform(10), name="a_trunc"),
+            ),
+        )
+    ]
+    for format_version in (1, 2):
+        tbl = catalog.create_table(
+            f"default.add_bucket_v{format_version}_{catalog.name}",
+            schema,
+            partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a")),
+            properties={"format-version": str(format_version)},
+        )
+        with tbl.update_spec() as update:
+            if format_version == 1:
+                # v1 keeps the removed field as void(a)
+                update.remove_field("a")
+            update.add_field("a", BucketTransform(4), "a_bucket")
+        tables.append(tbl)
+
+    values = [1, 15, None]
+    for tbl in tables:
+        assert [field.source_id for field in tbl.spec().fields] == [1, 1]
+        tbl.append(pa.Table.from_pydict({"a": values, "b": ["x", "y", "z"]}, schema=schema_to_pyarrow(schema)))
+
+        expected = {Record(*[field.transform.transform(LongType())(value) for field in tbl.spec().fields]) for value in values}
+        assert {task.file.partition for task in tbl.scan().plan_files()} == expected
+        assert len(list(tbl.scan(row_filter="a = 15").plan_files())) == 1
+        assert tbl.scan(row_filter="a = 15").to_arrow()["b"].to_pylist() == ["y"]
 
 
 def _table_with_null_partition(catalog: Catalog, name: str, partition_spec: PartitionSpec) -> Table:

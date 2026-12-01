@@ -240,6 +240,34 @@ def test_snapshot_by_timestamp(table_v2: Table) -> None:
     assert table_v2.snapshot_as_of_timestamp(1515100955770, inclusive=False) is None
 
 
+def test_snapshot_by_timestamp_with_unordered_snapshot_log(table_v2: Table) -> None:
+    # Writers with slightly skewed clocks can append snapshot log entries out of timestamp order
+    first, second = table_v2.metadata.snapshot_log
+    now = second.timestamp_ms
+    log = [
+        SnapshotLogEntry(snapshot_id=second.snapshot_id, timestamp_ms=now),
+        SnapshotLogEntry(snapshot_id=first.snapshot_id, timestamp_ms=now - 10_000),
+    ]
+    table_v2.metadata = table_v2.metadata.model_copy(update={"snapshot_log": log})
+
+    latest = table_v2.snapshot_as_of_timestamp(now)
+    assert latest is not None
+    assert latest.snapshot_id == second.snapshot_id
+
+    earlier = table_v2.snapshot_as_of_timestamp(now - 5_000)
+    assert earlier is not None
+    assert earlier.snapshot_id == first.snapshot_id
+
+    assert table_v2.snapshot_as_of_timestamp(now - 10_000, inclusive=False) is None
+
+    # On equal timestamps the later entry wins
+    tied = [SnapshotLogEntry(snapshot_id=first.snapshot_id, timestamp_ms=now), log[0]]
+    table_v2.metadata = table_v2.metadata.model_copy(update={"snapshot_log": tied})
+    result = table_v2.snapshot_as_of_timestamp(now)
+    assert result is not None
+    assert result.snapshot_id == second.snapshot_id
+
+
 def test_snapshot_by_id_does_not_exist(table_v2: Table) -> None:
     assert table_v2.snapshot_by_id(-1) is None
 
@@ -380,6 +408,59 @@ def test_table_scan_projection_single_column_case_sensitive(table_v2: Table) -> 
         identifier_field_ids=[2],
     )
     assert projection_schema.schema_id == 1
+
+
+def test_case_insensitive_operations_raise_on_case_variant_columns(catalog: Catalog) -> None:
+    """A case-insensitive lookup of ID on a table with ID and id raises, instead of acting on the id column."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "ID", LongType(), required=False), NestedField(2, "id", LongType(), required=False))
+    table = catalog.create_table("default.case_variants", schema=schema)
+    table.append(pa.table({"ID": pa.array([5, 6], pa.int64()), "id": pa.array([7, 5], pa.int64())}))
+    collision = "Cannot build lower case index: ID and id collide"
+
+    with pytest.raises(ValueError, match=collision):
+        table.delete("ID = 5", case_sensitive=False)
+    with pytest.raises(ValueError, match=collision):
+        table.scan(row_filter=EqualTo("ID", 5), case_sensitive=False).to_arrow()
+    with pytest.raises(ValueError, match=collision):
+        table.update_sort_order(case_sensitive=False).asc("ID", IdentityTransform()).commit()
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.delete_column("ID")
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.rename_column("ID", "key")
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.add_column("Id", LongType())
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.move_first("ID")
+
+    reloaded = catalog.load_table("default.case_variants")
+    assert reloaded.schema() == schema
+    assert sorted((row["ID"], row["id"]) for row in reloaded.scan().to_arrow().to_pylist()) == [(5, 7), (6, 5)]
+
+
+def test_case_sensitive_and_unambiguous_operations_are_unchanged(catalog: Catalog) -> None:
+    """Exact-case lookups still resolve each column on a table with ID and id, and unambiguous names work case-insensitively."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "ID", LongType(), required=False), NestedField(2, "id", LongType(), required=False))
+    table = catalog.create_table("default.case_variants_exact", schema=schema)
+    table.append(pa.table({"ID": pa.array([5, 6], pa.int64()), "id": pa.array([7, 5], pa.int64())}))
+
+    assert table.scan(row_filter=EqualTo("ID", 5)).to_arrow()["id"].to_pylist() == [7]
+    table.delete("ID = 5")
+    assert sorted((row["ID"], row["id"]) for row in table.scan().to_arrow().to_pylist()) == [(6, 5)]
+
+    unambiguous = catalog.create_table("default.unambiguous", schema=Schema(NestedField(1, "ID", LongType(), required=False)))
+    unambiguous.append(pa.table({"ID": pa.array([5, 6], pa.int64())}))
+    unambiguous.delete("id = 5", case_sensitive=False)
+    assert unambiguous.scan().to_arrow()["ID"].to_pylist() == [6]
 
 
 def test_table_scan_projection_unknown_column(table_v2: Table) -> None:
@@ -658,6 +739,31 @@ def test_incremental_append_scan_staged_table_raises(table_v2: Table) -> None:
         staged_table.incremental_append_scan()
 
 
+def test_incremental_append_scan_dictionary_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "label", StringType(), required=False),
+    )
+    table = catalog.create_table("default.incremental_dictionary_columns", schema=schema)
+    for rows in ([(1, "a")], [(2, "b"), (3, "b")], [(4, "a")]):
+        table.append(pa.Table.from_pylist([{"id": i, "label": label} for i, label in rows], schema=schema_to_pyarrow(schema)))
+
+    # Excludes the first append, so the scan spans the files added by the last two.
+    scan = table.incremental_append_scan(from_snapshot_id_exclusive=table.snapshots()[0].snapshot_id)
+    for result in (
+        scan.to_arrow(dictionary_columns=("label",)),
+        scan.to_arrow_batch_reader(dictionary_columns=("label",)).read_all(),
+    ):
+        assert pa.types.is_dictionary(result.schema.field("label").type)
+        assert result.schema.field("id").type == pa.int32()
+        assert sorted(zip(result["id"].to_pylist(), result["label"].to_pylist(), strict=True)) == [(2, "b"), (3, "b"), (4, "a")]
+
+
 def test_static_table_same_as_table(table_v2: Table, metadata_location: str) -> None:
     static_table = StaticTable.from_metadata(metadata_location)
     assert isinstance(static_table, Table)
@@ -738,6 +844,37 @@ def test_add_column(table_v2: Table) -> None:
     )
     assert apply_schema.schema_id == 2
     assert apply_schema.highest_field_id == 4
+
+
+def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.delete_column("z")
+    update.add_column(path="z", field_type=StringType())
+    update.move_after("z", "x")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        identifier_field_ids=[1, 2],
+    )
+
+
+def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction(), case_sensitive=False)
+    update.delete_column("z")
+    update.add_column(path="Z", field_type=StringType())
+    update.move_first("z")
+    update.move_after("y", "z")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=4, name="Z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        identifier_field_ids=[1, 2],
+    )
 
 
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
@@ -1145,6 +1282,21 @@ def test_apply_remove_properties_update(table_v2: Table) -> None:
     assert new_metadata.properties == {"read.split.target.size": "134217728", "test_b": "test_b", "test_d": "test_d"}
 
 
+def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
+
+    assert new_metadata_no_removal.properties == base_metadata.properties
+    assert new_metadata_no_removal.last_updated_ms > base_metadata.last_updated_ms
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
+
+    assert base_metadata.properties == {"read.split.target.size": "134217728"}
+    assert new_metadata.properties == {}
+    assert new_metadata.last_updated_ms > base_metadata.last_updated_ms
+
+
 def test_apply_add_schema_update(table_v2: Table) -> None:
     transaction = table_v2.transaction()
     update = transaction.update_schema()
@@ -1220,6 +1372,43 @@ def test_update_metadata_add_snapshot(table_v2: Table) -> None:
     assert new_metadata.snapshots[-1] == new_snapshot
     assert new_metadata.last_sequence_number == new_snapshot.sequence_number
     assert new_metadata.last_updated_ms == new_snapshot.timestamp_ms
+
+
+def test_update_metadata_drops_intermediate_snapshots_from_snapshot_log(table_v2: Table) -> None:
+    metadata = table_v2.metadata
+    timestamp_ms = metadata.last_updated_ms + 1_000
+
+    updates: list[TableUpdate] = []
+    for offset, snapshot_id in enumerate((25, 26)):
+        updates += [
+            AddSnapshotUpdate(
+                snapshot=Snapshot(
+                    snapshot_id=snapshot_id,
+                    parent_snapshot_id=metadata.current_snapshot_id,
+                    sequence_number=metadata.last_sequence_number + 1 + offset,
+                    timestamp_ms=timestamp_ms + offset,
+                    manifest_list="s3:/a/b/c.avro",
+                    summary=Summary(Operation.APPEND),
+                    schema_id=1,
+                )
+            ),
+            SetSnapshotRefUpdate(ref_name=MAIN_BRANCH, type="branch", snapshot_id=snapshot_id),
+        ]
+
+    # Snapshot 25 is replaced by 26 in the same commit, so it was never the current snapshot
+    table_v2.metadata = update_table_metadata(metadata, tuple(updates))
+    assert table_v2.history() == metadata.snapshot_log + [SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1)]
+    assert table_v2.snapshot_by_id(25) is not None
+    assert table_v2.snapshot_as_of_timestamp(timestamp_ms) == table_v2.snapshot_by_id(metadata.snapshot_log[-1].snapshot_id)
+    assert table_v2.snapshot_as_of_timestamp(timestamp_ms + 1) == table_v2.snapshot_by_id(26)
+
+    # Committed separately, both snapshots have been current
+    assert update_table_metadata(
+        update_table_metadata(metadata, tuple(updates[:2])), tuple(updates[2:])
+    ).snapshot_log == metadata.snapshot_log + [
+        SnapshotLogEntry(snapshot_id=25, timestamp_ms=timestamp_ms),
+        SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1),
+    ]
 
 
 def test_update_metadata_set_ref_snapshot(table_v2: Table) -> None:
@@ -2518,6 +2707,44 @@ def test_build_partition_predicate_with_nan_and_null(table_v2: Table) -> None:
     assert expr == And(IsNaN("a"), IsNull("b"), EqualTo("c", 1.0))
 
 
+def test_write_null_partition_value_of_required_field_in_null_struct(catalog: Catalog) -> None:
+    """A required field inside a NULL optional struct is NULL, and so is its partition value."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    address = StructType(NestedField(3, "zip", LongType(), required=True))
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "address", address, required=False))
+    rows = pa.Table.from_pylist([{"id": 1, "address": {"zip": 94107}}, {"id": 2, "address": None}], schema=schema.as_arrow())
+    for field in [
+        PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="zip"),
+        PartitionField(source_id=3, field_id=1000, transform=BucketTransform(4), name="zip_bucket"),
+    ]:
+        table = catalog.create_table(f"default.{field.name}", schema=schema, partition_spec=PartitionSpec(field))
+
+        table.append(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+        # The overwrite also rewrites the manifest entry that holds the NULL partition value
+        table.overwrite(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+
+
+def test_append_after_removing_v1_partition_field_on_required_column(catalog: Catalog) -> None:
+    """A v1 table keeps a removed partition field as a void transform, which always produces NULL."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "category", StringType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.v1_void", schema=schema, partition_spec=spec, properties={"format-version": "1"})
+    table.append(pa.Table.from_pylist([{"id": 1, "category": "a"}], schema=schema.as_arrow()))
+    with table.update_spec() as update:
+        update.remove_field("category")
+    assert isinstance(table.spec().fields[0].transform, VoidTransform)
+
+    table.append(pa.Table.from_pylist([{"id": 2, "category": "b"}], schema=schema.as_arrow()))
+    assert table.scan().to_arrow().sort_by("id").to_pylist() == [{"id": 1, "category": "a"}, {"id": 2, "category": "b"}]
+
+
 def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> None:
     """Delete a data file without projecting its already-transformed partition value again."""
     import pyarrow as pa
@@ -2606,3 +2833,58 @@ def test_table_to_polars_forwards_kwargs(table_v2: Table, monkeypatch: pytest.Mo
         table_v2,
         {"storage_options": storage_options, "snapshot_id": 12345, "reader_override": "native"},
     )
+
+
+def test_dynamic_partition_overwrite_after_update_spec_in_transaction(catalog: Catalog) -> None:
+    """Partition the new files with the spec staged in the transaction, not the committed one."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a"))
+    table = catalog.create_table("default.overwrite_staged_spec", schema=schema, partition_spec=spec)
+
+    def to_arrow(*rows: tuple[int, int]) -> pa.Table:
+        return pa.Table.from_pylist([{"a": a, "b": b} for a, b in rows], schema=schema.as_arrow())
+
+    table.append(to_arrow((1, 9), (2, 1), (3, 2)))
+
+    with table.transaction() as tx:
+        with tx.update_spec() as update:
+            update.remove_field("a")
+            update.add_identity("b")
+        tx.dynamic_partition_overwrite(to_arrow((1, 2)))
+
+    # Only partition b = 2 is replaced, so (3, 2) becomes (1, 2) and the other rows survive
+    assert sorted((row["a"], row["b"]) for row in table.scan().to_arrow().to_pylist()) == [(1, 2), (1, 9), (2, 1)]
+    assert [(row["a"], row["b"]) for row in table.scan(row_filter="b == 2").to_arrow().to_pylist()] == [(1, 2)]
+
+
+def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Catalog) -> None:
+    """Partition the new files by a column added earlier in the same transaction."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a"))
+    table = catalog.create_table("default.overwrite_staged_column", schema=schema, partition_spec=spec)
+    table.append(pa.Table.from_pylist([{"a": 1, "b": 9}, {"a": 2, "b": 1}], schema=schema.as_arrow()))
+
+    with table.transaction() as tx:
+        with tx.update_schema() as update:
+            update.add_column("w", LongType())
+        with tx.update_spec() as update:
+            update.add_identity("w")
+        tx.dynamic_partition_overwrite(
+            pa.Table.from_pylist([{"a": 1, "b": 2, "w": 7}], schema=tx.table_metadata.schema().as_arrow())
+        )
+
+    result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
+    assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
+    assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
