@@ -92,11 +92,7 @@ sql-sqlite = ["sqlalchemy>=2.0.18,<3"]
 gcsfs = ["gcsfs>=2023.1.0"]
 rest-sigv4 = ["boto3>=1.24.59"]
 hf = ["huggingface-hub>=0.24.0"]
-# `pyiceberg-core` bundles a `datafusion-ffi` build, and the DataFusion FFI ABI is not stable
-# across major versions (https://github.com/apache/datafusion/issues/17374). The two ranges below
-# must name the same DataFusion major version: pyiceberg-core 0.10.x bundles datafusion-ffi 53.x.
-pyiceberg-core = ["pyiceberg-core>=0.10.1,<0.11.0"]
-datafusion = ["datafusion>=53,<54"]
+pyiceberg-core = ["pyiceberg-core>=0.10.1"]
 gcp-auth = ["google-auth>=2.4.0"]
 entra-auth = ["azure-identity>=1.25.1"]
 geoarrow = ["geoarrow-types>=0.3.0"]
@@ -129,6 +125,7 @@ dev = [
     "nbformat>=5.10.0",
     "ipykernel>=6.29.0",
     "ty==0.0.92",
+    "datafusion>=53",
 ]
 # for mkdocs
 docs = [
@@ -283,9 +280,8 @@ exclude = ["vendor/"]
 extra-paths = ["vendor"]
 
 [tool.ty.analysis]
-# pyiceberg_core.datafusion is registered at runtime by its compiled extension; griffe and
-# mkdocs_gen_files are only installed with the docs dependency group
-allowed-unresolved-imports = ["pyiceberg_core.datafusion", "griffe", "mkdocs_gen_files"]
+# griffe and mkdocs_gen_files are only installed with the docs dependency group
+allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
 
 [tool.coverage.run]
 source = ['pyiceberg/']
