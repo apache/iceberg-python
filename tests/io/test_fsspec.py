@@ -1197,9 +1197,24 @@ def test_s3v4_rest_signer_write_read_delete(request: pytest.FixtureRequest, requ
     assert not fileio.new_input(location).exists()
 
     signer_bodies = [signer_request.json() for signer_request in requests_mock.request_history]
+    delete_bodies = [
+        signer_body for signer_body in signer_bodies if signer_body["method"] == "DELETE" and filename in signer_body["uri"]
+    ]
+    assert len(delete_bodies) == 1
+
+    # Bulk deletes go through DeleteObjects, whose body is forwarded to the signer
+    bulk_filename = str(uuid.uuid4())
+    bulk_location = f"s3://warehouse/{bulk_filename}"
+    with fileio.new_output(bulk_location).create() as f:
+        f.write(b"foo")
+
+    fileio.get_fs("s3").rm([bulk_location])
+    assert not fileio.new_input(bulk_location).exists()
+
+    signer_bodies = [signer_request.json() for signer_request in requests_mock.request_history]
     request_bodies = [signer_body["body"] for signer_body in signer_bodies if "body" in signer_body]
     assert len(request_bodies) == 1
-    assert f"<Key>{filename}</Key>" in request_bodies[0]
+    assert f"<Key>{bulk_filename}</Key>" in request_bodies[0]
 
 
 def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
