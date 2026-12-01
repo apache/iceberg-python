@@ -846,6 +846,37 @@ def test_add_column(table_v2: Table) -> None:
     assert apply_schema.highest_field_id == 4
 
 
+def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.delete_column("z")
+    update.add_column(path="z", field_type=StringType())
+    update.move_after("z", "x")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        identifier_field_ids=[1, 2],
+    )
+
+
+def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction(), case_sensitive=False)
+    update.delete_column("z")
+    update.add_column(path="Z", field_type=StringType())
+    update.move_first("z")
+    update.move_after("y", "z")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=4, name="Z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        identifier_field_ids=[1, 2],
+    )
+
+
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
     Table should be able to update existing property `doc`
@@ -1249,6 +1280,21 @@ def test_apply_remove_properties_update(table_v2: Table) -> None:
         "test_d": "test_d",
     }
     assert new_metadata.properties == {"read.split.target.size": "134217728", "test_b": "test_b", "test_d": "test_d"}
+
+
+def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
+
+    assert new_metadata_no_removal.properties == base_metadata.properties
+    assert new_metadata_no_removal.last_updated_ms > base_metadata.last_updated_ms
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
+
+    assert base_metadata.properties == {"read.split.target.size": "134217728"}
+    assert new_metadata.properties == {}
+    assert new_metadata.last_updated_ms > base_metadata.last_updated_ms
 
 
 def test_apply_add_schema_update(table_v2: Table) -> None:

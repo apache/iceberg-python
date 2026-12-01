@@ -36,7 +36,15 @@ from requests_mock import Mocker
 from pyiceberg.catalog.rest import Capability, LoadCredentialsResponse, RestCatalog
 from pyiceberg.catalog.rest.credential_provider import REFRESH_CREDENTIALS_ENABLED, CredentialsProvider
 from pyiceberg.catalog.rest.scan_planning import StorageCredential
-from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, S3_ALLOW_DELAYED_OPEN, FileIO
+from pyiceberg.io import (
+    ARROW_FILE_IO,
+    FSSPEC_FILE_IO,
+    PY_IO_IMPL,
+    S3_ALLOW_DELAYED_OPEN,
+    S3_REMOTE_SIGNING_ENABLED,
+    S3_SIGNER,
+    FileIO,
+)
 from pyiceberg.io.fsspec import FsspecFileIO
 from pyiceberg.io.pyarrow import PyArrowFileIO, schema_to_pyarrow
 from pyiceberg.table import Table
@@ -184,6 +192,7 @@ def _load_table(
     config: Properties | None = None,
     enabled: bool = True,
     auth: Properties | None = None,
+    catalog_properties: Properties | None = None,
 ) -> Table:
     requests_mock.get(
         CATALOG_URI + "v1/config",
@@ -213,6 +222,7 @@ def _load_table(
         "s3.region": "us-east-1",
         REFRESH_CREDENTIALS_ENABLED: str(enabled).lower(),
         "auth": auth or {"type": "noop"},
+        **(catalog_properties or {}),
     }
     catalog = RestCatalog("test", uri=CATALOG_URI, **properties)
     return catalog.load_table(("db", "table"))
@@ -323,6 +333,41 @@ def test_rotated_credentials_replace_optional_backend_properties(
         assert kwargs["client_kwargs"].get("endpoint_url") is None
     else:
         assert kwargs.get("endpoint_url") is None
+
+
+@pytest.mark.parametrize("backend", [("s3", FSSPEC_FILE_IO)], indirect=True)
+def test_credential_refresh_respects_remote_signing_opt_out(
+    backend: _Backend, clock: _Clock, requests_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]
+) -> None:
+    signer_config = {S3_SIGNER: "S3V4RestSigner", S3_REMOTE_SIGNING_ENABLED: "true"}
+    initial = backend.credential(clock)
+    initial.config.update(signer_config)
+    table = _load_table(
+        backend,
+        requests_mock,
+        example_table_metadata_with_snapshot_v1,
+        [initial],
+        config=signer_config,
+        catalog_properties={S3_REMOTE_SIGNING_ENABLED: "false"},
+    )
+    with table.io.new_output(backend.location).create() as stream:
+        stream.write(b"local signing")
+    initial_kwargs = backend.storage.constructions[-1]
+    assert "session" not in initial_kwargs
+    assert initial_kwargs["client_kwargs"]["aws_session_token"] == "original"
+
+    clock.now += 30
+    backend.storage.token = "rotated"
+    rotated = backend.credential(clock, "rotated")
+    rotated.config.update(signer_config)
+    refresh = requests_mock.get(TABLE_URI + "/credentials", json={"storage-credentials": [rotated.model_dump()]})
+    restored = pickle.loads(pickle.dumps(table.io))
+    with restored.new_input(backend.location).open() as stream:
+        assert stream.read() == b"local signing"
+    refreshed_kwargs = backend.storage.constructions[-1]
+    assert "session" not in refreshed_kwargs
+    assert refreshed_kwargs["client_kwargs"]["aws_session_token"] == "rotated"
+    assert refresh.call_count == 1
 
 
 def test_legacy_config_credentials_refresh_and_survive_pickle(
