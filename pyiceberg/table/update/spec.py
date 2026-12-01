@@ -147,7 +147,7 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
         if added:
             raise ValueError(f"Cannot delete newly added field {name}")
         renamed = self._renames.get(name)
-        if renamed:
+        if renamed is not None:
             raise ValueError(f"Cannot rename and delete field {name}")
         field = self._name_to_field.get(name)
         if not field:
@@ -215,7 +215,7 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
         for field in self._transaction.table_metadata.spec().fields:
             if field.field_id not in self._deletes:
                 renamed = self._renames.get(field.name)
-                if renamed:
+                if renamed is not None:
                     new_field = _add_new_field(
                         self._transaction.table_metadata.schema(),
                         field.source_id,
@@ -236,7 +236,7 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
                 partition_fields.append(new_field)
             elif self._transaction.table_metadata.format_version == 1:
                 renamed = self._renames.get(field.name)
-                if renamed:
+                if renamed is not None:
                     new_field = _add_new_field(
                         self._transaction.table_metadata.schema(),
                         field.source_id,

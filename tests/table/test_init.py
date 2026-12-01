@@ -1807,9 +1807,18 @@ def test_update_spec_rejects_duplicate_partition_name(table_v2: Table) -> None:
         txn.update_spec().rename_field("y_bucket", "z_bucket").add_field("z", BucketTransform(16), "z_bucket").commit()
 
 
-def test_update_spec_rejects_empty_partition_name(table_v2: Table) -> None:
+def test_update_spec_rejects_empty_partition_name(table_v1: Table, table_v2: Table) -> None:
     with pytest.raises(ValueError, match="Undefined name"):
         table_v2.transaction().update_spec().add_field("z", BucketTransform(16), "").commit()
+
+    for table in (table_v1, table_v2):
+        # renaming to an empty name, also by adding a removed field back, is rejected as well
+        with pytest.raises(ValueError, match="Undefined name"):
+            table.transaction().update_spec().rename_field("x", "").commit()
+        with pytest.raises(ValueError, match="Undefined name"):
+            table.transaction().update_spec().remove_field("x").add_field("x", IdentityTransform(), "").commit()
+        with pytest.raises(ValueError, match="^Cannot rename and delete field x$"):
+            table.transaction().update_spec().remove_field("x").add_field("x", IdentityTransform(), "").remove_field("x")
 
 
 @pytest.mark.parametrize("table", [lf("table_v2"), lf("table_v3")])
