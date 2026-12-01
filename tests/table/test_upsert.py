@@ -198,6 +198,25 @@ def test_merge_scenario_skip_upd_row(catalog: Catalog) -> None:
     assert_upsert_result(res, expected_updated, expected_inserted)
 
 
+def test_merge_after_adding_a_column(catalog: Catalog) -> None:
+    identifier = "default.test_merge_after_adding_a_column"
+    _drop_table(catalog, identifier)
+
+    df = pa.table({"order_id": [1, 2], "order_type": ["A", "B"]})
+    table = catalog.create_table(identifier, df.schema)
+    table.append(df)
+
+    with table.update_schema() as update:
+        update.add_column("ping", StringType())
+
+    table = catalog.load_table(identifier)
+
+    source_df = pa.table({"order_id": [1], "order_type": ["A"], "ping": ["pong"]})
+    res = table.upsert(df=source_df, join_cols=["order_id"], when_matched_update_all=True)
+
+    assert_upsert_result(res, 1, 0)
+
+
 def test_merge_scenario_date_as_key(catalog: Catalog) -> None:
     """
     tests a single insert and update; primary key is a date column
@@ -955,3 +974,17 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_get_rows_to_update_aligns_columns_by_name() -> None:
+    source = pa.table({"value": [20], "pk": [2]})
+    target = pa.table({"pk": [2], "value": [10]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"value": [20], "pk": [2]}
+
+
+def test_get_rows_to_update_adds_source_columns_missing_from_target() -> None:
+    source = pa.table({"pk": [1], "value": [10], "ping": ["pong"]})
+    target = pa.table({"pk": [1], "value": [10]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": [10], "ping": ["pong"]}
