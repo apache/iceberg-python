@@ -1016,8 +1016,6 @@ class GeometryType(PrimitiveType):
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
         return f"geometry({self.crs})"
 
     @property
@@ -1033,8 +1031,6 @@ class GeometryType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
         return f"geometry({self.crs})"
 
     def __hash__(self) -> int:
@@ -1071,10 +1067,10 @@ class GeographyType(PrimitiveType):
         'OGC:CRS84'
         >>> column_foo.algorithm
         'spherical'
-        >>> GeographyType("EPSG:4326", "planar")
-        GeographyType(crs='EPSG:4326', algorithm='planar')
-        >>> str(GeographyType("EPSG:4326", "planar"))
-        'geography(EPSG:4326, planar)'
+        >>> GeographyType("EPSG:4326", "spherical")
+        GeographyType(crs='EPSG:4326')
+        >>> str(GeographyType("EPSG:4326", "spherical"))
+        'geography(EPSG:4326, spherical)'
     """
 
     root: tuple[str, str] = Field(default=(DEFAULT_GEOGRAPHY_CRS, DEFAULT_GEOGRAPHY_ALGORITHM))
@@ -1085,10 +1081,6 @@ class GeographyType(PrimitiveType):
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography({self.crs})"
         return f"geography({self.crs}, {self.algorithm})"
 
     @property
@@ -1111,10 +1103,6 @@ class GeographyType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography({self.crs})"
         return f"geography({self.crs}, {self.algorithm})"
 
     def __hash__(self) -> int:

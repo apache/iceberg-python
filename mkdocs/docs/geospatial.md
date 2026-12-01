@@ -54,7 +54,7 @@ GeographyType()
 GeographyType("EPSG:4326")
 
 # Custom CRS and algorithm
-GeographyType("EPSG:4326", "planar")
+GeographyType("EPSG:4326", "spherical")
 ```
 
 ### String Type Syntax
@@ -68,7 +68,7 @@ NestedField(2, "region", "geography", required=True)
 
 # With parameters
 NestedField(3, "location", "geometry(EPSG:4326)", required=True)
-NestedField(4, "boundary", "geography(EPSG:4326, planar)", required=True)
+NestedField(4, "boundary", "geography(EPSG:4326, spherical)", required=True)
 ```
 
 ## Data Representation
