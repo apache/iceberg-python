@@ -877,6 +877,69 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     )
 
 
+def test_move_nested_column_added_in_same_update(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.move_added_nested",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "person", StructType(NestedField(5, "name", StringType()), NestedField(6, "age", IntegerType()))),
+            NestedField(
+                3, "points", ListType(7, StructType(NestedField(8, "x", DoubleType()), NestedField(9, "y", DoubleType())))
+            ),
+            NestedField(4, "attrs", MapType(10, StringType(), 11, StructType(NestedField(12, "v", StringType())))),
+        ),
+    )
+
+    # The parent is given as the list or map column, or as the struct in another case
+    with table.update_schema() as update:
+        update.add_column(("points", "z"), DoubleType())
+        update.move_before(("points", "z"), ("points", "x"))
+    with table.update_schema() as update:
+        update.add_column(("attrs", "w"), StringType())
+        update.move_first(("attrs", "w"))
+    with table.update_schema(case_sensitive=False) as update:
+        update.add_column(("Person", "email"), StringType())
+        update.move_before(("Person", "email"), ("Person", "name"))
+
+    schema = catalog.load_table("default.move_added_nested").schema()
+    assert schema.find_type("points.element") == StructType(
+        NestedField(13, "z", DoubleType()), NestedField(8, "x", DoubleType()), NestedField(9, "y", DoubleType())
+    )
+    assert schema.find_type("attrs.value") == StructType(NestedField(14, "w", StringType()), NestedField(12, "v", StringType()))
+    assert schema.find_type("person") == StructType(
+        NestedField(15, "email", StringType()), NestedField(5, "name", StringType()), NestedField(6, "age", IntegerType())
+    )
+
+
+def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "points", ListType(2, StructType(NestedField(3, "x", DoubleType()), NestedField(4, "y", DoubleType())))),
+        NestedField(5, "struct", StructType(NestedField(6, "field1", StringType()))),
+    )
+
+    # The added field as the anchor, and two fields added under differently cased parents
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("points", "z"), DoubleType())
+    update.move_after(("points", "x"), ("points", "z"))
+    update.add_column(("struct", "field2"), IntegerType())
+    update.add_column(("STRUCT", "field3"), DoubleType())
+    update.move_before("STRUCT.FIELD3", "struct.FIELD2")
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("points.element") == StructType(
+        NestedField(4, "y", DoubleType()), NestedField(7, "z", DoubleType()), NestedField(3, "x", DoubleType())
+    )
+    assert new_schema.find_type("struct") == StructType(
+        NestedField(6, "field1", StringType()), NestedField(9, "field3", DoubleType()), NestedField(8, "field2", IntegerType())
+    )
+
+    # A field of another struct is still rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
+    with pytest.raises(ValueError, match="Cannot move field points.z to a different struct"):
+        update.move_before(("points", "z"), ("struct", "field1"))
+
+
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
     Table should be able to update existing property `doc`

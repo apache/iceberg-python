@@ -243,7 +243,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # update tracking for moves
         self._added_name_to_id[full_name if self._case_sensitive else full_name.lower()] = new_id
-        self._id_to_parent[new_id] = parent_full_path
+        # The parent's name in the schema, as for existing fields: the path can name a list or map, or differ in case
+        self._id_to_parent[new_id] = self._schema.find_column_name(parent_id) or ""
 
         field = NestedField(
             field_id=new_id,
