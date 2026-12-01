@@ -27,12 +27,10 @@ from pyiceberg.io.fileformat import FileFormatFactory
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestEntryStatus
 from pyiceberg.schema import Schema
 from pyiceberg.table.statistics import PartitionStatisticsFile
-from pyiceberg.transforms import VoidTransform
 from pyiceberg.types import IntegerType, LongType, NestedField, StructType
 
 if TYPE_CHECKING:
     from pyiceberg.table import Table
-    from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.table.snapshots import Snapshot
 
 
@@ -71,7 +69,7 @@ def compute_and_write_partition_statistics_file(table: Table, snapshot_id: int) 
         NotImplementedError: If the table is format version 3 or later.
         ArrowNotImplementedError: If the unified partition type contains a UUID field.
     """
-    partition_type = _partition_type(table.metadata)
+    partition_type = table.metadata.specs_struct()
     if not partition_type.fields:
         raise ValueError("Table must be partitioned")
     if table.metadata.format_version >= 3:
@@ -85,29 +83,6 @@ def compute_and_write_partition_statistics_file(table: Table, snapshot_id: int) 
     # Rows are sorted by partition, NULL first in each field
     rows.sort(key=lambda row: tuple(_partition_value_key(value) for value in row.partition))
     return _write_partition_statistics_file(table, snapshot_id, partition_type, rows)
-
-
-def _partition_type(metadata: TableMetadata) -> StructType:
-    """Return the unified partition type, as Java's Partitioning.partitionType does.
-
-    It holds the partition fields of all specs whose source column is still in the current schema, sorted by field ID.
-    Fields of dropped source columns are left out, unlike TableMetadata.specs_struct.
-    """
-    schema = metadata.schema()
-    fields: dict[int, NestedField] = {}
-    # Specs are visited in ascending order, so the name from the latest spec wins
-    for spec in sorted(metadata.specs().values(), key=lambda spec: spec.spec_id):
-        for field in spec.fields:
-            if schema.find_column_name(field.source_id) is not None:
-                previous = fields.get(field.field_id)
-                # A v1 spec drops a partition field by replacing its transform with void, which keeps the output type
-                # of the older transform, as Java's Partitioning does
-                if isinstance(field.transform, VoidTransform) and previous is not None:
-                    result_type = previous.field_type
-                else:
-                    result_type = field.transform.result_type(schema.find_type(field.source_id))
-                fields[field.field_id] = NestedField(field.field_id, field.name, result_type, required=False)
-    return StructType(*(fields[field_id] for field_id in sorted(fields)))
 
 
 def _partition_value_key(value: Any) -> tuple[Any, ...]:
@@ -136,13 +111,11 @@ def _collect_partition_statistics(table: Table, snapshot: Snapshot, partition_ty
 
     for manifest in snapshot.manifests(table.io, table.encryption_manager):
         spec = specs[manifest.partition_spec_id]
-        # Maps each partition value of the spec to its position in the unified partition type
-        spec_positions = [
-            (pos, positions[field.field_id]) for pos, field in enumerate(spec.fields) if field.field_id in positions
-        ]
+        # The position of each partition value of the spec in the unified partition type
+        spec_positions = [positions[field.field_id] for field in spec.fields]
         for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False):
             partition: list[Any] = [None] * len(partition_type.fields)
-            for pos, index in spec_positions:
+            for pos, index in enumerate(spec_positions):
                 partition[index] = entry.data_file.partition[pos]
             key = (spec.spec_id, tuple(_partition_value_key(value) for value in partition))
             if (stats := stats_by_key.get(key)) is None:

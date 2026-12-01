@@ -1630,9 +1630,9 @@ partition_statistics_file = table.maintenance.compute_partition_statistics()
 partition_statistics_file = table.maintenance.compute_partition_statistics(snapshot_id=12345)
 ```
 
-When no statistics file is registered for the requested snapshot, statistics are computed from its manifests; files from earlier snapshots are not reused. The `total_record_count` column is left empty. If the snapshot already has a partition statistics file, that file is returned and nothing is written.
+If the snapshot already has a partition statistics file, that file is returned and nothing is written. Otherwise the statistics are computed from the manifests of the snapshot, without reusing the file of an earlier snapshot, and `total_record_count` is left empty.
 
-UUID partition fields currently raise `ArrowNotImplementedError` before a statistics file is registered; see #4358 for the related inspection limitation. Historical partition fields that share a name but have different field IDs raise `ValueError` before registration because the unified schema requires unique field names.
+Format version 3 tables, UUID partition fields and tables whose `write.format.default` is not Parquet are not supported yet.
 
 ### Snapshot Expiration
 
