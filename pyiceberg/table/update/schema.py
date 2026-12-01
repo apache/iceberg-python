@@ -241,10 +241,11 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             # Table format version 1 and 2 cannot add required column because there is no initial value
             raise ValueError(f"Incompatible change: cannot add required column: {'.'.join(path)}")
 
-        # update tracking for moves
-        self._added_name_to_id[full_name if self._case_sensitive else full_name.lower()] = new_id
-        # The parent's name in the schema, as for existing fields: the path can name a list or map, or differ in case
-        self._id_to_parent[new_id] = self._schema.find_column_name(parent_id) or ""
+        # update tracking for moves, by the path as passed in and by the name in the schema, which can differ
+        parent_name = self._schema.find_column_name(parent_id)
+        for added_name in (full_name, f"{parent_name}.{name}" if parent_name else name):
+            self._added_name_to_id[added_name if self._case_sensitive else added_name.lower()] = new_id
+        self._id_to_parent[new_id] = parent_name or ""
 
         field = NestedField(
             field_id=new_id,

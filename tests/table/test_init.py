@@ -877,38 +877,40 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     )
 
 
-def test_move_nested_column_added_in_same_update(catalog: Catalog) -> None:
-    catalog.create_namespace("default")
-    table = catalog.create_table(
-        "default.move_added_nested",
-        schema=Schema(
-            NestedField(1, "id", LongType(), required=True),
-            NestedField(2, "person", StructType(NestedField(5, "name", StringType()), NestedField(6, "age", IntegerType()))),
-            NestedField(
-                3, "points", ListType(7, StructType(NestedField(8, "x", DoubleType()), NestedField(9, "y", DoubleType())))
-            ),
-            NestedField(4, "attrs", MapType(10, StringType(), 11, StructType(NestedField(12, "v", StringType())))),
+def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "person", StructType(NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType()))),
+        NestedField(4, "points", ListType(5, StructType(NestedField(6, "x", DoubleType()), NestedField(7, "y", DoubleType())))),
+        NestedField(
+            8,
+            "attrs",
+            MapType(9, StringType(), 10, StructType(NestedField(11, "x", DoubleType()), NestedField(12, "y", DoubleType()))),
         ),
     )
 
-    # The parent is given as the list or map column, or as the struct in another case
-    with table.update_schema() as update:
-        update.add_column(("points", "z"), DoubleType())
-        update.move_before(("points", "z"), ("points", "x"))
-    with table.update_schema() as update:
-        update.add_column(("attrs", "w"), StringType())
-        update.move_first(("attrs", "w"))
-    with table.update_schema(case_sensitive=False) as update:
-        update.add_column(("Person", "email"), StringType())
-        update.move_before(("Person", "email"), ("Person", "name"))
+    # A list or map as the parent: the added field by the path as passed in and by its name in the schema, also when a
+    # deleted field had that name
+    for column, struct, x_id in (("points", "points.element", 6), ("attrs", "attrs.value", 11)):
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.add_column((column, "z"), DoubleType())
+        update.move_before((column, "z"), (column, "x"))
+        update.delete_column((column, "y"))
+        update.add_column((column, "y"), StringType())
+        update.move_before(f"{struct}.y", f"{struct}.z")
+        new_schema = update._apply()  # pylint: disable=W0212
 
-    schema = catalog.load_table("default.move_added_nested").schema()
-    assert schema.find_type("points.element") == StructType(
-        NestedField(13, "z", DoubleType()), NestedField(8, "x", DoubleType()), NestedField(9, "y", DoubleType())
-    )
-    assert schema.find_type("attrs.value") == StructType(NestedField(14, "w", StringType()), NestedField(12, "v", StringType()))
-    assert schema.find_type("person") == StructType(
-        NestedField(15, "email", StringType()), NestedField(5, "name", StringType()), NestedField(6, "age", IntegerType())
+        assert new_schema.find_type(struct) == StructType(
+            NestedField(14, "y", StringType()), NestedField(13, "z", DoubleType()), NestedField(x_id, "x", DoubleType())
+        )
+
+    # The parent struct spelled in another case
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("Person", "email"), StringType())
+    update.move_before(("Person", "email"), ("Person", "name"))
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("person") == StructType(
+        NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
     )
 
 
