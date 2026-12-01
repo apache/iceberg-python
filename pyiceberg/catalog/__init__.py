@@ -584,15 +584,12 @@ class Catalog(ABC):
         """
 
     @abstractmethod
-    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
+    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
         """Rename a fully classified table name.
 
         Args:
             from_identifier (str | Identifier): Existing table identifier.
             to_identifier (str | Identifier): New table identifier.
-
-        Returns:
-            Table: the updated table instance with its metadata.
 
         Raises:
             NoSuchTableError: If a table with the name does not exist.

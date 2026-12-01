@@ -794,7 +794,7 @@ class GlueCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exist: {database_name}.{table_name}") from e
 
     @override
-    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
+    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
         """Rename a fully classified table name.
 
         This method can only rename Iceberg tables in AWS Glue.
@@ -802,9 +802,6 @@ class GlueCatalog(MetastoreCatalog):
         Args:
             from_identifier: Existing table identifier.
             to_identifier: New table identifier.
-
-        Returns:
-            Table: the updated table instance with its metadata.
 
         Raises:
             ValueError: When from table identifier is invalid.
@@ -851,8 +848,6 @@ class GlueCatalog(MetastoreCatalog):
                 )
 
             raise ValueError(log_message) from e
-
-        return self.load_table(to_identifier)
 
     @override
     def create_namespace(self, namespace: str | Identifier, properties: Properties = EMPTY_DICT) -> None:
