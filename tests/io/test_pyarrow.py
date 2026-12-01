@@ -3479,6 +3479,8 @@ def test_schema_compatible_with_name_mapping(table_schema_simple: Schema) -> Non
     assert file_schema.find_field("foo").field_id == 1
 
     # Without a name mapping, the columns are matched by the names of the requested schema.
+    file_schema = _check_pyarrow_schema_compatible(renamed_schema, other_schema.set(0, pa.field("qux", pa.string())))
+    assert file_schema.find_field("qux").field_id == 1
     with pytest.raises(ValueError, match="PyArrow table contains more columns: foo"):
         _check_pyarrow_schema_compatible(renamed_schema, other_schema)
 
@@ -3602,6 +3604,25 @@ def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalo
         {"id": 2, "full_name": "b", "address": {"postal_code": 10001}},
     ]
     assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 4: 1}] * 2
+
+    # Both the old and the new name of a column in one file, in either order, resolve to one field ID, like a field ID
+    # that a file has twice. Such files are rejected.
+    old_name, new_name = pa.field("name", pa.string()), pa.field("full_name", pa.string())
+    both_zips = pa.field("address", pa.struct([pa.field("zip", pa.int64()), pa.field("postal_code", pa.int64())]))
+    id_2 = {"PARQUET:field_id": "2"}
+    for i, (columns, error) in enumerate(
+        [
+            ([old_name, new_name], "2: full_name, name"),
+            ([new_name, old_name], "2: full_name, name"),
+            ([both_zips], "4: address.postal_code, address.zip"),
+            ([old_name.with_metadata(id_2), new_name.with_metadata(id_2)], "2: full_name, name"),
+        ]
+    ):
+        file_loc = f"{tmp_path}/duplicate_{i}.parquet"
+        pq.write_table(pa.Table.from_pylist([{}], schema=pa.schema(columns)), file_loc)
+        with pytest.raises(ValueError, match=f"Multiple file columns resolve to field ID {error}"):
+            catalog.load_table(identifier).add_files([file_loc])
+    assert catalog.load_table(identifier).current_snapshot() == table.current_snapshot()
 
     # The mapping keeps the names of a dropped column too, but they no longer match a column of the table.
     with table.update_schema() as update:
