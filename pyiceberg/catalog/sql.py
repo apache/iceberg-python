@@ -51,6 +51,7 @@ from pyiceberg.catalog import (
     Catalog,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    _warn_rename_table_return_deprecated,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -424,13 +425,14 @@ class SqlCatalog(MetastoreCatalog):
             to_identifier (str | Identifier): New table identifier.
 
         Returns:
-            Table: the updated table instance with its metadata.
+            Table: the updated table instance with its metadata. Deprecated: will return None in 1.0.0.
 
         Raises:
             NoSuchTableError: If a table with the name does not exist.
             TableAlreadyExistsError: If a table with the new name already exist.
             NoSuchNamespaceError: If the target namespace does not exist.
         """
+        _warn_rename_table_return_deprecated()
         from_namespace_tuple = Catalog.namespace_from(from_identifier)
         from_namespace = Catalog.namespace_to_string(from_namespace_tuple)
         from_table_name = Catalog.table_name_from(from_identifier)

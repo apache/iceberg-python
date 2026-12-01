@@ -64,6 +64,7 @@ from pyiceberg.catalog import (
     URI,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    _warn_rename_table_return_deprecated,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -721,7 +722,7 @@ class HiveCatalog(MetastoreCatalog):
             to_identifier: New table identifier.
 
         Returns:
-            Table: the updated table instance with its metadata.
+            Table: the updated table instance with its metadata. Deprecated: will return None in 1.0.0.
 
         Raises:
             ValueError: When from table identifier is invalid.
@@ -729,6 +730,7 @@ class HiveCatalog(MetastoreCatalog):
             NoSuchNamespaceError: When the destination namespace doesn't exist.
             TableAlreadyExistsError: When the destination table already exists.
         """
+        _warn_rename_table_return_deprecated()
         from_database_name, from_table_name = self.identifier_to_database_and_table(from_identifier, NoSuchTableError)
         to_database_name, to_table_name = self.identifier_to_database_and_table(to_identifier)
 

@@ -39,7 +39,15 @@ from typing_extensions import override
 from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
-from pyiceberg.catalog import BOTOCORE_SESSION, TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
+from pyiceberg.catalog import (
+    BOTOCORE_SESSION,
+    TOKEN,
+    URI,
+    WAREHOUSE_LOCATION,
+    Catalog,
+    PropertiesUpdateSummary,
+    _warn_rename_table_return_deprecated,
+)
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
@@ -1541,6 +1549,7 @@ class RestCatalog(Catalog):
     @retry(**_RETRY_ARGS)
     @override
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
+        _warn_rename_table_return_deprecated()
         self._check_endpoint(Capability.V1_RENAME_TABLE)
         payload = {
             "source": self._split_identifier_for_json(from_identifier),

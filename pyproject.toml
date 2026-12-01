@@ -261,6 +261,8 @@ filterwarnings = [
   "ignore:The copy keyword is deprecated and will be removed in a future version.*",
   # Ignore pyarrow's use of Series.values on tz-aware data under pandas 3.1
   "ignore:Series.values returning an ndarray that drops timezone information.*",
+  # rename_table still returns a Table until 1.0.0
+  "ignore:Deprecated in .*The Table returned by rename_table is deprecated.*:DeprecationWarning",
 ]
 
 [tool.mypy]

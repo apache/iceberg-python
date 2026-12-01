@@ -474,6 +474,21 @@ def test_rename_table(
         catalog.load_table(test_table_identifier)
 
 
+def test_rename_table_warns_about_deprecated_return_value(
+    catalog: Catalog, table_schema_nested: Schema, test_table_identifier: Identifier, another_table_identifier: Identifier
+) -> None:
+    from_namespace = Catalog.namespace_from(test_table_identifier)
+    to_namespace = Catalog.namespace_from(another_table_identifier)
+    catalog.create_namespace(from_namespace)
+    catalog.create_namespace(to_namespace)
+    catalog.create_table(test_table_identifier, table_schema_nested)
+
+    with pytest.warns(DeprecationWarning, match="rename_table"):
+        renamed_table = catalog.rename_table(test_table_identifier, another_table_identifier)
+
+    assert renamed_table.name() == another_table_identifier
+
+
 def test_rename_table_from_self_identifier(
     catalog: Catalog, table_schema_nested: Schema, test_table_identifier: Identifier, another_table_identifier: Identifier
 ) -> None:

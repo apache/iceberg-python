@@ -40,6 +40,7 @@ from pyiceberg.catalog import (
     MetastoreCatalog,
     PropertiesUpdateSummary,
     _get_aws_session_with_assumed_role,
+    _warn_rename_table_return_deprecated,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -804,7 +805,7 @@ class GlueCatalog(MetastoreCatalog):
             to_identifier: New table identifier.
 
         Returns:
-            Table: the updated table instance with its metadata.
+            Table: the updated table instance with its metadata. Deprecated: will return None in 1.0.0.
 
         Raises:
             ValueError: When from table identifier is invalid.
@@ -813,6 +814,7 @@ class GlueCatalog(MetastoreCatalog):
             NoSuchPropertyException: When from table miss some required properties.
             NoSuchNamespaceError: When the destination namespace doesn't exist.
         """
+        _warn_rename_table_return_deprecated()
         from_database_name, from_table_name = self.identifier_to_database_and_table(from_identifier, NoSuchTableError)
         to_database_name, to_table_name = self.identifier_to_database_and_table(to_identifier)
         try:

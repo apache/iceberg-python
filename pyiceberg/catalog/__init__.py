@@ -69,6 +69,7 @@ from pyiceberg.typedef import (
     TableVersion,
 )
 from pyiceberg.utils.config import Config, merge_config
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -393,6 +394,15 @@ class PropertiesUpdateSummary:
     missing: list[str]
 
 
+def _warn_rename_table_return_deprecated() -> None:
+    deprecation_message(
+        deprecated_in="0.13.0",
+        removed_in="1.0.0",
+        help_message="The Table returned by rename_table is deprecated and will be None in 1.0.0; "
+        "use load_table() to load the renamed table",
+    )
+
+
 class Catalog(ABC):
     """Base Catalog for table operations like - create, drop, load, list and others.
 
@@ -592,7 +602,7 @@ class Catalog(ABC):
             to_identifier (str | Identifier): New table identifier.
 
         Returns:
-            Table: the updated table instance with its metadata.
+            Table: the updated table instance with its metadata. Deprecated: will return None in 1.0.0.
 
         Raises:
             NoSuchTableError: If a table with the name does not exist.
