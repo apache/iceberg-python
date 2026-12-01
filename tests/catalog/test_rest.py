@@ -51,6 +51,7 @@ from pyiceberg.catalog.rest import (
     SIGV4_MAX_RETRIES_DEFAULT,
     SNAPSHOT_LOADING_MODE,
     Capability,
+    ConfigResponse,
     Endpoint,
     HttpMethod,
     RestCatalog,
@@ -61,6 +62,8 @@ from pyiceberg.catalog.rest import (
 )
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
+    CommitFailedException,
+    CommitStateUnknownException,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIdentifierError,
@@ -81,7 +84,7 @@ from pyiceberg.table.labels import FieldLabel, Labels
 from pyiceberg.table.metadata import TableMetadataV1
 from pyiceberg.table.sorting import SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform
-from pyiceberg.typedef import RecursiveDict
+from pyiceberg.typedef import Identifier, RecursiveDict
 from pyiceberg.types import StringType
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
@@ -488,6 +491,7 @@ def test_list_tables_200(rest_mock: Mocker) -> None:
     )
 
     assert RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).list_tables(namespace) == [("examples", "fooshare")]
+    assert rest_mock.last_request.qs == {"pagetoken": [""]}
 
 
 def test_list_tables_paginated_200(rest_mock: Mocker) -> None:
@@ -589,12 +593,72 @@ def test_list_tables_page_size(rest_mock: Mocker) -> None:
     )
 
     result = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "100"}).list_tables(namespace)
-    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/examples/tables?pageSize=100"
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/examples/tables?pageSize=100&pageToken="
 
     assert result == [
         ("examples", "table1"),
         ("examples", "table2"),
     ]
+
+
+@pytest.mark.parametrize(
+    "list_method, path, first_page, second_page, expected",
+    [
+        pytest.param(
+            "list_tables",
+            "v1/namespaces/examples/tables",
+            {"identifiers": [{"namespace": ["examples"], "name": "table1"}], "next-page-token": "page2token"},
+            {"identifiers": [{"namespace": ["examples"], "name": "table2"}]},
+            [("examples", "table1"), ("examples", "table2")],
+            id="tables",
+        ),
+        pytest.param(
+            "list_views",
+            "v1/namespaces/examples/views",
+            {"identifiers": [{"namespace": ["examples"], "name": "view1"}], "next-page-token": "page2token"},
+            {"identifiers": [{"namespace": ["examples"], "name": "view2"}]},
+            [("examples", "view1"), ("examples", "view2")],
+            id="views",
+        ),
+        pytest.param(
+            "list_namespaces",
+            "v1/namespaces",
+            {"namespaces": [["ns1"]], "next-page-token": "page2token"},
+            {"namespaces": [["ns2"]]},
+            [("ns1",), ("ns2",)],
+            id="namespaces",
+        ),
+    ],
+)
+def test_list_page_size_paginated(
+    rest_mock: Mocker,
+    list_method: str,
+    path: str,
+    first_page: dict[str, Any],
+    second_page: dict[str, Any],
+    expected: list[Identifier],
+) -> None:
+    rest_mock.get(
+        f"{TEST_URI}{path}?pageSize=1&pageToken=",
+        complete_qs=True,
+        json=first_page,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.get(
+        f"{TEST_URI}{path}?pageSize=1&pageToken=page2token",
+        complete_qs=True,
+        json=second_page,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "1"})
+    if list_method == "list_namespaces":
+        result = catalog.list_namespaces()
+    else:
+        result = getattr(catalog, list_method)("examples")
+    assert result == expected
 
 
 def test_list_tables_200_sigv4(rest_mock: Mocker) -> None:
@@ -666,6 +730,37 @@ def test_sigv4_sign_request_with_body(rest_mock: Mocker) -> None:
     assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
     assert prepared.headers["Original-Authorization"] == f"Bearer {existing_token}"
     assert prepared.headers.get("x-amz-content-sha256") != EMPTY_BODY_SHA256
+
+
+def test_sigv4_sign_request_keeps_blank_query_params(rest_mock: Mocker) -> None:
+    from botocore.auth import SigV4Auth
+    from botocore.credentials import Credentials
+
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "token": TEST_TOKEN,
+            "rest.sigv4-enabled": "true",
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+        },
+    )
+
+    prepared = catalog._session.prepare_request(
+        Request("GET", f"{TEST_URI}v1/namespaces", params={"pageSize": "1", "pageToken": ""})
+    )
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    with mock.patch("botocore.auth.SigV4Auth.add_auth", autospec=True) as add_auth:
+        adapter.add_headers(prepared)
+
+    signed_request = add_auth.call_args.args[1]
+    canonical_query_string = SigV4Auth(Credentials("id", "secret"), "execute-api", "us-west-2").canonical_query_string(
+        signed_request
+    )
+    assert canonical_query_string == "pageSize=1&pageToken="
 
 
 def test_sigv4_adapter_default_retry_config(rest_mock: Mocker) -> None:
@@ -757,6 +852,7 @@ def test_list_views_200(rest_mock: Mocker) -> None:
     )
 
     assert RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).list_views(namespace) == [("examples", "fooshare")]
+    assert rest_mock.last_request.qs == {"pagetoken": [""]}
 
 
 def test_list_views_paginated_200(rest_mock: Mocker) -> None:
@@ -858,7 +954,7 @@ def test_list_views_page_size(rest_mock: Mocker) -> None:
     )
 
     result = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "100"}).list_views(namespace)
-    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/examples/views?pageSize=100"
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/examples/views?pageSize=100&pageToken="
 
     assert result == [
         ("examples", "view1"),
@@ -1015,6 +1111,7 @@ def test_list_namespaces_200(rest_mock: Mocker) -> None:
         ("fokko",),
         ("system",),
     ]
+    assert rest_mock.last_request.qs == {"pagetoken": [""]}
 
 
 def test_list_namespace_with_parent_200(rest_mock: Mocker) -> None:
@@ -1175,7 +1272,7 @@ def test_list_namespaces_page_size(rest_mock: Mocker) -> None:
     )
 
     result = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "100"}).list_namespaces()
-    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces?pageSize=100"
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces?pageSize=100&pageToken="
 
     assert result == [
         ("ns1",),
@@ -2585,9 +2682,10 @@ def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime:
             self.do_GET()
 
         def do_GET(self) -> None:
-            if self.path.endswith("/v1/config"):
+            path = urlsplit(self.path).path
+            if path.endswith("/v1/config"):
                 self._respond(200, config_body)
-            elif self.path.endswith("/v1/namespaces"):
+            elif path.endswith("/v1/namespaces"):
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
@@ -2975,6 +3073,33 @@ def test_table_identifier_in_commit_table_request(
         rest_mock.last_request.text
         == """{"identifier":{"namespace":["namespace"],"name":"table_name"},"requirements":[],"updates":[]}"""
     )
+
+
+def test_commit_table_error_mapping(rest_mock: Mocker) -> None:
+    catalog = RestCatalog("catalog_name", uri=TEST_URI, token=TEST_TOKEN)
+    table = Table(
+        identifier=("namespace", "table_name"),
+        metadata=None,  # type: ignore
+        metadata_location="s3://some_bucket/metadata.json",
+        io=None,  # type: ignore
+        catalog=catalog,
+    )
+    for status_code, error_type, expected_exception in [
+        (404, "NoSuchTableException", NoSuchTableError),
+        (409, "CommitFailedException", CommitFailedException),
+        (500, "ServiceFailureException", CommitStateUnknownException),
+        (502, "BadGatewayException", CommitStateUnknownException),
+        (503, "ServiceUnavailableException", CommitStateUnknownException),
+        (504, "GatewayTimeoutException", CommitStateUnknownException),
+    ]:
+        rest_mock.post(
+            url=f"{TEST_URI}v1/namespaces/namespace/tables/table_name",
+            json={"error": {"message": "Commit error", "type": error_type, "code": status_code}},
+            status_code=status_code,
+            request_headers=TEST_HEADERS,
+        )
+        with pytest.raises(expected_exception, match="Commit error"):
+            catalog.commit_table(table, (), ())
 
 
 def test_register_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -3824,6 +3949,47 @@ def test_load_table_catalog_config_outranks_table_properties(
     assert table.io.properties["s3.proxy-uri"] == "http://table-only-proxy"
 
 
+def test_load_table_remote_signing_disabled_in_catalog_config(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]
+) -> None:
+    metadata_location = "s3://warehouse/database/table/metadata/00001.metadata.json"
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={
+            "metadata-location": metadata_location,
+            "metadata": example_table_metadata_with_snapshot_v1,
+            "config": {"s3.signer": "S3V4RestSigner", "s3.signer.uri": "http://signer"},
+        },
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"s3.remote-signing-enabled": "false"})
+    table = catalog.load_table(("fokko", "table"))
+
+    assert "s3.signer" not in table.io.properties
+
+
+@pytest.mark.parametrize("catalog_properties", [{}, {"s3.remote-signing-enabled": "true"}])
+def test_load_table_server_signer_kept_unless_disabled(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any], catalog_properties: dict[str, str]
+) -> None:
+    metadata_location = "s3://warehouse/database/table/metadata/00001.metadata.json"
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={
+            "metadata-location": metadata_location,
+            "metadata": example_table_metadata_with_snapshot_v1,
+            "config": {"s3.signer": "S3V4RestSigner", "s3.signer.uri": "http://signer"},
+        },
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **catalog_properties)
+    table = catalog.load_table(("fokko", "table"))
+
+    assert table.io.properties["s3.signer"] == "S3V4RestSigner"
+
+
 def test_load_credentials_with_longest_prefix(rest_mock: Mocker) -> None:
     rest_mock.get(
         f"{TEST_URI}v1/namespaces/fokko/tables/table/credentials",
@@ -3894,6 +4060,31 @@ def test_load_responses_parse_labels(
         assert response_type.model_validate(payload).labels == Labels()
         for invalid in invalid_values:
             assert response_type.model_validate({**payload, "labels": invalid}).labels == Labels()
+
+
+def test_load_responses_with_null_config_and_storage_credentials(
+    example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any], example_view_metadata_rest_json: dict[str, Any]
+) -> None:
+    # Like Java, an explicit null config reads as an empty config
+    table_response = TableResponse.model_validate(
+        {**example_table_metadata_with_snapshot_v1_rest_json, "config": None, "storage-credentials": None}
+    )
+    assert table_response.config == {}
+    assert table_response.storage_credentials == []
+
+    view_response = ViewResponse.model_validate({**example_view_metadata_rest_json, "config": None})
+    assert view_response.config == {}
+
+
+def test_config_response_with_null_defaults_and_overrides() -> None:
+    config_response = ConfigResponse.model_validate({"defaults": None, "overrides": None})
+    assert config_response.defaults == {}
+    assert config_response.overrides == {}
+
+
+def test_catalog_with_null_config_defaults_and_overrides(rest_mock: Mocker) -> None:
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": None, "overrides": None}, status_code=200)
+    assert RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).uri == TEST_URI
 
 
 def test_table_labels_from_rest_responses(
