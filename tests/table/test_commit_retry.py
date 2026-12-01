@@ -1756,6 +1756,109 @@ def test_lost_response_after_another_writer_expires_the_last_snapshot_keeps_the_
     assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 2, 9]
 
 
+def test_lost_response_after_another_writer_expires_all_added_snapshots_keeps_the_landed_commit(catalog: Catalog) -> None:
+    """A landed commit is detected through its manifests even when all of its snapshots were expired."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_all_snapshots_expired"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={TableProperties.COMMIT_NUM_RETRIES: "0"})
+
+    def append_on_top_and_expire() -> None:
+        other = catalog.load_table(identifier)
+        other.append(pa.table({"x": [9]}))
+        other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "lost", after_lost=append_on_top_and_expire):
+        table.append(pa.table({"x": [1]}))
+
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 9]
+
+
+def test_lost_response_after_another_writer_expires_all_added_snapshots_is_not_committed_twice(catalog: Catalog) -> None:
+    """With retries left, a landed commit whose snapshots were all expired is not committed again."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_all_snapshots_expired_with_retries"
+    table = catalog.create_table(
+        identifier,
+        schema=_test_schema(),
+        properties={
+            TableProperties.COMMIT_NUM_RETRIES: "1",
+            TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+            TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+        },
+    )
+
+    def append_on_top_and_expire() -> None:
+        other = catalog.load_table(identifier)
+        other.append(pa.table({"x": [9]}))
+        other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "lost", after_lost=append_on_top_and_expire):
+        table.append(pa.table({"x": [1]}))
+
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 9]
+
+
+def test_lost_response_on_retry_after_expiring_all_added_snapshots_cleans_only_failed_attempt(catalog: Catalog) -> None:
+    """A retried commit that lands and has its snapshot expired keeps its manifest while cleaning earlier failed attempts."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_retry_all_snapshots_expired"
+    table = catalog.create_table(
+        identifier,
+        schema=_test_schema(),
+        properties={
+            TableProperties.COMMIT_NUM_RETRIES: "2",
+            TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+            TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+        },
+    )
+
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    first_attempt_manifests = list(txn._snapshot_producers[0]._written_manifests)
+    assert len(first_attempt_manifests) == 1
+
+    def append_on_top_and_expire() -> None:
+        other = catalog.load_table(identifier)
+        other.append(pa.table({"x": [9]}))
+        other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "conflict", "lost", after_lost=append_on_top_and_expire):
+        txn.commit_transaction()
+
+    assert not table.io.new_input(first_attempt_manifests[0]).exists()
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 9]
+
+
+def test_unreadable_manifest_list_when_checking_landed_commit_raises_commit_state_unknown(catalog: Catalog) -> None:
+    """When a refreshed snapshot's manifest list cannot be read, the outcome is unknown and no file is deleted."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.unknown_commit_outcome_manifest_list"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={TableProperties.COMMIT_NUM_RETRIES: "0"})
+
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    written_manifest = txn._snapshot_producers[0]._written_manifests[0]
+
+    other = catalog.load_table(identifier)
+    other.append(pa.table({"x": [9]}))
+    other_snapshot = other.current_snapshot()
+    assert other_snapshot is not None
+    table.io.delete(other_snapshot.manifest_list)
+
+    with pytest.raises(CommitStateUnknownException):
+        txn.commit_transaction()
+
+    assert table.io.new_input(written_manifest).exists()
+
+
 def test_unreadable_commit_outcome_raises_commit_state_unknown(catalog: Catalog) -> None:
     """When the table cannot be refreshed, the outcome is unknown and no file is deleted."""
     catalog.create_namespace("default")
