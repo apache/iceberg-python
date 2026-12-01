@@ -47,9 +47,18 @@ from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform
-from pyiceberg.typedef import Identifier
-from pyiceberg.types import BooleanType, DoubleType, IntegerType, LongType, NestedField, StringType
+from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+from pyiceberg.typedef import Identifier, Record
+from pyiceberg.types import (
+    BooleanType,
+    DoubleType,
+    IntegerType,
+    LongType,
+    NestedField,
+    StringType,
+    TimestampNanoType,
+    UnknownType,
+)
 
 
 # Name parsing tests
@@ -755,6 +764,20 @@ def test_table_properties_raise_for_none_value(
     assert "None type is not a supported value in properties: property_name" in str(exc_info.value)
 
 
+def test_remove_properties_already_removed_by_concurrent_commit(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1", "b": "2"})
+
+    transaction = table.transaction().remove_properties("a", "b")
+    catalog.load_table(test_table_identifier).transaction().remove_properties("a").commit_transaction()
+    transaction.commit_transaction()
+
+    assert catalog.load_table(test_table_identifier).properties == {}
+
+
 # Append table
 
 
@@ -1011,6 +1034,32 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
         with nested.update_schema(case_sensitive=False) as update:
             update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
     assert catalog.load_table("default.nested_variants").schema() == nested_schema
+
+
+def test_transaction_writes_manifests_to_staged_metadata_path(
+    catalog: Catalog,
+    test_table_identifier: Identifier,
+    table_schema_simple: Schema,
+    warehouse: Path,
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(identifier=test_table_identifier, schema=table_schema_simple)
+    metadata_path = f"file://{warehouse}/custom/path"
+    df = pa.Table.from_pydict(
+        {"foo": ["a"], "bar": [1], "baz": [True]},
+        schema=schema_to_pyarrow(table_schema_simple),
+    )
+
+    with table.transaction() as txn:
+        txn.set_properties({TableProperties.WRITE_METADATA_PATH: metadata_path})
+        txn.append(df)
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.manifest_list.startswith(metadata_path)
+    assert all(manifest.manifest_path.startswith(metadata_path) for manifest in snapshot.manifests(table.io))
+    assert table.metadata_location.startswith(metadata_path)
 
 
 @pytest.mark.parametrize("format_version", [1, 2])
@@ -1571,6 +1620,54 @@ def test_append_invalid_input_type_raises(catalog: Catalog) -> None:
         tbl.append("not an arrow object")
 
 
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.reject_v3_types_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+        tbl.update_schema().add_column("ts", TimestampNanoType()).commit()
+    with pytest.raises(ValueError, match="unknown is only supported in 3 or higher"):
+        tbl.update_schema().add_column("u", UnknownType()).commit()
+
+    assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_commit_checks_format_version(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.commit_checks_format_version_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    # The check runs while building the updates, before they reach the table metadata
+    update = tbl.update_schema().add_column("ts", TimestampNanoType())
+    with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+        update._commit()
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.reject_initial_default_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+
+    with pytest.raises(ValueError, match="Non-null initial-default for d is only supported in 3 or higher"):
+        tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
+
+
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_nan_identity_partition_{catalog.name}"
@@ -1592,6 +1689,44 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
+
+
+def test_append_with_partition_fields_on_one_source_column(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "a", LongType(), required=False), NestedField(2, "b", StringType(), required=False))
+    tables = [
+        catalog.create_table(
+            f"default.bucket_and_truncate_{catalog.name}",
+            schema,
+            partition_spec=PartitionSpec(
+                PartitionField(source_id=1, field_id=1000, transform=BucketTransform(4), name="a_bucket"),
+                PartitionField(source_id=1, field_id=1001, transform=TruncateTransform(10), name="a_trunc"),
+            ),
+        )
+    ]
+    for format_version in (1, 2):
+        tbl = catalog.create_table(
+            f"default.add_bucket_v{format_version}_{catalog.name}",
+            schema,
+            partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a")),
+            properties={"format-version": str(format_version)},
+        )
+        with tbl.update_spec() as update:
+            if format_version == 1:
+                # v1 keeps the removed field as void(a)
+                update.remove_field("a")
+            update.add_field("a", BucketTransform(4), "a_bucket")
+        tables.append(tbl)
+
+    values = [1, 15, None]
+    for tbl in tables:
+        assert [field.source_id for field in tbl.spec().fields] == [1, 1]
+        tbl.append(pa.Table.from_pydict({"a": values, "b": ["x", "y", "z"]}, schema=schema_to_pyarrow(schema)))
+
+        expected = {Record(*[field.transform.transform(LongType())(value) for field in tbl.spec().fields]) for value in values}
+        assert {task.file.partition for task in tbl.scan().plan_files()} == expected
+        assert len(list(tbl.scan(row_filter="a = 15").plan_files())) == 1
+        assert tbl.scan(row_filter="a = 15").to_arrow()["b"].to_pylist() == ["y"]
 
 
 def _table_with_null_partition(catalog: Catalog, name: str, partition_spec: PartitionSpec) -> Table:

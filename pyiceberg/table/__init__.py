@@ -1276,7 +1276,7 @@ class Transaction:
         return self._table
 
     def _attempt_landed(self) -> bool:
-        """Refresh the table and return whether the snapshots added by this transaction are present.
+        """Refresh the table and return whether a snapshot added by this transaction is present.
 
         Raises:
             CommitStateUnknownException: If the table cannot be refreshed, the outcome is unknown and
@@ -1289,10 +1289,10 @@ class Transaction:
                 f"Commit failed and the table could not be refreshed to check whether it landed: {e}"
             ) from e
 
+        # A commit adds all of its snapshots or none, so finding one is enough. Another writer may have
+        # expired the others, since no ref points at a snapshot once another is committed on top of it.
         added_snapshot_ids = {update.snapshot.snapshot_id for update in self._updates if isinstance(update, AddSnapshotUpdate)}
-        return bool(added_snapshot_ids) and all(
-            self._table.metadata.snapshot_by_id(snapshot_id) is not None for snapshot_id in added_snapshot_ids
-        )
+        return any(self._table.metadata.snapshot_by_id(snapshot_id) is not None for snapshot_id in added_snapshot_ids)
 
     def _cleanup_uncommitted_manifests(self) -> None:
         """Clean up manifests from failed retry attempts after a successful commit."""
@@ -2574,17 +2574,16 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
     ).to_record_batches(tasks)
 
     if dictionary_columns:
-        # schema_to_pyarrow returns plain types, but ArrowScan yields dictionary-encoded
-        # batches for the requested columns. Peek at the first batch to pick up the actual
-        # dictionary field Arrow produced, rather than assuming an index type, and put the
-        # batch back on the stream. Without this, .cast(target_schema) would silently
-        # convert the dictionary arrays back to their plain value type and erase the encoding.
+        # Arrow determines the dictionary type; the projection owns field IDs and nullability.
         dict_col_set = set(dictionary_columns)
         first_batch = next(batches, None)
         if first_batch is not None:
             batches = chain([first_batch], batches)
             target_schema = pa.schema(
-                [first_batch.schema.field(field.name) if field.name in dict_col_set else field for field in target_schema],
+                [
+                    field.with_type(first_batch.schema.field(field.name).type) if field.name in dict_col_set else field
+                    for field in target_schema
+                ],
                 metadata=target_schema.metadata,
             )
 
@@ -2880,28 +2879,46 @@ class IncrementalAppendScan(BaseScan):
             ),
         )
 
-    def to_arrow(self) -> pa.Table:
+    def to_arrow(self, dictionary_columns: tuple[str, ...] = ()) -> pa.Table:
         """Read an Arrow table eagerly from this IncrementalAppendScan.
 
         All rows will be loaded into memory at once.
 
+        Args:
+            dictionary_columns:
+                A tuple of column names that PyArrow should read as
+                dictionary-encoded (``pa.DictionaryArray``).  Dictionary
+                encoding can substantially reduce memory usage for columns
+                with low-cardinality repeated string values.
+                Only applies to Parquet files; silently ignored for ORC.
+
         Returns:
             pa.Table: Materialized Arrow Table from the Iceberg table's IncrementalAppendScan
         """
-        return _to_arrow_via_file_scan_tasks(self, self.projection(), self.plan_files())
+        return _to_arrow_via_file_scan_tasks(self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns)
 
-    def to_arrow_batch_reader(self) -> pa.RecordBatchReader:
+    def to_arrow_batch_reader(self, dictionary_columns: tuple[str, ...] = ()) -> pa.RecordBatchReader:
         """Return an Arrow RecordBatchReader from this IncrementalAppendScan.
 
         For large results, using a RecordBatchReader requires less memory than
         loading an Arrow Table for the same IncrementalAppendScan, because a
         RecordBatch is read one at a time.
 
+        Args:
+            dictionary_columns:
+                A tuple of column names that PyArrow should read as
+                dictionary-encoded (``pa.DictionaryArray``).  Dictionary
+                encoding can substantially reduce memory usage for columns
+                with low-cardinality repeated string values.
+                Only applies to Parquet files; silently ignored for ORC.
+
         Returns:
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
-        return _to_arrow_batch_reader_via_file_scan_tasks(self, self.projection(), self.plan_files())
+        return _to_arrow_batch_reader_via_file_scan_tasks(
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+        )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         """Export this scan's result as an Arrow C stream (PyCapsule interface).
