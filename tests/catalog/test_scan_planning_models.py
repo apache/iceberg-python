@@ -632,8 +632,10 @@ def test_rest_task_preserves_whole_delete_file_reference(file_format: str) -> No
     assert dv.content_offset is None
     assert dv.content_size_in_bytes is None
 
+
 def test_rest_task_preserves_bounds_and_key_metadata() -> None:
     import base64
+
     from pyiceberg.schema import Schema
     from pyiceberg.types import IntegerType, NestedField
 
@@ -657,7 +659,7 @@ def test_rest_task_preserves_bounds_and_key_metadata() -> None:
     assert task.file.upper_bounds == {1: b"\x14\x00\x00\x00"}
     assert task.file.key_metadata == key_metadata_bytes
 
-    
+
 def test_plan_scan_async_poll_completes(
     rest_scan_catalog: RestCatalog, requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:

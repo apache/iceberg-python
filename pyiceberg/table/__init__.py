@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import base64
 import itertools
-import itertools
 import logging
 import math
 import random
@@ -37,7 +36,6 @@ from cachetools import LRUCache
 from pydantic import Field
 
 from pyiceberg.conversions import to_bytes
-from pyiceberg.types import PrimitiveType
 from pyiceberg.encryption.kms import KeyManagementClient
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNaN, IsNull, Or, Reference
@@ -120,7 +118,7 @@ from pyiceberg.typedef import (
     Record,
     TableVersion,
 )
-from pyiceberg.types import strtobool
+from pyiceberg.types import PrimitiveType, strtobool
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.properties import property_as_bool, property_as_int
