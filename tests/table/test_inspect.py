@@ -27,7 +27,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.table.inspect import InspectTable, _from_pylist, _readable_bound
+from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
@@ -199,6 +199,8 @@ def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCa
 
 
 def test_from_pylist_casts_uuid_inside_plain_and_fixed_size_lists() -> None:
+    from pyiceberg.table.inspect import _from_pylist
+
     # PyIceberg schemas only produce large_list, but a hand-built schema with the other list kinds must work too
     schema = pa.schema([pa.field("l", pa.list_(pa.uuid())), pa.field("f", pa.list_(pa.uuid(), 1))])
     value = uuid.UUID(int=4)

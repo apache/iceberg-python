@@ -20,7 +20,6 @@ import itertools
 from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
 
 from pyiceberg.conversions import from_bytes
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
@@ -40,27 +39,29 @@ ALWAYS_TRUE = AlwaysTrue()
 
 
 def _readable_bound(field_type: PrimitiveType, bound: bytes | None) -> Any | None:
-    return _storage_value(from_bytes(field_type, bound)) if bound is not None else None
+    from pyiceberg.io.pyarrow import _to_arrow_value
+
+    return _to_arrow_value(from_bytes(field_type, bound)) if bound is not None else None
 
 
 def _from_pylist(rows: Iterable[dict[str, Any]], schema: pa.Schema) -> pa.Table:
     """Build a table from Python rows, typed by the given schema.
 
-    pyarrow cannot convert Python values into an extension type nested in a struct, list or map,
-    such as the ``arrow.uuid`` bounds in ``readable_metrics``. The rows are built with
-    the storage types and cast to ``schema``, so the output types are unchanged.
+    PyArrow cannot convert Python values into an extension type nested in a struct, list or map, such as the
+    ``arrow.uuid`` bounds in ``readable_metrics``: https://github.com/apache/arrow/issues/34985. The nested fields
+    are built with their storage types, and the table is cast to the schema.
     """
     import pyarrow as pa
 
     from pyiceberg.io.pyarrow import _ConvertToStorageTypes, visit_pyarrow
 
-    storage_schema = visit_pyarrow(schema, _ConvertToStorageTypes())
+    storage_schema = pa.schema(
+        [
+            field.with_type(visit_pyarrow(field.type, _ConvertToStorageTypes())) if pa.types.is_nested(field.type) else field
+            for field in schema
+        ]
+    )
     return pa.Table.from_pylist(rows, schema=storage_schema).cast(schema)
-
-
-def _storage_value(value: Any) -> Any:
-    """Return a value in its storage form, where a UUID is its 16 bytes."""
-    return value.bytes if isinstance(value, UUID) else value
 
 
 class InspectTable:
@@ -190,7 +191,7 @@ class InspectTable:
         """
         import pyarrow as pa
 
-        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.io.pyarrow import _to_arrow_value, schema_to_pyarrow
 
         schema = self.tbl.metadata.schema()
 
@@ -278,7 +279,7 @@ class InspectTable:
                 partition = entry.data_file.partition
                 # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
                 partition_record_dict = {
-                    id_to_name[field.field_id]: _storage_value(partition[pos])
+                    id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                     for pos, field in enumerate(self.tbl.metadata.specs()[manifest.partition_spec_id].fields)
                 }
 
@@ -385,7 +386,7 @@ class InspectTable:
         """
         import pyarrow as pa
 
-        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.io.pyarrow import _to_arrow_value, schema_to_pyarrow
         from pyiceberg.table import DataScan
 
         table_schema = pa.schema(
@@ -435,7 +436,7 @@ class InspectTable:
             partition = entry.data_file.partition
             # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                id_to_name[field.field_id]: _storage_value(partition[pos])
+                id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                 for pos, field in enumerate(self.tbl.metadata.specs()[entry.data_file.spec_id].fields)
             }
             entry_snapshot = snapshots_by_id.get(entry.snapshot_id) if entry.snapshot_id is not None else None
@@ -763,6 +764,8 @@ class InspectTable:
             pa.Table: File metadata rows conforming to the files schema.
                 See ``_get_files_schema`` for the full column list.
         """
+        from pyiceberg.io.pyarrow import _to_arrow_value
+
         files: list[dict[str, Any]] = []
         schema = self.tbl.metadata.schema()
         id_to_name = {field.field_id: field.name for field in self.tbl.metadata.specs_struct().fields}
@@ -792,7 +795,7 @@ class InspectTable:
             partition = data_file.partition
             # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                id_to_name[field.field_id]: _storage_value(partition[pos])
+                id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                 for pos, field in enumerate(self.tbl.metadata.specs()[manifest_list.partition_spec_id].fields)
             }
             files.append(
