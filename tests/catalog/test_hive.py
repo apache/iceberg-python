@@ -909,15 +909,21 @@ def test_rename_table(hive_table: HiveTable) -> None:
     renamed_table.tableName = "new_tabl3e"
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=renamed_table)
+    catalog._client.__enter__().get_table_req.side_effect = [
+        GetTableResult(table=hive_table),
+        GetTableResult(table=renamed_table),
+    ]
     catalog._client.__enter__().alter_table_with_environment_context.return_value = None
 
     from_identifier = ("default", "new_tabl2e")
     to_identifier = ("default", "new_tabl3e")
-    assert catalog.rename_table(from_identifier, to_identifier) is None
+    table = catalog.rename_table(from_identifier, to_identifier)
+
+    assert table.name() == to_identifier
 
     calls = [
         call(GetTableRequest(dbName="default", tblName="new_tabl2e")),
+        call(GetTableRequest(dbName="default", tblName="new_tabl3e")),
     ]
     catalog._client.__enter__().get_table_req.assert_has_calls(calls)
     catalog._client.__enter__().alter_table_with_environment_context.assert_called_with(
@@ -943,13 +949,19 @@ def test_rename_table_from_self_identifier(hive_table: HiveTable) -> None:
     renamed_table.dbName = "default"
     renamed_table.tableName = "new_tabl3e"
 
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=renamed_table)
+    catalog._client.__enter__().get_table_req.side_effect = [
+        GetTableResult(table=hive_table),
+        GetTableResult(table=renamed_table),
+    ]
     catalog._client.__enter__().alter_table_with_environment_context.return_value = None
     to_identifier = ("default", "new_tabl3e")
-    assert catalog.rename_table(from_table.name(), to_identifier) is None
+    table = catalog.rename_table(from_table.name(), to_identifier)
+
+    assert table.name() == to_identifier
 
     calls = [
         call(GetTableRequest(dbName="default", tblName="new_tabl2e")),
+        call(GetTableRequest(dbName="default", tblName="new_tabl3e")),
     ]
     catalog._client.__enter__().get_table_req.assert_has_calls(calls)
     catalog._client.__enter__().alter_table_with_environment_context.assert_called_with(

@@ -2372,7 +2372,16 @@ def test_rename_table_200(rest_mock: Mocker, example_table_metadata_with_snapsho
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
     from_identifier = ("pdames", "source")
     to_identifier = ("pdames", "destination")
-    assert catalog.rename_table(from_identifier, to_identifier) is None
+    actual = catalog.rename_table(from_identifier, to_identifier)
+    expected = Table(
+        identifier=("pdames", "destination"),
+        metadata_location=example_table_metadata_with_snapshot_v1_rest_json["metadata-location"],
+        metadata=TableMetadataV1(**example_table_metadata_with_snapshot_v1_rest_json["metadata"]),
+        io=load_file_io(),
+        catalog=catalog,
+    )
+    assert actual.metadata.model_dump() == expected.metadata.model_dump()
+    assert actual == expected
 
 
 def test_rename_table_from_self_identifier_200(
@@ -2408,7 +2417,16 @@ def test_rename_table_from_self_identifier_200(
         status_code=200,
         request_headers=TEST_HEADERS,
     )
-    assert catalog.rename_table(table.name(), to_identifier) is None
+    actual = catalog.rename_table(table.name(), to_identifier)
+    expected = Table(
+        identifier=("pdames", "destination"),
+        metadata_location=example_table_metadata_with_snapshot_v1_rest_json["metadata-location"],
+        metadata=TableMetadataV1(**example_table_metadata_with_snapshot_v1_rest_json["metadata"]),
+        io=load_file_io(),
+        catalog=catalog,
+    )
+    assert actual.metadata.model_dump() == expected.metadata.model_dump()
+    assert actual == expected
 
 
 def test_rename_table_source_namespace_does_not_exist(rest_mock: Mocker) -> None:

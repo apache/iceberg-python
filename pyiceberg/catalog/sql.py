@@ -416,12 +416,15 @@ class SqlCatalog(MetastoreCatalog):
             session.commit()
 
     @override
-    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
+    def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
         """Rename a fully classified table name.
 
         Args:
             from_identifier (str | Identifier): Existing table identifier.
             to_identifier (str | Identifier): New table identifier.
+
+        Returns:
+            Table: the updated table instance with its metadata.
 
         Raises:
             NoSuchTableError: If a table with the name does not exist.
@@ -475,6 +478,7 @@ class SqlCatalog(MetastoreCatalog):
                 session.commit()
             except IntegrityError as e:
                 raise TableAlreadyExistsError(f"Table {to_namespace}.{to_table_name} already exists") from e
+        return self.load_table(to_identifier)
 
     @override
     def commit_table(
