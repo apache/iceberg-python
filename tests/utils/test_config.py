@@ -19,7 +19,7 @@ from typing import Any, cast
 from unittest import mock
 
 import pytest
-from strictyaml import as_document
+import yaml
 
 from pyiceberg.typedef import UTF8, RecursiveDict
 from pyiceberg.utils.config import Config, _lowercase_dictionary_keys, merge_config
@@ -67,7 +67,7 @@ def test_list_all_known_catalogs() -> None:
 def test_from_configuration_files(tmp_path_factory: pytest.TempPathFactory) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
-        yaml_str = as_document({"catalog": {"production": {"uri": "https://service.io/api"}}}).as_yaml()
+        yaml_str = yaml.safe_dump({"catalog": {"production": {"uri": "https://service.io/api"}}})
         file.write(yaml_str)
 
     os.environ["PYICEBERG_HOME"] = config_path
@@ -112,7 +112,7 @@ def test_merge_config_lhs_wins_when_rhs_is_none() -> None:
 def test_from_configuration_files_get_typed_value(tmp_path_factory: pytest.TempPathFactory) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
-        yaml_str = as_document({"max-workers": "4", "legacy-current-snapshot-id": "True"}).as_yaml()
+        yaml_str = yaml.safe_dump({"max-workers": "4", "legacy-current-snapshot-id": "True"})
         file.write(yaml_str)
 
     os.environ["PYICEBERG_HOME"] = config_path
@@ -124,6 +124,22 @@ def test_from_configuration_files_get_typed_value(tmp_path_factory: pytest.TempP
 
     assert Config().get_bool("legacy-current-snapshot-id")
     assert Config().get_int("max-workers") == 4
+
+
+def test_from_configuration_files_keeps_scalars_as_strings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    config_path = str(tmp_path_factory.mktemp("config"))
+    with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
+        file.write("max-workers: 4\nlegacy-current-snapshot-id: yes\nsample-rate: 1.0\n")
+
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
+    config = Config()
+    assert config.config["max-workers"] == "4"
+    assert config.config["legacy-current-snapshot-id"] == "yes"
+    assert config.config["sample-rate"] == "1.0"
+    assert config.get_int("max-workers") == 4
+    assert config.get_bool("legacy-current-snapshot-id")
 
 
 @pytest.mark.parametrize(
@@ -182,7 +198,7 @@ def test_config_lookup_order(
             config_file_path = os.path.join(path, ".pyiceberg.yaml")
             content = {"catalog": {"default": {"uri": uri}}}
             with open(config_file_path, "w", encoding="utf-8") as file:
-                yaml_str = as_document(content).as_yaml()
+                yaml_str = yaml.safe_dump(content)
                 file.write(yaml_str)
 
     # Create temporary directories for PYICEBERG_HOME, home (~), and cwd

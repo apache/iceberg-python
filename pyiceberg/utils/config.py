@@ -17,7 +17,7 @@
 import logging
 import os
 
-import strictyaml
+import yaml
 
 from pyiceberg.typedef import UTF8, FrozenDict, RecursiveDict
 from pyiceberg.types import strtobool
@@ -79,9 +79,9 @@ class Config:
                 if os.path.isfile(path):
                     with open(path, encoding=UTF8) as f:
                         yml_str = f.read()
-                    file_config = strictyaml.load(yml_str).data
+                    file_config = yaml.load(yml_str, Loader=yaml.BaseLoader)
                     if not isinstance(file_config, dict):
-                        # An empty or comment-only document parses as a string
+                        # An empty or comment-only document parses as None
                         return None
                     file_config_lowercase = _lowercase_dictionary_keys(file_config)
                     return file_config_lowercase
