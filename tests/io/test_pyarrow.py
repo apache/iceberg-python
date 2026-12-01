@@ -4859,6 +4859,8 @@ def test_nan_safe_filter_keeps_only_nan_safe_predicates() -> None:
     row_filter = bind(table_schema, Or(And(IsNaN("x"), EqualTo("id", 7)), EqualTo("id", 8)), case_sensitive=True)
     assert _nan_safe_filter(row_filter) == bind(table_schema, Or(EqualTo("id", 7), EqualTo("id", 8)), case_sensitive=True)
     assert _nan_safe_filter(bind(table_schema, Or(IsNaN("x"), EqualTo("id", 8)), case_sensitive=True)) is AlwaysTrue()
+    with pytest.raises(ValueError, match="NOT should be rewritten"):
+        _nan_safe_filter(Not(bind(table_schema, IsNaN("x"), case_sensitive=True)))
 
 
 @pytest.mark.parametrize(
@@ -5244,7 +5246,7 @@ def test_orc_row_filtering_predicate_pushdown(tmp_path: Path) -> None:
     import pyarrow as pa
     import pyarrow.orc as orc
 
-    from pyiceberg.expressions import And, EqualTo, GreaterThan, In, Or
+    from pyiceberg.expressions import And, EqualTo, GreaterThan, In, LessThan, Or
     from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
     from pyiceberg.manifest import DataFileContent, FileFormat
     from pyiceberg.partitioning import PartitionSpec
