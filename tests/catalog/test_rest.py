@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import pickle
 import platform
@@ -4167,6 +4168,38 @@ def test_commit_transactions_sends_one_request(
     # Each table is loaded again after the commit, and the transactions are empty.
     assert rest_mock.call_count == 1 + 2 + 1 + 2
     assert orders_tx._updates == () and items_tx._updates == ()
+
+
+def test_commit_transactions_finalizes_every_transaction_when_a_refresh_fails(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    catalog, (orders, items) = _load_tables_for_multi_table_commit(rest_mock, example_table_metadata_with_snapshot_v1_rest_json)
+    commit = rest_mock.post(f"{TEST_URI}v1/transactions/commit", status_code=204, request_headers=TEST_HEADERS)
+    orders_reload = rest_mock.get(
+        f"{TEST_URI}v1/namespaces/sales/tables/orders",
+        json={"error": {"message": "unavailable", "type": "ServiceUnavailableException", "code": 503}},
+        status_code=503,
+        request_headers=TEST_HEADERS,
+    )
+    items_reload = rest_mock.get(
+        f"{TEST_URI}v1/namespaces/sales/tables/items",
+        json=example_table_metadata_with_snapshot_v1_rest_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+
+    orders_tx = orders.transaction().set_properties(owner="sales")
+    items_tx = items.transaction().set_properties(owner="sales")
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog.rest"):
+        # The commit was applied, so a failed refresh does not raise.
+        catalog.commit_transactions(orders_tx, items_tx)
+
+    assert commit.call_count == 1
+    # Both transactions are finalized, and the other table is still refreshed.
+    assert orders_tx._updates == () and items_tx._updates == ()
+    assert not orders_tx._failed and not items_tx._failed
+    assert orders_reload.called and items_reload.called
+    assert "refreshing the table failed" in caplog.text
 
 
 def test_catalog_transaction_commits_on_exit(

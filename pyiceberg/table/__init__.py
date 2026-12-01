@@ -1320,12 +1320,15 @@ class Transaction:
         return self._requirements, self._updates
 
     def _multi_table_commit_succeeded(self) -> None:
-        """Clean up after a multi-table commit that included this transaction succeeded."""
+        """Clean up after a multi-table commit that included this transaction succeeded.
+
+        The table is not refreshed here: the catalog refreshes it after every transaction
+        of the commit is finalized, so a refresh failure cannot leave one pending.
+        """
         self._cleanup_uncommitted_manifests()
         self._snapshot_producers = []
         self._updates = ()
         self._requirements = ()
-        self._table.refresh()
 
     def _multi_table_commit_failed(self, outcome_known: bool) -> None:
         """Handle a multi-table commit that included this transaction and did not succeed.

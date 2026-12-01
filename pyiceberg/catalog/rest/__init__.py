@@ -1688,7 +1688,8 @@ class RestCatalog(Catalog):
 
         Sends the staged changes of every transaction in one request to the
         ``transactions/commit`` endpoint: either all of them are applied, or none. Each
-        table is refreshed after a successful commit. Unlike ``Transaction.commit_transaction``,
+        table is refreshed after a successful commit; a refresh that fails is logged and does
+        not fail the commit, which has already been applied. Unlike ``Transaction.commit_transaction``,
         a conflict is not retried: re-stage the changes and commit again.
 
         Args:
@@ -1758,6 +1759,18 @@ class RestCatalog(Catalog):
 
         for transaction in staged:
             transaction._multi_table_commit_succeeded()  # pylint: disable=W0212
+        # The commit has landed. A failed refresh only leaves a table handle stale, so it is
+        # logged instead of raised, which would suggest the commit itself had failed.
+        for transaction in staged:
+            table = transaction._table  # pylint: disable=W0212
+            try:
+                table.refresh()
+            except Exception:
+                logger.warning(
+                    "Committed changes to %s, but refreshing the table failed; call refresh() to load the new metadata",
+                    ".".join(table.name()),
+                    exc_info=True,
+                )
 
     @retry(**_RETRY_ARGS)
     def _post_commit_transaction(self, request: CommitTransactionRequest) -> None:
