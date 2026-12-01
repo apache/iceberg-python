@@ -3247,41 +3247,31 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
     buffer: list[pa.RecordBatch] = []
     buffer_bytes = 0.0
     for batch in batches:
+        batch_bytes = batch.nbytes
         if batch.num_rows == 0:
             buffer.append(batch)
             continue
+        if batch_bytes == 0:
+            buffer.append(batch)
+            if buffer_bytes >= target_file_size:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
+            continue
         offset = 0
         while offset < batch.num_rows:
-            remaining_rows = batch.num_rows - offset
-            space = target_file_size - buffer_bytes
-            fit = remaining_rows if batch.nbytes == 0 else int(space * batch.num_rows / batch.nbytes)
-            if fit >= remaining_rows:
-                buffer.append(batch.slice(offset))
-                buffer_bytes += batch.nbytes * remaining_rows / batch.num_rows
-                offset = batch.num_rows
-                if buffer_bytes >= target_file_size:
-                    yield buffer
-                    buffer = []
-                    buffer_bytes = 0.0
-            elif fit > 0:
-                buffer.append(batch.slice(offset, fit))
-                buffer_bytes += batch.nbytes * fit / batch.num_rows
-                offset += fit
+            rows = min(batch.num_rows - offset, int(max(target_file_size - buffer_bytes, 0) * batch.num_rows / batch_bytes))
+            if rows == 0 and buffer:
                 yield buffer
-                buffer = []
-                buffer_bytes = 0.0
-            elif buffer:
+                buffer, buffer_bytes = [], 0.0
+                continue
+            # A single row larger than the target is kept whole in its own bin.
+            rows = max(rows, 1)
+            buffer.append(batch.slice(offset, rows))
+            buffer_bytes += batch_bytes * rows / batch.num_rows
+            offset += rows
+            if offset < batch.num_rows or buffer_bytes >= target_file_size:
                 yield buffer
-                buffer = []
-                buffer_bytes = 0.0
-            else:
-                buffer.append(batch.slice(offset, 1))
-                buffer_bytes += batch.nbytes / batch.num_rows
-                offset += 1
-                if buffer_bytes >= target_file_size:
-                    yield buffer
-                    buffer = []
-                    buffer_bytes = 0.0
+                buffer, buffer_bytes = [], 0.0
     if buffer:
         yield buffer
 
