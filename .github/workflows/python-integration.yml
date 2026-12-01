@@ -181,10 +181,27 @@ jobs:
     runs-on: ubuntu-slim
     steps:
     - name: Verify Python integration jobs succeeded
+      shell: python
       env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
+        NEEDS: ${{ toJSON(needs) }}
       run: |
-        read -ra results <<< "$RESULTS"
-        for result in "${results[@]}"; do
-          test "$result" = "success"
-        done
+        import json
+        import os
+        import sys
+
+        needs = json.loads(os.environ["NEEDS"])
+        if not needs:
+            print("::error::No required jobs found")
+            sys.exit(1)
+
+        failed = False
+        for job, info in needs.items():
+            result = info["result"]
+            if result == "success":
+                print(f"{job}: {result}")
+            else:
+                print(f"::error::{job}: {result}")
+                failed = True
+
+        if failed:
+            sys.exit(1)
