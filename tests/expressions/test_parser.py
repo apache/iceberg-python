@@ -241,6 +241,17 @@ def test_bind_out_of_range_numeric_literals() -> None:
     assert bind(schema, parser.parse("lng in (1e19, 7)"), case_sensitive=True) == bind(
         schema, parser.parse("lng = 7"), case_sensitive=True
     )
+    # That includes the column maximum, which the sentinel of the out-of-range value compares equal to
+    for expression, equivalent in [
+        ("dec in (1e10, 9999999.99)", "dec = 9999999.99"),
+        ("dec not in (1e10, 9999999.99)", "dec != 9999999.99"),
+        ("lng in (100000000000000000000, 9223372036854775807)", "lng = 9223372036854775807"),
+        ("lng not in (100000000000000000000, 9223372036854775807)", "lng != 9223372036854775807"),
+    ]:
+        bound = bind(schema, parser.parse(expression), case_sensitive=True)
+        expected_bound = bind(schema, parser.parse(equivalent), case_sensitive=True)
+        assert bound == expected_bound, expression
+        assert type(bound.literal) is type(expected_bound.literal), expression
 
 
 def test_simple_and() -> None:
