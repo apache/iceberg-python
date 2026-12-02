@@ -375,6 +375,7 @@ def test_fsspec_s3_accepts_java_client_properties() -> None:
         "s3.path-style-access": "false",
         "http-client.proxy-endpoint": "http://proxy:8080",
         "http-client.connection-timeout-ms": "1500",
+        "http-client.socket-timeout-ms": "2500",
         "s3.endpoint": "http://localhost:9000",
         "s3.access-key-id": "admin",
         "s3.secret-access-key": "password",
@@ -390,6 +391,7 @@ def test_fsspec_s3_accepts_java_client_properties() -> None:
         assert config_kwargs["s3"] == {"addressing_style": "virtual"}
         assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
         assert config_kwargs["connect_timeout"] == 1.5
+        assert config_kwargs["read_timeout"] == 2.5
 
 
 def test_fsspec_s3_session_properties_with_anonymous() -> None:

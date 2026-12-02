@@ -528,6 +528,7 @@ def test_pyarrow_s3_accepts_java_client_properties() -> None:
         "s3.path-style-access": "true",
         "http-client.proxy-endpoint": "http://proxy:8080",
         "http-client.connection-timeout-ms": "1500",
+        "http-client.socket-timeout-ms": "2500",
     }
 
     with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
@@ -538,6 +539,7 @@ def test_pyarrow_s3_accepts_java_client_properties() -> None:
         assert client_kwargs["force_virtual_addressing"] is False
         assert client_kwargs["proxy_options"] == "http://proxy:8080"
         assert client_kwargs["connect_timeout"] == 1.5
+        assert client_kwargs["request_timeout"] == 2.5
 
 
 def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:
@@ -549,6 +551,8 @@ def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> 
         "s3.proxy-uri": "http://native-proxy:8080",
         "http-client.connection-timeout-ms": "1500",
         "s3.connect-timeout": "2",
+        "http-client.socket-timeout-ms": "2500",
+        "s3.request-timeout": "3",
     }
 
     with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
@@ -559,6 +563,7 @@ def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> 
         assert client_kwargs["force_virtual_addressing"] is True
         assert client_kwargs["proxy_options"] == "http://native-proxy:8080"
         assert client_kwargs["connect_timeout"] == 2.0
+        assert client_kwargs["request_timeout"] == 3.0
 
 
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:

@@ -92,6 +92,7 @@ S3_SSE_KMS_KEY_ID = "s3.sse-kms-key-id"
 S3_PATH_STYLE_ACCESS = "s3.path-style-access"
 S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
 S3_CONNECT_TIMEOUT_MS = "http-client.connection-timeout-ms"
+S3_SOCKET_TIMEOUT_MS = "http-client.socket-timeout-ms"
 HDFS_HOST = "hdfs.host"
 HDFS_PORT = "hdfs.port"
 HDFS_USER = "hdfs.user"
@@ -147,6 +148,9 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
 
     if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_CONNECT_TIMEOUT_MS)) is not None:
         resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
+
+    if S3_REQUEST_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_SOCKET_TIMEOUT_MS)) is not None:
+        resolved[S3_REQUEST_TIMEOUT] = str(timeout_ms / 1000)
 
     return resolved
 
