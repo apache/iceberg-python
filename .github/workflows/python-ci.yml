@@ -127,6 +127,7 @@ jobs:
       shell: python
       env:
         NEEDS: ${{ toJSON(needs) }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
         import json
         import os
@@ -137,14 +138,15 @@ jobs:
             print("::error::No required jobs found")
             sys.exit(1)
 
-        failed = False
+        failed = []
         for job, info in needs.items():
             result = info["result"]
-            if result == "success":
-                print(f"{job}: {result}")
-            else:
-                print(f"::error::{job}: {result}")
-                failed = True
+            print(f"{job}: {result}")
+            if result != "success":
+                failed.append(f"{job} ({result})")
 
         if failed:
+            failed_jobs = ", ".join(failed)
+            run_url = os.environ["RUN_URL"]
+            print(f"::error::Required jobs did not succeed: {failed_jobs}. See {run_url}")
             sys.exit(1)
