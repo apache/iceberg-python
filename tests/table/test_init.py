@@ -877,6 +877,65 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     )
 
 
+def test_update_schema_moves_column_properties(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "email", StringType(), required=False),
+        NestedField(2, "n", LongType(), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "lat", DoubleType(), required=False)), required=False),
+    )
+    properties = {"write.metadata.metrics.column.email": "none", "write.metadata.metrics.column.location.lat": "none"}
+    table = catalog.create_table("default.column_properties", schema=schema, properties=properties)
+
+    with table.update_schema() as update:
+        update.rename_column("email", "contact_email")
+        update.rename_column("location", "loc")
+    assert table.properties == {
+        "write.metadata.metrics.column.contact_email": "none",
+        "write.metadata.metrics.column.loc.lat": "none",
+    }
+
+    # The metrics mode still applies to the renamed columns, so only n has a value count
+    table.append(pa.table({"contact_email": ["bob@example.com"], "n": pa.array([1], pa.int64()), "loc": [{"lat": 1.0}]}))
+    assert [task.file.value_counts for task in table.scan().plan_files()] == [{2: 1}]
+
+    # Dropping a column removes its properties, also when a new column takes its name
+    with table.update_schema() as update:
+        update.delete_column("contact_email")
+        update.add_column("contact_email", StringType())
+        update.delete_column("loc")
+    assert catalog.load_table("default.column_properties").properties == {}
+
+
+def test_update_schema_column_properties_in_transaction(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(*(NestedField(field_id, name, LongType(), required=False) for field_id, name in enumerate("abc", start=1)))
+    table = catalog.create_table("default.column_properties", schema=schema)
+    prefixes = [
+        "write.metadata.metrics.column",
+        "write.parquet.bloom-filter-enabled.column",
+        "write.parquet.bloom-filter-fpp.column",
+        "write.parquet.bloom-filter-ndv.column",
+        "write.parquet.stats-enabled.column",
+        "write.parquet.compression-codec.column",
+        "write.parquet.compression-level.column",
+        "write.parquet.dict-encoding-enabled.column",
+    ]
+
+    with table.transaction() as txn:
+        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "c", "missing"]})
+        with txn.update_schema() as update:
+            update.delete_column("a")
+            update.rename_column("b", "a")
+
+    # The properties of b move to its new name a, the ones of the dropped a are removed
+    assert catalog.load_table("default.column_properties").properties == {
+        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("c", "c"), ("missing", "missing")]
+    }
+
+
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
     Table should be able to update existing property `doc`

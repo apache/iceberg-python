@@ -181,6 +181,12 @@ class TableProperties:
     PARQUET_BLOOM_FILTER_MAX_BYTES_DEFAULT = 1024 * 1024
 
     PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX = "write.parquet.bloom-filter-enabled.column"
+    PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX = "write.parquet.bloom-filter-fpp.column"
+    PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX = "write.parquet.bloom-filter-ndv.column"
+    PARQUET_COLUMN_STATS_ENABLED_PREFIX = "write.parquet.stats-enabled.column"
+    PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX = "write.parquet.compression-codec.column"
+    PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX = "write.parquet.compression-level.column"
+    PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX = "write.parquet.dict-encoding-enabled.column"
 
     WRITE_TARGET_FILE_SIZE_BYTES = "write.target-file-size-bytes"
     WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT = 512 * 1024 * 1024  # 512 MB
@@ -192,6 +198,18 @@ class TableProperties:
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
     METRICS_MODE_COLUMN_CONF_PREFIX = "write.metadata.metrics.column"
+
+    # Prefixes of the properties keyed by column name, renamed or removed when the column is renamed or dropped
+    COLUMN_PROPERTY_PREFIXES = (
+        METRICS_MODE_COLUMN_CONF_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX,
+        PARQUET_COLUMN_STATS_ENABLED_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX,
+        PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX,
+    )
 
     WRITE_PARTITION_SUMMARY_LIMIT = "write.summary.partition-limit"
     WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT = 0
