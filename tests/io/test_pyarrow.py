@@ -4714,6 +4714,37 @@ def test_adls_account_name_property_wins_over_location() -> None:
 
 
 @skip_if_pyarrow_too_old
+def test_adls_java_shared_key_properties() -> None:
+    """Java configs name the shared key with adls.auth.shared-key.*."""
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.auth.shared-key.account.name": "configured",
+                "adls.auth.shared-key.account.key": "secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "configured"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "secret"
+
+
+@skip_if_pyarrow_too_old
+def test_adls_native_shared_key_properties_take_precedence() -> None:
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.account-name": "native",
+                "adls.account-key": "native-secret",
+                "adls.auth.shared-key.account.name": "java",
+                "adls.auth.shared-key.account.key": "java-secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "native"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "native-secret"
+
+
+@skip_if_pyarrow_too_old
 def test_adls_no_account_name_from_container_only_location() -> None:
     """A container only netloc carries no account, so nothing should be inferred from it."""
     with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:

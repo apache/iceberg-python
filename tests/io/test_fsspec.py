@@ -676,6 +676,20 @@ def test_adls_account_name_sas_token_extraction() -> None:
         )
 
 
+def test_fsspec_adls_accepts_java_shared_key_properties() -> None:
+    session_properties: Properties = {
+        "adls.auth.shared-key.account.name": "testaccount",
+        "adls.auth.shared-key.account.key": "test-key",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "testaccount"
+        assert client_kwargs["account_key"] == "test-key"
+
+
 def test_adls_account_name_extracted_from_uri_hostname() -> None:
     """Test that account_name is extracted from the ABFSS URI hostname when not in properties."""
     session_properties: Properties = {
