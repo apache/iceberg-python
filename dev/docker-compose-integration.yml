@@ -70,6 +70,8 @@ services:
           - warehouse.object-store
     ports:
       - 9000:9000
+      # Lakekeeper shares this network namespace, see the lakekeeper service.
+      - 8182:8181
     environment:
       - RUSTFS_ACCESS_KEY=admin
       - RUSTFS_SECRET_KEY=password
@@ -125,6 +127,60 @@ services:
     environment:
       SERVICE_NAME: "metastore"
       SERVICE_OPTS: "-Dmetastore.warehouse.dir=s3a://warehouse/hive/"
+  lakekeeper-db:
+    image: postgres:17
+    container_name: pyiceberg-lakekeeper-db
+    networks:
+      iceberg_net:
+    environment:
+      - POSTGRES_PASSWORD=postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -p 5432 -d postgres"]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 5s
+  lakekeeper-migrate:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    container_name: pyiceberg-lakekeeper-migrate
+    networks:
+      iceberg_net:
+    environment:
+      - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!
+      - LAKEKEEPER__PG_DATABASE_URL_READ=postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      - LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      lakekeeper-db:
+        condition: service_healthy
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.15.1
+    container_name: pyiceberg-lakekeeper
+    # Lakekeeper returns the S3 endpoint of the warehouse to the client. Sharing the network
+    # namespace of the object store makes http://localhost:9000 reachable from both Lakekeeper
+    # and the tests on the host. The catalog is published on port 8182 by the object-store service.
+    network_mode: "service:object-store"
+    environment:
+      - LAKEKEEPER__PG_ENCRYPTION_KEY=This-is-NOT-Secure!
+      - LAKEKEEPER__PG_DATABASE_URL_READ=postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      - LAKEKEEPER__PG_DATABASE_URL_WRITE=postgresql://postgres:postgres@lakekeeper-db:5432/postgres
+      # The default metrics port 9000 is taken by the object store in the shared network namespace.
+      - LAKEKEEPER__METRICS__PORT=9091
+    command: ["serve"]
+    depends_on:
+      lakekeeper-migrate:
+        condition: service_completed_successfully
+      object-store:
+        condition: service_healthy
+      aws-cli:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+      start_period: 5s
 
 networks:
   iceberg_net:
