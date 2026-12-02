@@ -598,7 +598,7 @@ The retry settings are described in [Commit retry options](configuration.md#comm
 
 #### Isolation levels for `overwrite` and `delete`
 
-Before retrying an `overwrite` or `delete`, PyIceberg checks the commits made since the table was loaded. Which conflicts count depends on [`write.update.isolation-level` and `write.delete.isolation-level`](configuration.md#isolation-level-options):
+Before retrying an `overwrite` or `delete`, PyIceberg checks the commits made since the table was loaded. Which conflicts count depends on the isolation level: `overwrite` uses [`write.update.isolation-level`](configuration.md#isolation-level-options) and `delete` uses [`write.delete.isolation-level`](configuration.md#isolation-level-options):
 
 - Under `serializable` (the default), data files added concurrently that match the operation's filter cause a `ValidationException`.
 - Under `snapshot`, concurrent appends are accepted and only conflicting deletes are rejected.
