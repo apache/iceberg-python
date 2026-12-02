@@ -146,18 +146,24 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         return self
 
     def union_by_name(
-        # TODO: Move TableProperties.DEFAULT_FORMAT_VERSION to separate file and set that as format_version default.
         self,
         new_schema: Schema | pa.Schema,
-        format_version: TableVersion = 2,
+        format_version: TableVersion | None = None,
     ) -> UpdateSchema:
         """Merge new_schema into the existing schema by field name.
+
+        Args:
+            new_schema: The schema to merge, a PyIceberg or a PyArrow schema.
+            format_version: The format version used to convert a PyArrow schema. Defaults to the table's format version.
 
         Raises:
             ValueError: When case_sensitive is False and a field lookup searches an existing struct
                 containing two fields with the same lower-case name.
         """
         from pyiceberg.catalog import Catalog
+
+        if format_version is None:
+            format_version = self._transaction.table_metadata.format_version
 
         visit_with_partner(
             Catalog._convert_schema_if_needed(new_schema, format_version=format_version),
