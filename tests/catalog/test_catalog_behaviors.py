@@ -1313,6 +1313,7 @@ def test_namespace_exists(catalog: Catalog) -> None:
 def test_parent_namespace_match_is_case_sensitive(catalog: Catalog, table_schema_simple: Schema) -> None:
     # https://github.com/apache/iceberg-python/issues/4163: with only `sales.eu`, `SALES` must not be treated as existing
     catalog.create_namespace(("sales", "eu"))
+    catalog.create_table(("sales", "eu", "orders"), table_schema_simple)
 
     with pytest.raises(NoSuchNamespaceError):
         catalog.create_table(("SALES", "orders"), table_schema_simple)
