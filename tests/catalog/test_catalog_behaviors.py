@@ -293,6 +293,24 @@ def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table
         txn.commit_transaction()
 
 
+def test_replace_table_fails_on_concurrent_commit_to_other_branch(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    table.append(df)
+    table.manage_snapshots().create_branch(table.metadata.current_snapshot_id, "audit").commit()  # type: ignore
+
+    txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
+    txn.append(df)
+
+    # Two commits to another branch pass the main assertion, but the replace would make last-sequence-number go backwards
+    table.append(df, branch="audit")
+    table.append(df, branch="audit")
+    with pytest.raises(ValueError, match="older than an existing snapshot's sequence number"):
+        txn.commit_transaction()
+    assert catalog.load_table(random_table_identifier).metadata.last_sequence_number == 3
+
+
 def test_replace_table_writes_to_new_location(catalog: Catalog, random_table_identifier: Identifier) -> None:
     catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
     df = pa.table({"foo": ["a", "b"]})

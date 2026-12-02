@@ -465,6 +465,16 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
+    elif (
+        base_metadata.format_version >= 2
+        and update.snapshot.sequence_number is not None
+        and any((s.sequence_number or 0) > update.snapshot.sequence_number for s in base_metadata.snapshots)
+    ):
+        # Like Java's indexAndValidateSnapshots: last-sequence-number must not go below an existing snapshot's
+        raise ValueError(
+            f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
+            f"older than an existing snapshot's sequence number"
+        )
     elif base_metadata.format_version >= 3 and update.snapshot.first_row_id is None:
         raise ValueError("Cannot add snapshot without first row id")
     elif (
