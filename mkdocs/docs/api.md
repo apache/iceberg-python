@@ -625,7 +625,8 @@ except CommitFailedException:
 To change the retry behavior for a table, set the properties on it:
 
 ```python
-tbl = tbl.transaction().set_properties(**{"commit.retry.num-retries": "8"}).commit_transaction()
+with tbl.transaction() as transaction:
+    transaction.set_properties({"commit.retry.num-retries": "8"})
 ```
 
 #### Reducing conflicts
