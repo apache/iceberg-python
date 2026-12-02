@@ -2352,9 +2352,15 @@ tbl.incremental_append_scan(
 ).to_arrow()
 ```
 
-Both bounds are optional. Without a start, the scan reads from the beginning of the table's history, and without an end, up to the current snapshot. The start must be an earlier snapshot in the end snapshot's history, or a `ValueError` is raised.
+Both bounds are optional. Without an end, the scan reads up to the current snapshot, and without a start, from the end snapshot's oldest ancestor. The start must be an earlier snapshot in the end snapshot's history, or a `ValueError` is raised. When polling for new rows, skip the scan if the current snapshot is still the last one read, because a start equal to the end raises.
 
-It takes the same filtering and projection arguments, and has the same output methods, as [`scan()`](#query-the-data).
+To include the start snapshot, use `from_snapshot_id_inclusive()`:
+
+```python
+tbl.incremental_append_scan().from_snapshot_id_inclusive(snapshot_id).to_arrow()
+```
+
+It takes the same `row_filter`, `selected_fields`, `case_sensitive` and `limit` arguments as [`scan()`](#query-the-data), and can be read with `to_arrow()`, `to_arrow_batch_reader()`, `to_pandas()`, `to_duckdb()`, `to_ray()` or `to_polars()`. It's always planned on the client, even when a REST catalog uses server-side planning for `scan()`.
 
 <!-- prettier-ignore-start -->
 
