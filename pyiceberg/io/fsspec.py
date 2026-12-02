@@ -304,6 +304,10 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if hostname and account_name is None:
         account_name = hostname.split(".")[0]
 
+    connection_string = properties.get(ADLS_CONNECTION_STRING)
+    if connection_string is None and account_name is not None:
+        connection_string = properties.get(f"{ADLS_CONNECTION_STRING}.{account_name}")
+
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
 
@@ -323,7 +327,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
 
     return AzureBlobFileSystem(
-        connection_string=properties.get(ADLS_CONNECTION_STRING),
+        connection_string=connection_string,
         credential=credential,
         account_name=account_name,
         account_key=get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),

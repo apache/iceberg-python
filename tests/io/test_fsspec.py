@@ -690,6 +690,35 @@ def test_fsspec_adls_accepts_java_shared_key_properties() -> None:
         assert client_kwargs["account_key"] == "test-key"
 
 
+def test_fsspec_adls_accepts_per_account_connection_string() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount": "DefaultEndpointsProtocol=https;AccountName=connectionaccount",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["connection_string"] == (
+            "DefaultEndpointsProtocol=https;AccountName=connectionaccount"
+        )
+
+
+def test_fsspec_adls_single_connection_string_takes_precedence() -> None:
+    session_properties: Properties = {
+        "adls.connection-string": "single",
+        "adls.connection-string.connectionaccount": "per-account",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["connection_string"] == "single"
+
+
 def test_adls_account_name_extracted_from_uri_hostname() -> None:
     """Test that account_name is extracted from the ABFSS URI hostname when not in properties."""
     session_properties: Properties = {
