@@ -592,12 +592,7 @@ What happens next depends on the operation:
 
 #### How a retry works
 
-After a `CommitFailedException`, PyIceberg waits, refreshes the table metadata, rebuilds the snapshot against the latest table state, and tries again:
-
-- The wait before retry `n` (counting from 0) is `min-wait-ms * 2^n`, capped at `max-wait-ms`, plus up to 10% random jitter.
-- Retrying stops after `commit.retry.num-retries` retries or once `commit.retry.total-timeout-ms` has elapsed, whichever comes first. The last `CommitFailedException` is then raised.
-- The snapshot ID stays the same across attempts. If an earlier attempt actually landed but its response was lost, the refreshed metadata contains that snapshot and PyIceberg stops instead of writing the data twice.
-- When the commit fails with `CommitFailedException` or `ValidationException`, the files written for it are deleted. The transaction is then marked as failed and cannot be reused; create a new one to try again.
+After a `CommitFailedException`, PyIceberg refreshes the table metadata, rebuilds the snapshot against the latest table state, and tries again with exponential backoff. Once the retries are exhausted, the last `CommitFailedException` is raised. A transaction that failed to commit cannot be reused; create a new one to try again.
 
 The retry settings are described in [Commit retry options](configuration.md#commit-retry-options).
 
