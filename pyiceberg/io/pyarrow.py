@@ -131,6 +131,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.io.fileformat import DataFileStatistics as DataFileStatistics
 from pyiceberg.io.fileformat import FileFormatFactory, FileFormatModel, FileFormatWriter
@@ -413,7 +414,7 @@ class PyArrowFileIO(_TransientStateMixin, FileIO):
 
     def __init__(self, properties: Properties = EMPTY_DICT):
         self._init_transient()
-        super().__init__(properties=properties)
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
         self.fs_by_scheme = lru_cache(self._initialize_fs)

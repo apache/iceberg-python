@@ -370,6 +370,28 @@ def test_fsspec_s3_session_properties_force_virtual_addressing(
         )
 
 
+def test_fsspec_s3_accepts_java_client_properties() -> None:
+    session_properties: Properties = {
+        "s3.path-style-access": "false",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.connection-timeout-ms": "1500",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        config_kwargs = mock_s3fs.call_args.kwargs["config_kwargs"]
+        assert config_kwargs["s3"] == {"addressing_style": "virtual"}
+        assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
+        assert config_kwargs["connect_timeout"] == 1.5
+
+
 def test_fsspec_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",

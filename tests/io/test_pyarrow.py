@@ -522,6 +522,45 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
+def test_pyarrow_s3_accepts_java_client_properties() -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.connection-timeout-ms": "1500",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is False
+        assert client_kwargs["proxy_options"] == "http://proxy:8080"
+        assert client_kwargs["connect_timeout"] == 1.5
+
+
+def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "s3.force-virtual-addressing": "true",
+        "http-client.proxy-endpoint": "http://java-proxy:8080",
+        "s3.proxy-uri": "http://native-proxy:8080",
+        "http-client.connection-timeout-ms": "1500",
+        "s3.connect-timeout": "2",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is True
+        assert client_kwargs["proxy_options"] == "http://native-proxy:8080"
+        assert client_kwargs["connect_timeout"] == 2.0
+
+
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",

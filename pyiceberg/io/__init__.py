@@ -40,7 +40,7 @@ from urllib.parse import urlparse
 
 from pyiceberg.io.content_cache import ContentCache
 from pyiceberg.typedef import EMPTY_DICT, Properties
-from pyiceberg.utils.properties import property_as_bool, property_as_int
+from pyiceberg.utils.properties import property_as_bool, property_as_float, property_as_int
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,9 @@ S3_RETRY_STRATEGY_IMPL = "s3.retry-strategy-impl"
 S3_ALLOW_DELAYED_OPEN = "s3.allow-delayed-open"
 S3_SERVER_SIDE_ENCRYPTION = "s3.server-side-encryption"
 S3_SSE_KMS_KEY_ID = "s3.sse-kms-key-id"
+S3_PATH_STYLE_ACCESS = "s3.path-style-access"
+S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
+S3_CONNECT_TIMEOUT_MS = "http-client.connection-timeout-ms"
 HDFS_HOST = "hdfs.host"
 HDFS_PORT = "hdfs.port"
 HDFS_USER = "hdfs.user"
@@ -130,6 +133,22 @@ IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS = "io.manifest.cache.expiration-interva
 IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT = 100 * 1024 * 1024
 IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT = 8 * 1024 * 1024
 IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT = 60_000
+
+
+def _resolve_s3_properties(properties: Properties) -> Properties:
+    resolved: Properties = dict(properties)
+
+    if S3_FORCE_VIRTUAL_ADDRESSING not in resolved and resolved.get(S3_PATH_STYLE_ACCESS) not in (None, ""):
+        virtual_addressing = not property_as_bool(resolved, S3_PATH_STYLE_ACCESS, False)
+        resolved[S3_FORCE_VIRTUAL_ADDRESSING] = str(virtual_addressing).lower()
+
+    if S3_PROXY_URI not in resolved and (proxy_endpoint := resolved.get(S3_PROXY_ENDPOINT)) not in (None, ""):
+        resolved[S3_PROXY_URI] = proxy_endpoint
+
+    if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_CONNECT_TIMEOUT_MS)) is not None:
+        resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
+
+    return resolved
 
 
 @runtime_checkable
