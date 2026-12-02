@@ -44,6 +44,7 @@ from hive_metastore.ttypes import (
     LockType,
     MetaException,
     NoSuchObjectException,
+    PrincipalType,
     SerDeInfo,
     StorageDescriptor,
     UnlockRequest,
@@ -113,7 +114,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
-from pyiceberg.utils.properties import property_as_bool, property_as_float
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -123,6 +124,9 @@ if TYPE_CHECKING:
 
 COMMENT = "comment"
 OWNER = "owner"
+HIVE_METASTORE_TABLE_OWNER = "hive.metastore.table.owner"
+HIVE_METASTORE_DATABASE_OWNER = "hive.metastore.database.owner"
+HIVE_METASTORE_DATABASE_OWNER_TYPE = "hive.metastore.database.owner-type"
 
 # If set to true, HiveCatalog will operate in Hive2 compatibility mode
 HIVE2_COMPATIBLE = "hive.hive2-compatible"
@@ -235,12 +239,22 @@ def _construct_parameters(
 
 
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
+    if HIVE_METASTORE_DATABASE_OWNER_TYPE in properties and HIVE_METASTORE_DATABASE_OWNER not in properties:
+        raise ValueError(f"{HIVE_METASTORE_DATABASE_OWNER_TYPE} requires {HIVE_METASTORE_DATABASE_OWNER}")
+
     params = {}
     for key, value in properties.items():
         if key == COMMENT:
             database.description = value
         elif key == LOCATION:
             database.locationUri = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER:
+            database.ownerName = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER_TYPE:
+            try:
+                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value).upper()]
+            except KeyError as e:
+                raise ValueError(f"Invalid {HIVE_METASTORE_DATABASE_OWNER_TYPE}: {value}") from e
         else:
             params[key] = value
     database.parameters = params
@@ -369,7 +383,7 @@ class HiveCatalog(MetastoreCatalog):
         return HiveTable(
             dbName=database_name,
             tableName=table_name,
-            owner=table.properties[OWNER] if table.properties and OWNER in table.properties else getpass.getuser(),
+            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or getpass.getuser(),
             createTime=current_time_millis // 1000,
             lastAccessTime=current_time_millis // 1000,
             sd=_construct_hive_storage_descriptor(
