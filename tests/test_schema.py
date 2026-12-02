@@ -1837,6 +1837,9 @@ def test_union_with_pa_schema_uses_table_format_version(table_v2: Table, table_v
     with pytest.raises(UnsupportedPyArrowTypeException, match=r"Column 'ts' has an unsupported type: timestamp\[ns\]"):
         UpdateSchema(transaction=Transaction(table_v2), schema=Schema()).union_by_name(pa_schema)
 
+    with pytest.raises(UnsupportedPyArrowTypeException, match=r"Column 'ts' has an unsupported type: timestamp\[ns\]"):
+        UpdateSchema(transaction=Transaction(table_v3), schema=Schema()).union_by_name(pa_schema, format_version=2)
+
 
 def test_rename_struct_containing_identifier_field(table_v2: Table) -> None:
     schema = Schema(

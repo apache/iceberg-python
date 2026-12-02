@@ -157,8 +157,10 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             format_version: The format version used to convert a PyArrow schema. Defaults to the table's format version.
 
         Raises:
+            UnsupportedPyArrowTypeException: If a PyArrow field has an unsupported type for the format version.
             ValueError: When case_sensitive is False and a field lookup searches an existing struct
-                containing two fields with the same lower-case name.
+                containing two fields with the same lower-case name, or when a PyArrow null field is
+                converted with a format version below 3.
         """
         from pyiceberg.catalog import Catalog
 
