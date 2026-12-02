@@ -720,11 +720,13 @@ def _column_property_updates(properties: dict[str, str], old_schema: Schema, new
         if field is None:
             continue
 
+        old_name = old_schema.find_column_name(field.field_id)
         new_name = new_schema.find_column_name(field.field_id)
-        if new_name != old_schema.find_column_name(field.field_id):
+        if new_name != old_name:
             removals.append(key)
             if new_name is not None:
-                renamed[f"{prefix}.{new_name}"] = value
+                # The full-name key, which the writer applies, wins over a short name such as points.x for points.element.x
+                renamed[f"{prefix}.{new_name}"] = properties.get(f"{prefix}.{old_name}", value)
 
     updates: tuple[TableUpdate, ...] = ()
     if renamed:

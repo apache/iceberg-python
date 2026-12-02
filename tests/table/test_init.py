@@ -925,15 +925,41 @@ def test_update_schema_column_properties_in_transaction(catalog: Catalog) -> Non
     ]
 
     with table.transaction() as txn:
-        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "c", "missing"]})
+        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "B", "c", "missing"]})
         with txn.update_schema() as update:
             update.delete_column("a")
             update.rename_column("b", "a")
+            update.rename_column("c", "missing")
 
-    # The properties of b move to its new name a, the ones of the dropped a are removed
+    # The properties of b and c move to their new names, the ones of the dropped a are removed, and B matches no column
     assert catalog.load_table("default.column_properties").properties == {
-        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("c", "c"), ("missing", "missing")]
+        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("B", "B"), ("missing", "c")]
     }
+
+
+def test_update_schema_prefers_full_name_column_property(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    lat = NestedField(3, "lat", LongType(), required=False)
+    schema = Schema(NestedField(1, "points", ListType(2, StructType(lat), element_required=False), required=False))
+    full_name = {"write.metadata.metrics.column.points.element.lat": "none"}
+    short_name = {"write.metadata.metrics.column.points.lat": "full"}
+
+    orders = {"default.full_first": {**full_name, **short_name}, "default.short_first": {**short_name, **full_name}}
+    for identifier, column_properties in orders.items():
+        properties = {"write.metadata.metrics.default": "none", **column_properties}
+        table = catalog.create_table(identifier, schema=schema, properties=properties)
+        with table.update_schema() as update:
+            update.rename_column("points", "pts")
+        assert table.properties == {
+            "write.metadata.metrics.default": "none",
+            "write.metadata.metrics.column.pts.element.lat": "none",
+        }
+
+        # The writer applies the full-name key, so lat still has no metrics
+        table.append(pa.table({"pts": [[{"lat": 1}]]}))
+        assert [task.file.value_counts for task in table.scan().plan_files()] == [{}]
 
 
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
