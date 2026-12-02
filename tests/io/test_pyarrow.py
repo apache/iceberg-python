@@ -4543,6 +4543,19 @@ def test_append_partitioned_ns_time_downcast(monkeypatch: pytest.MonkeyPatch, ca
     assert partitions == {1: 2, 3600000001: 1, None: 1}
 
 
+def test_append_partitioned_float16_is_widened(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.float16_partition",
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "v", FloatType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), name="v_part")),
+    )
+    table.append(pa.table({"id": pa.array([0, 1, 2], pa.int64()), "v": pa.array([1.5, 0.25, 1.5], pa.float16())}))
+
+    assert table.scan().to_arrow().sort_by("id").column("v").to_pylist() == [1.5, 0.25, 1.5]
+    assert {task.file.partition[0]: task.file.record_count for task in table.scan().plan_files()} == {1.5: 2, 0.25: 1}
+
+
 def test_determine_partitions_native_ns_timestamp_is_not_downcast() -> None:
     # v3 nanosecond sources keep their precision, so day(-1 ns) stays -1 even with the downcast flag on
     for source_type, tz in [(TimestampNanoType(), None), (TimestamptzNanoType(), "UTC")]:
