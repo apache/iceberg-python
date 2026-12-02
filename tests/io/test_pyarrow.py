@@ -2166,6 +2166,26 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     assert list(deletes.values())[0] == pa.chunked_array([[1, 3, 5]])
 
 
+@pytest.mark.parametrize("file_format", [FileFormat.PARQUET, FileFormat.ORC])
+def test_read_deletes_groups_positions_by_file_path(tmp_path: Path, file_format: FileFormat) -> None:
+    positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
+    table = pa.table(
+        {
+            "file_path": [path for path, positions in positions_per_file.items() for _ in positions],
+            "pos": [position for positions in positions_per_file.values() for position in positions],
+        }
+    )
+    delete_file_path = tmp_path / ("deletes.parquet" if file_format == FileFormat.PARQUET else "deletes.orc")
+    if file_format == FileFormat.PARQUET:
+        pq.write_table(table, delete_file_path)
+    else:
+        orc.write_table(table, delete_file_path)
+
+    deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=str(delete_file_path), file_format=file_format))
+
+    assert deletes == {path: pa.chunked_array([positions]) for path, positions in positions_per_file.items()}
+
+
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
     return (1).to_bytes(8, byteorder="little") + (0).to_bytes(4, byteorder="little") + BitMap(values or [1, 3, 5]).serialize()
 
