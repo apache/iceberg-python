@@ -2130,6 +2130,10 @@ class ArrowScan:
             ValueError: When a field type in the file cannot be projected to the schema type
         """
         batches = self.to_record_batches(tasks)
+        if not self._projected_schema.fields:
+            # pa.concat_tables drops the rows of tables without columns
+            return pa.Table.from_batches(batches, schema=self._arrow_schema)
+
         try:
             first_batch = next(batches)
         except StopIteration:
@@ -2232,6 +2236,10 @@ def _to_requested_schema(
     allow_timestamp_tz_mismatch: bool = False,
     format_model: FileFormatModel | None = None,
 ) -> pa.RecordBatch:
+    if not requested_schema.fields:
+        # A struct array without fields has length 0, so keep the rows of the batch instead
+        return batch.select([])
+
     # We could reuse some of these visitors
     struct_array = visit_with_partner(
         requested_schema,
@@ -2920,6 +2928,27 @@ def _nan_value_counts_from_arrow(table: pa.Table, stats_columns: dict[int, Stati
     return nan_value_counts
 
 
+def _file_parquet_path_to_id_mapping(parquet_metadata: pq.FileMetaData, file_schema: Schema) -> dict[str, int]:
+    """
+    Compute the mapping of the parquet column paths of a file to the Iceberg IDs of its columns.
+
+    Unlike `parquet_path_to_id_mapping`, the paths are the ones stored in the file, so a list element keeps
+    the name that the file gives it. The IDs come from the schema of the file, so a column keeps its ID
+    when the table has renamed it.
+
+    Args:
+        parquet_metadata (pyarrow.parquet.FileMetaData): The metadata of the parquet file.
+        file_schema (pyiceberg.schema.Schema): The Iceberg schema of the file, as returned by
+            `_check_pyarrow_schema_compatible`.
+    """
+    # The leaf fields of the file schema are in the same depth-first order as the parquet columns.
+    # Note: `column(pos).path` spells the list element `item`, while `path_in_schema` (used for
+    # the stats lookup) spells it `element`; the mapping is keyed by the file's own paths on purpose.
+    field_ids = [pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())]
+    paths = [parquet_metadata.schema.column(pos).path for pos in range(parquet_metadata.num_columns)]
+    return dict(zip(paths, field_ids, strict=True))
+
+
 def data_file_statistics_from_parquet_metadata(
     parquet_metadata: pq.FileMetaData,
     stats_columns: dict[int, StatisticsCollector],
@@ -3275,11 +3304,14 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
-) -> None:
+) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+
+    Returns:
+        The Iceberg schema of `provided_schema`, with the field IDs of its columns.
 
     Raises:
         ValueError: If the schemas are not compatible.
@@ -3303,6 +3335,7 @@ def _check_pyarrow_schema_compatible(
             "Update the schema first (hint, use union_by_name)."
         ) from e
     _check_schema_compatible(requested_schema, provided_schema)
+    return provided_schema
 
 
 def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_paths: Iterator[str]) -> Iterator[DataFile]:
@@ -3319,12 +3352,20 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+
+    stats_columns = compute_statistics_plan(schema, table_metadata.properties)
+    parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
+    if additional_paths := sorted(path for path, field_id in parquet_column_mapping.items() if field_id not in stats_columns):
+        raise ValueError(
+            f"PyArrow table contains more columns: {', '.join(additional_paths)}. "
+            "Update the schema first (hint, use union_by_name)."
+        )
 
     statistics = data_file_statistics_from_parquet_metadata(
         parquet_metadata=parquet_metadata,
-        stats_columns=compute_statistics_plan(schema, table_metadata.properties),
-        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+        stats_columns=stats_columns,
+        parquet_column_mapping=parquet_column_mapping,
     )
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
@@ -3529,6 +3570,10 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
             partition_array = partition_array.cast(partition_array.type.storage_type)
+        # Arrow groups floats by their bits, but NaNs with any sign or payload are one partition value
+        if pa.types.is_floating(partition_array.type):
+            nan = pa.scalar(math.nan, type=partition_array.type)
+            partition_array = pc.if_else(pc.is_nan(partition_array), nan, partition_array)
         arrow_table = arrow_table.append_column(name, partition_array)
 
     unique_partition_fields = arrow_table.select(partition_fields).group_by(partition_fields).aggregate([])
@@ -3567,6 +3612,10 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
         return pc.field(partition_field_name).is_null()
     elif isinstance(value, float) and math.isnan(value):
         return pc.is_nan(pc.field(partition_field_name))
+    elif isinstance(value, float) and value == 0.0:
+        # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
+        field = pc.field(partition_field_name)
+        return (field == value) & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))
     return pc.field(partition_field_name) == value
 
 

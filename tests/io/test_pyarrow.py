@@ -1512,6 +1512,20 @@ def test_projection_concat_files(schema_int: Schema, file_int: str) -> None:
     assert repr(result_table.schema) == "id: int32"
 
 
+def test_projection_no_columns_keeps_row_count(schema_int: Schema, file_int: str) -> None:
+    result_table = project(Schema(), [file_int, file_int], table_schema=schema_int)
+
+    assert result_table.num_columns == 0
+    assert result_table.num_rows == 6
+
+
+def test_projection_no_columns_with_filter(schema_int: Schema, file_int: str) -> None:
+    result_table = project(Schema(), [file_int], expr=GreaterThan("id", 0), table_schema=schema_int)
+
+    assert result_table.num_columns == 0
+    assert result_table.num_rows == 2
+
+
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
 def test_identity_transform_column_projection(tmp_path: str, catalog: InMemoryCatalog, with_field_ids: bool) -> None:
     # Test by adding a non-partitioned data file to a partitioned table, verifying partition value
@@ -3462,6 +3476,148 @@ def test_schema_downcast(table_schema_simple: Schema) -> None:
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Each file is valid for its table, but its column paths differ from the table's names.
+    nested_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(
+            2,
+            "address",
+            StructType(
+                NestedField(3, "street", StringType(), required=False),
+                NestedField(4, "zip", LongType(), required=False),
+            ),
+            required=False,
+        ),
+    )
+    list_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "tags", ListType(3, StringType(), element_required=False), required=False),
+    )
+    nested_file = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field(
+                "address",
+                pa.struct(
+                    [
+                        pa.field("street", pa.string(), metadata={"PARQUET:field_id": "3"}),
+                        pa.field("zip", pa.int64(), metadata={"PARQUET:field_id": "4"}),
+                    ]
+                ),
+                metadata={"PARQUET:field_id": "2"},
+            ),
+        ]
+    )
+    item_with_ids = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field(
+                "tags",
+                pa.list_(pa.field("item", pa.string(), metadata={"PARQUET:field_id": "3"})),
+                metadata={"PARQUET:field_id": "2"},
+            ),
+        ]
+    )
+    item_without_ids = pa.schema([pa.field("id", pa.int64()), pa.field("tags", pa.list_(pa.field("item", pa.string())))])
+    nested_data = {"id": [7, 8], "address": [{"street": "x", "zip": 98101}, {"street": "y", "zip": 10001}]}
+    list_data = {"id": [1, 2], "tags": [["a", "b"], ["c"]]}
+    nested_rows = [
+        {"id": 7, "address": {"street": "x", "postal_code": 98101}},
+        {"id": 8, "address": {"street": "y", "postal_code": 10001}},
+    ]
+    list_rows = [{"id": 1, "tags": ["a", "b"]}, {"id": 2, "tags": ["c"]}]
+
+    catalog.create_namespace("default")
+    shapes = [
+        # The table renames address.zip (field ID 4) after the file was written.
+        (
+            "renamed_nested",
+            nested_schema,
+            ("address.zip", "postal_code"),
+            nested_file,
+            nested_data,
+            True,
+            nested_rows,
+            {1: 2, 3: 2, 4: 2},
+        ),
+        # Legacy writers name the list element "item"; the table calls it "element" (field ID 3).
+        ("item_with_ids", list_schema, None, item_with_ids, list_data, False, list_rows, {1: 2, 3: 3}),
+        ("item_without_ids", list_schema, None, item_without_ids, list_data, False, list_rows, {1: 2, 3: 3}),
+    ]
+    for name, table_schema, rename, file_schema, data, compliant, rows, value_counts in shapes:
+        identifier = f"default.add_files_{name}"
+        catalog.create_table(identifier, schema=table_schema)
+        if rename is not None:
+            with catalog.load_table(identifier).update_schema() as update:
+                update.rename_column(*rename)
+        file_loc = f"{tmp_path}/{name}.parquet"
+        pq.write_table(pa.table(data, schema=file_schema), file_loc, use_compliant_nested_type=compliant)
+
+        catalog.load_table(identifier).add_files([file_loc])
+
+        table = catalog.load_table(identifier)
+        assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == rows
+        assert dict(table.inspect.files().to_pylist()[0]["value_counts"]) == value_counts
+
+
+def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # The file's "a" is field ID 2 and its "b" is field ID 1, the reverse of the table, as after renames.
+    # Its bounds have to be recorded by field ID, or both filters below prune the file.
+    catalog.create_namespace("default")
+    identifier = "default.add_files_swapped_field_ids"
+    catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "a", LongType(), required=False), NestedField(2, "b", LongType(), required=False)),
+    )
+    file_schema = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+        ]
+    )
+    file_loc = f"{tmp_path}/swapped.parquet"
+    pq.write_table(pa.table({"a": [1], "b": [2]}, schema=file_schema), file_loc)
+
+    catalog.load_table(identifier).add_files([file_loc])
+
+    table = catalog.load_table(identifier)
+    for row_filter in ("a = 2", "b = 1"):
+        assert table.scan(row_filter=row_filter).to_arrow().to_pylist() == [{"a": 2, "b": 1}]
+
+
+def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    table_schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", StringType(), required=False),
+    )
+    field_a = pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "1"})
+    field_b = pa.field("b", pa.string(), metadata={"PARQUET:field_id": "2"})
+    field_extra = pa.field("extra", pa.int64(), metadata={"PARQUET:field_id": "3"})
+
+    catalog.create_namespace("default")
+    shapes = [
+        # The file has a column with field ID 3, which the table does not have.
+        ("extra_column", False, pa.schema([field_a, field_b, field_extra]), {"a": [5], "b": ["p"], "extra": [9]}, "extra"),
+        # The table dropped field ID 1 and added a new column named "a" (field ID 3). The file's "a" is still field ID 1.
+        # Before this change, its statistics were recorded under the new "a", so a scan for "a IS NULL" pruned the file.
+        ("same_name_new_id", True, pa.schema([field_a, field_b]), {"a": [5], "b": ["p"]}, "a"),
+    ]
+    for name, drop_and_add_a, file_schema, data, missing in shapes:
+        identifier = f"default.add_files_rejects_{name}"
+        catalog.create_table(identifier, schema=table_schema)
+        if drop_and_add_a:
+            with catalog.load_table(identifier).update_schema() as update:
+                update.delete_column("a")
+            with catalog.load_table(identifier).update_schema() as update:
+                update.add_column("a", LongType())
+        file_loc = f"{tmp_path}/{name}.parquet"
+        pq.write_table(pa.table(data, schema=file_schema), file_loc)
+
+        with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
+            catalog.load_table(identifier).add_files([file_loc])
+
+
 def test_partition_for_demo() -> None:
     test_pa_schema = pa.schema([("year", pa.int64()), ("n_legs", pa.int64()), ("animal", pa.string())])
     test_schema = Schema(
@@ -3558,6 +3714,34 @@ def test_partition_for_deep_nested_field() -> None:
     assert partition_values == {"data-1", "data-2"}
 
 
+def test_determine_partitions_identity_nan_sign_bits() -> None:
+    for field_type in (DoubleType(), FloatType()):
+        schema = Schema(
+            NestedField(id=1, name="id", field_type=IntegerType(), required=False),
+            NestedField(id=2, name="value", field_type=field_type, required=False),
+        )
+        spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        arrow_table = pa.Table.from_pydict(
+            {"id": [1, 2, 3, 4], "value": [float("nan"), -float("nan"), 1.0, None]},
+            schema=schema.as_arrow(),
+        )
+
+        partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+        # Both NaNs are one partition value, so each row is in exactly one partition
+        rows_by_partition = sorted(
+            (repr(p.partition_key.partition[0]), sorted(p.arrow_table_partition["id"].to_pylist())) for p in partitions
+        )
+        assert rows_by_partition == [("1.0", [3]), ("None", [4]), ("nan", [1, 2])], field_type
+
+        # Only the partition value is normalized, the data keeps the sign bit of each NaN
+        nan_partition = next(p for p in partitions if repr(p.partition_key.partition[0]) == "nan")
+        assert [struct.pack(">d", v).hex() for v in nan_partition.arrow_table_partition["value"].to_pylist()] == [
+            "7ff8000000000000",
+            "fff8000000000000",
+        ], field_type
+
+
 def test_determine_partitions_identity_nan() -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=IntegerType(), required=False),
@@ -3576,6 +3760,27 @@ def test_determine_partitions_identity_nan() -> None:
         repr(p.partition_key.partition[0]): sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions
     }
     assert rows_by_partition == {"1.0": [1], "nan": [2, 4], "None": [3]}
+
+
+def test_determine_partitions_identity_signed_zero() -> None:
+    for field_type in (DoubleType(), FloatType()):
+        schema = Schema(
+            NestedField(id=1, name="id", field_type=IntegerType(), required=False),
+            NestedField(id=2, name="value", field_type=field_type, required=False),
+        )
+        spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        arrow_table = pa.Table.from_pydict(
+            {"id": [1, 2, 3, 4], "value": [-0.0, 0.0, 1.0, -0.0]},
+            schema=schema.as_arrow(),
+        )
+
+        partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+        # -0.0 == 0.0, but they are separate partitions, so each row must land in exactly one of them
+        rows_by_partition = {
+            repr(p.partition_key.partition[0]): sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions
+        }
+        assert rows_by_partition == {"-0.0": [1, 4], "0.0": [2], "1.0": [3]}, field_type
 
 
 def test_determine_partitions_with_column_named_like_partition_helper() -> None:
@@ -6965,6 +7170,7 @@ def test_to_arrow_batch_reader_preserves_dictionary_columns(tmpdir: str) -> None
     assert pa.types.is_dictionary(result.schema.field("label").type), (
         f"expected dictionary type, got {result.schema.field('label').type}"
     )
+    assert result.schema.field("label").metadata == arrow_schema.field("label").metadata
     # id is not in dictionary_columns — must remain int32
     assert result.schema.field("id").type == pa.int32()
     # Values must be identical to the source data

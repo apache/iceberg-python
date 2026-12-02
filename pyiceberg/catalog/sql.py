@@ -29,6 +29,7 @@ from sqlalchemy import (
     String,
     create_engine,
     delete,
+    func,
     insert,
     select,
     text,
@@ -576,13 +577,19 @@ class SqlCatalog(MetastoreCatalog):
         namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
 
+        # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
+        # so the prefix is also compared with "=", which follows the same rules as the exact lookups
+        prefix = f"{namespace}."
         with Session(self.engine) as session:
             stmt = (
                 select(IcebergTables)
                 .where(
                     IcebergTables.catalog_name == self.name,
                     (IcebergTables.table_namespace == namespace)
-                    | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
                 .limit(1)
             )
@@ -594,7 +601,10 @@ class SqlCatalog(MetastoreCatalog):
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
                     (IcebergNamespaceProperties.namespace == namespace)
-                    | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
                 .limit(1)
             )
@@ -781,9 +791,9 @@ class SqlCatalog(MetastoreCatalog):
             raise NoSuchNamespaceError(f"Namespace {namespace_str} does not exists")
 
         current_properties = self.load_namespace_properties(namespace=namespace)
-        properties_update_summary = self._get_updated_props_and_update_summary(
+        properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
-        )[0]
+        )
 
         with Session(self.engine) as session:
             if removals:
@@ -815,6 +825,18 @@ class SqlCatalog(MetastoreCatalog):
                 ]
                 insert_stmt = insert(IcebergNamespaceProperties).values(insert_stmt_values)
                 session.execute(insert_stmt)
+
+            if properties_update_summary.removed and not updated_properties:
+                # A namespace without tables only exists through its properties
+                for key, value in IcebergNamespaceProperties.NAMESPACE_MINIMAL_PROPERTIES.items():
+                    session.add(
+                        IcebergNamespaceProperties(
+                            catalog_name=self.name,
+                            namespace=namespace_str,
+                            property_key=key,
+                            property_value=value,
+                        )
+                    )
             session.commit()
         return properties_update_summary
 
