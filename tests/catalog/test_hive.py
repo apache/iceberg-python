@@ -1351,8 +1351,8 @@ def test_hive_lock_check_java_millisecond_properties() -> None:
         HIVE_CATALOG_NAME,
         uri=HIVE_METASTORE_FAKE_URL,
         **{
-            LOCK_CHECK_MIN_WAIT_TIME_MS: 100,
-            LOCK_CHECK_MAX_WAIT_TIME_MS: 500,
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
         },
     )
 
@@ -1365,10 +1365,10 @@ def test_hive_lock_check_native_properties_take_precedence() -> None:
         HIVE_CATALOG_NAME,
         uri=HIVE_METASTORE_FAKE_URL,
         **{
-            LOCK_CHECK_MIN_WAIT_TIME: 1.5,
-            LOCK_CHECK_MIN_WAIT_TIME_MS: 100,
-            LOCK_CHECK_MAX_WAIT_TIME: 2.5,
-            LOCK_CHECK_MAX_WAIT_TIME_MS: 500,
+            LOCK_CHECK_MIN_WAIT_TIME: "1.5",
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME: "2.5",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
         },
     )
 
