@@ -152,6 +152,17 @@ default-groups = [
     "dev",
 ]
 
+[tool.cibuildwheel]
+before-test = "uv sync --directory {project} --only-group dev --no-install-project"
+test-command = "uv run --directory {project} pytest tests/avro/test_decoder.py"
+
+# The locked dev group (pyarrow 25.0.1, numpy 2.4.6) has no CPython 3.15 wheels
+# yet, so test the cp315 wheels against the wheel and its runtime dependencies.
+[[tool.cibuildwheel.overrides]]
+select = "cp315-*"
+before-test = ""
+test-command = "python {project}/dev/cibw_smoke_test.py"
+
 [build-system]
 requires = ["setuptools>=83.0.0", "wheel", "Cython>=3.0.0"]
 build-backend = "setuptools.build_meta"
