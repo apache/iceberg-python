@@ -2291,7 +2291,7 @@ tbl.incremental_append_scan(
 
 Both bounds are optional. Without an end, the scan reads up to the current snapshot, and without a start, from the end snapshot's oldest ancestor. The start must be an earlier snapshot in the end snapshot's history, or a `ValueError` is raised. When polling for new rows, skip the scan if the current snapshot is still the last one read, because a start equal to the end raises.
 
-To include the start snapshot, use `from_snapshot_id_inclusive()`:
+The range can also be set with builder methods, which additionally support an inclusive start:
 
 ```python
 tbl.incremental_append_scan().from_snapshot_id_inclusive(snapshot_id).to_arrow()
