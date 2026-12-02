@@ -193,6 +193,11 @@ def test_inspect_files_of_empty_table_with_uuid_column(catalog: InMemoryCatalog)
     assert tbl.inspect.files().num_rows == 0
     assert tbl.inspect.all_files().num_rows == 0
 
+    # A snapshot without manifests
+    tbl.append(pa.table({"u": pa.array([], pa.uuid())}))
+    assert tbl.inspect.files().num_rows == 0
+    assert tbl.inspect.all_files().num_rows == 0
+
 
 def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCatalog) -> None:
     schema = Schema(

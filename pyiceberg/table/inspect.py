@@ -920,7 +920,7 @@ class InspectTable:
             )
         )
         if not results:
-            return self._get_files_schema().empty_table()
+            return _from_pylist([], self._get_files_schema())
         return pa.concat_tables(results)
 
     def files(self, snapshot_id: int | None = None) -> pa.Table:
@@ -1007,7 +1007,7 @@ class InspectTable:
 
         unique_manifests = {(manifest.manifest_path, manifest) for manifest_list in manifest_lists for manifest in manifest_list}
         if not unique_manifests:
-            return self._get_files_schema().empty_table()
+            return _from_pylist([], self._get_files_schema())
 
         file_lists = executor.map(
             lambda args: self._get_files_from_manifest(*args), [(manifest, data_file_filter) for _, manifest in unique_manifests]
