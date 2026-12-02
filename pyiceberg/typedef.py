@@ -192,7 +192,7 @@ class Record(StructProtocol):
         if unknown_fields := arguments.keys() - field_names:
             raise TypeError(f"Unexpected {cls.__name__} fields: {', '.join(sorted(unknown_fields))}")
         return cls(
-            *[arguments[field.name] if field.name in arguments else field._initial_default_value for field in struct.fields]
+            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields]
         )
 
     def __init__(self, *data: Any) -> None:

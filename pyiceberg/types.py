@@ -471,11 +471,16 @@ class NestedField(IcebergType):
         data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
         data["write-default"] = data["write-default"] if "write-default" in data else write_default
         super().__init__(**data)
-        self._initial_default_value = self.initial_default
-        if self.initial_default is not None and isinstance(self.field_type, (DateType, TimeType, TimestampType, TimestamptzType)):
+        self._initial_default_value = None
+        if self.initial_default is not None:
             from pyiceberg.expressions.literals import literal
 
             self._initial_default_value = literal(self.initial_default).to(self.field_type).value
+
+    @property
+    def initial_default_value(self) -> Any:
+        """The initial-default as bound literals hold it: days or microseconds for temporal types."""
+        return self._initial_default_value
 
     @model_serializer()
     def serialize_model(self) -> dict[str, Any]:

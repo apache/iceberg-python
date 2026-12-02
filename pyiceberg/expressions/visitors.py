@@ -926,7 +926,7 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
             field_value = (
                 self.projected_field_values[field_id]
                 if field.field_id in self.projected_field_values
-                else field._initial_default_value
+                else field.initial_default_value
             )
             return (
                 AlwaysTrue()

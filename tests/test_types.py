@@ -579,8 +579,10 @@ def test_nested_field_initial_default_internal_value() -> None:
     ]:
         field = NestedField(1, "f", field_type, initial_default=default)
         assert field.initial_default == value
-        assert field._initial_default_value == internal
-        assert NestedField.model_validate_json(field.model_dump_json())._initial_default_value == internal
+        assert field.initial_default_value == internal
+        assert NestedField.model_validate_json(field.model_dump_json()).initial_default_value == internal
+    with pytest.raises(ValueError, match=r"Could not convert 1\.2 into a decimal\(9, 2\)"):
+        NestedField(1, "f", DecimalType(9, 2), initial_default="1.2")
 
 
 def test_serialization_nestedfield() -> None:
