@@ -89,10 +89,18 @@ S3_RETRY_STRATEGY_IMPL = "s3.retry-strategy-impl"
 S3_ALLOW_DELAYED_OPEN = "s3.allow-delayed-open"
 S3_SERVER_SIDE_ENCRYPTION = "s3.server-side-encryption"
 S3_SSE_KMS_KEY_ID = "s3.sse-kms-key-id"
+S3_SSE_TYPE = "s3.sse.type"
+S3_SSE_KEY = "s3.sse.key"
 S3_PATH_STYLE_ACCESS = "s3.path-style-access"
 S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
 S3_CONNECT_TIMEOUT_MS = "http-client.connection-timeout-ms"
 S3_SOCKET_TIMEOUT_MS = "http-client.socket-timeout-ms"
+
+S3_SSE_TYPE_TO_ENCRYPTION = {
+    "s3": "AES256",
+    "kms": "aws:kms",
+    "dsse-kms": "aws:kms:dsse",
+}
 HDFS_HOST = "hdfs.host"
 HDFS_PORT = "hdfs.port"
 HDFS_USER = "hdfs.user"
@@ -151,6 +159,16 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
 
     if S3_REQUEST_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_SOCKET_TIMEOUT_MS)) is not None:
         resolved[S3_REQUEST_TIMEOUT] = str(timeout_ms / 1000)
+
+    if S3_SERVER_SIDE_ENCRYPTION not in resolved and (sse_type := resolved.get(S3_SSE_TYPE)) not in (None, ""):
+        normalized_sse_type = str(sse_type).lower()
+        if normalized_sse_type != "none":
+            if (encryption := S3_SSE_TYPE_TO_ENCRYPTION.get(normalized_sse_type)) is None:
+                raise ValueError(f"Unsupported {S3_SSE_TYPE}: {sse_type}")
+            resolved[S3_SERVER_SIDE_ENCRYPTION] = encryption
+            if normalized_sse_type in ("kms", "dsse-kms") and S3_SSE_KMS_KEY_ID not in resolved:
+                if (sse_key := resolved.get(S3_SSE_KEY)) not in (None, ""):
+                    resolved[S3_SSE_KMS_KEY_ID] = sse_key
 
     return resolved
 
