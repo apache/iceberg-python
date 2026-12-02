@@ -961,6 +961,12 @@ def test_update_schema_prefers_full_name_column_property(catalog: Catalog) -> No
         table.append(pa.table({"pts": [[{"lat": 1}]]}))
         assert [task.file.value_counts for task in table.scan().plan_files()] == [{}]
 
+    # A short-name key alone moves to the full name, as in Java
+    table = catalog.create_table("default.short_only", schema=schema, properties=short_name)
+    with table.update_schema() as update:
+        update.rename_column("points", "pts")
+    assert table.properties == {"write.metadata.metrics.column.pts.element.lat": "full"}
+
 
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
