@@ -84,6 +84,7 @@ Iceberg tables support table properties to configure table behavior.
 | `write.parquet.row-group-limit`          | Number of rows                     | 1048576                    | The upper bound of the number of entries within a single row group                                                                                   |
 | `write.parquet.page-size-bytes`          | Size in bytes                      | 1MB                        | Set a target threshold for the approximate encoded size of data pages within a column chunk                                                          |
 | `write.parquet.page-row-limit`           | Number of rows                     | 20000                      | Set a target threshold for the maximum number of rows within a column chunk                                                                          |
+| `write.parquet.page-index-enabled`       | Boolean                            | True                       | Write Parquet column and offset indexes so readers can skip non-matching pages during predicate evaluation. Set to false to disable                     |
 | `write.parquet.dict-size-bytes`          | Size in bytes                      | 2MB                        | Set the dictionary page size limit per row group                                                                                                     |
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
@@ -182,8 +183,16 @@ For the FileIO there are several configuration options available:
 | s3.server-side-encryption   | aws:kms                    | Configure server-side encryption (e.g. `AES256` or `aws:kms`). Only supported by `FsspecFileIO`.                                                                                                                                     |
 | s3.sse-kms-key-id           | alias/my-key               | Configure the SSE-KMS key id (or ARN) for multipart uploads. Only supported by `FsspecFileIO`.                                                                                                                                                               |
 | s3.ssl.ca-cert              | /etc/ssl/certs/ca.pem      | Path to a CA certificate bundle used to verify TLS connections to the S3 endpoint. Only supported by `PyArrowFileIO`, and requires pyarrow 21.0.0 or later. |
+| s3.allow-delayed-open       | True                       | Whether file-open methods may return before the object is actually opened. When enabled, writes of objects smaller than the multipart part size (10 MiB) are sent as a single `PutObject` request instead of a multipart upload (3 requests). Errors such as a missing bucket are then reported on write or close instead of on open. Only supported by `PyArrowFileIO`, and requires pyarrow 21.0.0 or later. |
 
 <!-- markdown-link-check-enable-->
+
+Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
+
+```sh
+export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+```
 
 ### HDFS
 
@@ -415,6 +424,7 @@ catalog:
 | warehouse           | myWarehouse                      | Warehouse location or identifier to request from the catalog service. May be used to determine server-side overrides, such as the warehouse location. |
 | snapshot-loading-mode | refs                           | The snapshots to return in the body of the metadata. Setting the value to `all` would return the full set of snapshots currently valid for the table. Setting the value to `refs` would load all snapshots referenced by branches or tags. |
 | `header.X-Iceberg-Access-Delegation` | `vended-credentials` | Signal to the server that the client supports delegated access via a comma-separated list of access mechanisms. The server may choose to supply access via any or none of the requested mechanisms. When using `vended-credentials`, the server provides temporary credentials to the client. When using `remote-signing`, the server signs requests on behalf of the client. (default: `vended-credentials`) |
+| s3.remote-signing-enabled | false | Set to `false` to turn off S3 remote signing for this catalog, even when the server returns `s3.signer` in its config. Useful when the client already has its own S3 credentials. (default: `true`) |
 | view-endpoints-supported | false                           | For backwards compatibility with older REST servers. Set to `true` if the server supports view endpoints but doesn't send the `endpoints` field in the ConfigResponse. |
 | scan-planning-mode | client | When set to `server`, and the catalog advertises the plan-table-scan endpoint, `table.scan()` uses REST server-side scan planning. May be set by the client, returned by the catalog via `GET /v1/config` defaults/overrides, or returned per table in the `config` of the `loadTable` response. The `loadTable` value takes precedence over the catalog-level value, which lets a server request server-side planning only for specific tables. Async plans (`status=submitted`) are polled via `GET .../plan/{plan-id}` until terminal state (completed / failed / cancelled). |
 | rest-scan-planning.poll-timeout-ms | 300000 | Maximum time to wait for an async scan plan to complete before failing (default: 5 minutes). |

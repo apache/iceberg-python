@@ -242,7 +242,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             raise ValueError(f"Incompatible change: cannot add required column: {'.'.join(path)}")
 
         # update tracking for moves
-        self._added_name_to_id[full_name] = new_id
+        self._added_name_to_id[full_name if self._case_sensitive else full_name.lower()] = new_id
         self._id_to_parent[new_id] = parent_full_path
 
         field = NestedField(
@@ -473,6 +473,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValidationError(f"Cannot change column type: {field.field_type} is not a primitive")
 
             if not self._allow_incompatible_changes and field.field_type != field_type:
+                # promote() is the one place for the allowed type changes. It also allows string <-> binary and
+                # fixed(16) -> uuid, which are not in the spec, see the comments there.
                 try:
                     promote(field.field_type, field_type)
                 except ResolveError as e:
@@ -506,11 +508,12 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         return self
 
     def _find_for_move(self, name: str) -> int | None:
-        field = self._schema._find_field_or_none(name, self._case_sensitive)
-        if field is not None:
-            return field.field_id
+        # A column added in this update shadows a deleted column with the same name
+        if (added_id := self._added_name_to_id.get(name if self._case_sensitive else name.lower())) is not None:
+            return added_id
 
-        return self._added_name_to_id.get(name)
+        field = self._schema._find_field_or_none(name, self._case_sensitive)
+        return field.field_id if field is not None else None
 
     def _move(self, move: _Move) -> None:
         if parent_name := self._id_to_parent.get(move.field_id):
@@ -635,6 +638,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # Check if it is different current schema ID
         if existing_schema_id != self._schema.schema_id:
+            new_schema.check_format_version_compatibility(self._transaction.table_metadata.format_version)
             requirements += (AssertCurrentSchemaId(current_schema_id=self._schema.schema_id),)
             if existing_schema_id is None:
                 updates += (
