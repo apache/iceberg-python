@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=redefined-outer-name,arguments-renamed,fixme
-import importlib
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -26,6 +26,10 @@ import pytest
 import pyiceberg.manifest as manifest_module
 from pyiceberg.avro.codecs import AvroCompressionCodec
 from pyiceberg.avro.file import DEFAULT_SYNC_INTERVAL, AvroFile, AvroOutputFile
+from pyiceberg.conversions import to_bytes
+from pyiceberg.encryption.key_metadata import StandardKeyMetadata
+from pyiceberg.encryption.manager import EncryptionManager
+from pyiceberg.encryption.stream import _encrypt_ags1
 from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
@@ -43,15 +47,18 @@ from pyiceberg.manifest import (
     _inherit_from_manifest,
     _manifests,
     clear_manifest_cache,
+    construct_partition_summaries,
     read_manifest_list,
     write_manifest,
     write_manifest_list,
 )
-from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
+from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record, TableVersion
-from pyiceberg.types import IntegerType, ListType, LongType, NestedField, StructType
+from pyiceberg.types import DoubleType, FloatType, IntegerType, ListType, LongType, NestedField, StructType
+from tests.encryption.memory_kms import MemoryKeyManagementClient
 
 
 @pytest.fixture(autouse=True)
@@ -228,6 +235,75 @@ def test_fetch_manifest_entry_with_filter(generated_manifest_entry_file: str) ->
     assert len(no_match) == 0
 
 
+@pytest.mark.parametrize(
+    "status, expected",
+    [(ManifestEntryStatus.ADDED, True), (ManifestEntryStatus.EXISTING, True), (ManifestEntryStatus.DELETED, False)],
+)
+def test_manifest_entry_is_live(status: ManifestEntryStatus, expected: bool) -> None:
+    assert ManifestEntry.from_args(status=status).is_live() is expected
+
+
+def test_fetch_manifest_entry_inherits_first_row_id(tmp_path: Path) -> None:
+    """Data files inherit first row IDs from data manifests in file order, and have them cleared otherwise."""
+    io = PyArrowFileIO()
+    manifest_path = str(tmp_path / "manifest.avro")
+
+    def entry(status: ManifestEntryStatus, record_count: int, first_row_id: int | None = None) -> ManifestEntry:
+        return ManifestEntry.from_args(
+            _table_format_version=3,
+            status=status,
+            snapshot_id=25,
+            sequence_number=1,
+            file_sequence_number=1,
+            data_file=DataFile.from_args(
+                _table_format_version=3,
+                content=DataFileContent.DATA,
+                file_path=f"s3://bucket/data-{record_count}.parquet",
+                file_format=FileFormat.PARQUET,
+                partition=Record(),
+                record_count=record_count,
+                file_size_in_bytes=1024,
+                first_row_id=first_row_id,
+            ),
+        )
+
+    with AvroOutputFile[ManifestEntry](
+        output_file=io.new_output(manifest_path),
+        file_schema=MANIFEST_ENTRY_SCHEMAS[3],
+        record_schema=MANIFEST_ENTRY_SCHEMAS[3],
+        schema_name="manifest_entry",
+        metadata={"format-version": "3"},
+    ) as writer:
+        writer.write_block(
+            [
+                entry(ManifestEntryStatus.ADDED, 10),
+                entry(ManifestEntryStatus.EXISTING, 5, first_row_id=500),
+                entry(ManifestEntryStatus.DELETED, 7),
+                entry(ManifestEntryStatus.ADDED, 3),
+            ]
+        )
+
+    def first_row_ids(
+        manifest_first_row_id: int | None, discard_deleted: bool, content: ManifestContent = ManifestContent.DATA
+    ) -> list[int | None]:
+        manifest = ManifestFile.from_args(
+            manifest_path=manifest_path,
+            manifest_length=0,
+            partition_spec_id=0,
+            content=content,
+            added_snapshot_id=25,
+            sequence_number=1,
+            min_sequence_number=1,
+            first_row_id=manifest_first_row_id,
+        )
+        return [e.data_file.first_row_id for e in manifest.fetch_manifest_entry(io, discard_deleted=discard_deleted)]
+
+    assert first_row_ids(1000, discard_deleted=False) == [1000, 500, None, 1010]
+    assert first_row_ids(1000, discard_deleted=True) == [1000, 500, 1010]
+    assert first_row_ids(None, discard_deleted=False) == [None, None, None, None]
+    assert first_row_ids(1000, discard_deleted=False, content=ManifestContent.DELETES) == [None, None, None, None]
+
+
 def test_read_manifest_entry_v3_fields(tmp_path: Path) -> None:
     io = PyArrowFileIO()
 
@@ -257,6 +333,7 @@ def test_read_manifest_entry_v3_fields(tmp_path: Path) -> None:
             added_snapshot_id=25,
             sequence_number=1,
             min_sequence_number=1,
+            first_row_id=0,
         )
         return manifest.fetch_manifest_entry(io)[0].data_file
 
@@ -504,6 +581,97 @@ def test_read_manifest_v2(generated_manifest_file_file_v2: str) -> None:
     assert entry.file_sequence_number == 3
     assert entry.snapshot_id == 8744736658442914487
     assert entry.status == ManifestEntryStatus.ADDED
+
+
+def test_read_encrypted_manifest_list(generated_manifest_file_file_v2: str, tmp_path: Path) -> None:
+    io = load_file_io()
+    kms = MemoryKeyManagementClient()
+    kms.add_master_key("master-1")
+    encryption_manager = EncryptionManager(kms, "master-1")
+
+    key_metadata = encryption_manager.generate_key_metadata()
+    encrypted = _encrypt_ags1(Path(generated_manifest_file_file_v2).read_bytes(), key_metadata)
+    manifest_list = tmp_path / "manifest-list.avro"
+    manifest_list.write_bytes(encrypted)
+    key_id = encryption_manager.encrypt_manifest_list_key_metadata(replace(key_metadata, file_length=len(encrypted)))
+
+    plaintext = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        timestamp_ms=1602638573590,
+        manifest_list=generated_manifest_file_file_v2,
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+    )
+    snapshot = plaintext.model_copy(update={"manifest_list": str(manifest_list), "key_id": key_id})
+
+    assert snapshot.manifests(io, encryption_manager) == plaintext.manifests(io)
+
+
+def test_read_encrypted_manifest_list_without_encryption_manager(generated_manifest_file_file_v2: str) -> None:
+    snapshot = Snapshot(
+        snapshot_id=25,
+        timestamp_ms=1602638573590,
+        manifest_list=generated_manifest_file_file_v2,
+        summary=Summary(Operation.APPEND),
+        key_id="key",
+    )
+
+    with pytest.raises(ValueError, match="Snapshot 25 is encrypted, but no encryption manager was provided"):
+        snapshot.manifests(load_file_io())
+
+
+def test_read_encrypted_manifest(generated_manifest_entry_file: str, tmp_path: Path) -> None:
+    io = load_file_io()
+    key_metadata = StandardKeyMetadata.generate()
+    encrypted = _encrypt_ags1(Path(generated_manifest_entry_file).read_bytes(), key_metadata)
+    encrypted_path = tmp_path / "manifest.avro"
+    encrypted_path.write_bytes(encrypted)
+    key_metadata = replace(key_metadata, file_length=len(encrypted))
+
+    def manifest(path: str, key_metadata: bytes | None) -> ManifestFile:
+        return ManifestFile.from_args(
+            manifest_path=path,
+            manifest_length=0,
+            partition_spec_id=0,
+            added_snapshot_id=0,
+            sequence_number=0,
+            partitions=[],
+            key_metadata=key_metadata,
+        )
+
+    expected = manifest(generated_manifest_entry_file, None).fetch_manifest_entry(io, discard_deleted=False)
+    assert manifest(str(encrypted_path), key_metadata.to_bytes()).fetch_manifest_entry(io, discard_deleted=False) == expected
+
+    wrong_key = replace(key_metadata, encryption_key=bytes(16))
+    with pytest.raises(ValueError, match="GCM tag check failed"):
+        manifest(str(encrypted_path), wrong_key.to_bytes()).fetch_manifest_entry(io)
+
+    with pytest.raises(ValueError, match="No schema found in Avro file headers"):
+        manifest(str(encrypted_path), None).fetch_manifest_entry(io)
+
+
+def test_read_manifest_encrypted_by_iceberg_rust() -> None:
+    """The manifest was encrypted by iceberg-rust, see tests/table/encryption/README.md."""
+    manifest = ManifestFile.from_args(
+        manifest_path=str(Path(__file__).parent.parent / "table" / "encryption" / "manifest-v3-encrypted.avro"),
+        manifest_length=3444,
+        partition_spec_id=0,
+        content=ManifestContent.DATA,
+        sequence_number=1,
+        min_sequence_number=1,
+        added_snapshot_id=1,
+        partitions=[],
+        key_metadata=bytes.fromhex("01203031323334353637383961626364656602206665646362613938373635343332313002e835"),
+    )
+
+    entries = manifest.fetch_manifest_entry(load_file_io())
+
+    assert [(entry.data_file.file_path, entry.data_file.record_count) for entry in entries] == [
+        ("s3://bucket/table/data/00000.parquet", 3),
+        ("s3://bucket/table/data/00001.parquet", 5),
+    ]
+    assert all(entry.status == ManifestEntryStatus.ADDED and entry.snapshot_id == 1 for entry in entries)
 
 
 def test_read_manifest_cache(generated_manifest_file_file_v2: str) -> None:
@@ -1269,6 +1437,21 @@ def test_write_manifest_min_sequence_number_zero(format_version: TableVersion) -
     assert manifest_file.min_sequence_number == 0
 
 
+def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None:
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    for field_type in (FloatType(), DoubleType()):
+        schema = Schema(NestedField(1, "x", field_type, required=False))
+        expected = PartitionFieldSummary.from_args(
+            contains_null=False,
+            contains_nan=False,
+            lower_bound=to_bytes(field_type, -0.0),
+            upper_bound=to_bytes(field_type, 0.0),
+        )
+        for values in ([0.0, -0.0], [-0.0, 0.0]):
+            summaries = construct_partition_summaries(spec, schema, [Record(value) for value in values])
+            assert summaries == [expected], (field_type, values)
+
+
 def test_inherit_from_manifest_snapshot_id() -> None:
     entry = ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
@@ -1376,53 +1559,45 @@ def test_clear_manifest_cache() -> None:
 def test_manifest_cache_can_be_disabled_with_size_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that manifest-cache-size=0 disables caching."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "0")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 0
+    assert manifest_module._manifest_cache.maxsize == 0
+    assert len(manifest_module._manifest_cache) == 0
+
+    io = PyArrowFileIO()
+
+    with TemporaryDirectory() as tmp_dir:
+        list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
+
+        manifests_first_call = manifest_module._manifests(io, list_path)
+        manifests_second_call = manifest_module._manifests(io, list_path)
+
         assert len(manifest_module._manifest_cache) == 0
-
-        io = PyArrowFileIO()
-
-        with TemporaryDirectory() as tmp_dir:
-            list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
-
-            manifests_first_call = manifest_module._manifests(io, list_path)
-            manifests_second_call = manifest_module._manifests(io, list_path)
-
-            assert len(manifest_module._manifest_cache) == 0
-            assert manifests_first_call[0] is not manifests_second_call[0]
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert manifests_first_call[0] is not manifests_second_call[0]
 
 
 def test_manifest_cache_respects_positive_env_size(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a positive manifest-cache-size enables a bounded cache."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "1")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 1
+    assert manifest_module._manifest_cache.maxsize == 1
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
 
-            manifests_first_call = manifest_module._manifests(io, first_list_path)
-            manifests_second_call = manifest_module._manifests(io, first_list_path)
+        manifests_first_call = manifest_module._manifests(io, first_list_path)
+        manifests_second_call = manifest_module._manifests(io, first_list_path)
 
-            assert manifests_first_call[0] is manifests_second_call[0]
-            assert len(manifest_module._manifest_cache) == 1
+        assert manifests_first_call[0] is manifests_second_call[0]
+        assert len(manifest_module._manifest_cache) == 1
 
-            manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, second_list_path)
 
-            assert len(manifest_module._manifest_cache) == 1
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 1
 
 
 def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1433,47 +1608,35 @@ def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.M
 
     monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
     monkeypatch.setenv("PYICEBERG_HOME", str(config_dir))
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 2
+    assert manifest_module._manifest_cache.maxsize == 2
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
-            third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+        third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
 
-            manifest_module._manifests(io, first_list_path)
-            manifest_module._manifests(io, second_list_path)
-            manifest_module._manifests(io, third_list_path)
+        manifest_module._manifests(io, first_list_path)
+        manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, third_list_path)
 
-            assert len(manifest_module._manifest_cache) == 2
-    finally:
-        monkeypatch.delenv("PYICEBERG_HOME", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 2
 
 
 def test_invalid_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that invalid manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "not-an-int")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
+        manifest_module._ManifestCache()
 
 
 def test_negative_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that negative manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "-1")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
+        manifest_module._ManifestCache()
