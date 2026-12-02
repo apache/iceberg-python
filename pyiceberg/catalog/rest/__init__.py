@@ -78,6 +78,8 @@ from pyiceberg.io import (
     AWS_REGION,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
+    S3_REMOTE_SIGNING_ENABLED,
+    S3_SIGNER,
     FileIO,
     load_file_io,
 )
@@ -100,7 +102,7 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, NullableList, NullableProperties, Properties
 from pyiceberg.types import transform_dict_value_to_str
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
@@ -378,8 +380,8 @@ _RETRY_ARGS = {
 class TableResponse(IcebergBaseModel):
     metadata_location: str | None = Field(alias="metadata-location", default=None)
     metadata: TableMetadata
-    config: Properties = Field(default_factory=dict)
-    storage_credentials: list[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
+    config: NullableProperties = Field(default_factory=dict)
+    storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
     labels: Labels = Field(default_factory=Labels)
 
 
@@ -390,7 +392,7 @@ class LoadCredentialsResponse(IcebergBaseModel):
 class ViewResponse(IcebergBaseModel):
     metadata_location: str = Field(..., alias="metadata-location")
     metadata: ViewMetadata
-    config: Properties = Field(default_factory=dict)
+    config: NullableProperties = Field(default_factory=dict)
     labels: Labels = Field(default_factory=Labels)
 
 
@@ -443,8 +445,8 @@ class RegisterViewRequest(IcebergBaseModel):
 
 
 class ConfigResponse(IcebergBaseModel):
-    defaults: Properties | None = Field(default_factory=dict)
-    overrides: Properties | None = Field(default_factory=dict)
+    defaults: NullableProperties = Field(default_factory=dict)
+    overrides: NullableProperties = Field(default_factory=dict)
     endpoints: set[Endpoint] | None = Field(default=None)
     idempotency_key_lifetime: str | None = Field(alias="idempotency-key-lifetime", default=None)
 
@@ -463,14 +465,7 @@ class ListNamespaceResponse(IcebergBaseModel):
 
 class NamespaceResponse(IcebergBaseModel):
     namespace: Identifier = Field()
-    properties: Properties = Field(default_factory=dict)
-
-    @field_validator("properties", mode="before")
-    @classmethod
-    def replace_none_with_dict(cls, v: Any) -> Properties:
-        if v is None:
-            return {}
-        return v
+    properties: NullableProperties = Field(default_factory=dict)
 
 
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
@@ -676,6 +671,10 @@ class RestCatalog(Catalog):
         table_properties: Properties = EMPTY_DICT,
     ) -> FileIO:
         merged_properties = {**table_properties, **self.properties, **properties}
+        # s3.remote-signing-enabled=false in the catalog config opts out of remote signing,
+        # even when the server config or vended credentials set a signer.
+        if not property_as_bool(self.properties, S3_REMOTE_SIGNING_ENABLED, True):
+            merged_properties.pop(S3_SIGNER, None)
         if self._auth_manager:
             merged_properties[AUTH_MANAGER] = self._auth_manager
         return load_file_io(merged_properties, location)
@@ -907,7 +906,7 @@ class RestCatalog(Catalog):
         tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
         return PlannedScanResult(
             tasks=tasks,
-            storage_credentials=list(response.storage_credentials or []),
+            storage_credentials=response.storage_credentials,
             plan_id=response.plan_id,
         )
 
@@ -1157,7 +1156,7 @@ class RestCatalog(Catalog):
 
                 url = str(request.url).split("?")[0]
                 query = str(parse.urlsplit(request.url).query)
-                params = dict(parse.parse_qsl(query))
+                params = dict(parse.parse_qsl(query, keep_blank_values=True))
 
                 # remove the connection header as it will be updated after signing
                 if "connection" in request.headers:
@@ -1453,11 +1452,10 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         tables: list[Identifier] = []
-        page_token: str | None = None
+        page_token: str = ""
 
         while True:
-            if page_token:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
             response = self._session.get(url, params=params)
             try:
                 response.raise_for_status()
@@ -1594,11 +1592,10 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         views: list[Identifier] = []
-        page_token: str | None = None
+        page_token: str = ""
 
         while True:
-            if page_token:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
 
             response = self._session.get(url, params=params)
             try:
@@ -1730,14 +1727,13 @@ class RestCatalog(Catalog):
             params["pageSize"] = str(page_size)
 
         namespaces: list[Identifier] = []
-        page_token: str | None = None
+        page_token: str = ""
 
         while True:
             if namespace_tuple:
                 # Query parameters are URL-encoded by requests, so the parts must not be quoted here as well
                 params["parent"] = self._namespace_separator.join(namespace_tuple)
-            if page_token:
-                params["pageToken"] = page_token
+            params["pageToken"] = page_token
             response = self._session.get(self.url(Endpoints.list_namespaces), params=params)
 
             try:
