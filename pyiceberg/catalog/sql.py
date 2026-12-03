@@ -571,7 +571,7 @@ class SqlCatalog(MetastoreCatalog):
         )
 
     @override
-        def namespace_exists(self, identifier: str | Identifier) -> bool:
+    def namespace_exists(self, identifier: str | Identifier) -> bool:
         namespace_tuple = Catalog.identifier_to_tuple(identifier)
         namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
@@ -589,14 +589,14 @@ class SqlCatalog(MetastoreCatalog):
                 IcebergTables.catalog_name == self.name,
                 (IcebergTables.table_namespace == namespace)
                 | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
-                )
+            )
             if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(tables_stmt)):
                 return True
             properties_stmt = select(IcebergNamespaceProperties.namespace).where(
                 IcebergNamespaceProperties.catalog_name == self.name,
                 (IcebergNamespaceProperties.namespace == namespace)
                 | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
-                )
+            )
             if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(properties_stmt)):
                 return True
         return False
