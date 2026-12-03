@@ -457,6 +457,62 @@ def test_invalid_schema_version_raises(warehouse: Path) -> None:
             schema_version="invalid",
         )
 
+    with pytest.raises(ValueError, match="Invalid schema_version"):
+        SqlCatalog(
+            name="test",
+            engine=None,
+            uri="sqlite:///:memory:",
+            warehouse=f"file://{warehouse}",
+            **{"jdbc.schema-version": "V2"},
+        )
+
+
+def test_java_jdbc_init_catalog_tables_property(alchemy_engine: Engine, catalog_name: str, catalog_uri: str) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    SqlCatalog(name=catalog_name, engine=None, uri=catalog_uri, **{"jdbc.init-catalog-tables": "false"})
+    confirm_no_tables_exist(alchemy_engine)
+
+    # Native init_catalog_tables takes precedence over jdbc.init-catalog-tables
+    SqlCatalog(
+        name=catalog_name,
+        engine=None,
+        uri=catalog_uri,
+        **{"init_catalog_tables": "false", "jdbc.init-catalog-tables": "true"},
+    )
+    confirm_no_tables_exist(alchemy_engine)
+
+    catalog = SqlCatalog(name=catalog_name, engine=None, uri=catalog_uri, **{"jdbc.init-catalog-tables": "true"})
+    confirm_all_tables_exist(catalog)
+
+
+def test_java_jdbc_schema_version_property(warehouse: Path) -> None:
+    uri = f"sqlite:///{warehouse.as_posix()}/test-jdbc-v1-migrate"
+    engine = _create_v0_db(uri)
+    assert "iceberg_type" not in get_columns(engine)
+
+    # Native schema_version='v0' takes precedence over jdbc.schema-version='V1'
+    catalog_v0 = SqlCatalog(
+        name="test",
+        engine=None,
+        uri=uri,
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.init-catalog-tables": "false", "schema_version": "v0", "jdbc.schema-version": "V1"},
+    )
+    assert "iceberg_type" not in get_columns(catalog_v0.engine)
+    assert catalog_v0._schema_version == "v0"
+
+    # Java uppercase 'V1' via jdbc.schema-version triggers migration
+    catalog_v1 = SqlCatalog(
+        name="test",
+        engine=None,
+        uri=uri,
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.init-catalog-tables": "false", "jdbc.schema-version": "V1"},
+    )
+    assert "iceberg_type" in get_columns(catalog_v1.engine)
+    assert catalog_v1._schema_version == "v1"
+
 
 def test_list_tables_works_on_v0_schema(warehouse: Path) -> None:
     """list_tables should work on V0 schemas without iceberg_type column."""
