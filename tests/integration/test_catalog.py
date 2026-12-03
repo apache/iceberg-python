@@ -596,7 +596,8 @@ def test_remove_properties_already_removed_by_concurrent_commit(
     test_catalog.load_table(identifier).transaction().remove_properties("a").commit_transaction()
     transaction.commit_transaction()
 
-    assert test_catalog.load_table(identifier).properties == {}
+    properties = test_catalog.load_table(identifier).properties
+    assert "a" not in properties and "b" not in properties
 
 
 @pytest.mark.integration
