@@ -585,14 +585,14 @@ class SqlCatalog(MetastoreCatalog):
         # This also avoids the SQL substr function, which SQL Server does
         # not support.
         with Session(self.engine) as session:
-            tables_stmt = select(IcebergTables.table_namespace).where()
+            tables_stmt = select(IcebergTables.table_namespace).where(
                 IcebergTables.catalog_name == self.name,
                 (IcebergTables.table_namespace == namespace)
                 | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
                 )
             if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(tables_stmt)):
                 return True
-            properties_stmt = select(IcebergNamespaceProperties.namespace).where()
+            properties_stmt = select(IcebergNamespaceProperties.namespace).where(
                 IcebergNamespaceProperties.catalog_name == self.name,
                 (IcebergNamespaceProperties.namespace == namespace)
                 | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
