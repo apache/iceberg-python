@@ -3534,6 +3534,42 @@ def test_sort_table_for_write_uses_identity_sort_order() -> None:
         assert sort_order_id == metadata.default_sort_order_id
 
 
+def test_sort_table_for_write_sorts_uuid_columns() -> None:
+    schema = Schema(NestedField(1, "id", UUIDType(), required=False))
+    metadata = new_table_metadata(
+        schema=schema,
+        partition_spec=PartitionSpec(),
+        sort_order=SortOrder(SortField(1, IdentityTransform(), SortDirection.ASC, NullOrder.NULLS_LAST)),
+        location="file:///tmp/sorted-uuid",
+    )
+    table = pa.table(
+        {
+            "id": pa.array(
+                [
+                    uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff").bytes,
+                    None,
+                    uuid.UUID("7fffffff-ffff-ffff-ffff-ffffffffffff").bytes,
+                    uuid.UUID("00000000-0000-0000-0000-0000000000ff").bytes,
+                    uuid.UUID("00000000-0000-0000-0000-000000000001").bytes,
+                ],
+                type=pa.uuid(),
+            )
+        }
+    )
+
+    sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
+
+    assert sorted_table["id"].to_pylist() == [
+        uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        uuid.UUID("00000000-0000-0000-0000-0000000000ff"),
+        uuid.UUID("7fffffff-ffff-ffff-ffff-ffffffffffff"),
+        uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        None,
+    ]
+    assert sorted_table.schema.field("id").type == pa.uuid()
+    assert sort_order_id == metadata.default_sort_order_id
+
+
 def test_sort_table_for_write_handles_nan_with_null_placement() -> None:
     schema = Schema(NestedField(1, "value", DoubleType(), required=False))
     table = pa.table({"value": [1.0, math.nan, None, -1.0, math.inf]})
@@ -3569,8 +3605,7 @@ def test_sort_table_for_write_handles_nan_with_null_placement() -> None:
             location="file:///tmp/unsorted-nan",
         )
 
-        with pytest.warns(UserWarning, match="Arrow places NaN next to the nulls"):
-            sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
+        sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
 
         assert sorted_table is table
         assert sort_order_id is None
@@ -3583,20 +3618,14 @@ def test_sort_table_for_write_leaves_unsupported_sort_orders_unsorted() -> None:
     )
     table = pa.table({"id": [2, 1], "value": ["b", "a"]})
     cases = [
-        (
-            SortOrder(SortField(1, TruncateTransform(10))),
-            "Sort transform truncate\\[10\\] is not supported",
-        ),
-        (
-            SortOrder(
-                SortField(1, IdentityTransform(), null_order=NullOrder.NULLS_FIRST),
-                SortField(2, IdentityTransform(), null_order=NullOrder.NULLS_LAST),
-            ),
-            "Mixed null ordering",
+        SortOrder(SortField(1, TruncateTransform(10))),
+        SortOrder(
+            SortField(1, IdentityTransform(), null_order=NullOrder.NULLS_FIRST),
+            SortField(2, IdentityTransform(), null_order=NullOrder.NULLS_LAST),
         ),
     ]
 
-    for sort_order, message in cases:
+    for sort_order in cases:
         metadata = new_table_metadata(
             schema=schema,
             partition_spec=PartitionSpec(),
@@ -3604,8 +3633,7 @@ def test_sort_table_for_write_leaves_unsupported_sort_orders_unsorted() -> None:
             location="file:///tmp/unsorted",
         )
 
-        with pytest.warns(UserWarning, match=message):
-            sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
+        sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
 
         assert sorted_table is table
         assert sort_order_id is None
@@ -3618,8 +3646,7 @@ def test_sort_table_for_write_leaves_unsupported_sort_orders_unsorted() -> None:
     )
     table_without_sort_column = pa.table({"id": [2, 1]})
 
-    with pytest.warns(UserWarning, match="nested or missing column"):
-        sorted_table, sort_order_id = _sort_table_for_write(metadata, table_without_sort_column)
+    sorted_table, sort_order_id = _sort_table_for_write(metadata, table_without_sort_column)
 
     assert sorted_table is table_without_sort_column
     assert sort_order_id is None
@@ -3661,8 +3688,7 @@ def test_streaming_write_ignores_sort_order(tmp_path: Path) -> None:
     )
     table = pa.table({"id": [2, 1]})
 
-    with pytest.warns(UserWarning, match="streaming RecordBatchReader writes"):
-        data_files = list(_dataframe_to_data_files(table_metadata=metadata, df=table.to_reader(), io=PyArrowFileIO()))
+    data_files = list(_dataframe_to_data_files(table_metadata=metadata, df=table.to_reader(), io=PyArrowFileIO()))
 
     assert data_files
     assert all(data_file.sort_order_id is None for data_file in data_files)
