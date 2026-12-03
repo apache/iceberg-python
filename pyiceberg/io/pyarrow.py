@@ -1013,11 +1013,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
         return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
+    def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
+        # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
+        # comparison and is_in kernels, so read the field as the Arrow type of its Iceberg type (large_string or large_binary)
+        return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
+
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return ~pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
