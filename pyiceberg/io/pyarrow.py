@@ -124,6 +124,7 @@ from pyiceberg.io import (
     S3_ROLE_SESSION_NAME,
     S3_SECRET_ACCESS_KEY,
     S3_SESSION_TOKEN,
+    S3_SSE_TYPE,
     S3_SSL_CA_CERT,
     FileIO,
     InputFile,
@@ -199,7 +200,6 @@ from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
-from pyiceberg.utils.transient import _TransientStateMixin
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 if TYPE_CHECKING:
@@ -408,15 +408,20 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
-class PyArrowFileIO(_TransientStateMixin, FileIO):
+class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
-    _transient_attrs = ("fs_by_scheme",)
+    _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def __init__(self, properties: Properties = EMPTY_DICT):
-        self._init_transient()
+        if properties.get(S3_SSE_TYPE) not in (None, ""):
+            logger.warning(
+                "%s is only supported by FsspecFileIO; PyArrowFileIO writes objects without server-side encryption.",
+                S3_SSE_TYPE,
+            )
         super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
 
     @staticmethod
@@ -1018,11 +1023,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
         return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
+    def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
+        # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
+        # comparison and is_in kernels, so read the field as the Arrow type of its Iceberg type (large_string or large_binary)
+        return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
+
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return ~pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -3559,6 +3569,10 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
             partition_array = partition_array.cast(partition_array.type.storage_type)
+        # Arrow groups floats by their bits, but NaNs with any sign or payload are one partition value
+        if pa.types.is_floating(partition_array.type):
+            nan = pa.scalar(math.nan, type=partition_array.type)
+            partition_array = pc.if_else(pc.is_nan(partition_array), nan, partition_array)
         arrow_table = arrow_table.append_column(name, partition_array)
 
     unique_partition_fields = arrow_table.select(partition_fields).group_by(partition_fields).aggregate([])

@@ -28,19 +28,24 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from io import SEEK_SET
 from types import TracebackType
 from typing import (
+    ClassVar,
     Protocol,
     runtime_checkable,
 )
 from urllib.parse import urlparse
 
-from pyiceberg.io.content_cache import ContentCache
+from cachetools import TTLCache, cached
+
 from pyiceberg.typedef import EMPTY_DICT, Properties
 from pyiceberg.utils.properties import property_as_bool, property_as_float, property_as_int
+from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +98,10 @@ S3_SSE_TYPE = "s3.sse.type"
 S3_SSE_KEY = "s3.sse.key"
 S3_PATH_STYLE_ACCESS = "s3.path-style-access"
 S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
-S3_CONNECT_TIMEOUT_MS = "http-client.connection-timeout-ms"
-S3_SOCKET_TIMEOUT_MS = "http-client.socket-timeout-ms"
+S3_APACHE_CONNECT_TIMEOUT_MS = "http-client.apache.connection-timeout-ms"
+S3_APACHE_SOCKET_TIMEOUT_MS = "http-client.apache.socket-timeout-ms"
+S3_URLCONNECTION_CONNECT_TIMEOUT_MS = "http-client.urlconnection.connection-timeout-ms"
+S3_URLCONNECTION_SOCKET_TIMEOUT_MS = "http-client.urlconnection.socket-timeout-ms"
 
 S3_SSE_TYPE_TO_ENCRYPTION = {
     "s3": "AES256",
@@ -144,6 +151,13 @@ IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT = 8 * 1024 * 1024
 IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT = 60_000
 
 
+def _first_property_as_float(properties: Properties, *names: str) -> float | None:
+    for name in names:
+        if (value := property_as_float(properties, name)) is not None:
+            return value
+    return None
+
+
 def _resolve_s3_properties(properties: Properties) -> Properties:
     resolved: Properties = dict(properties)
 
@@ -154,10 +168,18 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
     if S3_PROXY_URI not in resolved and (proxy_endpoint := resolved.get(S3_PROXY_ENDPOINT)) not in (None, ""):
         resolved[S3_PROXY_URI] = proxy_endpoint
 
-    if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_CONNECT_TIMEOUT_MS)) is not None:
+    if (
+        S3_CONNECT_TIMEOUT not in resolved
+        and (timeout_ms := _first_property_as_float(resolved, S3_APACHE_CONNECT_TIMEOUT_MS, S3_URLCONNECTION_CONNECT_TIMEOUT_MS))
+        is not None
+    ):
         resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
 
-    if S3_REQUEST_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, S3_SOCKET_TIMEOUT_MS)) is not None:
+    if (
+        S3_REQUEST_TIMEOUT not in resolved
+        and (timeout_ms := _first_property_as_float(resolved, S3_APACHE_SOCKET_TIMEOUT_MS, S3_URLCONNECTION_SOCKET_TIMEOUT_MS))
+        is not None
+    ):
         resolved[S3_REQUEST_TIMEOUT] = str(timeout_ms / 1000)
 
     if S3_SERVER_SIDE_ENCRYPTION not in resolved and (sse_type := resolved.get(S3_SSE_TYPE)) not in (None, ""):
@@ -326,7 +348,9 @@ class OutputFile(ABC):
         """
 
 
-def _content_cache_from_properties(properties: Properties) -> ContentCache | None:
+def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
+    """Return a function that reads files through a cache bounded by total size and entry age, or None when disabled."""
+    properties = io.properties
     if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
         return None
 
@@ -339,26 +363,34 @@ def _content_cache_from_properties(properties: Properties) -> ContentCache | Non
     expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
         properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
     )
-    return ContentCache(
-        max_total_bytes=max_total_bytes,
-        max_content_length=max_content_length,
-        expiration_interval_ms=expiration_interval_ms,
+    cache: TTLCache[str, bytes] = TTLCache(
+        maxsize=max_total_bytes,
+        ttl=expiration_interval_ms / 1000,
+        # Files over max_content_length count as larger than the cache, so cached() does not keep them
+        getsizeof=lambda data: len(data) if len(data) <= max_content_length else max_total_bytes + 1,
     )
 
+    @cached(cache, lock=threading.Lock())
+    def read(location: str) -> bytes:
+        with io.new_input(location).open() as stream:
+            return stream.read()
 
-class FileIO(ABC):
+    return read
+
+
+class FileIO(_TransientStateMixin, ABC):
     """A base class for FileIO implementations."""
 
     properties: Properties
+    _transient_attrs: ClassVar[tuple[str, ...]] = ("_read_cached",)
 
     def __init__(self, properties: Properties = EMPTY_DICT):
         self.properties = properties
-        self._content_cache = _content_cache_from_properties(properties)
+        self._init_transient()
 
-    @property
-    def content_cache(self) -> ContentCache | None:
-        """Return the cache for immutable metadata file contents, when enabled."""
-        return self._content_cache
+    def _init_transient(self) -> None:
+        # Unpickled FileIOs start with an empty cache
+        self._read_cached = _cached_reader(self)
 
     @abstractmethod
     def new_input(self, location: str) -> InputFile:

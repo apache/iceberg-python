@@ -370,12 +370,13 @@ def test_fsspec_s3_session_properties_force_virtual_addressing(
         )
 
 
-def test_fsspec_s3_accepts_java_client_properties() -> None:
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
     session_properties: Properties = {
         "s3.path-style-access": "false",
         "http-client.proxy-endpoint": "http://proxy:8080",
-        "http-client.connection-timeout-ms": "1500",
-        "http-client.socket-timeout-ms": "2500",
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
         "s3.endpoint": "http://localhost:9000",
         "s3.access-key-id": "admin",
         "s3.secret-access-key": "password",
