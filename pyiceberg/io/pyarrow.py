@@ -198,7 +198,6 @@ from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
-from pyiceberg.utils.transient import _TransientStateMixin
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 if TYPE_CHECKING:
@@ -407,15 +406,12 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
-class PyArrowFileIO(_TransientStateMixin, FileIO):
+class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
-    _transient_attrs = ("fs_by_scheme",)
-
-    def __init__(self, properties: Properties = EMPTY_DICT):
-        self._init_transient()
-        super().__init__(properties=properties)
+    _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
 
     @staticmethod
