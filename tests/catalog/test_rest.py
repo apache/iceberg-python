@@ -1616,6 +1616,56 @@ def test_load_table_200(rest_mock: Mocker, example_table_metadata_with_snapshot_
     assert actual == expected
 
 
+def test_load_table_with_read_restrictions_fails_closed(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={
+            **example_table_metadata_with_snapshot_v1_rest_json,
+            "read-restrictions": {"required-column-projections": [{"field-id": 1, "action": "replace-with-null"}]},
+        },
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NotImplementedError, match="read restrictions"):
+        catalog.load_table(("fokko", "table"))
+
+
+def test_load_table_with_required_row_filter_fails_closed(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={
+            **example_table_metadata_with_snapshot_v1_rest_json,
+            "read-restrictions": {"required-row-filter": {"type": "eq", "term": {"field-id": 1}, "value": 1}},
+        },
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NotImplementedError, match="read restrictions"):
+        catalog.load_table(("fokko", "table"))
+
+
+def test_load_table_with_empty_read_restrictions(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={**example_table_metadata_with_snapshot_v1_rest_json, "read-restrictions": {}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    assert catalog.load_table(("fokko", "table")).name() == ("fokko", "table")
+
+
 def test_load_table_200_loading_mode(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:

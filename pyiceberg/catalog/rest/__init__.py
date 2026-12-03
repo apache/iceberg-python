@@ -377,12 +377,29 @@ _RETRY_ARGS = {
 }
 
 
+class ReadRestrictions(IcebergBaseModel):
+    required_column_projections: list[dict[str, Any]] = Field(alias="required-column-projections", default_factory=list)
+    required_row_filter: dict[str, Any] | None = Field(alias="required-row-filter", default=None)
+
+    def is_empty(self) -> bool:
+        return not self.required_column_projections and self.required_row_filter is None
+
+
 class TableResponse(IcebergBaseModel):
     metadata_location: str | None = Field(alias="metadata-location", default=None)
     metadata: TableMetadata
     config: NullableProperties = Field(default_factory=dict)
     storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
+    read_restrictions: ReadRestrictions | None = Field(alias="read-restrictions", default=None)
     labels: Labels = Field(default_factory=Labels)
+
+
+def _check_read_restrictions(table_response: TableResponse) -> None:
+    if table_response.read_restrictions is not None and not table_response.read_restrictions.is_empty():
+        raise NotImplementedError(
+            "The catalog returned read restrictions that PyIceberg cannot apply. "
+            "Refusing to load the table to avoid returning unrestricted data."
+        )
 
 
 class LoadCredentialsResponse(IcebergBaseModel):
@@ -1185,6 +1202,7 @@ class RestCatalog(Catalog):
         session.mount(self.uri, SigV4Adapter(**self.properties))
 
     def _response_to_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Table:
+        _check_read_restrictions(table_response)
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_config = self._resolve_storage_credentials(
             table_response.storage_credentials, table_response.metadata_location
@@ -1204,6 +1222,7 @@ class RestCatalog(Catalog):
         )
 
     def _response_to_staged_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> StagedTable:
+        _check_read_restrictions(table_response)
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_location = table_response.metadata_location or f"{table_response.metadata.location.rstrip('/')}/"
         credential_config = self._resolve_storage_credentials(table_response.storage_credentials, credential_location)
