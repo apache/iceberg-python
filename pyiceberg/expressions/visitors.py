@@ -555,14 +555,14 @@ def _collect_sorted_in_literals(expr: BooleanExpression) -> dict[int, list[Any]]
     stack: list[BooleanExpression] = [expr]
     while stack:
         node = stack.pop()
-        if isinstance(node, BoundIn):
-            value_set = node.value_set
-            sorted_literals[id(value_set)] = sorted(value_set)
-        elif isinstance(node, (And, Or)):
+        if isinstance(node, (And, Or)):
             stack.append(node.left)
             stack.append(node.right)
         elif isinstance(node, Not):
             stack.append(node.child)
+        elif isinstance(node, BoundIn):
+            value_set = node.value_set
+            sorted_literals[id(value_set)] = sorted(value_set)
     return sorted_literals
 
 
