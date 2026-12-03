@@ -523,12 +523,13 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
     if (
         base_metadata.format_version >= 2
         and update.snapshot.sequence_number is not None
-        and any((s.sequence_number or 0) > update.snapshot.sequence_number for s in base_metadata.snapshots)
+        and update.snapshot.sequence_number < base_metadata.last_sequence_number
     ):
-        # Like Java's indexAndValidateSnapshots: last-sequence-number must not go below an existing snapshot's
-        raise ValueError(
+        # A snapshot without a parent (e.g. from a replace) was built on stale metadata, and the spec requires
+        # last-sequence-number to only increase
+        raise CommitFailedException(
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
-            f"older than an existing snapshot's sequence number"
+            f"older than last sequence number {base_metadata.last_sequence_number}"
         )
     if base_metadata.format_version < 3:
         invalid_fields = [
