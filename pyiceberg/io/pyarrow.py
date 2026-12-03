@@ -3425,11 +3425,6 @@ def _dataframe_to_data_files(
                 "Materialise the reader as a pa.Table first, or follow "
                 "https://github.com/apache/iceberg-python/issues/2152 for partitioned streaming support."
             )
-        if not table_metadata.sort_order().is_unsorted:
-            warnings.warn(
-                "Sort order is not applied to streaming RecordBatchReader writes; data files are marked unsorted",
-                stacklevel=2,
-            )
         yield from write_file(
             io=io,
             table_metadata=table_metadata,
@@ -3486,47 +3481,40 @@ def _sort_table_for_write(table_metadata: TableMetadata, table: pa.Table) -> tup
         return table, None
 
     schema = table_metadata.schema()
+    sort_table = table
     sort_key_pairs: list[tuple[str, str]] = []
     null_orders: set[NullOrder] = set()
     for sort_field in sort_order.fields:
         if not isinstance(sort_field.transform, IdentityTransform):
-            warnings.warn(
-                f"Sort transform {sort_field.transform} is not supported for writes; data files are marked unsorted",
-                stacklevel=2,
-            )
             return table, None
         column_name = schema.find_column_name(sort_field.source_id)
         if column_name is None or column_name not in table.column_names:
-            warnings.warn(
-                f"Sort field with source id {sort_field.source_id} refers to a nested or missing column; "
-                "data files are marked unsorted",
-                stacklevel=2,
-            )
             return table, None
         nan_sorted_with_nulls = (
             sort_field.direction == SortDirection.ASC and sort_field.null_order == NullOrder.NULLS_FIRST
         ) or (sort_field.direction == SortDirection.DESC and sort_field.null_order == NullOrder.NULLS_LAST)
         if isinstance(schema.find_field(sort_field.source_id).field_type, (FloatType, DoubleType)) and nan_sorted_with_nulls:
-            warnings.warn(
-                f"Sort field {column_name} is a float, and Arrow places NaN next to the nulls for "
-                f"{sort_field.direction} with {sort_field.null_order}; data files are marked unsorted",
-                stacklevel=2,
-            )
             return table, None
+        column_type = table.schema.field(column_name).type
+        if getattr(column_type, "extension_name", None) == "arrow.uuid":
+            # Arrow cannot sort its UUID extension type, so sort on the underlying bytes instead.
+            column_index = sort_table.schema.get_field_index(column_name)
+            sort_table = sort_table.set_column(
+                column_index, column_name, sort_table.column(column_index).cast(cast(Any, column_type).storage_type)
+            )
         sort_key_pairs.append((column_name, "descending" if sort_field.direction == SortDirection.DESC else "ascending"))
         null_orders.add(sort_field.null_order)
 
     if len(null_orders) != 1:
-        warnings.warn("Mixed null ordering is not supported for writes; data files are marked unsorted", stacklevel=2)
         return table, None
 
     null_placement = "at_start" if NullOrder.NULLS_FIRST in null_orders else "at_end"
     sort_keys: list[tuple[str, str, str]] = [(name, order, null_placement) for name, order in sort_key_pairs]
     if int(pa.__version__.split(".")[0]) >= 25:
         # Per-key null placement replaced the SortOptions-level argument in Arrow 25.
-        indices = pc.sort_indices(table, sort_keys=cast(Any, sort_keys))
+        indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_keys))
     else:
-        indices = pc.sort_indices(table, sort_keys=cast(Any, sort_key_pairs), null_placement=cast(Any, null_placement))
+        indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_key_pairs), null_placement=cast(Any, null_placement))
     return table.take(indices), sort_order.order_id
 
 
