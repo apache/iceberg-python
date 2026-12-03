@@ -15,8 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import io
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
+from pyiceberg.encryption.io import EncryptedInputFile, EncryptedOutputFile, _EncryptingOutputStream
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.stream import (
     _BLOCK_OVERHEAD,
@@ -29,6 +34,7 @@ from pyiceberg.encryption.stream import (
     _encrypt_ags1,
     _stream_block_aad,
 )
+from pyiceberg.io.pyarrow import PyArrowFileIO
 
 KEY = b"0123456789012345"
 AAD_PREFIX = b"0123456789abcdef"
@@ -203,3 +209,62 @@ def test_decrypt_rejects_the_wrong_key() -> None:
 
     with pytest.raises(ValueError, match="wrong decryption key; or corrupt/tampered data"):
         decrypt(stream, key=b"1123456789012345")
+
+
+def test_encrypted_input_file(tmp_path: Path) -> None:
+    plaintext = b"manifest list contents"
+    encrypted = _encrypt_ags1(plaintext, KEY_METADATA)
+    path = tmp_path / "manifest-list.avro"
+    path.write_bytes(encrypted)
+
+    input_file = EncryptedInputFile(PyArrowFileIO().new_input(str(path)), replace(KEY_METADATA, file_length=len(encrypted)))
+
+    assert input_file.location == str(path)
+    assert input_file.exists()
+    assert len(input_file) == len(plaintext)
+    with input_file.open() as stream:
+        assert stream.read() == plaintext
+
+
+def test_encrypted_input_file_rejects_a_truncated_file(tmp_path: Path) -> None:
+    encrypted = _encrypt_ags1(b"manifest list contents", KEY_METADATA)
+    path = tmp_path / "manifest-list.avro"
+    path.write_bytes(encrypted[:-1])
+
+    input_file = EncryptedInputFile(PyArrowFileIO().new_input(str(path)), replace(KEY_METADATA, file_length=len(encrypted)))
+
+    with pytest.raises(ValueError, match="key metadata expects"):
+        input_file.open()
+
+
+def test_encrypted_output_file(tmp_path: Path) -> None:
+    path = tmp_path / "manifest.avro"
+    output_file = EncryptedOutputFile(PyArrowFileIO().new_output(str(path)), KEY_METADATA)
+
+    with pytest.raises(ValueError, match="Cannot get key metadata before the file is written"):
+        _ = output_file.key_metadata
+
+    with output_file.create() as stream:
+        stream.write(b"manifest contents")
+
+    encrypted = path.read_bytes()
+    assert encrypted[:4] == b"AGS1"
+    assert output_file.key_metadata == replace(KEY_METADATA, file_length=len(encrypted))
+    assert len(output_file) == len(encrypted)
+    with output_file.to_input_file().open() as stream:
+        assert stream.read() == b"manifest contents"
+
+    with pytest.raises(FileExistsError):
+        output_file.create()
+
+
+def test_encrypting_output_stream_closes_when_the_write_fails() -> None:
+    class FailingStream(io.BytesIO):
+        def write(self, b: object) -> int:
+            raise OSError("write failed")
+
+    stream = _EncryptingOutputStream(FailingStream(), KEY_METADATA, lambda _: None)
+    with pytest.raises(OSError, match="write failed"):
+        stream.close()
+
+    assert stream.closed
