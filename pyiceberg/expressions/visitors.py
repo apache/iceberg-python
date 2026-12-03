@@ -16,7 +16,8 @@
 # under the License.
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from bisect import bisect_left
+from collections.abc import Callable, Mapping, Sequence
 from functools import singledispatch
 from typing import (
     Any,
@@ -549,6 +550,22 @@ ROWS_MIGHT_NOT_MATCH = False
 IN_PREDICATE_LIMIT = 200
 
 
+def _collect_sorted_in_literals(expr: BooleanExpression) -> dict[int, list[Any]]:
+    sorted_literals: dict[int, list[Any]] = {}
+    stack: list[BooleanExpression] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, BoundIn):
+            value_set = node.value_set
+            sorted_literals[id(value_set)] = sorted(value_set)
+        elif isinstance(node, (And, Or)):
+            stack.append(node.left)
+            stack.append(node.right)
+        elif isinstance(node, Not):
+            stack.append(node.child)
+    return sorted_literals
+
+
 def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
@@ -558,9 +575,11 @@ def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
 class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
     partition_fields: list[PartitionFieldSummary]
     partition_filter: BooleanExpression
+    _sorted_literals: Mapping[int, Sequence[Any]]
 
     def __init__(self, partition_struct_schema: Schema, partition_filter: BooleanExpression, case_sensitive: bool) -> None:
         self.partition_filter = bind(partition_struct_schema, rewrite_not(partition_filter), case_sensitive)
+        self._sorted_literals = _collect_sorted_in_literals(self.partition_filter)
 
     def eval(self, manifest: ManifestFile) -> bool:
         if partitions := manifest.partitions:
@@ -577,14 +596,21 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         if field.lower_bound is None:
             return ROWS_CANNOT_MATCH
 
-        lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
+        sorted_literals = self._sorted_literals.get(id(literals))
+        if sorted_literals is None:
+            sorted_literals = sorted(literals)
 
-        if all(lower > val for val in literals):
+        if not sorted_literals:
+            return ROWS_CANNOT_MATCH
+
+        lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
+        idx = bisect_left(sorted_literals, lower)
+        if idx == len(sorted_literals):
             return ROWS_CANNOT_MATCH
 
         if field.upper_bound is not None:
             upper = _from_byte_buffer(term.ref().field.field_type, field.upper_bound)
-            if all(upper < val for val in literals):
+            if sorted_literals[idx] > upper:
                 return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
@@ -1186,12 +1212,14 @@ class _InclusiveMetricsEvaluator:
 
     expr: BooleanExpression
     include_empty_files: bool
+    _sorted_literals: Mapping[int, Sequence[Any]]
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
     ) -> None:
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
+        self._sorted_literals = _collect_sorted_in_literals(self.expr)
 
     def eval(self, file: DataFile) -> bool:
         """Test whether the file may contain records that match the expression."""
@@ -1204,11 +1232,17 @@ class _InclusiveMetricsEvaluator:
             # be updated once we implemented and set correct record count.
             return ROWS_MIGHT_MATCH
 
-        return visit(self.expr, _InclusiveMetricsEvaluationVisitor(file))
+        return visit(self.expr, _InclusiveMetricsEvaluationVisitor(file, self._sorted_literals))
 
 
 class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     """Evaluate inclusive metrics for one data file."""
+
+    _sorted_literals: Mapping[int, Sequence[Any]]
+
+    def __init__(self, file: DataFile, sorted_literals: Mapping[int, Sequence[Any]] = EMPTY_DICT) -> None:
+        super().__init__(file)
+        self._sorted_literals = sorted_literals
 
     def _may_contain_null(self, field_id: int) -> bool:
         # A missing null count means the count is unknown, so the column may contain nulls.
@@ -1393,6 +1427,14 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
+        sorted_literals = self._sorted_literals.get(id(literals))
+        if sorted_literals is None:
+            sorted_literals = sorted(literals)
+
+        if not sorted_literals:
+            return ROWS_CANNOT_MATCH
+
+        idx = 0
         lower_bound_bytes = self.lower_bounds.get(field_id)
         if lower_bound_bytes is not None:
             lower_bound = from_bytes(field.field_type, lower_bound_bytes)
@@ -1400,8 +1442,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
 
-            literals = {lit for lit in literals if lower_bound <= lit}  # type: ignore[operator]
-            if len(literals) == 0:
+            idx = bisect_left(sorted_literals, lower_bound)
+            if idx == len(sorted_literals):
                 return ROWS_CANNOT_MATCH
 
         upper_bound_bytes = self.upper_bounds.get(field_id)
@@ -1411,8 +1453,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if self._is_nan(upper_bound):
                 return ROWS_MIGHT_MATCH
 
-            literals = {lit for lit in literals if upper_bound >= lit}  # type: ignore[operator]
-            if len(literals) == 0:
+            if sorted_literals[idx] > upper_bound:
                 return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH

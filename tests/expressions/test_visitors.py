@@ -1393,9 +1393,36 @@ def test_integer_in_above_limit(schema: Schema, manifest: ManifestFile) -> None:
     )
 
     outside_both = [*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE), INT_MAX_VALUE + 1]
-    assert _ManifestEvalVisitor(schema, In(Reference("id"), outside_both), case_sensitive=True).eval(manifest), (
-        "Should read: id range covers bounds"
+    assert not _ManifestEvalVisitor(schema, In(Reference("id"), outside_both), case_sensitive=True).eval(manifest), (
+        "Should not read: no id between lower and upper bounds"
     )
+
+
+def test_manifest_eval_in_reuses_sorted_literals_and_handles_missing_upper_bound(schema: Schema) -> None:
+    evaluator = _ManifestEvalVisitor(
+        schema,
+        Or(In(Reference("id"), {10, 50, 90}), In(Reference("id"), {200, 300})),
+        case_sensitive=True,
+    )
+
+    def _id_manifest(lower: int | None, upper: int | None) -> ManifestFile:
+        return _to_manifest_file(
+            PartitionFieldSummary.from_args(
+                contains_null=False,
+                contains_nan=False,
+                lower_bound=to_bytes(IntegerType(), lower) if lower is not None else None,
+                upper_bound=to_bytes(IntegerType(), upper) if upper is not None else None,
+            )
+        )
+
+    assert not evaluator.eval(_id_manifest(0, 9)), "All literals above upper bound"
+    assert evaluator.eval(_id_manifest(10, 20)), "Matches lower bound"
+    assert not evaluator.eval(_id_manifest(11, 49)), "Literals straddle bounds with no overlap"
+    assert evaluator.eval(_id_manifest(40, 60)), "Matches interior literal"
+    assert evaluator.eval(_id_manifest(250, 300)), "Matches second In branch in Or"
+    assert not evaluator.eval(_id_manifest(301, 400)), "All literals below lower bound"
+    assert evaluator.eval(_id_manifest(90, None)), "Missing upper bound with literal >= lower bound"
+    assert not evaluator.eval(_id_manifest(301, None)), "Missing upper bound with all literals < lower bound"
 
 
 def test_integer_not_in(schema: Schema, manifest: ManifestFile) -> None:
