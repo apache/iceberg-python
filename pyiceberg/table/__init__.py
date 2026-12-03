@@ -670,7 +670,7 @@ class Transaction:
         append_snapshot_commit_uuid = uuid.uuid4()
         data_files: list[DataFile] = list(
             _dataframe_to_data_files(
-                table_metadata=self._table.metadata, write_uuid=append_snapshot_commit_uuid, df=df, io=self._table.io
+                table_metadata=self.table_metadata, write_uuid=append_snapshot_commit_uuid, df=df, io=self._table.io
             )
         )
 
@@ -1403,9 +1403,10 @@ class ReplaceTableTransaction(Transaction):
             raise ValueError(f"Cannot downgrade v{base.format_version} table to v{format_version}")
         if format_version > base.format_version and format_version > SUPPORTED_TABLE_FORMAT_VERSION:
             raise ValueError(f"Unsupported table format version: {format_version}")
-        if format_version == 1 and not (base.spec().is_unpartitioned() and partition_spec.is_unpartitioned()):
-            # TODO: support Java's carry-forward of the current v1 partition fields as void transforms
-            raise ValueError("Replacing a partitioned v1 table is not supported, set format-version to 2 or higher")
+        if base.format_version == 1 and not (base.spec().is_unpartitioned() and partition_spec.is_unpartitioned()):
+            # TODO: support Java's v1 path, which keeps the current partition fields (as void transforms if dropped),
+            # also when upgrading to v2
+            raise ValueError("Replacing a partitioned v1 table is not supported, upgrade it to format version 2 first")
         schema.check_format_version_compatibility(format_version)
         _check_properties_format_version_compatibility(properties, format_version)
 
@@ -1478,8 +1479,8 @@ class ReplaceTableTransaction(Transaction):
 
         Unlike Java, the current schema, spec or sort order is also asserted when a new one is added: the
         catalogs in PyIceberg keep the IDs assigned by the client, so a concurrent addition would reuse the ID.
-        When data is written, main is also asserted: the new snapshot has no parent, so a concurrent commit
-        would otherwise make the table's last sequence number go backwards.
+        Each branch written in the transaction is also asserted, so a concurrent commit to it fails the replace
+        instead of being dropped from the branch.
 
         Returns:
             The table with the updates applied.
@@ -1500,8 +1501,9 @@ class ReplaceTableTransaction(Transaction):
                 requirements += (AssertDefaultSpecId(default_spec_id=base.default_spec_id),)
             if AddSortOrderUpdate in update_types:
                 requirements += (AssertDefaultSortOrderId(default_sort_order_id=base.default_sort_order_id),)
-            if self._snapshot_producers:
-                requirements += (AssertRefSnapshotId(ref=MAIN_BRANCH, snapshot_id=base.current_snapshot_id),)
+            for branch in {p._target_branch for p in self._snapshot_producers if p._target_branch is not None}:
+                ref = base.refs.get(branch)
+                requirements += (AssertRefSnapshotId(ref=branch, snapshot_id=ref.snapshot_id if ref else None),)
             try:
                 try:
                     self._table._do_commit(updates=self._updates, requirements=requirements)  # pylint: disable=W0212

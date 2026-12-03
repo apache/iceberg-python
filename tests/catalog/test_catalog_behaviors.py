@@ -44,6 +44,7 @@ from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
+from pyiceberg.table.refs import MAIN_BRANCH
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
@@ -278,22 +279,25 @@ def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table
     catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
     df = pa.table({"foo": ["a", "b"]})
     table = catalog.create_table(random_table_identifier, df.schema)
-
-    txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
-    txn.append(df)
-    manifest_list = txn.table_metadata.snapshot_by_name("main").manifest_list  # type: ignore
-
-    # A concurrent append moves main, which would otherwise make the sequence numbers go backwards
     table.append(df)
-    with pytest.raises(CommitFailedException):
-        txn.commit_transaction()
-    assert not table.io.new_input(manifest_list).exists()
+    table.manage_snapshots().create_branch(table.metadata.current_snapshot_id, "audit").commit()  # type: ignore
 
-    with pytest.raises(RuntimeError, match="cannot be reused"):
-        txn.commit_transaction()
+    # A concurrent commit to a branch written by the replace fails it, instead of being dropped from the branch
+    for branch in [MAIN_BRANCH, "audit"]:
+        txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
+        txn.append(df, branch=branch)
+        manifest_list = txn.table_metadata.snapshot_by_name(branch).manifest_list  # type: ignore
+
+        table.append(df, branch=branch)
+        with pytest.raises(CommitFailedException):
+            txn.commit_transaction()
+        assert not table.io.new_input(manifest_list).exists()
+
+        with pytest.raises(RuntimeError, match="cannot be reused"):
+            txn.commit_transaction()
 
 
-def test_replace_table_fails_on_concurrent_commit_to_other_branch(catalog: Catalog, random_table_identifier: Identifier) -> None:
+def test_replace_table_fails_when_sequence_number_advanced(catalog: Catalog, random_table_identifier: Identifier) -> None:
     catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
     df = pa.table({"foo": ["a"]})
     table = catalog.create_table(random_table_identifier, df.schema)
@@ -302,13 +306,47 @@ def test_replace_table_fails_on_concurrent_commit_to_other_branch(catalog: Catal
 
     txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
     txn.append(df)
+    manifest_list = txn.table_metadata.snapshot_by_name(MAIN_BRANCH).manifest_list  # type: ignore
 
-    # Two commits to another branch pass the main assertion, but the replace would make last-sequence-number go backwards
+    # Commits to a branch the replace does not write, then expired, still advanced last-sequence-number
     table.append(df, branch="audit")
     table.append(df, branch="audit")
-    with pytest.raises(ValueError, match="older than an existing snapshot's sequence number"):
+    audit_snapshot_ids = [s.snapshot_id for s in table.snapshots() if s.snapshot_id != table.metadata.current_snapshot_id]
+    table.manage_snapshots().remove_branch("audit").commit()
+    table.maintenance.expire_snapshots().by_ids(audit_snapshot_ids).commit()
+
+    with pytest.raises(CommitFailedException, match="older than last sequence number"):
         txn.commit_transaction()
+    assert not table.io.new_input(manifest_list).exists()
     assert catalog.load_table(random_table_identifier).metadata.last_sequence_number == 3
+
+
+@pytest.mark.filterwarnings("ignore:Delete operation did not match any records")
+def test_replace_table_dynamic_partition_overwrite_uses_new_spec(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a", "b"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    table.append(df)
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
+
+    with catalog.replace_table_transaction(random_table_identifier, table.schema(), partition_spec=spec) as txn:
+        txn.dynamic_partition_overwrite(df)
+
+    replaced = catalog.load_table(random_table_identifier)
+    assert {task.file.spec_id for task in replaced.scan().plan_files()} == {replaced.spec().spec_id}
+    assert replaced.scan().to_arrow().sort_by("foo") == df
+
+
+def test_replace_partitioned_v1_table_is_rejected(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    schema = Schema(NestedField(1, "foo", StringType()))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
+    catalog.create_table(random_table_identifier, schema, partition_spec=spec, properties={"format-version": "1"})
+
+    # Also when upgrading: Java keeps the current v1 partition fields, which is not supported yet
+    for properties in [{}, {TableProperties.FORMAT_VERSION: "2"}]:
+        with pytest.raises(ValueError, match="upgrade it to format version 2 first"):
+            catalog.replace_table_transaction(random_table_identifier, schema, partition_spec=spec, properties=properties)
 
 
 def test_replace_table_writes_to_new_location(catalog: Catalog, random_table_identifier: Identifier) -> None:
