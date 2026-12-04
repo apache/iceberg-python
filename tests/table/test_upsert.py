@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 from datetime import datetime
+from math import isnan
 from pathlib import PosixPath
 
 import pyarrow as pa
@@ -955,3 +956,41 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_get_rows_to_update_treats_nans_as_equal() -> None:
+    source = pa.table({"pk": [1, 2], "value": pa.array([float("nan"), 1.0], type=pa.float64())})
+    target = pa.table({"pk": [1, 2], "value": pa.array([float("nan"), 2.0], type=pa.float64())})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [1.0]}
+
+
+def test_get_rows_to_update_detects_nan_transitions() -> None:
+    source = pa.table({"pk": [1, 2, 3], "value": pa.array([1.0, float("nan"), float("nan")], type=pa.float64())})
+    target = pa.table({"pk": [1, 2, 3], "value": pa.array([float("nan"), 2.0, float("nan")], type=pa.float64())})
+
+    result = get_rows_to_update(source, target, ["pk"])
+
+    assert result.column("pk").to_pylist() == [1, 2]
+    values = result.column("value").to_pylist()
+    assert values[0] == 1.0
+    assert isnan(values[1])
+
+
+def test_upsert_unchanged_frame_with_nan_row(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_unchanged_frame_with_nan_row"
+    _drop_table(catalog, identifier)
+
+    arrow_schema = pa.schema([pa.field("id", pa.int32(), nullable=False), pa.field("value", pa.float64())])
+    df = pa.Table.from_pylist(
+        [{"id": 1, "value": 1.0}, {"id": 2, "value": None}, {"id": 3, "value": float("nan")}],
+        schema=arrow_schema,
+    )
+    tbl = catalog.create_table(identifier, arrow_schema)
+    tbl.append(df)
+    assert len(list(tbl.snapshots())) == 1
+
+    res = tbl.upsert(df, join_cols=["id"])
+
+    assert_upsert_result(res, 0, 0)
+    assert len(list(tbl.snapshots())) == 1

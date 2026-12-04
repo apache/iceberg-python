@@ -56,7 +56,7 @@ def has_duplicate_rows(df: pyarrow_table, join_cols: list[str]) -> bool:
 def _values_differ(
     source_values: pa.Array | pa.ChunkedArray, target_values: pa.Array | pa.ChunkedArray
 ) -> pa.Array | pa.ChunkedArray:
-    """Return a mask of the positions where the values are not equal, treating two nulls as equal."""
+    """Return a mask of the positions where the values are not equal, treating two nulls and two NaNs as equal."""
     try:
         equal = pc.fill_null(pc.equal(source_values, target_values), False)
     except (pa.ArrowNotImplementedError, pa.ArrowInvalid, pa.ArrowTypeError):
@@ -69,7 +69,15 @@ def _values_differ(
         )
 
     both_null = pc.and_(pc.is_null(source_values), pc.is_null(target_values))
-    return pc.invert(pc.or_(equal, both_null))
+    equal = pc.or_(equal, both_null)
+    if pa.types.is_floating(source_values.type) and pa.types.is_floating(target_values.type):
+        # NaN never equals NaN under pc.equal, but two NaNs in the same column hold the same value
+        both_nan = pc.and_(
+            pc.fill_null(pc.is_nan(source_values), False),
+            pc.fill_null(pc.is_nan(target_values), False),
+        )
+        equal = pc.or_(equal, both_nan)
+    return pc.invert(equal)
 
 
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
