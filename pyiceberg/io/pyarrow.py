@@ -92,6 +92,8 @@ from pyiceberg.io import (
     ADLS_DFS_STORAGE_AUTHORITY,
     ADLS_DFS_STORAGE_SCHEME,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     AWS_ACCESS_KEY_ID,
     AWS_ASSUME_ROLE_ARN,
@@ -597,14 +599,14 @@ class PyArrowFileIO(FileIO):
 
         client_kwargs: dict[str, str] = {}
 
-        account_name = self.properties.get(ADLS_ACCOUNT_NAME)
+        account_name = get_first_property_value(self.properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
         if account_name is None and netloc and "@" in netloc:
             account_name = netloc.rpartition("@")[2].split(".")[0] or None
 
         if account_name:
             client_kwargs["account_name"] = account_name
 
-        if account_key := self.properties.get(ADLS_ACCOUNT_KEY):
+        if account_key := get_first_property_value(self.properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY):
             client_kwargs["account_key"] = account_key
 
         if blob_storage_authority := self.properties.get(ADLS_BLOB_STORAGE_AUTHORITY):
