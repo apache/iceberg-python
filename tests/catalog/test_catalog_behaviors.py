@@ -280,15 +280,17 @@ def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table
     df = pa.table({"foo": ["a", "b"]})
     table = catalog.create_table(random_table_identifier, df.schema)
     table.append(df)
-    table.manage_snapshots().create_branch(table.metadata.current_snapshot_id, "audit").commit()  # type: ignore
+    snapshot_id = table.metadata.current_snapshot_id
+    table.manage_snapshots().create_branch(snapshot_id, "audit").create_branch(snapshot_id, "other").commit()  # type: ignore
 
-    # A concurrent commit to a branch written by the replace fails it, instead of being dropped from the branch
-    for branch in [MAIN_BRANCH, "audit"]:
+    # A concurrent commit to a branch written by the replace fails it, instead of being dropped from the branch.
+    # A concurrent commit to another branch makes the sequence number of a snapshot with a parent stale.
+    for branch, concurrent_branch in [(MAIN_BRANCH, MAIN_BRANCH), ("audit", "audit"), ("audit", "other")]:
         txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
         txn.append(df, branch=branch)
         manifest_list = txn.table_metadata.snapshot_by_name(branch).manifest_list  # type: ignore
 
-        table.append(df, branch=branch)
+        table.append(df, branch=concurrent_branch)
         with pytest.raises(CommitFailedException):
             txn.commit_transaction()
         assert not table.io.new_input(manifest_list).exists()
@@ -337,7 +339,7 @@ def test_replace_table_dynamic_partition_overwrite_uses_new_spec(catalog: Catalo
     assert replaced.scan().to_arrow().sort_by("foo") == df
 
 
-def test_replace_partitioned_v1_table_is_rejected(catalog: Catalog, random_table_identifier: Identifier) -> None:
+def test_replace_v1_table_partitioning(catalog: Catalog, random_table_identifier: Identifier) -> None:
     catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
     schema = Schema(NestedField(1, "foo", StringType()))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
@@ -347,6 +349,20 @@ def test_replace_partitioned_v1_table_is_rejected(catalog: Catalog, random_table
     for properties in [{}, {TableProperties.FORMAT_VERSION: "2"}]:
         with pytest.raises(ValueError, match="upgrade it to format version 2 first"):
             catalog.replace_table_transaction(random_table_identifier, schema, partition_spec=spec, properties=properties)
+
+    # An unpartitioned v1 table has nothing to keep, so it can become partitioned when upgraded to v2
+    unpartitioned_identifier = (*random_table_identifier[:-1], f"{random_table_identifier[-1]}_unpartitioned")
+    catalog.create_table(unpartitioned_identifier, schema, properties={"format-version": "1"})
+    with pytest.raises(ValueError, match="set format-version to 2"):
+        catalog.replace_table_transaction(unpartitioned_identifier, schema, partition_spec=spec)
+    with catalog.replace_table_transaction(
+        unpartitioned_identifier, schema, partition_spec=spec, properties={TableProperties.FORMAT_VERSION: "2"}
+    ) as txn:
+        txn.append(pa.table({"foo": ["a"]}))
+    replaced = catalog.load_table(unpartitioned_identifier)
+    assert replaced.format_version == 2
+    assert [f.field_id for f in replaced.spec().fields] == [1000]
+    assert replaced.scan().to_arrow().num_rows == 1
 
 
 def test_replace_table_writes_to_new_location(catalog: Catalog, random_table_identifier: Identifier) -> None:

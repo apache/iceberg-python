@@ -121,6 +121,26 @@ def test_concurrent_add_files_retry_rechecks_duplicate_paths(catalog: Catalog, t
     assert refreshed.scan().to_arrow()["x"].to_pylist() == [1, 2]
 
 
+def test_branch_append_retries_when_another_branch_advances(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    df = pa.table({"x": pa.array([1], pa.int64())})
+    tbl = catalog.create_table("default.branch_retry", schema=df.schema)
+    tbl.append(df)
+    snapshot_id = tbl.metadata.current_snapshot_id
+    tbl.manage_snapshots().create_branch(snapshot_id, "audit").create_branch(snapshot_id, "other").commit()  # type: ignore
+
+    # The concurrent commit makes the staged sequence number stale, which is retried like in Java
+    with tbl.transaction() as txn:
+        txn.append(df, branch="audit")
+        catalog.load_table("default.branch_retry").append(df, branch="other")
+
+    refreshed = catalog.load_table("default.branch_retry")
+    assert refreshed.metadata.last_sequence_number == 3
+    assert len(refreshed.scan(snapshot_id=refreshed.snapshot_by_name("audit").snapshot_id).to_arrow()) == 2  # type: ignore
+
+
 def test_no_retry_without_snapshot_producers(catalog: Catalog) -> None:
     """Verify that a transaction with no snapshot producers has an empty producer list."""
     catalog.create_namespace("default")
