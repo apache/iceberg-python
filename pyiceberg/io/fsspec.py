@@ -301,6 +301,11 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if hostname and account_name is None:
         account_name = hostname.split(".")[0]
 
+    account_host = properties.get(ADLS_ACCOUNT_HOST)
+    if hostname and (endpoint := properties.get(f"{ADLS_CONNECTION_STRING}.{hostname}")):
+        # Java's adls.connection-string.<host> holds the endpoint for that host, not an Azure connection string
+        account_host = urlparse(endpoint).netloc or endpoint
+
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
 
@@ -328,7 +333,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         tenant_id=properties.get(ADLS_TENANT_ID),
         client_id=properties.get(ADLS_CLIENT_ID),
         client_secret=properties.get(ADLS_CLIENT_SECRET),
-        account_host=properties.get(ADLS_ACCOUNT_HOST),
+        account_host=account_host,
         anon=properties.get(ADLS_ANON),
     )
 

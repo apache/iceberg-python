@@ -706,6 +706,50 @@ def test_adls_account_name_extracted_from_uri_hostname() -> None:
         )
 
 
+def test_fsspec_adls_accepts_java_connection_string_endpoint() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": ("https://connectionaccount.dfs.core.windows.net"),
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "connectionaccount"
+        assert client_kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+        assert client_kwargs["connection_string"] is None
+
+
+def test_fsspec_adls_connection_string_endpoint_without_scheme() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+
+
+def test_fsspec_adls_connection_string_must_match_the_host() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_host"] is None
+        assert client_kwargs["connection_string"] is None
+
+
 def test_adls_account_name_resolved_per_location() -> None:
     """Two locations in different accounts must each get a filesystem for their own account."""
     session_properties: Properties = {"adls.tenant-id": "test-tenant-id"}
