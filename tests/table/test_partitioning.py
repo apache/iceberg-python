@@ -242,6 +242,7 @@ def test_validate_partition_name_with_dropped_source_column() -> None:
         NestedField(1, "id", LongType(), required=True),
         NestedField(4, "category", StringType(), required=False),
         NestedField(5, "ts_day", DateType(), required=False),
+        NestedField(6, "loc", StructType(NestedField(7, "city", StringType(), required=False)), required=False),
     )
     validate_partition_name("category", IdentityTransform(), 2, schema, set())
     validate_partition_name("category", VoidTransform(), 2, schema, set())
@@ -253,11 +254,11 @@ def test_validate_partition_name_with_dropped_source_column() -> None:
     with pytest.raises(ValueError, match="Partition name has to be unique: category"):
         validate_partition_name("category", IdentityTransform(), 2, schema, {"category"})
 
-    # A field whose source column still exists cannot take the name of another column
+    # A field whose source column still exists, also a nested one, cannot take the name of another column
     with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
         validate_partition_name("category", IdentityTransform(), 1, schema, set())
     with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: ts_day"):
-        validate_partition_name("ts_day", BucketTransform(16), 1, schema, set())
+        validate_partition_name("ts_day", BucketTransform(16), 7, schema, set())
 
 
 def test_uuid_identity_partition_record_value_and_path() -> None:
