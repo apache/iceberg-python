@@ -334,6 +334,11 @@ class FileIO(_TransientStateMixin, ABC):
         # Unpickled FileIOs start with an empty cache
         self._read_cached = _cached_reader(self)
 
+    @property
+    def read_cached(self) -> Callable[[str], bytes] | None:
+        """Return the function that reads files through the manifest cache, or None when the cache is disabled."""
+        return self._read_cached
+
     @abstractmethod
     def new_input(self, location: str) -> InputFile:
         """Get an InputFile instance to read bytes from the file at the given location.
