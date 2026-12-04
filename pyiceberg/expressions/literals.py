@@ -371,14 +371,53 @@ class LongLiteral(Literal[int]):
             return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
 
 
-def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
+class DecimalAboveMax(AboveMax[Decimal], Singleton):
+    def __init__(self, max_value: Decimal) -> None:
+        super().__init__(max_value, Decimal)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError("Cannot change the type of DecimalAboveMax")
+
+    @to.register(DecimalType)
+    def _(self, _: DecimalType) -> Literal[Decimal]:
+        return self
+
+
+class DecimalBelowMin(BelowMin[Decimal], Singleton):
+    def __init__(self, min_value: Decimal) -> None:
+        super().__init__(min_value, Decimal)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError("Cannot change the type of DecimalBelowMin")
+
+    @to.register(DecimalType)
+    def _(self, _: DecimalType) -> Literal[Decimal]:
+        return self
+
+
+def _float_to_decimal(value: float, type_var: DecimalType) -> Literal[Decimal]:
+    """Convert a float to a decimal column, or return the sentinel when the value is outside the column range."""
     if not isfinite(value):
         raise ValueError(f"Could not convert {value} into a {type_var}, value is not finite")
     # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
     shortest = Decimal(str(value))
     # Quantize needs a context precision that covers every digit of the result, which can exceed the default 28 digits
-    with localcontext(prec=max(getcontext().prec, shortest.adjusted() + type_var.scale + 2)):
-        return shortest.quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP)
+    with localcontext(prec=max(getcontext().prec, type_var.precision + 2)):
+        step = Decimal((0, (1,), -type_var.scale))
+        limit = Decimal(10) ** (type_var.precision - type_var.scale)
+        if shortest >= limit:
+            return DecimalAboveMax(limit - step)
+        if shortest <= -limit:
+            return DecimalBelowMin(step - limit)
+        rounded = shortest.quantize(step, rounding=ROUND_HALF_UP)
+        # Rounding can carry a value just below the limit up to it, as 9999999.996 to 10000000.00
+        if rounded >= limit:
+            return DecimalAboveMax(limit - step)
+        if rounded <= -limit:
+            return DecimalBelowMin(step - limit)
+        return DecimalLiteral(rounded)
 
 
 class FloatLiteral(Literal[float]):
@@ -424,7 +463,7 @@ class FloatLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        return DecimalLiteral(_float_to_decimal(self.value, type_var))
+        return _float_to_decimal(self.value, type_var)
 
 
 class DoubleLiteral(Literal[float]):
@@ -451,7 +490,17 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        return DecimalLiteral(_float_to_decimal(self.value, type_var))
+        return _float_to_decimal(self.value, type_var)
+
+    @to.register(IntegerType)
+    @to.register(LongType)
+    def _(self, type_var: IntegerType | LongType) -> Literal[int]:
+        if not isfinite(self.value):
+            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
+        if not self.value.is_integer():
+            raise ValueError(f"Could not convert {self.value} into a {type_var}, value has a fractional part")
+        # The decimal conversion checks the range of the column type
+        return DecimalLiteral(Decimal(self.value)).to(type_var)
 
 
 class DateLiteral(Literal[int]):
