@@ -1428,10 +1428,11 @@ class ReplaceTableTransaction(Transaction):
             raise ValueError(f"Cannot downgrade v{base.format_version} table to v{format_version}")
         if format_version > base.format_version and format_version > SUPPORTED_TABLE_FORMAT_VERSION:
             raise ValueError(f"Unsupported table format version: {format_version}")
-        if base.format_version == 1 and not (base.spec().is_unpartitioned() and partition_spec.is_unpartitioned()):
-            # TODO: support Java's v1 path, which keeps the current partition fields (as void transforms if dropped),
-            # also when upgrading to v2
+        if base.format_version == 1 and not base.spec().is_unpartitioned():
+            # TODO: support Java's v1 path, which keeps the current partition fields (as void transforms if dropped)
             raise ValueError("Replacing a partitioned v1 table is not supported, upgrade it to format version 2 first")
+        if format_version == 1 and not partition_spec.is_unpartitioned():
+            raise ValueError("Partitioning a v1 table in a replace is not supported, set format-version to 2")
         schema.check_format_version_compatibility(format_version)
         _check_properties_format_version_compatibility(properties, format_version)
 
@@ -1444,8 +1445,10 @@ class ReplaceTableTransaction(Transaction):
         if MAIN_BRANCH in base.refs:
             self._updates += (RemoveSnapshotRefUpdate(ref_name=MAIN_BRANCH),)
 
-        # Reuse partition field IDs by (source, transform) across all specs, new fields get IDs above last_partition_id
-        existing_fields = sorted((f for s in base.partition_specs for f in s.fields), key=lambda f: f.field_id)
+        # Reuse partition field IDs by (source, transform), new fields get IDs above last_partition_id. Like Java, a v1
+        # table only reuses the IDs of its current spec, since its historical specs can share IDs
+        reused_specs = base.partition_specs if base.format_version > 1 else [base.spec()]
+        existing_fields = sorted((f for s in reused_specs for f in s.fields), key=lambda f: f.field_id)
         field_ids = {(f.source_id, str(f.transform)): f.field_id for f in existing_fields}  # highest ID wins, like Java
         next_field_id = itertools.count((base.last_partition_id or PARTITION_FIELD_ID_START - 1) + 1)
         fresh_spec = PartitionSpec(
