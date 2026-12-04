@@ -3642,6 +3642,64 @@ def test_determine_partitions_with_arrow_types_narrower_than_the_iceberg_type() 
             assert sum(p.arrow_table_partition.num_rows for p in partitions) == len(values)
 
 
+def test_cast_to_transform_input_type_scales_timestamp_units() -> None:
+    # 2020-01-05 03:04:05 UTC in each Arrow unit; the cast to the Iceberg type's unit rescales the stored integer
+    seconds = 1578193445
+    cases: list[tuple[PrimitiveType, str, int]] = [
+        (TimestampType(), "s", seconds),
+        (TimestampType(), "ms", seconds * 1_000),
+        (TimestampType(), "us", seconds * 1_000_000),
+        (TimestampType(), "ns", seconds * 1_000_000_000),
+        (TimestamptzType(), "s", seconds),
+        (TimestamptzType(), "ms", seconds * 1_000),
+        (TimestamptzType(), "us", seconds * 1_000_000),
+        (TimestamptzType(), "ns", seconds * 1_000_000_000),
+        (TimestampNanoType(), "s", seconds),
+        (TimestampNanoType(), "ms", seconds * 1_000),
+        (TimestampNanoType(), "us", seconds * 1_000_000),
+        (TimestampNanoType(), "ns", seconds * 1_000_000_000),
+        (TimestamptzNanoType(), "s", seconds),
+        (TimestamptzNanoType(), "ms", seconds * 1_000),
+        (TimestamptzNanoType(), "us", seconds * 1_000_000),
+        (TimestamptzNanoType(), "ns", seconds * 1_000_000_000),
+    ]
+    for iceberg_type, unit, raw in cases:
+        tz = "UTC" if isinstance(iceberg_type, (TimestamptzType, TimestamptzNanoType)) else None
+        array = pa.array([raw, None], type=pa.int64()).cast(pa.timestamp(unit, tz=tz))
+
+        result = _cast_to_transform_input_type(array, iceberg_type, DayTransform())
+
+        assert result.type == schema_to_pyarrow(iceberg_type), (iceberg_type, unit)
+        expected_raw = seconds * (
+            1_000_000_000 if isinstance(iceberg_type, (TimestampNanoType, TimestamptzNanoType)) else 1_000_000
+        )
+        assert result.cast(pa.int64()).to_pylist() == [expected_raw, None], (iceberg_type, unit)
+
+
+def test_determine_partitions_uses_utc_for_timestamptz_in_other_time_zones() -> None:
+    # 1970-01-01 00:00:00 UTC is still 1969-12-31 in New York; Iceberg partitions timestamptz by the UTC instant
+    for unit in ("s", "ms", "us"):
+        schema = Schema(NestedField(id=1, name="ts", field_type=TimestamptzType(), required=False))
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=YearTransform(), name="ts_year"))
+        arrow_table = pa.table({"ts": pa.array([0], type=pa.int64()).cast(pa.timestamp(unit, tz="America/New_York"))})
+
+        partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+        assert [p.partition_key.partition[0] for p in partitions] == [0], unit
+
+
+def test_determine_partitions_with_second_and_millisecond_timestamps_for_nanosecond_types() -> None:
+    for iceberg_type, tz in ((TimestampNanoType(), None), (TimestamptzNanoType(), "UTC")):
+        for unit, raw in (("s", 1578193445), ("ms", 1578193445000)):
+            schema = Schema(NestedField(id=1, name="ts", field_type=iceberg_type, required=False))
+            spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=DayTransform(), name="ts_day"))
+            arrow_table = pa.table({"ts": pa.array([raw, None], type=pa.int64()).cast(pa.timestamp(unit, tz=tz))})
+
+            partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+            assert {p.partition_key.partition[0] for p in partitions} == {18266, None}, (iceberg_type, unit)
+
+
 def test_determine_partitions_keeps_large_binary_for_bucket() -> None:
     # Only truncate needs the cast to binary: a large_binary chunk over 2 GiB cannot be cast to binary
     schema = Schema(NestedField(id=1, name="p", field_type=BinaryType(), required=False))

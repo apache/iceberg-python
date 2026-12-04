@@ -3479,26 +3479,16 @@ def _cast_to_transform_input_type(array: pa.Array, source_type: IcebergType, tra
     day and hour kernels of pyiceberg-core only handle the Arrow type that matches the Iceberg type exactly.
     Only the truncate kernel lacks large_binary support, so large_binary is cast to binary for truncate alone.
     """
-    arrow_type = array.type
-    target: pa.DataType | None = None
-    if isinstance(source_type, IntegerType) and pa.types.is_integer(arrow_type):
-        target = pa.int32()
-    elif isinstance(source_type, LongType) and pa.types.is_integer(arrow_type):
-        target = pa.int64()
-    elif (
-        isinstance(source_type, (TimestampType, TimestamptzType))
-        and pa.types.is_timestamp(arrow_type)
-        and arrow_type.unit in ("s", "ms")
-    ):
-        target = pa.timestamp("us", tz=arrow_type.tz)
-    elif (
-        isinstance(source_type, BinaryType) and pa.types.is_large_binary(arrow_type) and isinstance(transform, TruncateTransform)
-    ):
-        target = pa.binary()
-
-    if target is None or target == arrow_type:
-        return array
-    return array.cast(target)
+    if isinstance(source_type, BinaryType):
+        return (
+            array.cast(pa.binary())
+            if pa.types.is_large_binary(array.type) and isinstance(transform, TruncateTransform)
+            else array
+        )
+    if isinstance(source_type, (IntegerType, LongType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType)):
+        target = schema_to_pyarrow(source_type)
+        return array if array.type == target else array.cast(target)
+    return array
 
 
 def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.Table) -> Iterable[_TablePartition]:
