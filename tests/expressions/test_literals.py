@@ -261,7 +261,7 @@ def test_double_to_float_within_bound() -> None:
     lit = literal(34.56).to(DoubleType())
     float_lit = lit.to(FloatType())
 
-    assert lit.value == float_lit.value
+    assert float_lit.value == 34.560001373291016
 
 
 def test_double_to_float_outside_bound() -> None:
@@ -283,10 +283,21 @@ def test_double_to_decimal_conversion(decimal_type: DecimalType, decimal_value: 
     assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
 
 
-@pytest.mark.parametrize("literal_class", [FloatLiteral, DoubleLiteral])
 @pytest.mark.parametrize(
-    "value, decimal_value",
-    [(2.675, "2.68"), (1.005, "1.01"), (-2.675, "-2.68"), (0.125, "0.13"), (2.674, "2.67")],
+    "literal_class, value, decimal_value",
+    [
+        (DoubleLiteral, 2.675, "2.68"),
+        (DoubleLiteral, 1.005, "1.01"),
+        (DoubleLiteral, -2.675, "-2.68"),
+        (DoubleLiteral, 0.125, "0.13"),
+        (DoubleLiteral, 2.674, "2.67"),
+        # FloatLiteral narrows to float32 first (2.675f is 2.674999952...), like Java's BigDecimal.valueOf(Float)
+        (FloatLiteral, 2.675, "2.67"),
+        (FloatLiteral, 1.005, "1.00"),
+        (FloatLiteral, -2.675, "-2.67"),
+        (FloatLiteral, 0.125, "0.13"),
+        (FloatLiteral, 2.674, "2.67"),
+    ],
 )
 def test_float_and_double_to_decimal_round_half_up_on_shortest_repr(
     literal_class: type[FloatLiteral] | type[DoubleLiteral], value: float, decimal_value: str
