@@ -308,3 +308,12 @@ def test_inspect_after_promoting_then_dropping_partition_column(catalog: InMemor
     assert tbl.inspect.manifests().to_pydict()["partition_summaries"][0] == [
         {"contains_null": False, "contains_nan": False, "lower_bound": "10", "upper_bound": "20"}
     ]
+
+
+def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.no_snapshots", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    for inspect_files in [tbl.inspect.files, tbl.inspect.data_files, tbl.inspect.delete_files]:
+        assert inspect_files().num_rows == 0
+        with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+            inspect_files(snapshot_id=0)

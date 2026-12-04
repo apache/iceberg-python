@@ -893,7 +893,7 @@ class InspectTable:
         """
         import pyarrow as pa
 
-        if not snapshot_id and not self.tbl.metadata.current_snapshot():
+        if snapshot_id is None and not self.tbl.metadata.current_snapshot():
             return self._get_files_schema().empty_table()
 
         snapshot = self._get_snapshot(snapshot_id)
