@@ -573,6 +573,30 @@ def test_pyarrow_unified_session_properties() -> None:
         )
 
 
+def test_pyarrow_empty_s3_credentials_use_default_credential_chain() -> None:
+    session_properties: Properties = {
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "",
+        "s3.secret-access-key": "",
+        "s3.session-token": "",
+        "s3.anonymous": "",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.return_value = "client.region"
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        mock_s3fs.assert_called_with(
+            anonymous=False,
+            endpoint_override="http://localhost:9000",
+            access_key=None,
+            secret_key=None,
+            region="client.region",
+            session_token=None,
+        )
+
+
 def test_schema_to_pyarrow_schema_include_field_ids(table_schema_nested: Schema) -> None:
     actual = schema_to_pyarrow(table_schema_nested)
     expected = """foo: large_string
