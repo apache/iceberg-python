@@ -2883,38 +2883,120 @@ def parquet_path_to_id_mapping(
     return result
 
 
-def _nan_value_counts_from_arrow(table: pa.Table, stats_columns: dict[int, StatisticsCollector]) -> dict[int, int]:
-    """Count the non-null NaN values of the top-level float and double columns.
+class _ArrowVisibleValuesAccessor(ArrowAccessor):
+    """Partner accessor that only returns the child values that are visible through the parent array.
+
+    ArrowAccessor returns the full child arrays, which can hold values outside of a slice or below a
+    null parent. Those values are not written to the file, so they are left out here.
+    """
+
+    def field_partner(self, partner_struct: pa.Array | None, field_id: int, _: str) -> pa.Array | None:
+        if not isinstance(partner_struct, (pa.StructArray, pa.RecordBatch)):
+            return super().field_partner(partner_struct, field_id, _)
+
+        try:
+            name = self.file_schema.find_field(field_id).name
+        except ValueError:
+            return None
+
+        if isinstance(partner_struct, pa.RecordBatch):
+            index = partner_struct.schema.get_field_index(name)
+            return partner_struct.column(index) if index >= 0 else None
+
+        index = partner_struct.type.get_field_index(name)
+        # struct_field also applies the validity of the parent struct
+        return pc.struct_field(partner_struct, [index]) if index >= 0 else None
+
+    def list_element_partner(self, partner_list: pa.Array | None) -> pa.Array | None:
+        return (
+            partner_list.flatten() if isinstance(partner_list, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) else None
+        )
+
+    def map_key_partner(self, partner_map: pa.Array | None) -> pa.Array | None:
+        entries = self._map_entries(partner_map)
+        return entries.field(0) if entries is not None else None
+
+    def map_value_partner(self, partner_map: pa.Array | None) -> pa.Array | None:
+        entries = self._map_entries(partner_map)
+        return entries.field(1) if entries is not None else None
+
+    @staticmethod
+    def _map_entries(partner_map: pa.Array | None) -> pa.StructArray | None:
+        if not isinstance(partner_map, pa.MapArray):
+            return None
+        # flatten has no kernel for maps, so the map is read as a list of its entries
+        entries_type = pa.list_(pa.struct([partner_map.type.key_field, partner_map.type.item_field]))
+        return partner_map.cast(entries_type).flatten()
+
+
+class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
+    """Count the non-null NaN values of the float and double fields, including nested fields."""
+
+    def __init__(self, field_ids: set[int]) -> None:
+        self._field_ids = field_ids
+        self._field_id_stack: list[int] = []
+        self.nan_value_counts: dict[int, int] = {}
+
+    def before_field(self, field: NestedField, field_partner: pa.Array | None) -> None:
+        self._field_id_stack.append(field.field_id)
+
+    def after_field(self, field: NestedField, field_partner: pa.Array | None) -> None:
+        self._field_id_stack.pop()
+
+    def schema(self, schema: Schema, schema_partner: pa.Array | None, struct_result: None) -> None:
+        return None
+
+    def struct(self, struct: StructType, struct_partner: pa.Array | None, field_results: builtins.list[None]) -> None:
+        return None
+
+    def field(self, field: NestedField, field_partner: pa.Array | None, field_result: None) -> None:
+        return None
+
+    def list(self, list_type: ListType, list_partner: pa.Array | None, element_result: None) -> None:
+        return None
+
+    def map(self, map_type: MapType, map_partner: pa.Array | None, key_result: None, value_result: None) -> None:
+        return None
+
+    def primitive(self, primitive: PrimitiveType, primitive_partner: pa.Array | None) -> None:
+        field_id = self._field_id_stack[-1]
+        if field_id in self._field_ids and primitive_partner is not None and pa.types.is_floating(primitive_partner.type):
+            count = pc.sum(pc.is_nan(primitive_partner), min_count=0).as_py()
+            self.nan_value_counts[field_id] = self.nan_value_counts.get(field_id, 0) + count
+
+
+def _nan_value_counts_from_arrow(
+    table: pa.Table, schema: Schema, stats_columns: dict[int, StatisticsCollector]
+) -> dict[int, int]:
+    """Count the non-null NaN values of the float and double columns, including nested fields.
 
     PyArrow does not expose the NaN count of a Parquet column statistic, so the counts are taken
-    from the data before it is written. Columns that cannot be counted are left out, which only
-    means the file cannot be pruned on NaN counts.
+    from the data before it is written. Float and double fields inside structs, list elements,
+    and map keys and values are counted as well. Columns that cannot be counted are left out,
+    which only means the file cannot be pruned on NaN counts.
 
     Args:
         table (pyarrow.Table): The data that is written to the file.
+        schema (Schema): The Iceberg schema of the file.
         stats_columns (dict[int, StatisticsCollector]): The statistics gathering plan.
 
     Returns:
         A mapping of Iceberg field ID to the number of non-null NaN values.
     """
-    nan_value_counts: dict[int, int] = {}
-    for pos, arrow_field in enumerate(table.schema):
-        if (field_id := _get_field_id(arrow_field)) is None:
-            continue
+    nan_field_ids = {
+        field_id
+        for field_id, stats_col in stats_columns.items()
+        if isinstance(stats_col.iceberg_type, (FloatType, DoubleType)) and stats_col.mode != MetricsMode(MetricModeTypes.NONE)
+    }
+    if not nan_field_ids:
+        return {}
 
-        stats_col = stats_columns.get(field_id)
-        if stats_col is None:
-            continue
+    visitor = _NanValueCountVisitor(nan_field_ids)
+    accessor = _ArrowVisibleValuesAccessor(schema)
+    for batch in table.to_batches():
+        visit_with_partner(schema, batch, visitor, accessor)
 
-        if stats_col.mode == MetricsMode(MetricModeTypes.NONE):
-            continue
-
-        if not isinstance(stats_col.iceberg_type, (FloatType, DoubleType)):
-            continue
-
-        nan_value_counts[field_id] = pc.sum(pc.is_nan(table.column(pos)), min_count=0).as_py()
-
-    return nan_value_counts
+    return visitor.nan_value_counts
 
 
 def _file_parquet_path_to_id_mapping(parquet_metadata: pq.FileMetaData, file_schema: Schema) -> dict[str, int]:
@@ -3113,7 +3195,7 @@ class ParquetFormatWriter(FileFormatWriter):
                 raise
             self._fos = fos
         self._writer.write(table, row_group_size=self._row_group_size)
-        for field_id, count in _nan_value_counts_from_arrow(table, self._stats_columns).items():
+        for field_id, count in _nan_value_counts_from_arrow(table, self._file_schema, self._stats_columns).items():
             self._nan_value_counts[field_id] = self._nan_value_counts.get(field_id, 0) + count
 
     def close(self) -> DataFileStatistics:
