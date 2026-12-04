@@ -2404,8 +2404,6 @@ def test_scan_encrypted_table(table_v3_encrypted: Table) -> None:
 def test_writes_to_encrypted_table_are_rejected(table_v3_encrypted: Table, tmp_path: Path) -> None:
     import pyarrow as pa
 
-    from pyiceberg.expressions import AlwaysTrue
-
     table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy(update={"location": f"file://{tmp_path}"})
     df = pa.table({"x": [1, 2, 3]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]))
 
