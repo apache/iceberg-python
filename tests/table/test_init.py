@@ -2420,6 +2420,18 @@ def test_writes_to_encrypted_table_are_rejected(table_v3_encrypted: Table, tmp_p
     assert list(tmp_path.iterdir()) == []
 
 
+def test_write_is_rejected_when_table_is_encrypted_before_a_retry(table_v3: Table) -> None:
+    producer = table_v3.transaction().update_snapshot().fast_append()
+
+    # A retry refreshes the table metadata, then reruns _commit
+    table_v3.metadata = table_v3.metadata.model_copy(
+        update={"properties": {**table_v3.metadata.properties, TableProperties.ENCRYPTION_KEY_ID: "master-1"}}
+    )
+
+    with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
+        producer._commit()
+
+
 def test_metadata_only_updates_to_encrypted_table_are_allowed(table_v3_encrypted: Table) -> None:
     transaction = table_v3_encrypted.transaction().set_properties(owner="me")
 
