@@ -966,15 +966,21 @@ def test_get_rows_to_update_treats_nans_as_equal() -> None:
 
 
 def test_get_rows_to_update_detects_nan_transitions() -> None:
-    source = pa.table({"pk": [1, 2, 3], "value": pa.array([1.0, float("nan"), float("nan")], type=pa.float64())})
-    target = pa.table({"pk": [1, 2, 3], "value": pa.array([float("nan"), 2.0, float("nan")], type=pa.float64())})
+    source = pa.table(
+        {"pk": [1, 2, 3, 4, 5], "value": pa.array([1.0, float("nan"), float("nan"), None, float("nan")], type=pa.float64())}
+    )
+    target = pa.table(
+        {"pk": [1, 2, 3, 4, 5], "value": pa.array([float("nan"), 2.0, float("nan"), float("nan"), None], type=pa.float64())}
+    )
 
     result = get_rows_to_update(source, target, ["pk"])
 
-    assert result.column("pk").to_pylist() == [1, 2]
+    assert result.column("pk").to_pylist() == [1, 2, 4, 5]
     values = result.column("value").to_pylist()
     assert values[0] == 1.0
     assert isnan(values[1])
+    assert values[2] is None
+    assert isnan(values[3])
 
 
 def test_upsert_unchanged_frame_with_nan_row(catalog: Catalog) -> None:
