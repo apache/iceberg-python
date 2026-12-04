@@ -71,6 +71,19 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - Changes to the REST catalog (`pyiceberg/catalog/rest/`) must follow the [REST catalog OpenAPI spec](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml).
 - Check every change, including catalog work, against the [Java reference implementation](https://github.com/apache/iceberg). Where the spec is ambiguous or silent, follow Java. Deviations from Java need a justification in the PR.
 
+### Public API & Deprecation
+
+PyIceberg is a library with many downstream users, so be hesitant to change public APIs. Prefer additive, backward-compatible changes, and only change or remove an existing API when there is a clear need.
+
+- Anything not `_`-prefixed and reachable from `pyiceberg` is public: modules, classes, functions, methods, properties, parameters (names, order, defaults), return types, configuration keys, and CLI commands/options.
+- Breaking changes (removing or renaming an API, removing/reordering parameters, changing defaults, return types, or observable behavior) must go through a deprecation cycle. Keep the old API working and mark it with the helpers in `pyiceberg/utils/deprecated.py`:
+    - `@deprecated(deprecated_in=..., removed_in=..., help_message=...)` for functions, methods, and classes.
+    - `deprecation_message(...)` for properties, parameters, configuration keys, or behavior changes that a decorator can't cover.
+- Set `deprecated_in` to the upcoming release and `removed_in` to a later release (usually the next minor), and point to the replacement in `help_message`. Add a test asserting the `DeprecationWarning` is emitted.
+- Deprecated APIs are removed only during release preparation, not in feature PRs. See [Remove Deprecated APIs](https://py.iceberg.apache.org/how-to-release/#remove-deprecated-apis).
+- Adding a new optional keyword argument at the end of a signature, or a new method/class, is not a breaking change.
+- If a change might break users and it's unclear whether a deprecation cycle is needed, call it out and ask rather than making the change silently.
+
 ### Dependencies
 
 - Large/integration libraries must be **optional extras** in `pyproject.toml`, not core `dependencies`.
@@ -125,7 +138,7 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - **Never** add a hard (non-optional) dependency without discussion — keep heavy/integration libraries as optional extras.
 - **Never** edit `uv.lock` by hand — regenerate it with `uv lock`.
 - **Never** reach for a storage SDK (`boto3`, `s3fs`, `gcsfs`, `adlfs`) outside its `FileIO` backend module.
-- **Never** break the public API or remove a public method without a `@deprecated` cycle.
+- **Never** break the public API (remove, rename, or change the signature or behavior of a public method, class, or parameter) without a deprecation cycle. See [Public API & Deprecation](#public-api--deprecation).
 - **Never** leak catalog- or engine-specific assumptions into the spec core (`schema.py`, `types.py`, `table/metadata.py`).
 - **Never** commit secrets, credentials, or cloud tokens (integration tests can delete catalog data — never point them at production).
 - **Ask first** before adding any third-party dependency or promoting internal (`_`-prefixed) APIs to public.
