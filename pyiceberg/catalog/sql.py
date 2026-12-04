@@ -320,6 +320,9 @@ class SqlCatalog(MetastoreCatalog):
         Raises:
             TableAlreadyExistsError: If the table already exists
             NoSuchNamespaceError: If namespace does not exist
+            FileNotFoundError: If the metadata file does not exist
+            ValidationError: If the file is not valid table metadata
+            NotImplementedError: If overwrite is True
         """
         if overwrite:
             raise NotImplementedError("`overwrite` isn't supported")
@@ -330,6 +333,14 @@ class SqlCatalog(MetastoreCatalog):
         if not self.namespace_exists(namespace):
             raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
 
+        # Check the name, then read the metadata, then insert the row, so a failed read leaves no table behind
+        with Session(self.engine) as session:
+            if session.get(IcebergTables, (self.name, namespace, table_name)) is not None:
+                raise TableAlreadyExistsError(f"Table {namespace}.{table_name} already exists")
+        table = self._convert_orm_to_iceberg(
+            IcebergTables(self.name, namespace, table_name, metadata_location, previous_metadata_location=None)
+        )
+
         with Session(self.engine) as session:
             try:
                 session.execute(insert(IcebergTables).values(**self._create_table_row(namespace, table_name, metadata_location)))
@@ -337,7 +348,7 @@ class SqlCatalog(MetastoreCatalog):
             except IntegrityError as e:
                 raise TableAlreadyExistsError(f"Table {namespace}.{table_name} already exists") from e
 
-        return self.load_table(identifier=identifier)
+        return table
 
     @override
     def load_table(self, identifier: str | Identifier) -> Table:
