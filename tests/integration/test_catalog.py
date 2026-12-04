@@ -593,11 +593,16 @@ def test_remove_properties_already_removed_by_concurrent_commit(
     table = test_catalog.create_table(identifier, test_schema, properties={"a": "1", "b": "2"})
 
     transaction = table.transaction().remove_properties("a", "b")
-    test_catalog.load_table(identifier).transaction().remove_properties("a").commit_transaction()
+    test_catalog.load_table(identifier).transaction().remove_properties("a", "b").commit_transaction()
+    metadata_location = test_catalog.load_table(identifier).metadata_location
     transaction.commit_transaction()
 
-    properties = test_catalog.load_table(identifier).properties
-    assert "a" not in properties and "b" not in properties
+    loaded = test_catalog.load_table(identifier)
+    assert "a" not in loaded.properties and "b" not in loaded.properties
+    if not isinstance(test_catalog, RestCatalog):
+        # Every key was already removed, so the staged metadata equals the current metadata and the
+        # catalog must skip the commit. A REST server decides this itself and may still write a version.
+        assert loaded.metadata_location == metadata_location
 
 
 @pytest.mark.integration
