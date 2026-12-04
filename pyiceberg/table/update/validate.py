@@ -299,7 +299,7 @@ def _added_delete_files(
 
     dfi = DeleteFileIndex()
 
-    # Delete files have no stats on the data columns, so only the partition can rule them out:
+    # Position deletes and deletion vectors usually have no stats on the data columns, so also prune by partition:
     # project the data filter onto each spec, as Java's DeleteFileIndex does.
     partition_evaluators: KeyDefaultDict[int, Callable[[Record], bool]] | None = None
     if data_filter is not None:

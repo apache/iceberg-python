@@ -568,11 +568,17 @@ def test_file_overwrite_validates_concurrent_file_delete(
 
 
 def commit_partition_position_delete(
-    table: Table, partition: Record, file_path: str, pos: int, row: dict[str, Any] | None = None
+    table: Table,
+    partition: Record,
+    file_path: str,
+    pos: int,
+    row: dict[str, Any] | None = None,
+    spec_id: int | None = None,
 ) -> None:
     """PyIceberg cannot write delete files, so commit one without path bounds, as other engines write them.
 
     If ``row`` is given, it is stored as the deleted row, which gives the delete file bounds on the data columns.
+    ``spec_id`` defaults to the current spec.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -613,7 +619,7 @@ def commit_partition_position_delete(
         file_size_in_bytes=len(table.io.new_input(delete_path)),
         lower_bounds=bounds,
         upper_bounds=bounds,
-        spec_id=table.spec().spec_id,
+        spec_id=table.spec().spec_id if spec_id is None else spec_id,
     )
 
     with patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer):
@@ -716,6 +722,46 @@ def test_partition_filtered_write_validates_concurrent_position_delete_by_partit
             _write_partition_a(writing_table, operation)
             expected = [4] if operation == "delete" else [4, 10]
             assert sorted(catalog.load_table(identifier).scan().to_arrow()["value"].to_pylist()) == expected, operation
+
+
+def test_partition_filtered_write_validates_concurrent_position_delete_under_older_spec(catalog: Catalog) -> None:
+    """A delete file written under an older spec is scoped by that spec's partition, not the current one."""
+    import pyarrow as pa
+
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import BucketTransform, IdentityTransform
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"))
+
+    for delete_partition, expect_conflict in (("a", True), ("b", False)):
+        identifier = f"default.concurrent_position_delete_older_spec_{delete_partition}"
+        table = catalog.create_table(identifier, schema=schema, partition_spec=spec, properties={"format-version": "2"})
+        table.append(pa.table({"category": ["a", "a", "b", "b"], "value": [1, 2, 3, 4]}))
+        old_spec_id = table.spec().spec_id
+        target_file = next(task.file for task in table.scan().plan_files() if task.file.partition[0] == delete_partition)
+
+        with table.update_spec() as update:
+            update.remove_field("category")
+            update.add_field("value", BucketTransform(4), "value_bucket")
+        assert table.spec().spec_id != old_spec_id
+
+        writing_table = catalog.load_table(identifier)
+
+        # Another engine commits a delete of a file written under the older identity spec.
+        commit_partition_position_delete(table, Record(delete_partition), target_file.file_path, pos=0, spec_id=old_spec_id)
+
+        if expect_conflict:
+            with pytest.raises(ValidationException, match="Found new conflicting delete files"):
+                writing_table.delete("category == 'a'")
+            continue
+
+        writing_table.delete("category == 'a'")
+        assert sorted(catalog.load_table(identifier).scan().to_arrow()["value"].to_pylist()) == [4]
 
 
 def _write_partition_a(table: Table, operation: str) -> None:
