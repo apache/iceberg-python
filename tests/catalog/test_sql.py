@@ -236,6 +236,32 @@ def test_creation_when_all_tables_exists(alchemy_engine: Engine, catalog_name: s
     confirm_all_tables_exist(catalog)
 
 
+def test_creation_when_tables_are_created_concurrently(alchemy_engine: Engine, catalog_name: str, catalog_uri: str) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    # Another process opening the same new catalog creates the tables after the catalog has
+    # checked that they are absent, but before it issues CREATE TABLE.
+    created_elsewhere = False
+
+    def create_tables_elsewhere(*args: object, **kwargs: object) -> None:
+        nonlocal created_elsewhere
+        if not created_elsewhere:
+            created_elsewhere = True
+            SqlCatalogBaseTable.metadata.create_all(bind=create_engine(catalog_uri))
+
+    tables = SqlCatalogBaseTable.metadata.sorted_tables
+    for table in tables:
+        event.listen(table, "before_create", create_tables_elsewhere)
+    try:
+        catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
+    finally:
+        for table in tables:
+            event.remove(table, "before_create", create_tables_elsewhere)
+
+    assert created_elsewhere
+    confirm_all_tables_exist(catalog)
+
+
 class TestSqlCatalogClose:
     """Test SqlCatalog close functionality."""
 
