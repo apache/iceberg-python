@@ -17,7 +17,7 @@
 # under the License.
 # pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
@@ -511,6 +511,24 @@ def test_truncate_method(type_var: PrimitiveType, value: Any, expected_human_str
     assert truncate_transform.transform(type_var)(None) is None
     assert truncate_transform.preserves_order
     assert truncate_transform.satisfies_order_of(truncate_transform)
+
+
+# Ported from TestSortOrder#testSatisfiesTruncateFieldOrder in the Java reference implementation:
+# https://github.com/apache/iceberg/blob/main/core/src/test/java/org/apache/iceberg/TestSortOrder.java
+@pytest.mark.parametrize(
+    "transform,other,expected",
+    [
+        (IdentityTransform(), TruncateTransform(2), True),
+        (TruncateTransform(2), IdentityTransform(), False),
+        (TruncateTransform(4), IdentityTransform(), False),
+        (TruncateTransform(4), TruncateTransform(2), True),
+        (TruncateTransform(2), TruncateTransform(4), False),
+        (TruncateTransform(2), TruncateTransform(2), True),
+        (TruncateTransform(3), BucketTransform(3), False),
+    ],
+)
+def test_truncate_satisfies_order_of(transform: Transform[Any, Any], other: Transform[Any, Any], expected: bool) -> None:
+    assert transform.satisfies_order_of(other) is expected
 
 
 def test_unknown_transform() -> None:
@@ -1643,11 +1661,20 @@ def test_to_partition_representation_timestamps(source_type: PrimitiveType, valu
     assert _to_partition_representation(source_type, value) == expected
 
 
+def test_to_partition_representation_time() -> None:
+    assert _to_partition_representation(TimeType(), None) is None
+    assert _to_partition_representation(TimeType(), time(22, 31, 8)) == 81068000000
+    # The bucket transform returns an int, which is already the partition representation
+    assert _to_partition_representation(TimeType(), 3) == 3
+
+
 def test_to_partition_representation_unrecognized_type_raises() -> None:
     with pytest.raises(ValueError, match="Type not recognized"):
         _to_partition_representation(TimestampType(), "not-a-datetime-or-int")
     with pytest.raises(ValueError, match="Type not recognized"):
         _to_partition_representation(TimestampNanoType(), "not-a-datetime-or-int")
+    with pytest.raises(ValueError, match="Type not recognized"):
+        _to_partition_representation(TimeType(), "not-a-time-or-int")
 
 
 @pytest.mark.parametrize(
@@ -1699,6 +1726,38 @@ def test_bucket_pyarrow_transforms(
 ) -> None:
     transform: Transform[Any, Any] = BucketTransform(num_buckets=num_buckets)
     assert expected == transform.pyarrow_transform(source_type)(input_arr)
+
+
+@pytest.mark.parametrize(
+    "transform, source_type, plain",
+    [
+        pytest.param(IdentityTransform(), StringType(), pa.array(["a", "b", None]), id="identity"),
+        pytest.param(VoidTransform(), StringType(), pa.array(["a", "b", None]), id="void"),
+        pytest.param(BucketTransform(num_buckets=8), StringType(), pa.array(["a", "b", None]), id="bucket"),
+        pytest.param(TruncateTransform(width=2), StringType(), pa.array(["abc", "def", None]), id="truncate"),
+        pytest.param(YearTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="year"),
+        pytest.param(MonthTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="month"),
+        pytest.param(DayTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="day"),
+        pytest.param(
+            HourTransform(),
+            TimestampType(),
+            pa.array([datetime(2020, 1, 1), datetime(2021, 6, 1), None]),
+            id="hour",
+        ),
+    ],
+)
+def test_pyarrow_transform_decodes_dictionary_arrays(
+    transform: Transform[Any, Any], source_type: PrimitiveType, plain: pa.Array
+) -> None:
+    transform_func = transform.pyarrow_transform(source_type)
+    encoded = plain.dictionary_encode()
+
+    assert transform_func(encoded).to_pylist() == transform_func(plain).to_pylist()
+
+    chunked_plain = pa.chunked_array([plain.slice(0, 1), plain.slice(1)])
+    chunked_encoded = pa.chunked_array([chunk.dictionary_encode() for chunk in chunked_plain.iterchunks()])
+
+    assert transform_func(chunked_encoded).to_pylist() == transform_func(chunked_plain).to_pylist()
 
 
 def test_bucket_pyarrow_void_transform() -> None:

@@ -25,9 +25,11 @@ from typing import (
 
 from sqlalchemy import (
     ColumnElement,
+    Engine,
     String,
     create_engine,
     delete,
+    func,
     insert,
     select,
     text,
@@ -126,17 +128,21 @@ class SqlCatalog(MetastoreCatalog):
     The `SqlCatalog` has a different convention where a `TableIdentifier` requires a `Namespace`.
     """
 
-    def __init__(self, name: str, **properties: str):
+    def __init__(self, name: str, engine: Engine | None = None, **properties: str):
         super().__init__(name, **properties)
 
-        if not (uri_prop := self.properties.get(URI)):
-            raise NoSuchPropertyException("SQL connection URI is required")
+        if engine is not None:
+            self.engine = engine
+        else:
+            if not (uri_prop := self.properties.get(URI)):
+                raise NoSuchPropertyException("SQL connection URI is required")
 
-        echo_str = str(self.properties.get("echo", DEFAULT_ECHO_VALUE)).lower()
-        echo = strtobool(echo_str) if echo_str != "debug" else "debug"
-        pool_pre_ping = strtobool(self.properties.get("pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE))
+            echo_str = str(self.properties.get("echo", DEFAULT_ECHO_VALUE)).lower()
+            echo = strtobool(echo_str) if echo_str != "debug" else "debug"
+            pool_pre_ping = strtobool(self.properties.get("pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE))
 
-        self.engine = create_engine(uri_prop, echo=echo, pool_pre_ping=pool_pre_ping)
+            self.engine = create_engine(uri_prop, echo=echo, pool_pre_ping=pool_pre_ping)
+
         self._init_catalog()
 
     def _init_catalog(self) -> None:
@@ -571,13 +577,19 @@ class SqlCatalog(MetastoreCatalog):
         namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
 
+        # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
+        # so the prefix is also compared with "=", which follows the same rules as the exact lookups
+        prefix = f"{namespace}."
         with Session(self.engine) as session:
             stmt = (
                 select(IcebergTables)
                 .where(
                     IcebergTables.catalog_name == self.name,
                     (IcebergTables.table_namespace == namespace)
-                    | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
                 .limit(1)
             )
@@ -589,7 +601,10 @@ class SqlCatalog(MetastoreCatalog):
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
                     (IcebergNamespaceProperties.namespace == namespace)
-                    | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
+                    | (
+                        IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
+                        & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)
+                    ),
                 )
                 .limit(1)
             )
@@ -612,20 +627,24 @@ class SqlCatalog(MetastoreCatalog):
         if self.namespace_exists(namespace):
             raise NamespaceAlreadyExistsError(f"Namespace {namespace} already exists")
 
-        if not properties:
-            properties = IcebergNamespaceProperties.NAMESPACE_MINIMAL_PROPERTIES
         create_properties = properties if properties else IcebergNamespaceProperties.NAMESPACE_MINIMAL_PROPERTIES
+        namespace_string = Catalog.namespace_to_string(namespace, NoSuchNamespaceError)
         with Session(self.engine) as session:
-            for key, value in create_properties.items():
-                session.add(
-                    IcebergNamespaceProperties(
-                        catalog_name=self.name,
-                        namespace=Catalog.namespace_to_string(namespace, NoSuchNamespaceError),
-                        property_key=key,
-                        property_value=value,
+            try:
+                for key, value in create_properties.items():
+                    session.add(
+                        IcebergNamespaceProperties(
+                            catalog_name=self.name,
+                            namespace=namespace_string,
+                            property_key=key,
+                            property_value=value,
+                        )
                     )
-                )
-            session.commit()
+                session.commit()
+            except IntegrityError as e:
+                if any(k is None or v is None for k, v in create_properties.items()):
+                    raise
+                raise NamespaceAlreadyExistsError(f"Namespace {namespace} already exists") from e
 
     @override
     def drop_namespace(self, namespace: str | Identifier) -> None:
@@ -642,6 +661,9 @@ class SqlCatalog(MetastoreCatalog):
             raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
 
         namespace_str = Catalog.namespace_to_string(namespace)
+        if child_namespaces := self.list_namespaces(namespace_str):
+            raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(child_namespaces)} namespaces exist.")
+
         if tables := self.list_tables(namespace):
             raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(tables)} tables exist.")
 
@@ -769,9 +791,9 @@ class SqlCatalog(MetastoreCatalog):
             raise NoSuchNamespaceError(f"Namespace {namespace_str} does not exists")
 
         current_properties = self.load_namespace_properties(namespace=namespace)
-        properties_update_summary = self._get_updated_props_and_update_summary(
+        properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
-        )[0]
+        )
 
         with Session(self.engine) as session:
             if removals:
@@ -803,6 +825,18 @@ class SqlCatalog(MetastoreCatalog):
                 ]
                 insert_stmt = insert(IcebergNamespaceProperties).values(insert_stmt_values)
                 session.execute(insert_stmt)
+
+            if properties_update_summary.removed and not updated_properties:
+                # A namespace without tables only exists through its properties
+                for key, value in IcebergNamespaceProperties.NAMESPACE_MINIMAL_PROPERTIES.items():
+                    session.add(
+                        IcebergNamespaceProperties(
+                            catalog_name=self.name,
+                            namespace=namespace_str,
+                            property_key=key,
+                            property_value=value,
+                        )
+                    )
             session.commit()
         return properties_update_summary
 
