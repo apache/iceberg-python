@@ -88,6 +88,7 @@ from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
+    from pyiceberg.encryption.manager import EncryptionManager
     from pyiceberg.table import Transaction
     from pyiceberg.table.metadata import TableMetadata
 
@@ -1408,9 +1409,9 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         references as a live file, and the statistics and partition statistics files of the expired snapshots
         unless the table metadata after the commit still references them. Requires an autocommit transaction.
         `commit()` raises a `ValueError` and expires nothing if `gc.enabled` is false in the latest table metadata,
-        or if a branch or tag there points at a snapshot selected for expiration. If the cleanup fails, a warning
-        is logged and the expiration stays committed. The "Deleting files of expired snapshots" section of the
-        API docs has the details.
+        if a branch or tag there points at a snapshot selected for expiration, or if the table is encrypted and has
+        no key management client. If the cleanup fails, a warning is logged and the expiration stays committed.
+        The "Deleting files of expired snapshots" section of the API docs has the details.
 
         Args:
             enabled: Whether to delete the files. Defaults to True.
@@ -1439,6 +1440,9 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             raise ValueError(
                 f"Cannot expire snapshots that a branch or tag references in the latest table metadata: {referenced}"
             )
+        # Build the encryption manager before committing so a missing KMS client fails without expiring snapshots,
+        # and keep it for the expired snapshots in case the commit drops their encryption keys.
+        expired_encryption_manager = table.encryption_manager
 
         updates, requirements = self._commit()
         metadata_before_commit = self._transaction.table_metadata
@@ -1468,26 +1472,36 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             for statistics in itertools.chain(metadata_after_commit.statistics, metadata_after_commit.partition_statistics)
         }
         try:
-            self._delete_expired_files(expired_snapshots, statistics_to_expire - statistics_retained)
+            self._delete_expired_files(expired_snapshots, statistics_to_expire - statistics_retained, expired_encryption_manager)
         except Exception:
             logger.warning("Failed to clean up expired snapshot files", exc_info=True)
 
-    def _delete_expired_files(self, expired_snapshots: list[Snapshot], statistics_to_delete: set[str]) -> None:
+    def _delete_expired_files(
+        self,
+        expired_snapshots: list[Snapshot],
+        statistics_to_delete: set[str],
+        expired_encryption_manager: EncryptionManager | None = None,
+    ) -> None:
         from pyiceberg.catalog import DATA_FILE, MANIFEST, MANIFEST_LIST, STATISTICS, delete_files
 
         table = self._transaction._table
         io = table.io
         executor = ExecutorFactory.get_or_create()
         retained_snapshots = table.snapshots()
+        retained_encryption_manager = table.encryption_manager
 
-        def _manifests(snapshots: list[Snapshot]) -> set[ManifestFile]:
-            return set(itertools.chain.from_iterable(executor.map(lambda snapshot: snapshot.manifests(io), snapshots)))
+        def _manifests(snapshots: list[Snapshot], encryption_manager: EncryptionManager | None) -> set[ManifestFile]:
+            return set(
+                itertools.chain.from_iterable(
+                    executor.map(lambda snapshot: snapshot.manifests(io, encryption_manager), snapshots)
+                )
+            )
 
         def _file_paths(manifest: ManifestFile, discard_deleted: bool) -> set[str]:
             return {entry.data_file.file_path for entry in manifest.fetch_manifest_entry(io, discard_deleted=discard_deleted)}
 
-        retained_manifests = _manifests(retained_snapshots)
-        manifests_to_delete = _manifests(expired_snapshots) - retained_manifests
+        retained_manifests = _manifests(retained_snapshots, retained_encryption_manager)
+        manifests_to_delete = _manifests(expired_snapshots, expired_encryption_manager) - retained_manifests
         # Similar to Iceberg Java's ReachableFileCleanup: only manifests that are going away can hold files that just
         # became unreferenced, and a file stays if any live entry of a retained manifest still points at it. Unlike
         # Java, deleted entries of those manifests are candidates too, and any read failure aborts the whole cleanup.

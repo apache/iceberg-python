@@ -16,6 +16,7 @@
 # under the License.
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,8 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg.catalog.memory import InMemoryCatalog
+from pyiceberg.encryption.manager import EncryptionManager
+from pyiceberg.encryption.stream import _encrypt_ags1
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.manifest import (
@@ -42,12 +45,20 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.schema import Schema
 from pyiceberg.table import CommitTableResponse, Table, Transaction
+from pyiceberg.table.metadata import TableMetadataV3
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.table.statistics import PartitionStatisticsFile, StatisticsFile
-from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
+from pyiceberg.table.update import (
+    RemoveSnapshotsUpdate,
+    SetPartitionStatisticsUpdate,
+    TableRequirement,
+    TableUpdate,
+    update_table_metadata,
+)
 from pyiceberg.table.update.snapshot import ExpireSnapshots
 from pyiceberg.typedef import Record
 from pyiceberg.types import LongType, NestedField
+from tests.encryption.memory_kms import MemoryKeyManagementClient
 
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
@@ -420,9 +431,10 @@ def _exists(location: str) -> bool:
 
 def _snapshot_files(table: Table, snapshots: list[Snapshot]) -> set[str]:
     paths: set[str] = set()
+    encryption_manager = table.encryption_manager
     for snapshot in snapshots:
         paths.add(snapshot.manifest_list)
-        for manifest in snapshot.manifests(table.io):
+        for manifest in snapshot.manifests(table.io, encryption_manager):
             paths.add(manifest.manifest_path)
             paths.update(entry.data_file.file_path for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False))
     return paths
@@ -434,7 +446,9 @@ def _ids(snapshots: list[Snapshot]) -> list[int]:
 
 def _forbid_manifest_list_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     # pytest.fail, not an assertion: the cleanup logs and swallows any Exception.
-    monkeypatch.setattr(Snapshot, "manifests", lambda self, io: pytest.fail("unexpected manifest list read"))
+    monkeypatch.setattr(
+        Snapshot, "manifests", lambda self, io, encryption_manager=None: pytest.fail("unexpected manifest list read")
+    )
 
 
 def _record_manifest_reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, bool]]:
@@ -525,6 +539,7 @@ def test_expiration_keeps_files_of_tagged_snapshot(tmp_path: Path, monkeypatch: 
 
 
 def test_expiration_cleans_files_from_deleted_entries(local_expiration_table: Table) -> None:
+    # Issue 2604: files listed only as DELETED entries in an expired manifest become unreferenced once it expires.
     table = local_expiration_table
     first, second, deleted, _ = table.snapshots()
     entries = [entry for manifest in deleted.manifests(table.io) for entry in manifest.fetch_manifest_entry(table.io, False)]
@@ -610,9 +625,7 @@ def _add_statistics(table: Table, snapshot: Snapshot, path: str, partition: bool
         with table.io.new_output(path).create() as stream:
             stream.write(b"statistics")
     if partition:
-        statistics = PartitionStatisticsFile(snapshot_id=snapshot.snapshot_id, statistics_path=path, file_size_in_bytes=10)
-        with table.transaction() as transaction:
-            transaction._apply((SetPartitionStatisticsUpdate(partition_statistics=statistics),))
+        table.update_partition_statistics().set_partition_statistics(snapshot.snapshot_id, path, 10).commit()
     else:
         statistics_file = StatisticsFile(
             snapshot_id=snapshot.snapshot_id,
@@ -624,7 +637,7 @@ def _add_statistics(table: Table, snapshot: Snapshot, path: str, partition: bool
         table.update_statistics().set_statistics(statistics_file).commit()
 
 
-def test_expiration_cleans_statistics_files(local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expiration_cleans_statistics_files(local_expiration_table: Table) -> None:
     # A statistics file of an expired snapshot is kept while the table metadata after the commit still lists its path.
     table = local_expiration_table
     first, second, deleted, current = table.snapshots()
@@ -637,17 +650,7 @@ def test_expiration_cleans_statistics_files(local_expiration_table: Table, monke
     _add_statistics(table, current, shared)
     _add_statistics(table, deleted, shared_with_partition)
     _add_statistics(table, current, shared_with_partition, partition=True)
-    original_commit_table = table.catalog.commit_table
 
-    def commit_dropping_partition_statistics(*args: Any, **kwargs: Any) -> CommitTableResponse:
-        # Like a REST catalog that also drops the partition statistics of removed snapshots.
-        response = original_commit_table(*args, **kwargs)
-        snapshot_ids = set(_ids(response.metadata.snapshots))
-        partition_statistics = [s for s in response.metadata.partition_statistics if s.snapshot_id in snapshot_ids]
-        metadata = response.metadata.model_copy(update={"partition_statistics": partition_statistics})
-        return CommitTableResponse(metadata=metadata, metadata_location=response.metadata_location)
-
-    monkeypatch.setattr(table.catalog, "commit_table", commit_dropping_partition_statistics)
     table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids([first, second, deleted])).commit()
 
     assert not _exists(expired)
@@ -700,6 +703,7 @@ def test_expiration_cleanup_with_no_selected_snapshots(local_expiration_table: T
 
 
 def test_expiration_respects_gc_enabled_in_latest_metadata(local_expiration_table: Table) -> None:
+    # Iceberg spec gc.enabled and issue 2604: gc.enabled=false blocks file deletion while allowing metadata-only expiration.
     table = local_expiration_table
     *expired, current = table.snapshots()
     paths = _snapshot_files(table, table.snapshots())
@@ -787,3 +791,91 @@ def test_expiration_keeps_files_of_concurrently_committed_snapshots(local_expira
 
     assert _exists(entry.data_file.file_path)
     assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [1, 3]
+
+
+def _encrypted_expiration_table(path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Table, MemoryKeyManagementClient, Snapshot]:
+    table = _expiration_table(path)
+    pre_snapshots = list(table.snapshots())
+    pre_metadata_dict = table.metadata.model_dump(by_alias=True)
+    table.append(pa.table({"x": [4]}))
+    concurrent_snapshot = table.snapshots()[-1]
+
+    kms = MemoryKeyManagementClient()
+    kms.add_master_key("master-1")
+    encryption_manager = EncryptionManager(kms, "master-1")
+
+    def encrypt_snapshot(snapshot: Snapshot) -> Snapshot:
+        manifest_list_path = Path(url2pathname(urlparse(snapshot.manifest_list).path))
+        key_metadata = encryption_manager.generate_key_metadata()
+        encrypted = _encrypt_ags1(manifest_list_path.read_bytes(), key_metadata)
+        manifest_list_path.write_bytes(encrypted)
+        key_id = encryption_manager.encrypt_manifest_list_key_metadata(replace(key_metadata, file_length=len(encrypted)))
+        return snapshot.model_copy(update={"key_id": key_id})
+
+    encrypted_snapshots = [encrypt_snapshot(snapshot) for snapshot in pre_snapshots]
+    pre_keys = list(encryption_manager.encryption_keys)
+    encrypted_concurrent = encrypt_snapshot(concurrent_snapshot)
+    concurrent_key = next(k for k in encryption_manager.encryption_keys if k.key_id == encrypted_concurrent.key_id)
+
+    pre_metadata_dict["format-version"] = 3
+    pre_metadata_dict["next-row-id"] = 0
+    pre_metadata_dict["properties"] = {**table.metadata.properties, "encryption.key-id": "master-1"}
+    table.metadata = TableMetadataV3(**pre_metadata_dict).model_copy(
+        update={"snapshots": encrypted_snapshots, "encryption_keys": pre_keys}
+    )
+
+    # PyIceberg cannot serialize V3 metadata to local catalogs yet, so stub load/commit like a REST catalog
+    # that drops expired snapshot keys and includes a concurrently committed encrypted snapshot with a new key.
+    monkeypatch.setattr(table.catalog, "load_table", lambda _: table)
+
+    def commit_table(
+        _table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
+    ) -> CommitTableResponse:
+        for requirement in requirements:
+            requirement.validate(table.metadata)
+        updated = update_table_metadata(table.metadata, updates)
+        kept_key_ids = {s.key_id for s in updated.snapshots}
+        keys = [
+            *(k for k in updated.encryption_keys if k.key_id in kept_key_ids or k.encrypted_by_id == "master-1"),
+            concurrent_key,
+        ]
+        return CommitTableResponse(
+            metadata=updated.model_copy(
+                update={
+                    "snapshots": [*updated.snapshots, encrypted_concurrent],
+                    "current_snapshot_id": encrypted_concurrent.snapshot_id,
+                    "refs": {
+                        **updated.refs,
+                        "main": updated.refs["main"].model_copy(update={"snapshot_id": encrypted_concurrent.snapshot_id}),
+                    },
+                    "encryption_keys": keys,
+                }
+            ),
+            metadata_location=table.metadata_location,
+        )
+
+    monkeypatch.setattr(table.catalog, "commit_table", commit_table)
+    return table, kms, encrypted_concurrent
+
+
+def test_expiration_cleans_encrypted_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Matches purge_table: missing KMS fails before changing metadata; cleanup decrypts expired and retained manifest lists.
+    table, kms, concurrent = _encrypted_expiration_table(tmp_path, monkeypatch)
+    *expired, current = table.snapshots()
+
+    with pytest.raises(ValueError, match="no key management client was provided"):
+        table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
+    assert len(table.snapshots()) == 4
+    assert all(_exists(snapshot.manifest_list) for snapshot in table.snapshots())
+
+    table._kms_client = kms
+    expired_paths = _snapshot_files(table, expired) - _snapshot_files(table, [current])
+    retained_paths = _snapshot_files(table, [current])
+    assert expired_paths
+
+    table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
+
+    assert _ids(table.snapshots()) == [current.snapshot_id, concurrent.snapshot_id]
+    assert not any(_exists(path) for path in expired_paths)
+    assert all(_exists(path) for path in retained_paths | _snapshot_files(table, [concurrent]))
+    assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [3, 4]
