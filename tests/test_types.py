@@ -783,7 +783,7 @@ def test_geometry_type_default() -> None:
     """Test GeometryType with default CRS."""
     type_var = GeometryType()
     assert type_var.crs == DEFAULT_GEOMETRY_CRS
-    assert str(type_var) == "geometry"
+    assert str(type_var) == "geometry(OGC:CRS84)"
     assert repr(type_var) == "GeometryType()"
     assert type_var.minimum_format_version() == 3
     assert type_var.is_primitive
@@ -793,7 +793,7 @@ def test_geometry_type_custom_crs() -> None:
     """Test GeometryType with custom CRS."""
     type_var = GeometryType("EPSG:4326")
     assert type_var.crs == "EPSG:4326"
-    assert str(type_var) == "geometry('EPSG:4326')"
+    assert str(type_var) == "geometry(EPSG:4326)"
     assert repr(type_var) == "GeometryType(crs='EPSG:4326')"
 
 
@@ -814,8 +814,10 @@ def test_geometry_type_pickle() -> None:
 
 def test_geometry_type_serialization() -> None:
     """Test GeometryType JSON serialization."""
-    assert GeometryType().model_dump_json() == '"geometry"'
-    assert GeometryType("EPSG:4326").model_dump_json() == "\"geometry('EPSG:4326')\""
+    assert GeometryType().model_dump_json() == '"geometry(OGC:CRS84)"'
+    assert GeometryType("EPSG:4326").model_dump_json() == '"geometry(EPSG:4326)"'
+    assert GeometryType.model_validate_json(GeometryType().model_dump_json()) == GeometryType()
+    assert GeometryType.model_validate_json(GeometryType("EPSG:4326").model_dump_json()) == GeometryType("EPSG:4326")
 
 
 def test_geometry_type_deserialization() -> None:
@@ -852,7 +854,7 @@ def test_geography_type_default() -> None:
     type_var = GeographyType()
     assert type_var.crs == DEFAULT_GEOGRAPHY_CRS
     assert type_var.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM
-    assert str(type_var) == "geography"
+    assert str(type_var) == "geography(OGC:CRS84, spherical)"
     assert repr(type_var) == "GeographyType()"
     assert type_var.minimum_format_version() == 3
     assert type_var.is_primitive
@@ -863,47 +865,52 @@ def test_geography_type_custom_crs() -> None:
     type_var = GeographyType("EPSG:4326")
     assert type_var.crs == "EPSG:4326"
     assert type_var.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM
-    assert str(type_var) == "geography('EPSG:4326')"
+    assert str(type_var) == "geography(EPSG:4326, spherical)"
     assert repr(type_var) == "GeographyType(crs='EPSG:4326')"
 
 
 def test_geography_type_custom_crs_and_algorithm() -> None:
     """Test GeographyType with custom CRS and algorithm."""
-    type_var = GeographyType("EPSG:4326", "planar")
+    type_var = GeographyType("EPSG:4326", "karney")
     assert type_var.crs == "EPSG:4326"
-    assert type_var.algorithm == "planar"
-    assert str(type_var) == "geography('EPSG:4326', 'planar')"
-    assert repr(type_var) == "GeographyType(crs='EPSG:4326', algorithm='planar')"
+    assert type_var.algorithm == "karney"
+    assert str(type_var) == "geography(EPSG:4326, karney)"
+    assert repr(type_var) == "GeographyType(crs='EPSG:4326', algorithm='karney')"
 
 
 def test_geography_type_equality() -> None:
     """Test GeographyType equality and hashing."""
     assert GeographyType() == GeographyType()
     assert GeographyType("EPSG:4326") == GeographyType("EPSG:4326")
-    assert GeographyType("EPSG:4326", "planar") == GeographyType("EPSG:4326", "planar")
+    assert GeographyType("EPSG:4326", "karney") == GeographyType("EPSG:4326", "karney")
     assert GeographyType() != GeographyType("EPSG:4326")
-    assert GeographyType("EPSG:4326") != GeographyType("EPSG:4326", "planar")
+    assert GeographyType("EPSG:4326") != GeographyType("EPSG:4326", "karney")
     assert hash(GeographyType()) == hash(GeographyType())
 
 
 def test_geography_type_pickle() -> None:
     """Test GeographyType pickle round-trip."""
     assert GeographyType() == pickle.loads(pickle.dumps(GeographyType()))
-    assert GeographyType("EPSG:4326", "planar") == pickle.loads(pickle.dumps(GeographyType("EPSG:4326", "planar")))
+    assert GeographyType("EPSG:4326", "karney") == pickle.loads(pickle.dumps(GeographyType("EPSG:4326", "karney")))
 
 
 def test_geography_type_serialization() -> None:
     """Test GeographyType JSON serialization."""
-    assert GeographyType().model_dump_json() == '"geography"'
-    assert GeographyType("EPSG:4326").model_dump_json() == "\"geography('EPSG:4326')\""
-    assert GeographyType("EPSG:4326", "planar").model_dump_json() == "\"geography('EPSG:4326', 'planar')\""
+    assert GeographyType().model_dump_json() == '"geography(OGC:CRS84, spherical)"'
+    assert GeographyType("EPSG:4326").model_dump_json() == '"geography(EPSG:4326, spherical)"'
+    assert GeographyType("EPSG:4326", "karney").model_dump_json() == '"geography(EPSG:4326, karney)"'
+    assert GeographyType.model_validate_json(GeographyType().model_dump_json()) == GeographyType()
+    assert GeographyType.model_validate_json(GeographyType("EPSG:4326").model_dump_json()) == GeographyType("EPSG:4326")
+    assert GeographyType.model_validate_json(GeographyType("EPSG:4326", "karney").model_dump_json()) == GeographyType(
+        "EPSG:4326", "karney"
+    )
 
 
 def test_geography_type_deserialization() -> None:
     """Test GeographyType JSON deserialization."""
     assert GeographyType.model_validate_json('"geography"') == GeographyType()
     assert GeographyType.model_validate_json("\"geography('EPSG:4326')\"") == GeographyType("EPSG:4326")
-    assert GeographyType.model_validate_json("\"geography('EPSG:4326', 'planar')\"") == GeographyType("EPSG:4326", "planar")
+    assert GeographyType.model_validate_json("\"geography('EPSG:4326', 'karney')\"") == GeographyType("EPSG:4326", "karney")
     for value in (
         "geography(OGC:CRS84, spherical)",
         " GEOGRAPHY ( OGC:CRS84 , SPHERICAL ) ",
@@ -940,7 +947,7 @@ def test_geography_type_singleton() -> None:
     """Test that GeographyType uses singleton pattern for same parameters."""
     assert id(GeographyType()) == id(GeographyType())
     assert id(GeographyType("EPSG:4326")) == id(GeographyType("EPSG:4326"))
-    assert id(GeographyType("EPSG:4326", "planar")) == id(GeographyType("EPSG:4326", "planar"))
+    assert id(GeographyType("EPSG:4326", "karney")) == id(GeographyType("EPSG:4326", "karney"))
     assert id(GeographyType()) != id(GeographyType("EPSG:4326"))
 
 
@@ -956,10 +963,10 @@ def test_nested_field_with_geometry() -> None:
 
 def test_nested_field_with_geography() -> None:
     """Test NestedField with GeographyType."""
-    field = NestedField(1, "location", GeographyType("EPSG:4326", "planar"), required=True)
+    field = NestedField(1, "location", GeographyType("EPSG:4326", "karney"), required=True)
     assert isinstance(field.field_type, GeographyType)
     assert field.field_type.crs == "EPSG:4326"
-    assert field.field_type.algorithm == "planar"
+    assert field.field_type.algorithm == "karney"
 
 
 def test_nested_field_geometry_as_string() -> None:
@@ -986,10 +993,10 @@ def test_nested_field_geometry_with_params_as_string() -> None:
 
 def test_nested_field_geography_with_params_as_string() -> None:
     """Test NestedField with parameterized geography type as string."""
-    field = NestedField(1, "location", "geography('EPSG:4326', 'planar')", required=True)
+    field = NestedField(1, "location", "geography('EPSG:4326', 'karney')", required=True)
     assert isinstance(field.field_type, GeographyType)
     assert field.field_type.crs == "EPSG:4326"
-    assert field.field_type.algorithm == "planar"
+    assert field.field_type.algorithm == "karney"
 
 
 def test_decimal_precision_validation() -> None:
