@@ -186,21 +186,21 @@ class _PublicAttributesFileIO:
         return getattr(self._io, name)
 
 
-def test_scan_is_planned_through_a_file_io_wrapper(catalog: Catalog) -> None:
+@pytest.mark.parametrize("enabled, reads", [("false", 4), ("true", 2)])
+def test_scan_is_planned_through_a_file_io_wrapper(catalog: Catalog, enabled: str, reads: int) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.wrapped_file_io", schema=pa.schema([pa.field("x", pa.int64())]))
     table.append(pa.table({"x": [1, 2, 3]}))
 
     # Planning twice reads the manifest list and the manifest twice each, or once each through the cache
-    for enabled, reads in (("false", 4), ("true", 2)):
-        io = PyArrowFileIO({IO_MANIFEST_CACHE_ENABLED: enabled})
-        scan = table.scan()
-        scan.io = cast(FileIO, _PublicAttributesFileIO(io))
-        with patch.object(io, "new_input", side_effect=io.new_input) as new_input:
-            for _ in range(2):
-                assert len(list(scan.plan_files())) == 1
+    io = PyArrowFileIO({IO_MANIFEST_CACHE_ENABLED: enabled})
+    scan = table.scan()
+    scan.io = cast(FileIO, _PublicAttributesFileIO(io))
+    with patch.object(io, "new_input", side_effect=io.new_input) as new_input:
+        for _ in range(2):
+            assert len(list(scan.plan_files())) == 1
 
-        assert new_input.call_count == reads, enabled
+    assert new_input.call_count == reads
 
 
 def test_cache_properties_are_read_from_table_properties(catalog: Catalog) -> None:
