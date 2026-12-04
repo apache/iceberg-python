@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from datetime import date
 from pathlib import PosixPath
 from typing import Any
 
@@ -27,9 +28,9 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import BucketTransform, IdentityTransform, YearTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
+from pyiceberg.types import DateType, DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -239,6 +240,29 @@ def test_inspect_files_after_v1_partition_field_readd(catalog: InMemoryCatalog) 
     entry_partitions = [df["partition"] for df in entries["data_file"]]
     assert sorted(part["p_1000"] for part in entry_partitions) == ["a", "b"]
     assert all(part["p"] is None for part in entry_partitions)
+
+
+def test_inspect_after_removing_v1_partition_fields(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "s", StringType(), required=False),
+        NestedField(3, "d", DateType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(2, 1000, BucketTransform(8), "s_bucket"), PartitionField(3, 1001, YearTransform(), "d_year")
+    )
+    tbl = catalog.create_table("default.v1_partition_remove", schema, partition_spec=spec, properties={"format-version": "1"})
+    data = pa.table({"id": [1], "s": ["abc"], "d": [date(2025, 1, 1)]})
+    tbl.append(data)
+    with tbl.update_spec() as spec_update:
+        spec_update.remove_field("s_bucket").remove_field("d_year")
+    tbl.append(data)
+
+    # In v1 the removed fields become void, and keep the int type of their transforms for the files of the first spec
+    for inspect_table in [tbl.inspect.files(), tbl.inspect.partitions()]:
+        assert inspect_table.schema.field("partition").type == pa.struct([("s_bucket", pa.int32()), ("d_year", pa.int32())])
+        partitions = sorted(inspect_table.column("partition").to_pylist(), key=lambda part: part["s_bucket"] is None)
+        assert partitions == [{"s_bucket": 2, "d_year": 55}, {"s_bucket": None, "d_year": None}]
 
 
 def test_inspect_after_dropping_old_partition_column(catalog: InMemoryCatalog) -> None:
