@@ -22,7 +22,13 @@ from uuid import UUID
 import pytest
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec, partition_record_value
+from pyiceberg.partitioning import (
+    UNPARTITIONED_PARTITION_SPEC,
+    PartitionField,
+    PartitionSpec,
+    partition_record_value,
+    validate_partition_name,
+)
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import (
     BucketTransform,
@@ -31,6 +37,7 @@ from pyiceberg.transforms import (
     IdentityTransform,
     MonthTransform,
     TruncateTransform,
+    VoidTransform,
     YearTransform,
 )
 from pyiceberg.typedef import Record
@@ -227,6 +234,30 @@ def test_partition_type_missing_source_field(table_schema_simple: Schema) -> Non
         NestedField(field_id=1000, name="str_truncate", field_type=StringType(), required=False),
         NestedField(field_id=1001, name="int_bucket", field_type=UnknownType(), required=False),
     )
+
+
+def test_validate_partition_name_with_dropped_source_column() -> None:
+    # Columns 2 and 3 were dropped, and columns 4 and 5 reuse the names of the partition fields sourced from them
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(4, "category", StringType(), required=False),
+        NestedField(5, "ts_day", DateType(), required=False),
+    )
+    validate_partition_name("category", IdentityTransform(), 2, schema, set())
+    validate_partition_name("category", VoidTransform(), 2, schema, set())
+    validate_partition_name("ts_day", DayTransform(), 3, schema, set())
+
+    # The checks that do not look at the schema still apply
+    with pytest.raises(ValueError, match="Undefined name"):
+        validate_partition_name("", IdentityTransform(), 2, schema, set())
+    with pytest.raises(ValueError, match="Partition name has to be unique: category"):
+        validate_partition_name("category", IdentityTransform(), 2, schema, {"category"})
+
+    # A field whose source column still exists cannot take the name of another column
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        validate_partition_name("category", IdentityTransform(), 1, schema, set())
+    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: ts_day"):
+        validate_partition_name("ts_day", BucketTransform(16), 1, schema, set())
 
 
 def test_uuid_identity_partition_record_value_and_path() -> None:

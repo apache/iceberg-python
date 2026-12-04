@@ -1686,6 +1686,33 @@ def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, forma
         tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
 
 
+def test_readd_column_after_identity_partition_drop(catalog: Catalog) -> None:
+    # Follows Java's TestAlterTablePartitionFields.testReaddColumnAfterIdentityPartitionDrop
+    catalog.create_namespace("default")
+    identifier = f"default.readd_column_after_identity_partition_drop_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+            NestedField(3, "data", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+    )
+    tbl.update_spec().remove_field("category").commit()
+    tbl.update_schema().rename_column("category", "old_category").commit()
+
+    # The removed partition field still has its source column, so a new column cannot take its name
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.update_schema().delete_column("old_category").commit()
+    tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.append(pa.Table.from_pydict({"id": [1], "data": ["a"], "category": ["books"]}, schema=schema_to_pyarrow(tbl.schema())))
+    assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": "a", "category": "books"}]
+
+
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_nan_identity_partition_{catalog.name}"
