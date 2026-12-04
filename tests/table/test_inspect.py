@@ -310,10 +310,10 @@ def test_inspect_after_promoting_then_dropping_partition_column(catalog: InMemor
     ]
 
 
-def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+@pytest.mark.parametrize("method", ["files", "data_files", "delete_files"])
+def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog: InMemoryCatalog, method: str) -> None:
     tbl = catalog.create_table("default.no_snapshots", Schema(NestedField(1, "x", LongType(), required=False)))
 
-    for inspect_files in [tbl.inspect.files, tbl.inspect.data_files, tbl.inspect.delete_files]:
-        assert inspect_files().num_rows == 0
-        with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
-            inspect_files(snapshot_id=0)
+    assert getattr(tbl.inspect, method)().num_rows == 0
+    with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+        getattr(tbl.inspect, method)(snapshot_id=0)

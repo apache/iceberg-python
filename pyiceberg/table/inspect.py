@@ -890,6 +890,9 @@ class InspectTable:
 
         Returns:
             pa.Table: Concatenated file metadata from all manifests in the snapshot.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
