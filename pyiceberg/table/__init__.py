@@ -1096,6 +1096,8 @@ class Transaction:
             FileNotFoundError: If the file does not exist.
             ValueError: Raises a ValueError given file_paths contains duplicate files
             ValueError: Raises a ValueError given file_paths already referenced by table
+            ValueError: Raises a ValueError given a file whose columns cannot be resolved unambiguously or are incompatible
+                with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
         if len(file_paths) != len(set(file_paths)):
@@ -1971,6 +1973,7 @@ class Table:
 
         Raises:
             FileNotFoundError: If the file does not exist.
+            ValueError: If the columns of a file cannot be resolved unambiguously or are incompatible with the table schema.
         """
         with self.transaction() as tx:
             tx.add_files(

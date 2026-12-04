@@ -147,6 +147,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
+    _IndexByName,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -3293,11 +3294,14 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
+    name_mapping: NameMapping | None = None,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+    If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
+    `requested_schema`.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3305,7 +3309,8 @@ def _check_pyarrow_schema_compatible(
     Raises:
         ValueError: If the schemas are not compatible.
     """
-    name_mapping = requested_schema.name_mapping
+    if name_mapping is None:
+        name_mapping = requested_schema.name_mapping
 
     try:
         provided_schema = pyarrow_to_schema(
@@ -3341,7 +3346,17 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
+    file_schema = _check_pyarrow_schema_compatible(
+        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+    )
+    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
+    names_by_id: dict[int, list[str]] = {}
+    for name, field_id in visit(file_schema, _IndexByName()).items():
+        names_by_id.setdefault(field_id, []).append(name)
+    for field_id, names in sorted(names_by_id.items()):
+        if len(names) > 1:
+            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
