@@ -2420,6 +2420,21 @@ def test_writes_to_encrypted_table_are_rejected(table_v3_encrypted: Table, tmp_p
     assert list(tmp_path.iterdir()) == []
 
 
+def test_dynamic_partition_overwrite_to_encrypted_table_writes_nothing(table_v3_encrypted: Table, tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"), spec_id=0)
+    table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy(
+        update={"location": f"file://{tmp_path}", "partition_specs": [spec]}
+    )
+    df = pa.table({"x": [1, 2, 3]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]))
+
+    with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
+        table_v3_encrypted.dynamic_partition_overwrite(df)
+
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_write_is_rejected_when_table_is_encrypted_before_a_retry(table_v3: Table) -> None:
     producer = table_v3.transaction().update_snapshot().fast_append()
 

@@ -617,6 +617,10 @@ class Transaction:
             snapshot_properties: Custom properties to be added to the snapshot summary
             branch: Branch Reference to run the dynamic partition overwrite operation
         """
+        from pyiceberg.encryption.manager import _reject_encrypted_writes
+
+        # Data files are written before the delete creates a snapshot producer
+        _reject_encrypted_writes(self._table.metadata, self.table_metadata)
         try:
             import pyarrow as pa
         except ModuleNotFoundError as e:
