@@ -1837,6 +1837,30 @@ def test_count_reads_null_partition_only_when_filter_compares_it(catalog: Catalo
         assert tbl.scan(row_filter=row_filter).count() == expected, row_filter
 
 
+def test_scan_null_from_missing_column_matches_stored_null(catalog: Catalog) -> None:
+    catalog.create_namespace_if_not_exists("default")
+    tbl = catalog.create_table(
+        f"default.scan_missing_column_{catalog.name}", Schema(NestedField(1, "id", LongType(), required=False))
+    )
+    # This file has no status column
+    tbl.append(pa.Table.from_pydict({"id": [1, 2]}, schema=schema_to_pyarrow(tbl.schema())))
+    with tbl.update_schema() as update:
+        update.add_column("status", StringType())
+    tbl.append(pa.Table.from_pydict({"id": [3, 4, 5], "status": ["ok", "bad", None]}, schema=schema_to_pyarrow(tbl.schema())))
+
+    row_filters = ["status != 'ok'", "not status = 'ok'", "status not like 'o%'", "status not in ('ok', 'x')", "status is null"]
+    before = {row_filter: sorted(tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) for row_filter in row_filters}
+    assert before["status != 'ok'"] == [4]
+    assert before["status is null"] == [1, 2, 5]
+
+    # Rewriting the rows into one file stores the nulls, which must not change the results
+    tbl.overwrite(tbl.scan().to_arrow())
+    for row_filter in row_filters:
+        scan = tbl.scan(row_filter=row_filter)
+        assert sorted(scan.to_arrow()["id"].to_pylist()) == before[row_filter], row_filter
+        assert scan.count() == len(before[row_filter]), row_filter
+
+
 def _nan_partitioned_table(catalog: Catalog, name: str) -> Table:
     iceberg_schema = Schema(
         NestedField(1, "id", IntegerType(), required=False),

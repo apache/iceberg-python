@@ -52,6 +52,7 @@ from pyiceberg.expressions import (
     BoundUnaryPredicate,
     IsNull,
     Not,
+    NotIn,
     NotNull,
     Or,
     UnboundPredicate,
@@ -925,6 +926,10 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 if field.field_id in self.projected_field_values
                 else field.initial_default_value
             )
+            if field_value is None and not isinstance(pred, (IsNull, NotNull, NotIn)):
+                # A null value only decides IsNull and NotNull. The other predicates do not match it,
+                # as in a file that stores the null. NotIn is evaluated below, as it keeps nulls there too.
+                return AlwaysFalse()
             return (
                 AlwaysTrue()
                 if expression_evaluator(Schema(field), pred, case_sensitive=self.case_sensitive)(Record(field_value))
@@ -944,7 +949,8 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
 def translate_column_names(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
-    return visit(expr, _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
+    # Negations are pushed down first, so that Not does not turn a predicate on a missing null value into a match
+    return visit(rewrite_not(expr), _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
 
 
 class _ExpressionFieldIDs(BooleanExpressionVisitor[set[int]]):
