@@ -1363,14 +1363,26 @@ def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> N
 
     new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
 
-    assert new_metadata_no_removal.properties == base_metadata.properties
-    assert new_metadata_no_removal.last_updated_ms > base_metadata.last_updated_ms
+    # Removing only unset keys is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata_no_removal == base_metadata
 
     new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
 
     assert base_metadata.properties == {"read.split.target.size": "134217728"}
     assert new_metadata.properties == {}
     assert new_metadata.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_apply_remove_properties_update_removes_empty_string_value(table_v2: Table) -> None:
+    base_metadata = update_table_metadata(table_v2.metadata, (SetPropertiesUpdate(updates={"empty": ""}),))
+    assert base_metadata.properties["empty"] == ""
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["empty"]),))
+
+    # A property set to an empty string is still a set property, so removing it is a real change
+    assert "empty" not in new_metadata.properties
+    assert new_metadata != base_metadata
 
 
 def test_apply_add_schema_update(table_v2: Table) -> None:
