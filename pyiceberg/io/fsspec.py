@@ -518,7 +518,7 @@ class FsspecFileIO(FileIO):
 
         uri = urlparse(str_location)
         fs = self._get_fs_from_uri(uri, str_location)
-        fs.rm(str_location)
+        fs.rm_file(str_location)
 
     def _get_fs_from_uri(self, uri: "ParseResult", location: str = "") -> AbstractFileSystem:
         """Get a filesystem from a parsed URI, using hostname for ADLS account resolution."""
