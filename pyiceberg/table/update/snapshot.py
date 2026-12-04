@@ -165,6 +165,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         branch: str | None = MAIN_BRANCH,
     ) -> None:
         super().__init__(transaction)
+        self._reject_encrypted_writes()
         self.commit_uuid = commit_uuid or uuid.uuid4()
         self._io = io
         self._operation = operation
@@ -335,7 +336,15 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             previous_summary=previous_snapshot.summary if previous_snapshot is not None else None,
         )
 
+    def _reject_encrypted_writes(self) -> None:
+        from pyiceberg.encryption.manager import _reject_encrypted_writes
+
+        # Committed metadata too, so removing the key in the same transaction can't bypass this
+        _reject_encrypted_writes(self._transaction._table.metadata, self._transaction.table_metadata)
+
     def _commit(self) -> UpdatesAndRequirements:
+        # Again here, since a retry reruns this against refreshed metadata
+        self._reject_encrypted_writes()
         new_manifests = self._manifests()
         next_sequence_number = self._transaction.table_metadata.next_sequence_number()
 
