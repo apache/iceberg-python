@@ -832,6 +832,16 @@ def test_bound_is_not_null(term: BoundReference) -> None:
     assert bound_not_null == eval(repr(bound_not_null))
 
 
+def test_bound_null_predicates_do_not_fold_on_construction() -> None:
+    term = BoundReference(
+        field=NestedField(field_id=1, name="foo", field_type=StringType(), required=True),
+        accessor=Accessor(position=0),
+    )
+
+    assert isinstance(BoundIsNull(term), BoundIsNull)
+    assert isinstance(BoundNotNull(term), BoundNotNull)
+
+
 def test_is_null() -> None:
     ref = Reference("a")
     is_null = IsNull(ref)
@@ -1304,6 +1314,26 @@ def test_nested_bind() -> None:
     schema = Schema(NestedField(1, "foo", StructType(NestedField(2, "bar", StringType()))), schema_id=1)
     bound = BoundIsNull(BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
     assert IsNull(Reference("foo.bar")).bind(schema) == bound
+
+
+def test_is_null_required_field_under_optional_ancestor_does_not_fold() -> None:
+    schema = Schema(
+        NestedField(1, "foo", StructType(NestedField(2, "bar", StringType(), required=True)), required=False),
+        schema_id=1,
+    )
+
+    assert isinstance(IsNull(Reference("foo.bar")).bind(schema), BoundIsNull)
+    assert isinstance(NotNull(Reference("foo.bar")).bind(schema), BoundNotNull)
+
+
+def test_is_null_required_field_under_required_ancestor_folds() -> None:
+    schema = Schema(
+        NestedField(1, "foo", StructType(NestedField(2, "bar", StringType(), required=True)), required=True),
+        schema_id=1,
+    )
+
+    assert IsNull(Reference("foo.bar")).bind(schema) == AlwaysFalse()
+    assert NotNull(Reference("foo.bar")).bind(schema) == AlwaysTrue()
 
 
 def test_bind_dot_name() -> None:
