@@ -870,6 +870,34 @@ def test_pyarrow_to_schema_keeps_map_when_only_key_or_value_has_id(
     )
 
 
+def test_pyarrow_to_schema_drops_map_when_struct_key_loses_fields() -> None:
+    # A struct key with an ID on only some of its fields would lose fields when
+    # pruned; dropping the map avoids null map keys that abort a filtered scan.
+    schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field(
+                        "key",
+                        pa.struct(
+                            [
+                                pa.field("x", pa.int32(), nullable=False, metadata=_id(5)),
+                                pa.field("y", pa.string(), nullable=False),
+                            ]
+                        ),
+                        nullable=False,
+                        metadata=_id(3),
+                    ),
+                    pa.field("value", pa.int32()),
+                ),
+                metadata=_id(1),
+            )
+        ]
+    )
+    assert pyarrow_to_schema(schema, prune_fields_without_ids=True) == Schema()
+
+
 def test_has_any_field_ids_detects_ids_only_on_nested_fields() -> None:
     # IDs only on nested fields; a top-level-only check would miss these.
     schema = pa.schema(
