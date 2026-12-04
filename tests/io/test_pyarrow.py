@@ -522,6 +522,74 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_pyarrow_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is False
+        assert client_kwargs["proxy_options"] == "http://proxy:8080"
+        assert client_kwargs["connect_timeout"] == 1.5
+        assert client_kwargs["request_timeout"] == 2.5
+
+
+def test_pyarrow_s3_prefers_apache_java_timeouts_over_urlconnection() -> None:
+    file_io = PyArrowFileIO(
+        properties={
+            "http-client.apache.connection-timeout-ms": "1500",
+            "http-client.urlconnection.connection-timeout-ms": "1600",
+            "http-client.apache.socket-timeout-ms": "2500",
+            "http-client.urlconnection.socket-timeout-ms": "2600",
+        }
+    )
+
+    assert file_io.properties["s3.connect-timeout"] == "1.5"
+    assert file_io.properties["s3.request-timeout"] == "2.5"
+
+
+def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "s3.force-virtual-addressing": "true",
+        "http-client.proxy-endpoint": "http://java-proxy:8080",
+        "s3.proxy-uri": "http://native-proxy:8080",
+        "http-client.apache.connection-timeout-ms": "1500",
+        "http-client.urlconnection.connection-timeout-ms": "1600",
+        "s3.connect-timeout": "2",
+        "http-client.apache.socket-timeout-ms": "2500",
+        "http-client.urlconnection.socket-timeout-ms": "2600",
+        "s3.request-timeout": "3",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is True
+        assert client_kwargs["proxy_options"] == "http://native-proxy:8080"
+        assert client_kwargs["connect_timeout"] == 2.0
+        assert client_kwargs["request_timeout"] == 3.0
+
+
+def test_pyarrow_s3_warns_on_java_sse_type(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        PyArrowFileIO(properties={"s3.sse.type": "kms"})
+
+    assert "s3.sse.type is only supported by FsspecFileIO" in caplog.text
+
+
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",

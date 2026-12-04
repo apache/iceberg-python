@@ -370,6 +370,87 @@ def test_fsspec_s3_session_properties_force_virtual_addressing(
         )
 
 
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.path-style-access": "false",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        config_kwargs = mock_s3fs.call_args.kwargs["config_kwargs"]
+        assert config_kwargs["s3"] == {"addressing_style": "virtual"}
+        assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
+        assert config_kwargs["connect_timeout"] == 1.5
+        assert config_kwargs["read_timeout"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("sse_type", "server_side_encryption", "kms_key_id"),
+    [
+        ("s3", "AES256", None),
+        ("kms", "aws:kms", "test-key"),
+        ("dsse-kms", "aws:kms:dsse", "test-key"),
+        ("none", None, None),
+    ],
+)
+def test_fsspec_s3_accepts_java_sse_type(sse_type: str, server_side_encryption: str | None, kms_key_id: str | None) -> None:
+    session_properties: Properties = {
+        "s3.sse.type": sse_type,
+        "s3.sse.key": "test-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs.get("s3_additional_kwargs", {})
+        assert additional_kwargs.get("ServerSideEncryption") == server_side_encryption
+        assert additional_kwargs.get("SSEKMSKeyId") == kms_key_id
+
+
+def test_fsspec_s3_native_sse_takes_precedence_over_java_sse_type() -> None:
+    session_properties: Properties = {
+        "s3.sse.type": "kms",
+        "s3.sse.key": "java-key",
+        "s3.server-side-encryption": "AES256",
+        "s3.sse-kms-key-id": "native-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs["s3_additional_kwargs"]
+        assert additional_kwargs["ServerSideEncryption"] == "AES256"
+        assert additional_kwargs["SSEKMSKeyId"] == "native-key"
+
+
+def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
+    with pytest.raises(ValueError, match="Unsupported s3.sse.type: custom"):
+        FsspecFileIO(properties={"s3.sse.type": "custom"})
+
+
 def test_fsspec_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",
