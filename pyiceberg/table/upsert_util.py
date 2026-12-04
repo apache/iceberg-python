@@ -72,6 +72,15 @@ def _values_differ(
     return pc.invert(pc.or_(equal, both_null))
 
 
+def _align_to_schema(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """Align a table to a schema, adding missing columns as nulls."""
+    columns = [
+        table.column(field.name).cast(field.type) if field.name in table.column_names else pa.nulls(len(table), type=field.type)
+        for field in schema
+    ]
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
     """
     Return a table with rows that need to be updated in the target table based on the join columns.
@@ -79,6 +88,10 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     The table is joined on the identifier columns, and then checked if there are any updated rows.
     Those are selected and everything is renamed correctly.
     """
+    # Scans of files written before a column was added omit that column. Align the target to the
+    # source so every source column is compared and the join sees matching types.
+    target_table = _align_to_schema(target_table, source_table.schema)
+
     all_columns = set(source_table.column_names)
     join_cols_set = set(join_cols)
 
@@ -105,13 +118,7 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
         ) from None
 
     # Step 1: Prepare source index with join keys and a marker index
-    # Cast to target table schema, so we can do the join
-    # See: https://github.com/apache/arrow/issues/37542
-    source_index = (
-        source_table.cast(target_table.schema)
-        .select(join_cols_set)
-        .append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
-    )
+    source_index = source_table.select(join_cols_set).append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
 
     # Step 2: Prepare target index with join keys and a marker
     target_index = target_table.select(join_cols_set).append_column(TARGET_INDEX_COLUMN_NAME, pa.array(range(len(target_table))))
