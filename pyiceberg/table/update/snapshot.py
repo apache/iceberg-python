@@ -166,7 +166,8 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         super().__init__(transaction)
         from pyiceberg.encryption.manager import _reject_encrypted_writes
 
-        _reject_encrypted_writes(transaction.table_metadata)
+        # Committed metadata too, so removing the key in the same transaction can't bypass this
+        _reject_encrypted_writes(transaction._table.metadata, transaction.table_metadata)
         self.commit_uuid = commit_uuid or uuid.uuid4()
         self._io = io
         self._operation = operation

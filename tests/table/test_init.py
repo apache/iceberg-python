@@ -47,6 +47,7 @@ from pyiceberg.table import (
     StaticTable,
     Table,
     TableIdentifier,
+    TableProperties,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -2411,6 +2412,7 @@ def test_writes_to_encrypted_table_are_rejected(table_v3_encrypted: Table, tmp_p
         lambda: table_v3_encrypted.append(df),
         lambda: table_v3_encrypted.overwrite(df),
         lambda: table_v3_encrypted.delete(AlwaysTrue()),
+        lambda: table_v3_encrypted.transaction().remove_properties(TableProperties.ENCRYPTION_KEY_ID).append(df),
     ]:
         with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
             write()
