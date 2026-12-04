@@ -3263,8 +3263,20 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
     the caller cannot afford to materialise the full dataset.
 
     Each yielded list of batches is intended to be written as a single Parquet
-    data file. Because this is single-pass FIFO accumulation (no lookback), the
-    last bin may be smaller than ``target_file_size``.
+    data file. Bins are kept at or below ``target_file_size``: a batch that
+    would push the buffer past the target is sliced with
+    ``RecordBatch.slice`` (zero copy), so a single large batch is split across
+    bins instead of forcing one oversized file. The exception is a single row
+    larger than ``target_file_size``, which is kept whole in its own bin.
+    Because this is single-pass FIFO accumulation (no lookback), the last bin
+    may be smaller than ``target_file_size``.
+
+    Rows are sliced by the batch's average row size, as in
+    :func:`bin_pack_arrow_table`, and bins are accounted in those estimated
+    bytes. Sizing slices by ``RecordBatch.slice(...).nbytes`` instead would
+    count fixed per-batch buffers, such as a dictionary, in every slice, which
+    degenerates to one row per bin when the dictionary alone exceeds the
+    target.
 
     Note:
         ``target_file_size`` is measured in **uncompressed in-memory** Arrow
@@ -3276,14 +3288,33 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
         ``ParquetWriter`` with ``OutputStream.tell()`` (#2998).
     """
     buffer: list[pa.RecordBatch] = []
-    buffer_bytes = 0
+    buffer_bytes = 0.0
     for batch in batches:
-        buffer.append(batch)
-        buffer_bytes += batch.nbytes
-        if buffer_bytes >= target_file_size:
-            yield buffer
-            buffer = []
-            buffer_bytes = 0
+        batch_bytes = batch.nbytes
+        if batch.num_rows == 0:
+            buffer.append(batch)
+            continue
+        if batch_bytes == 0:
+            buffer.append(batch)
+            if buffer_bytes >= target_file_size:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
+            continue
+        offset = 0
+        while offset < batch.num_rows:
+            rows = min(batch.num_rows - offset, int(max(target_file_size - buffer_bytes, 0) * batch.num_rows / batch_bytes))
+            if rows == 0 and buffer:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
+                continue
+            # A single row larger than the target is kept whole in its own bin.
+            rows = max(rows, 1)
+            buffer.append(batch.slice(offset, rows))
+            buffer_bytes += batch_bytes * rows / batch.num_rows
+            offset += rows
+            if offset < batch.num_rows or buffer_bytes >= target_file_size:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
     if buffer:
         yield buffer
 
