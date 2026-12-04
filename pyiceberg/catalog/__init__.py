@@ -1191,7 +1191,8 @@ class MetastoreCatalog(Catalog, ABC):
 
     @staticmethod
     def _write_metadata(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path))
+        # New metadata locations are unique (the file name includes a random UUID), so skip the existence check.
+        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
 
     @staticmethod
     def _parse_metadata_version(metadata_location: str) -> int:
