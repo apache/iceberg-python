@@ -16,6 +16,7 @@
 #  under the License.
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import platform
@@ -1161,9 +1162,14 @@ class RestCatalog(Catalog):
                 # remove the connection header as it will be updated after signing
                 if "connection" in request.headers:
                     del request.headers["connection"]
-                # For empty bodies, explicitly set the content hash header to the SHA256 of an empty string
+                # Send x-amz-content-sha256 on every request (Iceberg Java does too): some SigV4
+                # servers reject requests without it. botocore signs this header's value as the
+                # payload hash, so it must be the hex SHA256 of the body.
                 if not request.body:
                     request.headers["x-amz-content-sha256"] = EMPTY_BODY_SHA256
+                else:
+                    body = request.body.encode("utf-8") if isinstance(request.body, str) else request.body
+                    request.headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
 
                 aws_request = AWSRequest(
                     method=request.method, url=url, params=params, data=request.body, headers=dict(request.headers)

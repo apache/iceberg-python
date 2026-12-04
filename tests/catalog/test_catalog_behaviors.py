@@ -1650,6 +1650,8 @@ def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: i
         tbl.update_schema().add_column("ts", TimestampNanoType()).commit()
     with pytest.raises(ValueError, match="unknown is only supported in 3 or higher"):
         tbl.update_schema().add_column("u", UnknownType()).commit()
+    with pytest.raises(ValueError, match=rf"Null type .* not supported in Iceberg format version {format_version}\."):
+        tbl.update_schema().union_by_name(pa.schema([pa.field("u", pa.null())])).commit()
 
     assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
 

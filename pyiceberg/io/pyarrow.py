@@ -198,7 +198,6 @@ from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
-from pyiceberg.utils.transient import _TransientStateMixin
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 if TYPE_CHECKING:
@@ -407,15 +406,12 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
-class PyArrowFileIO(_TransientStateMixin, FileIO):
+class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
-    _transient_attrs = ("fs_by_scheme",)
-
-    def __init__(self, properties: Properties = EMPTY_DICT):
-        self._init_transient()
-        super().__init__(properties=properties)
+    _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
 
     @staticmethod
@@ -1017,11 +1013,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
         return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
+    def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
+        # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
+        # comparison and is_in kernels, so read the field as the Arrow type of its Iceberg type (large_string or large_binary)
+        return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
+
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return ~pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
