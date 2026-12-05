@@ -950,6 +950,183 @@ def test_get_rows_to_update_treats_nulls_as_equal() -> None:
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [1]}
 
 
+def test_get_rows_to_update_treats_nested_nans_as_equal() -> None:
+    nan = float("nan")
+    struct_type = pa.struct([pa.field("a", pa.float64()), pa.field("b", pa.float64())])
+    list_type = pa.list_(pa.float64())
+    map_type = pa.map_(pa.string(), pa.float64())
+    mixed_type = pa.struct(
+        [
+            pa.field("label", pa.string()),
+            pa.field("samples", pa.list_(pa.float64())),
+            pa.field("point", pa.struct([pa.field("x", pa.float64())])),
+        ]
+    )
+    # Each case keeps one row that differs only by nested NaN, and one row with a real change.
+    cases = [
+        (
+            "struct",
+            pa.array([{"a": nan, "b": 1.0}, {"a": nan, "b": 1.0}], type=struct_type),
+            pa.array([{"a": nan, "b": 1.0}, {"a": nan, "b": 2.0}], type=struct_type),
+            [2],
+        ),
+        (
+            "list",
+            pa.array([[nan, 1.0, None], [nan, 1.0]], type=list_type),
+            pa.array([[nan, 1.0, None], [nan, 2.0]], type=list_type),
+            [2],
+        ),
+        (
+            "map",
+            pa.array([[("k", nan), ("m", 1.0)], [("k", nan)]], type=map_type),
+            pa.array([[("k", nan), ("m", 1.0)], [("k", 2.0)]], type=map_type),
+            [2],
+        ),
+        (
+            "mixed",
+            pa.array(
+                [
+                    {"label": "same", "samples": [nan, None], "point": {"x": nan}},
+                    {"label": "edit", "samples": [nan], "point": {"x": 1.0}},
+                ],
+                type=mixed_type,
+            ),
+            pa.array(
+                [
+                    {"label": "same", "samples": [nan, None], "point": {"x": nan}},
+                    {"label": "edit", "samples": [1.0], "point": {"x": 1.0}},
+                ],
+                type=mixed_type,
+            ),
+            [2],
+        ),
+    ]
+    for name, source_values, target_values, expected_pks in cases:
+        source = pa.table({"pk": [1, 2], "value": source_values})
+        target = pa.table({"pk": [1, 2], "value": target_values})
+        updated_pks = get_rows_to_update(source, target, ["pk"]).column("pk").to_pylist()
+        assert sorted(updated_pks) == expected_pks, name
+
+
+def test_get_rows_to_update_detects_nested_nan_transitions() -> None:
+    nan = float("nan")
+    struct_type = pa.struct([pa.field("a", pa.float64())])
+    list_type = pa.list_(pa.float64())
+    mixed_type = pa.struct(
+        [
+            pa.field("samples", pa.list_(pa.float64())),
+            pa.field("point", pa.struct([pa.field("x", pa.float64())])),
+        ]
+    )
+    # number -> NaN, NaN -> number, null -> NaN, NaN -> null, and one NaN -> NaN row that is unchanged.
+    cases = [
+        (
+            "struct",
+            pa.array([{"a": 1.0}, {"a": nan}, {"a": None}, {"a": nan}, {"a": nan}], type=struct_type),
+            pa.array([{"a": nan}, {"a": 2.0}, {"a": nan}, {"a": None}, {"a": nan}], type=struct_type),
+            [1, 2, 3, 4],
+        ),
+        (
+            "list",
+            pa.array([[1.0], [nan], [None], [nan], [nan]], type=list_type),
+            pa.array([[nan], [2.0], [nan], [None], [nan]], type=list_type),
+            [1, 2, 3, 4],
+        ),
+        (
+            "mixed",
+            pa.array(
+                [
+                    {"samples": [1.0], "point": {"x": 1.0}},
+                    {"samples": [nan], "point": {"x": nan}},
+                    {"samples": [None], "point": {"x": None}},
+                    {"samples": [nan], "point": {"x": nan}},
+                    {"samples": [nan], "point": {"x": nan}},
+                ],
+                type=mixed_type,
+            ),
+            pa.array(
+                [
+                    {"samples": [nan], "point": {"x": 1.0}},
+                    {"samples": [nan], "point": {"x": 2.0}},
+                    {"samples": [nan], "point": {"x": None}},
+                    {"samples": [None], "point": {"x": nan}},
+                    {"samples": [nan], "point": {"x": nan}},
+                ],
+                type=mixed_type,
+            ),
+            [1, 2, 3, 4],
+        ),
+    ]
+    for name, source_values, target_values, expected_pks in cases:
+        source = pa.table({"pk": [1, 2, 3, 4, 5], "value": source_values})
+        target = pa.table({"pk": [1, 2, 3, 4, 5], "value": target_values})
+        updated_pks = get_rows_to_update(source, target, ["pk"]).column("pk").to_pylist()
+        assert sorted(updated_pks) == expected_pks, name
+
+
+def test_upsert_unchanged_frame_with_nested_nan(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_unchanged_frame_with_nested_nan"
+    _drop_table(catalog, identifier)
+
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=False),
+            pa.field("point", pa.struct([pa.field("x", pa.float64()), pa.field("y", pa.float64())])),
+            pa.field("samples", pa.list_(pa.float64())),
+            pa.field(
+                "reading",
+                pa.struct(
+                    [
+                        pa.field("value", pa.float64()),
+                        pa.field("history", pa.list_(pa.struct([pa.field("v", pa.float64())]))),
+                    ]
+                ),
+            ),
+        ]
+    )
+    nan = float("nan")
+    rows = [
+        {
+            "id": 1,
+            "point": {"x": 1.0, "y": nan},
+            "samples": [nan, 1.0],
+            "reading": {"value": nan, "history": [{"v": nan}, {"v": 1.0}]},
+        },
+        {
+            "id": 2,
+            "point": None,
+            "samples": None,
+            "reading": {"value": None, "history": None},
+        },
+        {
+            "id": 3,
+            "point": {"x": nan, "y": None},
+            "samples": [None, nan],
+            "reading": {"value": 2.0, "history": [{"v": None}]},
+        },
+    ]
+    df = pa.Table.from_pylist(rows, schema=arrow_schema)
+    tbl = catalog.create_table(identifier, arrow_schema)
+    tbl.append(df)
+    assert len(list(tbl.snapshots())) == 1
+
+    res = tbl.upsert(df, join_cols=["id"])
+
+    assert_upsert_result(res, 0, 0)
+    assert len(list(tbl.snapshots())) == 1
+
+    changed_rows = [
+        {
+            "id": 1,
+            "point": {"x": 1.0, "y": nan},
+            "samples": [nan, 1.0],
+            "reading": {"value": nan, "history": [{"v": 4.0}, {"v": 1.0}]},
+        }
+    ]
+    res = tbl.upsert(pa.Table.from_pylist(changed_rows, schema=arrow_schema), join_cols=["id"])
+    assert_upsert_result(res, 1, 0)
+
+
 def test_get_rows_to_update_compares_nested_values() -> None:
     source = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 2}])})
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
