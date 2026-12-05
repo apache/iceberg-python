@@ -2177,7 +2177,7 @@ def test_read_deletes_groups_positions_by_file_path(tmp_path: Path, file_format:
     )
     delete_file_path = tmp_path / ("deletes.parquet" if file_format == FileFormat.PARQUET else "deletes.orc")
     if file_format == FileFormat.PARQUET:
-        pq.write_table(table, delete_file_path)
+        pq.write_table(table, delete_file_path, row_group_size=3)
     else:
         orc.write_table(table, delete_file_path)
 
