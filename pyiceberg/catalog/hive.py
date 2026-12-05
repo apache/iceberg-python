@@ -232,6 +232,8 @@ def _construct_parameters(
 
     if metadata_properties:
         for key, value in metadata_properties.items():
+            if key.lower() == HIVE_METASTORE_TABLE_OWNER:
+                continue
             if key not in properties:
                 properties[key] = str(value)
 
@@ -865,6 +867,10 @@ class HiveCatalog(MetastoreCatalog):
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
+                if database.ownerName is not None:
+                    properties[HIVE_METASTORE_DATABASE_OWNER] = database.ownerName
+                    if database.ownerType is not None:
+                        properties[HIVE_METASTORE_DATABASE_OWNER_TYPE] = PrincipalType._VALUES_TO_NAMES[database.ownerType]
                 return properties
         except NoSuchObjectException as e:
             raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
@@ -897,10 +903,23 @@ class HiveCatalog(MetastoreCatalog):
             updated: set[str] = set()
 
             if removals:
+                owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
+                if removals & owner_keys and not owner_keys <= removals:
+                    raise ValueError(
+                        f"Removing {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key in removals:
                     if key in parameters:
                         parameters.pop(key)
                         removed.add(key)
+                if HIVE_METASTORE_DATABASE_OWNER in removals:
+                    if database.ownerName is not None:
+                        database.ownerName = None
+                        removed.add(HIVE_METASTORE_DATABASE_OWNER)
+                    if database.ownerType is not None:
+                        database.ownerType = None
+                        removed.add(HIVE_METASTORE_DATABASE_OWNER_TYPE)
             if updates:
                 for key, value in updates.items():
                     parameters[key] = value
