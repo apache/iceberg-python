@@ -874,6 +874,20 @@ catalog:
 
 <!-- prettier-ignore-end -->
 
+<!-- prettier-ignore-start -->
+
+!!! note "Table and namespace descriptions"
+    Use the `comment` property to set the Glue description of a table or a namespace (Glue database), as in the Hive catalog. The `Description` property still works, and `comment` wins when both are set. Loading namespace properties returns the description under both keys, and removing either key clears it.
+    ```python
+    catalog.create_namespace("sales", properties={"comment": "Sales data"})
+    table = catalog.create_table("sales.orders", schema=schema, properties={"comment": "One row per order"})
+    catalog.update_namespace_properties("sales", updates={"comment": "Sales and refunds"})
+    with table.transaction() as tx:
+        tx.set_properties(comment="One row per order line")
+    ```
+
+<!-- prettier-ignore-end -->
+
 ### DynamoDB Catalog
 
 If you want to use AWS DynamoDB as the catalog, you can use the last two ways to configure the pyiceberg and refer
