@@ -70,10 +70,7 @@ from pyiceberg.catalog.rest.sigv4 import (
     SIGV4_SERVICE as SIGV4_SERVICE,
 )
 from pyiceberg.catalog.rest.sigv4 import (
-    SigV4Adapter as SigV4Adapter,
-)
-from pyiceberg.catalog.rest.sigv4 import (
-    init_sigv4,
+    _init_sigv4,
 )
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
@@ -651,7 +648,7 @@ class RestCatalog(Catalog):
 
         # Configure SigV4 Request Signing
         if property_as_bool(self.properties, SIGV4, False):
-            init_sigv4(session, self.uri, self.properties)
+            _init_sigv4(session, self.uri, self.properties)
 
         return session
 

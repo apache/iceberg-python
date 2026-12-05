@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 from urllib import parse
 
@@ -41,7 +42,7 @@ SIGV4_MAX_RETRIES_DEFAULT = 10
 EMPTY_BODY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
-class SigV4Adapter(HTTPAdapter):
+class _SigV4Adapter(HTTPAdapter):
     """HTTP adapter that signs REST requests with AWS Signature Version 4."""
 
     def __init__(self, **properties: str) -> None:
@@ -69,12 +70,19 @@ class SigV4Adapter(HTTPAdapter):
 
         url = str(request.url).split("?")[0]
         query = str(parse.urlsplit(request.url).query)
-        params = dict(parse.parse_qsl(query))
+        params = dict(parse.parse_qsl(query, keep_blank_values=True))
 
+        # remove the connection header as it will be updated after signing
         if "connection" in request.headers:
             del request.headers["connection"]
+        # Send x-amz-content-sha256 on every request (Iceberg Java does too): some SigV4
+        # servers reject requests without it. botocore signs this header's value as the
+        # payload hash, so it must be the hex SHA256 of the body.
         if not request.body:
             request.headers["x-amz-content-sha256"] = EMPTY_BODY_SHA256
+        else:
+            body = request.body.encode("utf-8") if isinstance(request.body, str) else request.body
+            request.headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
 
         aws_request = AWSRequest(method=request.method, url=url, params=params, data=request.body, headers=dict(request.headers))
 
@@ -83,6 +91,7 @@ class SigV4Adapter(HTTPAdapter):
         signed_headers = aws_request.headers
         relocated_headers = {}
 
+        # relocate headers if there is a conflict with signed headers
         for header, value in original_header.items():
             if header in signed_headers and signed_headers[header] != value:
                 relocated_headers[f"Original-{header}"] = value
@@ -91,6 +100,6 @@ class SigV4Adapter(HTTPAdapter):
         request.headers.update(signed_headers)
 
 
-def init_sigv4(session: Session, uri: str, properties: Properties) -> None:
+def _init_sigv4(session: Session, uri: str, properties: Properties) -> None:
     """Mount the SigV4 adapter on a requests session for the catalog URI."""
-    session.mount(uri, SigV4Adapter(**properties))
+    session.mount(uri, _SigV4Adapter(**properties))
