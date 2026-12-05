@@ -788,6 +788,26 @@ def test_fsspec_gcs_token_without_expiry() -> None:
     assert mock_gcsfs.call_args.kwargs["token"] == "token"
 
 
+@pytest.mark.parametrize(
+    ("properties", "expected_requester_pays"),
+    [
+        ({}, False),
+        ({"gcs.requester-pays": "true"}, True),
+        ({"gcs.requester-pays": "false"}, False),
+        ({"gcs.user-project": "my-billing-project"}, "my-billing-project"),
+        ({"gcs.user-project": ""}, False),
+        ({"gcs.requester-pays": "false", "gcs.user-project": "my-billing-project"}, False),
+        ({"gcs.requester-pays": "true", "gcs.user-project": "my-billing-project"}, True),
+    ],
+)
+def test_fsspec_gcs_user_project_property(properties: Properties, expected_requester_pays: bool | str) -> None:
+    """Test that gcs.user-project falls back to gcsfs requester_pays with native-key precedence."""
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    assert mock_gcsfs.call_args.kwargs["requester_pays"] == expected_requester_pays
+
+
 @pytest.mark.gcs
 def test_fsspec_new_input_file_gcs(fsspec_fileio_gcs: FsspecFileIO) -> None:
     """Test creating a new input file from a fsspec file-io"""
