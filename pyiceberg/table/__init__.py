@@ -283,6 +283,7 @@ class Transaction:
         self._updates = ()
         self._requirements = ()
         self._snapshot_producers: list[_SnapshotProducer[Any]] = []
+        self._known_snapshot_ids: set[int] = set()
         self._failed = False
 
     @property
@@ -1201,6 +1202,7 @@ class Transaction:
             try:
                 try:
                     for attempt in range(num_retries + 1):
+                        self._known_snapshot_ids = {snapshot.snapshot_id for snapshot in self._table.metadata.snapshots}
                         try:
                             self._table._do_commit(  # pylint: disable=W0212
                                 updates=self._updates,
@@ -1279,10 +1281,11 @@ class Transaction:
         """Refresh the table and return whether a snapshot added by this transaction is present.
 
         Raises:
-            CommitStateUnknownException: If the table or a newly added snapshot's manifest list cannot be
-                read, the outcome is unknown and the files written for the attempt must not be deleted.
+            CommitStateUnknownException: If the table, a newly added snapshot's manifest list, or a candidate
+                rewritten manifest cannot be read, the outcome is unknown and the files written for the attempt
+                must not be deleted.
         """
-        known_snapshot_ids = {snapshot.snapshot_id for snapshot in self._table.metadata.snapshots}
+        known_snapshot_ids = self._known_snapshot_ids
         try:
             self._table.refresh()
         except Exception as e:
@@ -1297,12 +1300,13 @@ class Transaction:
             return True
 
         # Another writer may have committed on top and expired all of the attempt's snapshots, while still
-        # referencing the manifests written for the attempt.
+        # referencing the manifests written for the attempt or rewriting their live entries into new manifests.
         written_manifests = {path for producer in self._snapshot_producers for path in producer._written_manifests}
-        if not written_manifests:
+        if not written_manifests or not added_snapshot_ids:
             return False
 
         read_error: Exception | None = None
+        new_snapshot_manifests: list[list[ManifestFile]] = []
         for snapshot in reversed(self._table.metadata.snapshots):
             if snapshot.snapshot_id in known_snapshot_ids:
                 continue
@@ -1314,10 +1318,43 @@ class Transaction:
                 continue
             if any(manifest.manifest_path in written_manifests for manifest in manifests):
                 return True
+            new_snapshot_manifests.append(manifests)
+
+        if new_snapshot_manifests:
+            known_manifest_paths: set[str] = set()
+            for snapshot in self._table.metadata.snapshots:
+                if snapshot.snapshot_id not in known_snapshot_ids:
+                    continue
+                try:
+                    known_manifest_paths.update(
+                        manifest.manifest_path for manifest in snapshot.manifests(self._table.io, self._table.encryption_manager)
+                    )
+                except Exception:
+                    continue
+
+            checked_manifest_paths: set[str] = set()
+            for manifests in new_snapshot_manifests:
+                for manifest in manifests:
+                    if (
+                        manifest.manifest_path in known_manifest_paths
+                        or manifest.manifest_path in checked_manifest_paths
+                        or manifest.added_snapshot_id in known_snapshot_ids
+                        or not manifest.has_existing_files()
+                    ):
+                        continue
+                    checked_manifest_paths.add(manifest.manifest_path)
+                    try:
+                        entries = manifest.fetch_manifest_entry(self._table.io, discard_deleted=True)
+                    except Exception as e:
+                        if read_error is None:
+                            read_error = e
+                        continue
+                    if any(entry.snapshot_id in added_snapshot_ids for entry in entries):
+                        return True
 
         if read_error is not None:
             raise CommitStateUnknownException(
-                f"Commit failed and a refreshed snapshot manifest list could not be read to check whether it landed: {read_error}"
+                f"Commit failed and refreshed snapshot metadata could not be read to check whether it landed: {read_error}"
             ) from read_error
 
         return False

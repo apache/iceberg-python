@@ -25,9 +25,11 @@ import pytest
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, LongType, NestedField, StringType
 
@@ -1852,6 +1854,121 @@ def test_unreadable_manifest_list_when_checking_landed_commit_raises_commit_stat
     other_snapshot = other.current_snapshot()
     assert other_snapshot is not None
     table.io.delete(other_snapshot.manifest_list)
+
+    with pytest.raises(CommitStateUnknownException):
+        txn.commit_transaction()
+
+    assert table.io.new_input(written_manifest).exists()
+
+
+def test_lost_response_when_shared_table_refreshes_after_expiring_added_snapshots(catalog: Catalog) -> None:
+    """Refreshing the shared Table before _attempt_landed runs must not hide snapshots added on top."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    for num_retries in (0, 1):
+        identifier = f"default.lost_response_shared_refresh_{num_retries}"
+        table = catalog.create_table(
+            identifier,
+            schema=_test_schema(),
+            properties={
+                TableProperties.COMMIT_NUM_RETRIES: str(num_retries),
+                TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+                TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+            },
+        )
+
+        def append_on_top_expire_and_refresh(shared_table: Table = table, tbl_id: str = identifier) -> None:
+            other = catalog.load_table(tbl_id)
+            other.append(pa.table({"x": [9]}))
+            other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+            shared_table.refresh()
+
+        with _commit_outcomes(catalog, "lost", after_lost=append_on_top_expire_and_refresh):
+            table.append(pa.table({"x": [1]}))
+
+        assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 9]
+
+
+def test_lost_response_when_manifest_is_rewritten_and_snapshot_expired_is_not_committed_twice(catalog: Catalog) -> None:
+    """A landed commit is detected via entry.snapshot_id when a commit on top merges or rewrites its manifest."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    for num_retries in (0, 1):
+        merge_id = f"default.lost_response_merged_manifest_{num_retries}"
+        merge_table = catalog.create_table(
+            merge_id,
+            schema=_test_schema(),
+            properties={
+                TableProperties.COMMIT_NUM_RETRIES: str(num_retries),
+                TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+                TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+                TableProperties.MANIFEST_MERGE_ENABLED: "true",
+                TableProperties.MANIFEST_MIN_MERGE_COUNT: "2",
+            },
+        )
+
+        def merge_on_top_and_expire(tbl_id: str = merge_id) -> None:
+            other = catalog.load_table(tbl_id)
+            other.append(pa.table({"x": [9]}))
+            other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+
+        with _commit_outcomes(catalog, "lost", after_lost=merge_on_top_and_expire):
+            merge_table.append(pa.table({"x": [1]}))
+
+        assert sorted(catalog.load_table(merge_id).scan().to_arrow()["x"].to_pylist()) == [1, 9]
+
+        delete_id = f"default.lost_response_delete_rewrite_{num_retries}"
+        delete_table = catalog.create_table(
+            delete_id,
+            schema=_test_schema(),
+            partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x")),
+            properties={
+                TableProperties.COMMIT_NUM_RETRIES: str(num_retries),
+                TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+                TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+            },
+        )
+
+        def delete_on_top_and_expire(tbl_id: str = delete_id) -> None:
+            other = catalog.load_table(tbl_id)
+            other.delete("x == 1")
+            other.maintenance.expire_snapshots().by_id(other.snapshots()[0].snapshot_id).commit()
+
+        with _commit_outcomes(catalog, "lost", after_lost=delete_on_top_and_expire):
+            delete_table.append(pa.table({"x": [1, 2]}))
+
+        assert sorted(catalog.load_table(delete_id).scan().to_arrow()["x"].to_pylist()) == [2]
+
+
+def test_unreadable_rewritten_manifest_when_checking_landed_commit_raises_commit_state_unknown(catalog: Catalog) -> None:
+    """When a candidate rewritten manifest cannot be read, CommitStateUnknownException preserves written files."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.unknown_commit_outcome_rewritten_manifest"
+    table = catalog.create_table(
+        identifier,
+        schema=_test_schema(),
+        properties={
+            TableProperties.COMMIT_NUM_RETRIES: "0",
+            TableProperties.MANIFEST_MERGE_ENABLED: "true",
+            TableProperties.MANIFEST_MIN_MERGE_COUNT: "2",
+        },
+    )
+
+    other = catalog.load_table(identifier)
+    other.append(pa.table({"x": [8]}))
+    other.append(pa.table({"x": [9]}))
+    other_snapshot = other.current_snapshot()
+    assert other_snapshot is not None
+    merged_manifest = other_snapshot.manifests(other.io)[0]
+    table.io.delete(merged_manifest.manifest_path)
+
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    written_manifest = txn._snapshot_producers[0]._written_manifests[0]
 
     with pytest.raises(CommitStateUnknownException):
         txn.commit_transaction()
