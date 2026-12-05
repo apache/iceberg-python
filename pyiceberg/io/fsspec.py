@@ -67,6 +67,7 @@ from pyiceberg.io import (
     GCS_SESSION_KWARGS,
     GCS_TOKEN,
     GCS_TOKEN_EXPIRES_AT_MS,
+    GCS_USER_PROJECT,
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
@@ -265,13 +266,21 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
+    requester_pays: bool | str
+    if GCS_REQUESTER_PAYS in properties:
+        requester_pays = property_as_bool(properties, GCS_REQUESTER_PAYS, False)
+    elif user_project := properties.get(GCS_USER_PROJECT):
+        requester_pays = user_project
+    else:
+        requester_pays = False
+
     return GCSFileSystem(
         project=properties.get(GCS_PROJECT_ID),
         access=properties.get(GCS_ACCESS, "full_control"),
         token=token,
         consistency=properties.get(GCS_CONSISTENCY, "none"),
         cache_timeout=properties.get(GCS_CACHE_TIMEOUT),
-        requester_pays=property_as_bool(properties, GCS_REQUESTER_PAYS, False),
+        requester_pays=requester_pays,
         session_kwargs=json.loads(properties.get(GCS_SESSION_KWARGS, "{}")),
         endpoint_url=properties.get(GCS_SERVICE_HOST),
         default_location=properties.get(GCS_DEFAULT_LOCATION),
