@@ -88,7 +88,7 @@ class ConsoleOutput(Output):
         return RichTable.grid(padding=(0, 2))
 
     def _console(self, *, stderr: bool = False, soft_wrap: bool = False) -> Console:
-        return Console(markup=False, stderr=stderr, soft_wrap=soft_wrap)
+        return Console(markup=False, emoji=False, stderr=stderr, soft_wrap=soft_wrap)
 
     def exception(self, ex: Exception) -> None:
         if self.verbose:

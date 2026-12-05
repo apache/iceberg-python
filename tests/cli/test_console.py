@@ -195,6 +195,17 @@ def test_describe_namespace_property_with_rich_markup_is_rendered_literally(cata
     assert markup in result.output
 
 
+def test_describe_namespace_property_with_rich_emoji_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    emoji = ":smile:"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"malicious": emoji})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["describe", "--entity", "namespace", "default"])
+
+    assert result.exit_code == 0
+    assert emoji in result.output
+
+
 @pytest.fixture()
 def test_describe_table(catalog: InMemoryCatalog, mock_datetime_now: None) -> None:
     catalog.create_table(
