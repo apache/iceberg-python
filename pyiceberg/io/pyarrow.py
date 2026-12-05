@@ -1263,6 +1263,10 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
     else:
         raise ValueError(f"Delete file format not supported: {data_file.file_format}")
 
+    unique_paths = table.column("file_path").unique()
+    if len(unique_paths) == 1:
+        return {unique_paths[0].as_py(): table.column("pos")}
+
     grouped = table.unify_dictionaries().group_by("file_path", use_threads=False).aggregate([("pos", "list")])
     return {
         file_path.as_py(): pa.chunked_array([positions.values])
