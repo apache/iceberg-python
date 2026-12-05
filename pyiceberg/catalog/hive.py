@@ -44,6 +44,7 @@ from hive_metastore.ttypes import (
     LockType,
     MetaException,
     NoSuchObjectException,
+    PrincipalType,
     SerDeInfo,
     StorageDescriptor,
     UnlockRequest,
@@ -113,7 +114,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
-from pyiceberg.utils.properties import property_as_bool, property_as_float
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -123,6 +124,9 @@ if TYPE_CHECKING:
 
 COMMENT = "comment"
 OWNER = "owner"
+HIVE_METASTORE_TABLE_OWNER = "hive.metastore.table.owner"
+HIVE_METASTORE_DATABASE_OWNER = "hive.metastore.database.owner"
+HIVE_METASTORE_DATABASE_OWNER_TYPE = "hive.metastore.database.owner-type"
 
 # If set to true, HiveCatalog will operate in Hive2 compatibility mode
 HIVE2_COMPATIBLE = "hive.hive2-compatible"
@@ -243,6 +247,8 @@ def _construct_parameters(
 
     if metadata_properties:
         for key, value in metadata_properties.items():
+            if key.lower() == HIVE_METASTORE_TABLE_OWNER:
+                continue
             if key not in properties:
                 properties[key] = str(value)
 
@@ -250,12 +256,22 @@ def _construct_parameters(
 
 
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
+    if HIVE_METASTORE_DATABASE_OWNER_TYPE in properties and HIVE_METASTORE_DATABASE_OWNER not in properties:
+        raise ValueError(f"{HIVE_METASTORE_DATABASE_OWNER_TYPE} requires {HIVE_METASTORE_DATABASE_OWNER}")
+
     params = {}
     for key, value in properties.items():
         if key == COMMENT:
             database.description = value
         elif key == LOCATION:
             database.locationUri = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER:
+            database.ownerName = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER_TYPE:
+            try:
+                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value).upper()]
+            except KeyError as e:
+                raise ValueError(f"Invalid {HIVE_METASTORE_DATABASE_OWNER_TYPE}: {value}") from e
         else:
             params[key] = value
     database.parameters = params
@@ -388,7 +404,7 @@ class HiveCatalog(MetastoreCatalog):
         return HiveTable(
             dbName=database_name,
             tableName=table_name,
-            owner=table.properties[OWNER] if table.properties and OWNER in table.properties else getpass.getuser(),
+            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or getpass.getuser(),
             createTime=current_time_millis // 1000,
             lastAccessTime=current_time_millis // 1000,
             sd=_construct_hive_storage_descriptor(
@@ -870,6 +886,10 @@ class HiveCatalog(MetastoreCatalog):
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
+                if database.ownerName is not None:
+                    properties[HIVE_METASTORE_DATABASE_OWNER] = database.ownerName
+                    if database.ownerType is not None:
+                        properties[HIVE_METASTORE_DATABASE_OWNER_TYPE] = PrincipalType._VALUES_TO_NAMES[database.ownerType]
                 return properties
         except NoSuchObjectException as e:
             raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
@@ -902,10 +922,23 @@ class HiveCatalog(MetastoreCatalog):
             updated: set[str] = set()
 
             if removals:
+                owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
+                if removals & owner_keys and not owner_keys <= removals:
+                    raise ValueError(
+                        f"Removing {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key in removals:
                     if key in parameters:
                         parameters.pop(key)
                         removed.add(key)
+                if HIVE_METASTORE_DATABASE_OWNER in removals:
+                    if database.ownerName is not None:
+                        database.ownerName = None
+                        removed.add(HIVE_METASTORE_DATABASE_OWNER)
+                    if database.ownerType is not None:
+                        database.ownerType = None
+                        removed.add(HIVE_METASTORE_DATABASE_OWNER_TYPE)
             if updates:
                 for key, value in updates.items():
                     parameters[key] = value
