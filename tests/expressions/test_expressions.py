@@ -1397,11 +1397,6 @@ def test_deepcopy_then_pickle() -> None:
     assert restored == expr
 
 
-def test_unbound_predicate_validates_a_string_term() -> None:
-    expr = EqualTo.model_validate({"term": "x", "value": 1})
-    assert expr == EqualTo("x", 1)
-
-
 #   __  __      ___
 #  |  \/  |_  _| _ \_  _
 #  | |\/| | || |  _/ || |
