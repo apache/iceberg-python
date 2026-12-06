@@ -3689,6 +3689,18 @@ def test_scan_keeps_required_field_under_optional_ancestor(catalog: InMemoryCata
     assert table.scan(row_filter=NotNull("s.x")).to_arrow().num_rows == 0
 
 
+def test_scan_keeps_required_field_added_after_file_write(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_is_null_evolved", schema=Schema(NestedField(1, "id", LongType())))
+    table.append(pa.table({"id": [1, 2]}))
+
+    with table.update_schema() as update:
+        update.add_column("s", StructType(NestedField(3, "x", LongType(), required=True)))
+
+    assert table.scan(row_filter=IsNull("s.x")).to_arrow()["id"].to_pylist() == [1, 2]
+    assert table.scan(row_filter=NotNull("s.x")).to_arrow().num_rows == 0
+
+
 def test_scan_prunes_uuid_files_by_bounds(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=LongType(), required=False),
