@@ -1820,6 +1820,44 @@ class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
         return -1
 
 
+class _ConvertInputToIceberg(_ConvertToIceberg):
+    """Converts the PyArrow schema of data that a user provides to an Iceberg Schema.
+
+    An unsigned integer maps to the smallest signed type that holds all its values, the mapping Java's
+    MessageTypeToType uses for Parquet files, so it is written as a plain int32 or int64. The schema of a data file
+    keeps the width-based types of `_ConvertToIceberg`, so files that already store an unsigned column stay readable.
+    """
+
+    def primitive(self, primitive: pa.DataType) -> PrimitiveType:
+        if pa.types.is_uint32(primitive):
+            return LongType()
+        elif pa.types.is_uint64(primitive):
+            raise TypeError("No signed Iceberg integer type holds every uint64 value; cast the column to int64 or decimal(20, 0)")
+        return super().primitive(primitive)
+
+
+class _ConvertInputToIcebergWithoutIDs(_ConvertInputToIceberg, _ConvertToIcebergWithoutIDs):
+    """Converts the PyArrow schema of data that a user provides to an Iceberg Schema with all -1 ids."""
+
+
+def _pyarrow_input_to_schema(
+    schema: pa.Schema,
+    name_mapping: NameMapping,
+    downcast_ns_timestamp_to_us: bool = False,
+    format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
+) -> Schema:
+    """Like `pyarrow_to_schema`, for the schema of data that a user provides (see `_ConvertInputToIceberg`)."""
+    if visit_pyarrow(schema, _HasIds()):
+        return visit_pyarrow(
+            schema, _ConvertInputToIceberg(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version)
+        )
+    schema_without_ids = visit_pyarrow(
+        schema,
+        _ConvertInputToIcebergWithoutIDs(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version),
+    )
+    return apply_name_mapping(schema_without_ids, name_mapping)
+
+
 def _get_column_projection_values(
     file: DataFile,
     projected_field_ids: set[int],
@@ -3293,11 +3331,15 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
+    *,
+    physical_types: bool = False,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+    `provided_schema` is converted as the schema of data to write, where an unsigned integer needs a signed type that
+    holds all its values. With `physical_types`, it is converted as the schema of a data file, by bit width like a read.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3307,8 +3349,9 @@ def _check_pyarrow_schema_compatible(
     """
     name_mapping = requested_schema.name_mapping
 
+    to_schema = pyarrow_to_schema if physical_types else _pyarrow_input_to_schema
     try:
-        provided_schema = pyarrow_to_schema(
+        provided_schema = to_schema(
             provided_schema,
             name_mapping=name_mapping,
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
@@ -3341,7 +3384,9 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    file_schema = _check_pyarrow_schema_compatible(
+        schema, arrow_schema, format_version=table_metadata.format_version, physical_types=True
+    )
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)

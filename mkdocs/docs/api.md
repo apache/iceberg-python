@@ -2330,6 +2330,9 @@ import pyarrow as pa
 | `pa.bool_()`                       | `BooleanType`               |
 | `pa.int8()` / `pa.int16()` / `pa.int32()` | `IntegerType`        |
 | `pa.int64()`                       | `LongType`                  |
+| `pa.uint8()` / `pa.uint16()`       | `IntegerType`               |
+| `pa.uint32()`                      | `LongType` [[5]](#notes)    |
+| `pa.uint64()`                      | Unsupported [[5]](#notes)   |
 | `pa.float32()`                     | `FloatType`                 |
 | `pa.float64()`                     | `DoubleType`                |
 | `pa.decimal128(p, s)`              | `DecimalType(p, s)`         |
@@ -2361,3 +2364,5 @@ import pyarrow as pa
 [3] For nanosecond Iceberg timestamp types (`TimestampNanoType` and `TimestamptzNanoType`), writing in format version 3 is not yet implemented (see [GitHub issue #1551](https://github.com/apache/iceberg-python/issues/1551)).
 
 [4] The mappings are not fully symmetric. On read, PyArrow normalizes some families of types into a single Iceberg type, and on write PyIceberg emits a canonical PyArrow type: for example, `pa.int8()` and `pa.int16()` read as `IntegerType` and write back as `pa.int32()`, `pa.string()` reads as `StringType` and writes back as `pa.large_string()`, `pa.binary()` reads as `BinaryType` and writes back as `pa.large_binary()`, `pa.list_(...)` writes back as `pa.large_list(...)`, and `pa.timestamp("s")` / `pa.timestamp("ms")` read as `TimestampType` and write back as `pa.timestamp("us")`.
+
+[5] This is the mapping for a schema that creates or evolves a table and for data to write: no signed Iceberg integer type holds every `pa.uint64()` value, so cast such a column to `pa.int64()` or `pa.decimal128(20, 0)` first. `pyarrow_to_schema()`, which also converts the schema of data files on read, keeps the mapping by bit width (`pa.uint32()` to `IntegerType`, `pa.uint64()` to `LongType`), so files that already store these types stay readable.

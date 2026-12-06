@@ -3441,6 +3441,16 @@ def test_schema_compatible_nullability_diff(table_schema_simple: Schema) -> None
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_schema_compatible_unsigned_input(table_schema_simple: Schema) -> None:
+    # Data to write needs a long for uint32, also with field IDs; add_files checks a file's uint32 column as the int it reads as
+    other_schema = table_schema_simple.as_arrow()
+    other_schema = other_schema.set(1, other_schema.field(1).with_type(pa.uint32()))
+
+    with pytest.raises(ValueError, match="Mismatch in fields"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+    _check_pyarrow_schema_compatible(table_schema_simple, other_schema, physical_types=True)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Rich renders different box characters on Windows terminals")
 def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
     other_schema = pa.schema(
