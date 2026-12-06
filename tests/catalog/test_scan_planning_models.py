@@ -633,31 +633,37 @@ def test_rest_task_preserves_whole_delete_file_reference(file_format: str) -> No
     assert dv.content_size_in_bytes is None
 
 
-def test_rest_task_preserves_bounds_and_key_metadata() -> None:
-    import base64
-
-    from pyiceberg.schema import Schema
-    from pyiceberg.types import IntegerType, NestedField
-
-    schema = Schema(NestedField(field_id=1, name="id", field_type=IntegerType(), required=True))
+def test_plan_files_preserves_hex_bounds_and_key_metadata(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    _mock_load_table(requests_mock, example_table_metadata_v2, {})
+    uuid_hex = "00112233445566778899AABBCCDDEEFF"
     key_metadata_bytes = b"secret-encryption-key-data"
-    key_metadata_b64 = base64.b64encode(key_metadata_bytes).decode("utf-8")
-
     rest_data_file = {
         **_rest_data_file(),
-        "lower-bounds": {"keys": [1], "values": [10]},
-        "upper-bounds": {"keys": [1], "values": [20]},
-        "key-metadata": key_metadata_b64,
+        "lower-bounds": {"keys": [1, 2], "values": ["01000000", uuid_hex]},
+        "upper-bounds": {"keys": [1, 2], "values": ["02000000", uuid_hex]},
+        "key-metadata": key_metadata_bytes.hex().upper(),
     }
-    task = FileScanTask.from_rest_response(
-        RESTFileScanTask.model_validate({"data-file": rest_data_file}),
-        [],
-        table_schema=schema,
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={
+            "status": "completed",
+            "plan-id": "plan-123",
+            "delete-files": [],
+            "file-scan-tasks": [{"data-file": rest_data_file}],
+            "plan-tasks": [],
+        },
+        status_code=200,
     )
 
-    assert task.file.lower_bounds == {1: b"\n\x00\x00\x00"}
-    assert task.file.upper_bounds == {1: b"\x14\x00\x00\x00"}
-    assert task.file.key_metadata == key_metadata_bytes
+    table = rest_scan_catalog.load_table(("db", "tbl"))
+    tasks = list(table.scan().plan_files())
+
+    assert len(tasks) == 1
+    assert tasks[0].file.lower_bounds == {1: b"\x01\x00\x00\x00", 2: bytes.fromhex(uuid_hex)}
+    assert tasks[0].file.upper_bounds == {1: b"\x02\x00\x00\x00", 2: bytes.fromhex(uuid_hex)}
+    assert tasks[0].file.key_metadata == key_metadata_bytes
 
 
 def test_plan_scan_async_poll_completes(
