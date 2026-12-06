@@ -16,7 +16,6 @@
 # under the License.
 from __future__ import annotations
 
-import base64
 import itertools
 import logging
 import math
@@ -35,7 +34,6 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
 from cachetools import LRUCache
 from pydantic import Field
 
-from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.kms import KeyManagementClient
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNaN, IsNull, Or, Reference
@@ -123,7 +121,7 @@ from pyiceberg.typedef import (
     Record,
     TableVersion,
 )
-from pyiceberg.types import PrimitiveType, strtobool
+from pyiceberg.types import strtobool
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.properties import property_as_bool, property_as_int
@@ -2521,7 +2519,6 @@ class FileScanTask(ScanTask):
         delete_files: list[RESTDeleteFile],
         *,
         fallback_residual: BooleanExpression = ALWAYS_TRUE,
-        table_schema: Schema | None = None,
     ) -> FileScanTask:
         """Convert a RESTFileScanTask to a FileScanTask.
 
@@ -2529,7 +2526,6 @@ class FileScanTask(ScanTask):
             rest_task: The REST file scan task.
             delete_files: The list of delete files from the ScanTasks response.
             fallback_residual: The scan filter to use when the server omits the residual.
-            table_schema: The table schema used to serialize column bounds.
 
         Returns:
             A FileScanTask with the converted data and delete files.
@@ -2539,7 +2535,7 @@ class FileScanTask(ScanTask):
         """
         from pyiceberg.catalog.rest.scan_planning import RESTEqualityDeleteFile
 
-        data_file = _rest_file_to_data_file(rest_task.data_file, table_schema=table_schema)
+        data_file = _rest_file_to_data_file(rest_task.data_file)
 
         resolved_deletes: set[DataFile] = set()
         if rest_task.delete_file_references:
@@ -2547,11 +2543,7 @@ class FileScanTask(ScanTask):
                 delete_file = delete_files[idx]
                 if isinstance(delete_file, RESTEqualityDeleteFile):
                     raise NotImplementedError(f"PyIceberg does not yet support equality deletes: {delete_file.file_path}")
-                resolved_deletes.add(
-                    _rest_file_to_data_file(
-                        delete_file, default_referenced_data_file=data_file.file_path, table_schema=table_schema
-                    )
-                )
+                resolved_deletes.add(_rest_file_to_data_file(delete_file, default_referenced_data_file=data_file.file_path))
 
         return FileScanTask(
             data_file=data_file,
@@ -2560,25 +2552,7 @@ class FileScanTask(ScanTask):
         )
 
 
-def _serialize_bounds(raw_bounds: dict[int, Any] | None, schema: Schema | None) -> dict[int, bytes] | None:
-    if not raw_bounds:
-        return None
-    serialized: dict[int, bytes] = {}
-    for field_id, val in raw_bounds.items():
-        if isinstance(val, bytes):
-            serialized[field_id] = val
-        elif schema is not None:
-            field = schema.find_field(field_id)
-            if field is not None and isinstance(field.field_type, PrimitiveType):
-                serialized[field_id] = to_bytes(field.field_type, val)
-    return serialized or None
-
-
-def _rest_file_to_data_file(
-    rest_file: RESTContentFile,
-    default_referenced_data_file: str | None = None,
-    table_schema: Schema | None = None,
-) -> DataFile:
+def _rest_file_to_data_file(rest_file: RESTContentFile, default_referenced_data_file: str | None = None) -> DataFile:
     """Convert a REST content file to a manifest DataFile."""
     from pyiceberg.catalog.rest.scan_planning import RESTDataFile, RESTPositionDeleteFile
 
@@ -2587,8 +2561,16 @@ def _rest_file_to_data_file(
         value_counts = rest_file.value_counts.to_dict() if rest_file.value_counts else None
         null_value_counts = rest_file.null_value_counts.to_dict() if rest_file.null_value_counts else None
         nan_value_counts = rest_file.nan_value_counts.to_dict() if rest_file.nan_value_counts else None
-        lower_bounds = _serialize_bounds(rest_file.lower_bounds.to_dict() if rest_file.lower_bounds else None, table_schema)
-        upper_bounds = _serialize_bounds(rest_file.upper_bounds.to_dict() if rest_file.upper_bounds else None, table_schema)
+        lower_bounds = (
+            {field_id: bytes.fromhex(value) for field_id, value in rest_file.lower_bounds.to_dict().items()}
+            if rest_file.lower_bounds
+            else None
+        )
+        upper_bounds = (
+            {field_id: bytes.fromhex(value) for field_id, value in rest_file.upper_bounds.to_dict().items()}
+            if rest_file.upper_bounds
+            else None
+        )
     else:
         column_sizes = None
         value_counts = None
@@ -2597,7 +2579,7 @@ def _rest_file_to_data_file(
         lower_bounds = None
         upper_bounds = None
 
-    key_metadata = base64.b64decode(rest_file.key_metadata, validate=True) if rest_file.key_metadata else None
+    key_metadata = bytes.fromhex(rest_file.key_metadata) if rest_file.key_metadata else None
 
     referenced_data_file = None
     if isinstance(rest_file, RESTPositionDeleteFile):
@@ -2776,7 +2758,7 @@ class DataScan(TableScan):
             min_rows_requested=self.limit if not has_row_filter else None,
         )
 
-        result = self.catalog._plan_scan_result(self.table_identifier, request, table_schema=self.table_metadata.schema())
+        result = self.catalog._plan_scan_result(self.table_identifier, request)
         location = result.tasks[0].file.file_path if result.tasks else None
         plan_io = self.catalog._file_io_from_plan(self.io.properties, result.storage_credentials, location)
         if plan_io is not None:
