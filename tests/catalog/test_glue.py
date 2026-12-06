@@ -585,20 +585,32 @@ def test_create_namespace_with_comment_and_location(
     assert _glue.get_database(Name=database_name)["Database"]["Description"] == "this is a test description"
 
 
+def _assert_namespace_description(glue: boto3.client, catalog: GlueCatalog, database_name: str, expected: str | None) -> None:
+    database = glue.get_database(Name=database_name)["Database"]
+    assert database.get("Description") == expected
+    assert "comment" not in database["Parameters"]
+    assert "Description" not in database["Parameters"]
+    properties = catalog.load_namespace_properties(database_name)
+    assert properties.get("comment") == expected
+    assert properties.get("Description") == expected
+
+
 @mock_aws
-def test_create_namespace_description_from_properties(_glue: boto3.client, moto_endpoint_url: str) -> None:
+@pytest.mark.parametrize(
+    "properties, expected",
+    [
+        ({"comment": "from comment"}, "from comment"),
+        ({"Description": "from Description"}, "from Description"),
+        ({"comment": "from comment", "Description": "from Description"}, "from comment"),
+    ],
+)
+def test_create_namespace_description_from_properties(
+    _glue: boto3.client, moto_endpoint_url: str, database_name: str, properties: Properties, expected: str
+) -> None:
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
-    cases = [
-        ("comment_only", {"comment": "from comment"}, "from comment"),
-        ("description_only", {"Description": "from Description"}, "from Description"),
-        ("both", {"comment": "from comment", "Description": "from Description"}, "from comment"),
-    ]
-    for database_name, properties, expected in cases:
-        test_catalog.create_namespace(database_name, properties)
-        database = _glue.get_database(Name=database_name)["Database"]
-        assert database["Description"] == expected, database_name
-        assert database["Parameters"] == {}, database_name
-        assert test_catalog.load_namespace_properties(database_name) == {"comment": expected, "Description": expected}
+    test_catalog.create_namespace(database_name, properties)
+    _assert_namespace_description(_glue, test_catalog, database_name, expected)
+    assert _glue.get_database(Name=database_name)["Database"]["Parameters"] == {}
 
 
 @mock_aws
@@ -619,23 +631,103 @@ def test_load_namespace_properties_with_legacy_comment_parameter(_glue: boto3.cl
 
 
 @mock_aws
-def test_update_namespace_description(_glue: boto3.client, moto_endpoint_url: str, database_name: str) -> None:
-    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
-    test_catalog.create_namespace(database_name, {"comment": "created"})
-    cases = [
-        ({"comment": "updated comment"}, set(), "updated comment"),
-        ({"Description": "updated Description"}, set(), "updated Description"),
-        ({"key": "value"}, set(), "updated Description"),
+@pytest.mark.parametrize(
+    "updates, removals, expected",
+    [
+        ({"key": "value"}, set(), "current"),
+        ({"comment": "new"}, set(), "new"),
+        ({"Description": "new"}, set(), "new"),
+        # Both keys set: the one that changed wins
+        ({"comment": "new", "Description": "new"}, set(), "new"),
+        ({"comment": "new", "Description": "current"}, set(), "new"),
+        ({"comment": "current", "Description": "new"}, set(), "new"),
         ({}, {"comment"}, None),
-        ({"comment": "again"}, set(), "again"),
         ({}, {"Description"}, None),
-    ]
-    for updates, removals, expected in cases:
-        test_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
-        database = _glue.get_database(Name=database_name)["Database"]
-        assert database.get("Description") == expected, (updates, removals)
-        assert "comment" not in database["Parameters"]
-        assert "Description" not in database["Parameters"]
+    ],
+)
+def test_update_namespace_description(
+    _glue: boto3.client,
+    moto_endpoint_url: str,
+    database_name: str,
+    updates: Properties,
+    removals: set[str],
+    expected: str | None,
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, {"comment": "current"})
+    test_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
+    _assert_namespace_description(_glue, test_catalog, database_name, expected)
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "edit, expected",
+    [
+        ({"key": "value"}, "current"),
+        ({"comment": "new"}, "new"),
+        ({"Description": "new"}, "new"),
+    ],
+)
+def test_update_namespace_description_after_load(
+    _glue: boto3.client, moto_endpoint_url: str, database_name: str, edit: Properties, expected: str
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, {"comment": "current"})
+    # Send the loaded properties back with one key edited
+    properties = {**test_catalog.load_namespace_properties(database_name), **edit}
+    test_catalog.update_namespace_properties(database_name, updates=properties)
+    _assert_namespace_description(_glue, test_catalog, database_name, expected)
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "properties, removals, updates, removed, updated, missing, expected",
+    [
+        # Removing one key removes both
+        ({"comment": "current"}, {"comment"}, {}, {"comment", "Description"}, set(), set(), None),
+        ({"comment": "current"}, {"Description"}, {}, {"comment", "Description"}, set(), set(), None),
+        # The update sets the description, so its alias isn't removed
+        ({"comment": "current"}, {"comment"}, {"Description": "x"}, set(), {"Description"}, set(), "x"),
+        ({}, {"comment"}, {}, set(), set(), {"comment"}, None),
+    ],
+)
+def test_update_namespace_description_summary(
+    _glue: boto3.client,
+    moto_endpoint_url: str,
+    database_name: str,
+    properties: Properties,
+    removals: set[str],
+    updates: Properties,
+    removed: set[str],
+    updated: set[str],
+    missing: set[str],
+    expected: str | None,
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, properties)
+    summary = test_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
+    assert set(summary.removed) == removed
+    assert set(summary.updated) == updated
+    assert set(summary.missing) == missing
+    _assert_namespace_description(_glue, test_catalog, database_name, expected)
+
+
+@mock_aws
+def test_update_namespace_description_overlap(_glue: boto3.client, moto_endpoint_url: str, database_name: str) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, {"comment": "current"})
+    with pytest.raises(ValueError, match="Updates and deletes have an overlap"):
+        test_catalog.update_namespace_properties(database_name, removals={"comment"}, updates={"comment": "x"})
+    _assert_namespace_description(_glue, test_catalog, database_name, "current")
+
+
+@mock_aws
+def test_update_namespace_description_conflict(_glue: boto3.client, moto_endpoint_url: str, database_name: str) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, {"comment": "current"})
+    with pytest.raises(ValueError, match="different values"):
+        test_catalog.update_namespace_properties(database_name, updates={"comment": "one", "Description": "two"})
+    _assert_namespace_description(_glue, test_catalog, database_name, "current")
 
 
 @mock_aws
@@ -1059,24 +1151,29 @@ def test_commit_table_properties(
 
 
 @mock_aws
+@pytest.mark.parametrize(
+    "properties, expected",
+    [
+        ({"comment": "from comment"}, "from comment"),
+        ({"Description": "from Description"}, "from Description"),
+        ({"comment": "from comment", "Description": "from Description"}, "from comment"),
+    ],
+)
 def test_create_table_description_from_properties(
     _glue: boto3.client,
     _bucket_initialize: None,
     moto_endpoint_url: str,
     table_schema_nested: Schema,
     database_name: str,
+    table_name: str,
+    properties: Properties,
+    expected: str,
 ) -> None:
     test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
     test_catalog.create_namespace(namespace=database_name)
-    cases = [
-        ("comment_only", {"comment": "from comment"}, "from comment"),
-        ("description_only", {"Description": "from Description"}, "from Description"),
-        ("both", {"comment": "from comment", "Description": "from Description"}, "from comment"),
-    ]
-    for table_name, properties, expected in cases:
-        test_catalog.create_table(identifier=(database_name, table_name), schema=table_schema_nested, properties=properties)
-        table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
-        assert table_info["Table"]["Description"] == expected, table_name
+    test_catalog.create_table(identifier=(database_name, table_name), schema=table_schema_nested, properties=properties)
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
+    assert table_info["Table"]["Description"] == expected
 
 
 @mock_aws
@@ -1097,6 +1194,28 @@ def test_commit_table_comment_updates_description(
 
     table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
     assert table_info["Table"]["Description"] == "after"
+
+
+@mock_aws
+@pytest.mark.parametrize("key", ["comment", "Description"])
+def test_commit_table_removed_description_clears_glue_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+    key: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested, properties={key: "before"})
+    assert _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Description"] == "before"
+
+    table.transaction().remove_properties(key).commit_transaction()
+
+    assert "Description" not in _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
 
 
 @mock_aws

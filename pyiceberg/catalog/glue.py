@@ -298,6 +298,21 @@ def _description_from_properties(properties: Properties) -> str | None:
     return properties.get(GLUE_DESCRIPTION_LEGACY)
 
 
+def _description_from_updates(updates: Properties, current: str | None) -> str | None:
+    if GLUE_DESCRIPTION not in updates or GLUE_DESCRIPTION_LEGACY not in updates:
+        return _description_from_properties(updates)
+    comment, legacy = updates[GLUE_DESCRIPTION], updates[GLUE_DESCRIPTION_LEGACY]
+    # Both keys sent, e.g. loaded properties sent back after an edit: the key that changed wins,
+    # and changing both to different values is an error.
+    if comment == legacy or legacy == current:
+        return comment
+    if comment == current:
+        return legacy
+    raise ValueError(
+        f"Updates set {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values: {comment!r} and {legacy!r}"
+    )
+
+
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
     rename_table_input: TableInputTypeDef = {"Name": to_table_name}
     # use the same Glue info to create the new table, pointing to the old metadata
@@ -1018,15 +1033,25 @@ class GlueCatalog(MetastoreCatalog):
             ValueError: If removals and updates have overlapping keys.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+
+        # "comment" and "Description" both name the Glue description: updating either sets it, removing either clears it.
+        description_keys = {GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY}
+        # Adjust removals so the summary matches what the next load returns
+        removals = set(removals or set())
+        if description_keys & updates.keys():
+            # e.g. removals={"comment"} with updates={"Description": "x"}: "comment" still loads as "x"
+            removals -= description_keys - updates.keys()
+        elif description_keys & removals:
+            # Removing either key clears the description, so both keys are removed
+            removals |= description_keys & current_properties.keys()
+
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )
 
-        # "comment" and "Description" both name the Glue description: updating either sets it, removing either clears it.
-        description_keys = {GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY}
         if description_keys & updates.keys():
-            description = _description_from_properties(updates)
-        elif description_keys & (removals or set()):
+            description = _description_from_updates(updates, _description_from_properties(current_properties))
+        elif description_keys & removals:
             description = None
         else:
             description = _description_from_properties(current_properties)
