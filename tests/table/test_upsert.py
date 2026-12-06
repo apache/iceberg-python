@@ -1008,6 +1008,45 @@ def test_get_rows_to_update_treats_nested_nans_as_equal() -> None:
         assert sorted(updated_pks) == expected_pks, name
 
 
+def test_get_rows_to_update_ignores_map_entry_order() -> None:
+    nan = float("nan")
+    map_type = pa.map_(pa.string(), pa.float64())
+    list_type = pa.list_(pa.float64())
+    nested_type = pa.struct([pa.field("scores", map_type)])
+    # Reordered map entries are the same value. List order still counts as a change.
+    cases = [
+        (
+            "map",
+            pa.array([[("k", nan), ("m", 1.0)], [("a", 1.0), ("b", nan)]], type=map_type),
+            pa.array([[("m", 1.0), ("k", nan)], [("b", 2.0), ("a", 1.0)]], type=map_type),
+            [2],
+        ),
+        (
+            "list",
+            pa.array([[nan, 1.0], [1.0, 2.0]], type=list_type),
+            pa.array([[1.0, nan], [1.0, 2.0]], type=list_type),
+            [1],
+        ),
+        (
+            "nested-map",
+            pa.array(
+                [{"scores": [("k", nan), ("m", 1.0)]}, {"scores": [("a", 1.0)]}],
+                type=nested_type,
+            ),
+            pa.array(
+                [{"scores": [("m", 1.0), ("k", nan)]}, {"scores": [("a", 2.0)]}],
+                type=nested_type,
+            ),
+            [2],
+        ),
+    ]
+    for name, source_values, target_values, expected_pks in cases:
+        source = pa.table({"pk": [1, 2], "value": source_values})
+        target = pa.table({"pk": [1, 2], "value": target_values})
+        updated_pks = get_rows_to_update(source, target, ["pk"]).column("pk").to_pylist()
+        assert sorted(updated_pks) == expected_pks, name
+
+
 def test_get_rows_to_update_detects_nested_nan_transitions() -> None:
     nan = float("nan")
     struct_type = pa.struct([pa.field("a", pa.float64())])
