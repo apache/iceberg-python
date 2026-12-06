@@ -571,7 +571,7 @@ class BoundUnaryPredicate(BoundPredicate, ABC):
 class BoundIsNull(BoundUnaryPredicate):
     def __invert__(self) -> BoundNotNull:
         """Transform the Expression into its negated version."""
-        return BoundNotNull(self.term)
+        return BoundNotNull(term=self.term)
 
     @property
     def as_unbound(self) -> type[IsNull]:
@@ -581,7 +581,7 @@ class BoundIsNull(BoundUnaryPredicate):
 class BoundNotNull(BoundUnaryPredicate):
     def __invert__(self) -> BoundIsNull:
         """Transform the Expression into its negated version."""
-        return BoundIsNull(self.term)
+        return BoundIsNull(term=self.term)
 
     @property
     def as_unbound(self) -> type[NotNull]:
@@ -599,7 +599,7 @@ class IsNull(UnaryPredicate):
         bound_term = self.term.bind(schema, case_sensitive)
         if schema.is_field_required_in_path(bound_term.ref().field.field_id):
             return AlwaysFalse()
-        return BoundIsNull(bound_term)
+        return BoundIsNull(term=bound_term)
 
     def __invert__(self) -> NotNull:
         """Transform the Expression into its negated version."""
@@ -621,7 +621,7 @@ class NotNull(UnaryPredicate):
         bound_term = self.term.bind(schema, case_sensitive)
         if schema.is_field_required_in_path(bound_term.ref().field.field_id):
             return AlwaysTrue()
-        return BoundNotNull(bound_term)
+        return BoundNotNull(term=bound_term)
 
     def __invert__(self) -> IsNull:
         """Transform the Expression into its negated version."""

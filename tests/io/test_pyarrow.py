@@ -853,13 +853,13 @@ def bound_double_reference() -> BoundReference:
 
 def test_expr_is_null_to_pyarrow(bound_reference: BoundReference) -> None:
     assert (
-        repr(expression_to_pyarrow(BoundIsNull(bound_reference)))
+        repr(expression_to_pyarrow(BoundIsNull(term=bound_reference)))
         == "<pyarrow.compute.Expression is_null(foo, {nan_is_null=false})>"
     )
 
 
 def test_expr_not_null_to_pyarrow(bound_reference: BoundReference) -> None:
-    assert repr(expression_to_pyarrow(BoundNotNull(bound_reference))) == "<pyarrow.compute.Expression is_valid(foo)>"
+    assert repr(expression_to_pyarrow(BoundNotNull(term=bound_reference))) == "<pyarrow.compute.Expression is_valid(foo)>"
 
 
 def test_expr_is_nan_to_pyarrow(bound_double_reference: BoundReference) -> None:
@@ -973,14 +973,14 @@ def test_uuid_expressions_to_pyarrow() -> None:
 
 def test_and_to_pyarrow(bound_reference: BoundReference) -> None:
     assert (
-        repr(expression_to_pyarrow(And(BoundEqualTo(bound_reference, literal("hello")), BoundIsNull(bound_reference))))
+        repr(expression_to_pyarrow(And(BoundEqualTo(bound_reference, literal("hello")), BoundIsNull(term=bound_reference))))
         == '<pyarrow.compute.Expression ((foo == "hello") and is_null(foo, {nan_is_null=false}))>'
     )
 
 
 def test_or_to_pyarrow(bound_reference: BoundReference) -> None:
     assert (
-        repr(expression_to_pyarrow(Or(BoundEqualTo(bound_reference, literal("hello")), BoundIsNull(bound_reference))))
+        repr(expression_to_pyarrow(Or(BoundEqualTo(bound_reference, literal("hello")), BoundIsNull(term=bound_reference))))
         == '<pyarrow.compute.Expression ((foo == "hello") or is_null(foo, {nan_is_null=false}))>'
     )
 

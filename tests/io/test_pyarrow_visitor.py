@@ -1016,7 +1016,7 @@ def bound_eq_double_field(bound_reference_double: BoundReference) -> BoundEqualT
 
 @pytest.fixture
 def bound_is_null_double_field(bound_reference_double: BoundReference) -> BoundIsNull:
-    return BoundIsNull(bound_reference_double)
+    return BoundIsNull(term=bound_reference_double)
 
 
 def test_collect_null_nan_unmentioned_terms(
