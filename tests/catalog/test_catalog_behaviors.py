@@ -778,6 +778,23 @@ def test_remove_properties_already_removed_by_concurrent_commit(
     assert catalog.load_table(test_table_identifier).properties == {}
 
 
+def test_set_unchanged_properties_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1"})
+
+    metadata_location = table.metadata_location
+    table.transaction().set_properties(a="1").commit_transaction()
+
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.properties["a"] == "1"
+    # The value is already set, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+
+
 # Append table
 
 
