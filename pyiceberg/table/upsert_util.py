@@ -72,13 +72,37 @@ def _values_differ(
     return pc.invert(pc.or_(equal, both_null))
 
 
+def _common_type(source_type: pa.DataType, target_type: pa.DataType) -> pa.DataType:
+    """Return a type that can hold values from both columns without losing precision."""
+    if source_type == target_type:
+        return source_type
+    unified = pa.unify_schemas(
+        [pa.schema([pa.field("value", source_type)]), pa.schema([pa.field("value", target_type)])],
+        promote_options="permissive",
+    )
+    return unified.field("value").type
+
+
 def _align_to_schema(table: pa.Table, schema: pa.Schema) -> pa.Table:
-    """Align a table to a schema, adding missing columns as nulls."""
-    columns = [
-        table.column(field.name).cast(field.type) if field.name in table.column_names else pa.nulls(len(table), type=field.type)
-        for field in schema
-    ]
-    return pa.Table.from_arrays(columns, schema=schema)
+    """Align a table to a schema by column name, adding missing columns as nulls.
+
+    Columns present in both are promoted to a common type so that values are compared at full
+    precision, rather than narrowing a wider stored column to the type of the incoming data.
+    """
+    fields = []
+    columns = []
+    for field in schema:
+        column = table.column(field.name) if field.name in table.column_names else None
+        if column is not None:
+            common_type = _common_type(column.type, field.type)
+            if column.type != common_type:
+                column = column.cast(common_type)
+            field = field.with_type(common_type)
+        else:
+            column = pa.nulls(len(table), type=field.type)
+        fields.append(field)
+        columns.append(column)
+    return pa.Table.from_arrays(columns, schema=pa.schema(fields))
 
 
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
@@ -118,7 +142,11 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
         ) from None
 
     # Step 1: Prepare source index with join keys and a marker index
-    source_index = source_table.select(join_cols_set).append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
+    source_index = (
+        source_table.select(join_cols_set)
+        .cast(target_table.select(join_cols_set).schema)
+        .append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
+    )
 
     # Step 2: Prepare target index with join keys and a marker
     target_index = target_table.select(join_cols_set).append_column(TARGET_INDEX_COLUMN_NAME, pa.array(range(len(target_table))))
@@ -132,9 +160,13 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
 
     changed: pa.Array | pa.ChunkedArray | None = None
     for key in non_key_cols:
+        source_values = source_table.column(key)
+        target_values = target_table.column(key)
+        if source_values.type != target_values.type:
+            source_values = source_values.cast(target_values.type)
         column_changed = _values_differ(
-            source_table.column(key).take(source_indices),
-            target_table.column(key).take(target_indices),
+            source_values.take(source_indices),
+            target_values.take(target_indices),
         )
         changed = column_changed if changed is None else pc.or_(changed, column_changed)
 

@@ -217,6 +217,21 @@ def test_merge_after_adding_a_column(catalog: Catalog) -> None:
     assert_upsert_result(res, 1, 0)
 
 
+def test_merge_float32_update_of_wider_column(catalog: Catalog) -> None:
+    identifier = "default.test_merge_float32_update_of_wider_column"
+    _drop_table(catalog, identifier)
+
+    df = pa.table({"order_id": [1], "order_value": pa.array([16777217], type=pa.float64())})
+    table = catalog.create_table(identifier, df.schema)
+    table.append(df)
+
+    source_df = pa.table({"order_id": [1], "order_value": pa.array([16777216], type=pa.float32())})
+    res = table.upsert(df=source_df, join_cols=["order_id"], when_matched_update_all=True)
+
+    assert_upsert_result(res, 1, 0)
+    assert catalog.load_table(identifier).scan().to_arrow()["order_value"].to_pylist() == [16777216.0]
+
+
 def test_merge_scenario_date_as_key(catalog: Catalog) -> None:
     """
     tests a single insert and update; primary key is a date column
@@ -988,3 +1003,17 @@ def test_get_rows_to_update_adds_source_columns_missing_from_target() -> None:
     target = pa.table({"pk": [1], "value": [10]})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": [10], "ping": ["pong"]}
+
+
+def test_get_rows_to_update_promotes_columns_before_comparing() -> None:
+    source = pa.table({"pk": [1], "value": pa.array([16777216], type=pa.float32())})
+    target = pa.table({"pk": [1], "value": pa.array([16777217], type=pa.float64())})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": [16777216.0]}
+
+
+def test_get_rows_to_update_promotes_join_key_types() -> None:
+    source = pa.table({"pk": pa.array([1], type=pa.int32()), "value": ["new"]})
+    target = pa.table({"pk": pa.array([1], type=pa.int64()), "value": ["old"]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": ["new"]}
