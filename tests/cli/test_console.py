@@ -602,6 +602,28 @@ def test_properties_get_namespace_specific_property(catalog: InMemoryCatalog, na
     assert result.output == "s3://warehouse/database/location\n"
 
 
+def test_properties_get_namespace_specific_property_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": markup})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["properties", "get", "namespace", "default", "key"])
+
+    assert result.exit_code == 0
+    assert result.output == f"{markup}\n"
+
+
+def test_properties_get_namespace_specific_property_with_rich_emoji_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    emoji = "user:id:42"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": emoji})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["properties", "get", "namespace", "default", "key"])
+
+    assert result.exit_code == 0
+    assert result.output == "user:id:42\n"
+
+
 def test_properties_get_namespace_specific_empty_property(catalog: InMemoryCatalog) -> None:
     catalog.create_namespace(TEST_TABLE_NAMESPACE, {"empty": ""})
 
