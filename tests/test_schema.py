@@ -462,6 +462,19 @@ def test_is_field_required_in_path() -> None:
             StructType(NestedField(6, "req_grandchild", StringType(), required=True)),
             required=True,
         ),
+        NestedField(
+            7,
+            "deep_opt_struct",
+            StructType(
+                NestedField(
+                    8,
+                    "deep_req_struct",
+                    StructType(NestedField(9, "deep_req_child", StringType(), required=True)),
+                    required=True,
+                )
+            ),
+            required=False,
+        ),
         schema_id=1,
     )
 
@@ -469,6 +482,7 @@ def test_is_field_required_in_path() -> None:
     assert not schema.is_field_required_in_path(2)
     assert not schema.is_field_required_in_path(4)
     assert schema.is_field_required_in_path(6)
+    assert not schema.is_field_required_in_path(9)
 
 
 def test_serialize_schema(table_schema_with_full_nested_fields: Schema) -> None:

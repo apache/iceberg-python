@@ -1326,6 +1326,28 @@ def test_is_null_required_field_under_optional_ancestor_does_not_fold() -> None:
     assert isinstance(NotNull(Reference("foo.bar")).bind(schema), BoundNotNull)
 
 
+def test_is_null_required_struct_between_optional_ancestor_and_leaf_does_not_fold() -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            StructType(
+                NestedField(
+                    2,
+                    "bar",
+                    StructType(NestedField(3, "baz", StringType(), required=True)),
+                    required=True,
+                )
+            ),
+            required=False,
+        ),
+        schema_id=1,
+    )
+
+    assert isinstance(IsNull(Reference("foo.bar.baz")).bind(schema), BoundIsNull)
+    assert isinstance(NotNull(Reference("foo.bar.baz")).bind(schema), BoundNotNull)
+
+
 def test_is_null_required_field_under_required_ancestor_folds() -> None:
     schema = Schema(
         NestedField(1, "foo", StructType(NestedField(2, "bar", StringType(), required=True)), required=True),
