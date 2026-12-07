@@ -98,7 +98,6 @@ from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
-from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -478,17 +477,17 @@ class FsspecOutputFile(OutputFile):
         return FsspecInputFile(location=self.location, fs=self._fs, fs_resolver=self._fs_resolver)
 
 
-class FsspecFileIO(_TransientStateMixin, FileIO):
+class FsspecFileIO(FileIO):
     """A FileIO implementation that uses fsspec."""
 
-    _transient_attrs = ("_thread_locals",)
+    _transient_attrs = (*FileIO._transient_attrs, "_thread_locals")
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        self._init_transient()
         super().__init__(properties=properties)
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self._thread_locals = threading.local()
 
     @override

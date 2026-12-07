@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import pickle
 import platform
@@ -730,7 +731,47 @@ def test_sigv4_sign_request_with_body(rest_mock: Mocker) -> None:
 
     assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
     assert prepared.headers["Original-Authorization"] == f"Bearer {existing_token}"
-    assert prepared.headers.get("x-amz-content-sha256") != EMPTY_BODY_SHA256
+    assert isinstance(prepared.body, str)
+    assert prepared.headers["x-amz-content-sha256"] == hashlib.sha256(prepared.body.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param({"json": {"namespace": ["ns"]}}, id="bytes-body"),
+        pytest.param({"data": {"namespace": "ns"}}, id="str-body"),
+        pytest.param({}, id="empty-body"),
+    ],
+)
+def test_sigv4_content_sha256_header_is_the_signed_payload_hash(rest_mock: Mocker, request_kwargs: dict[str, Any]) -> None:
+    from botocore.auth import SigV4Auth
+    from botocore.credentials import Credentials
+
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "token": TEST_TOKEN,
+            "rest.sigv4-enabled": "true",
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+        },
+    )
+
+    prepared = catalog._session.prepare_request(Request("POST", f"{TEST_URI}v1/namespaces", **request_kwargs))
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    with mock.patch("botocore.auth.SigV4Auth.add_auth", autospec=True) as add_auth:
+        adapter.add_headers(prepared)
+
+    # The header must equal the SHA256 botocore computes from the body, which is the
+    # payload hash in the canonical request that gets signed.
+    signed_request = add_auth.call_args.args[1]
+    signer = SigV4Auth(Credentials("id", "secret"), "execute-api", "us-west-2")
+    content_sha256 = prepared.headers["x-amz-content-sha256"]
+    assert content_sha256 == signer.payload(signed_request)
+    assert signer.canonical_request(signed_request).splitlines()[-1] == content_sha256
 
 
 def test_sigv4_sign_request_keeps_blank_query_params(rest_mock: Mocker) -> None:

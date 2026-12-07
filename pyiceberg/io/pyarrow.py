@@ -198,7 +198,6 @@ from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
-from pyiceberg.utils.transient import _TransientStateMixin
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 if TYPE_CHECKING:
@@ -418,15 +417,12 @@ class PyArrowFile(InputFile, OutputFile):
         return self._fs_resolver() if self._fs_resolver is not None else self._filesystem
 
 
-class PyArrowFileIO(_TransientStateMixin, FileIO):
+class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[..., FileSystem]
-    _transient_attrs = ("fs_by_scheme",)
-
-    def __init__(self, properties: Properties = EMPTY_DICT):
-        self._init_transient()
-        super().__init__(properties=properties)
+    _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
 
     def _fs_for_location(self, location: str, scheme: str, netloc: str | None = None) -> FileSystem:
@@ -1051,11 +1047,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
         return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
+    def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
+        # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
+        # comparison and is_in kernels, so read the field as the Arrow type of its Iceberg type (large_string or large_binary)
+        return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
+
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return ~pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -2152,6 +2153,10 @@ class ArrowScan:
             ValueError: When a field type in the file cannot be projected to the schema type
         """
         batches = self.to_record_batches(tasks)
+        if not self._projected_schema.fields:
+            # pa.concat_tables drops the rows of tables without columns
+            return pa.Table.from_batches(batches, schema=self._arrow_schema)
+
         try:
             first_batch = next(batches)
         except StopIteration:
@@ -2254,6 +2259,10 @@ def _to_requested_schema(
     allow_timestamp_tz_mismatch: bool = False,
     format_model: FileFormatModel | None = None,
 ) -> pa.RecordBatch:
+    if not requested_schema.fields:
+        # A struct array without fields has length 0, so keep the rows of the batch instead
+        return batch.select([])
+
     # We could reuse some of these visitors
     struct_array = visit_with_partner(
         requested_schema,
@@ -3584,6 +3593,10 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
             partition_array = partition_array.cast(partition_array.type.storage_type)
+        # Arrow groups floats by their bits, but NaNs with any sign or payload are one partition value
+        if pa.types.is_floating(partition_array.type):
+            nan = pa.scalar(math.nan, type=partition_array.type)
+            partition_array = pc.if_else(pc.is_nan(partition_array), nan, partition_array)
         arrow_table = arrow_table.append_column(name, partition_array)
 
     unique_partition_fields = arrow_table.select(partition_fields).group_by(partition_fields).aggregate([])
@@ -3622,6 +3635,10 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
         return pc.field(partition_field_name).is_null()
     elif isinstance(value, float) and math.isnan(value):
         return pc.is_nan(pc.field(partition_field_name))
+    elif isinstance(value, float) and value == 0.0:
+        # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
+        field = pc.field(partition_field_name)
+        return (field == value) & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))
     return pc.field(partition_field_name) == value
 
 

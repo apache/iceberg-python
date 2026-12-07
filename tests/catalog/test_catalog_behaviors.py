@@ -1305,6 +1305,22 @@ def test_namespace_exists(catalog: Catalog) -> None:
     assert not catalog.namespace_exists("db_")
     # make sure '%' is escaped in the query
     assert not catalog.namespace_exists("db%")
+    # namespaces are case-sensitive, also when matching a parent namespace
+    assert not catalog.namespace_exists("DB2")
+    assert not catalog.namespace_exists("db3.NS1")
+
+
+def test_parent_namespace_match_is_case_sensitive(catalog: Catalog, table_schema_simple: Schema) -> None:
+    # https://github.com/apache/iceberg-python/issues/4163: with only `sales.eu`, `SALES` must not be treated as existing
+    catalog.create_namespace(("sales", "eu"))
+    catalog.create_table(("sales", "eu", "orders"), table_schema_simple)
+
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.create_table(("SALES", "orders"), table_schema_simple)
+
+    catalog.create_namespace("SALES")
+    assert catalog.namespace_exists("SALES")
+    assert catalog.namespace_exists("sales")
 
 
 # Namespace properties
@@ -1634,6 +1650,8 @@ def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: i
         tbl.update_schema().add_column("ts", TimestampNanoType()).commit()
     with pytest.raises(ValueError, match="unknown is only supported in 3 or higher"):
         tbl.update_schema().add_column("u", UnknownType()).commit()
+    with pytest.raises(ValueError, match=rf"Null type .* not supported in Iceberg format version {format_version}\."):
+        tbl.update_schema().union_by_name(pa.schema([pa.field("u", pa.null())])).commit()
 
     assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
 
@@ -1682,13 +1700,38 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
 
     tbl.append(
         pa.Table.from_pydict(
-            {"id": [1, 2, 3, 4], "value": [1.0, float("nan"), None, float("nan")]},
+            # -float("nan") has the sign bit set, but both NaNs are one partition value
+            {"id": [1, 2, 3, 4], "value": [1.0, float("nan"), None, -float("nan")]},
             schema=schema_to_pyarrow(iceberg_schema),
         )
     )
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
+
+
+def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.append_signed_zero_identity_partition_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    tbl.append(
+        pa.Table.from_pydict(
+            {"id": [1, 2, 3], "value": [-0.0, 0.0, 1.0]},
+            schema=schema_to_pyarrow(iceberg_schema),
+        )
+    )
+
+    # Each row is written once, although -0.0 and 0.0 compare equal
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3]
+    assert sorted(tbl.scan(row_filter="value = 0").to_arrow()["id"].to_pylist()) == [1, 2]
 
 
 def test_append_with_partition_fields_on_one_source_column(catalog: Catalog) -> None:

@@ -991,17 +991,88 @@ def test_expr_not_in_to_pyarrow(bound_reference: BoundReference) -> None:
 
 
 def test_expr_starts_with_to_pyarrow(bound_reference: BoundReference) -> None:
-    assert (
-        repr(expression_to_pyarrow(BoundStartsWith(bound_reference, literal("he"))))
-        == '<pyarrow.compute.Expression starts_with(foo, {pattern="he", ignore_case=false})>'
+    assert repr(expression_to_pyarrow(BoundStartsWith(bound_reference, literal("he")))) == (
+        "<pyarrow.compute.Expression starts_with(cast(foo, {to_type=large_string, allow_int_overflow=false, "
+        "allow_time_truncate=false, allow_time_overflow=false, allow_decimal_truncate=false, allow_float_truncate=false, "
+        'allow_invalid_utf8=false}), {pattern="he", ignore_case=false})>'
     )
 
 
 def test_expr_not_starts_with_to_pyarrow(bound_reference: BoundReference) -> None:
-    assert (
-        repr(expression_to_pyarrow(BoundNotStartsWith(bound_reference, literal("he"))))
-        == '<pyarrow.compute.Expression invert(starts_with(foo, {pattern="he", ignore_case=false}))>'
+    assert repr(expression_to_pyarrow(BoundNotStartsWith(bound_reference, literal("he")))) == (
+        "<pyarrow.compute.Expression invert(starts_with(cast(foo, {to_type=large_string, allow_int_overflow=false, "
+        "allow_time_truncate=false, allow_time_overflow=false, allow_decimal_truncate=false, allow_float_truncate=false, "
+        'allow_invalid_utf8=false}), {pattern="he", ignore_case=false}))>'
     )
+
+
+def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
+    schema = Schema(
+        NestedField(1, "fruit", StringType(), required=False),
+        NestedField(2, "payload", BinaryType(), required=False),
+    )
+    fruit = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    payload = BoundReference(schema.find_field(2), schema.accessor_for_field(2))
+    for string_type, binary_type in [
+        (pa.large_string(), pa.large_binary()),
+        (pa.string(), pa.binary()),
+        (pa.dictionary(pa.int8(), pa.string()), pa.dictionary(pa.int8(), pa.binary())),
+    ]:
+        arrow_table = pa.table(
+            {
+                "id": [1, 2, 3],
+                "fruit": pa.array(["apple", "banana", "apricot"], string_type),
+                # b"a\xff" is not valid UTF-8, so binary values must not be read as strings
+                "payload": pa.array([b"a\xff", b"bb", b"ab"], binary_type),
+            }
+        )
+        for bound_expr, expected in [
+            (BoundStartsWith(fruit, literal("ap")), [1, 3]),
+            (BoundNotStartsWith(fruit, literal("ap")), [2]),
+            (BoundStartsWith(payload, literal(b"a")), [1, 3]),
+            (BoundNotStartsWith(payload, literal(b"a")), [2]),
+        ]:
+            assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
+
+
+def test_row_filter_starts_with_on_dictionary_encoded_strings(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("fruit", pa.large_string()), ("addr", pa.struct([("city", pa.large_string())]))])
+    ids = pa.array([1, 2, 3, 4], pa.int64())
+    fruit = pa.array(["apple", "banana", "apricot", "cherry"], pa.large_string())
+    city = pa.array(["apex", "boston", "apia", "chicago"], pa.large_string())
+
+    # dictionary_columns reads the plain strings as dictionary arrays
+    plain = catalog.create_table("default.starts_with_plain", schema=schema)
+    plain.append(pa.Table.from_arrays([ids, fruit, pa.StructArray.from_arrays([city], names=["city"])], schema=schema))
+    for row_filter, expected in [("fruit LIKE 'ap%'", [1, 3]), ("fruit NOT LIKE 'ap%'", [2, 4])]:
+        result = plain.scan(row_filter=row_filter).to_arrow(dictionary_columns=("fruit",))
+        assert pa.types.is_dictionary(result.schema.field("fruit").type), row_filter
+        assert sorted(result["id"].to_pylist()) == expected, row_filter
+
+    # A file written from dictionary-encoded input, such as a pandas categorical, keeps the dictionary type
+    encoded = catalog.create_table("default.starts_with_encoded", schema=schema)
+    encoded.append(
+        pa.table(
+            {
+                "id": ids,
+                "fruit": fruit.dictionary_encode(),
+                "addr": pa.StructArray.from_arrays([city.dictionary_encode()], names=["city"]),
+            }
+        )
+    )
+    for row_filter, expected in [
+        ("fruit LIKE 'ap%'", [1, 3]),
+        ("fruit NOT LIKE 'ap%'", [2, 4]),
+        ("addr.city LIKE 'ap%'", [1, 3]),
+        ("addr.city NOT LIKE 'ap%'", [2, 4]),
+    ]:
+        assert sorted(encoded.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+    # Both deletes rewrite the file with the rows the complementary filter keeps
+    encoded.delete("fruit LIKE 'ap%'")
+    encoded.delete("addr.city NOT LIKE 'b%'")
+    assert encoded.scan().to_arrow()["id"].to_pylist() == [2]
 
 
 def test_uuid_expressions_to_pyarrow() -> None:
@@ -1512,6 +1583,20 @@ def test_projection_concat_files(schema_int: Schema, file_int: str) -> None:
     assert repr(result_table.schema) == "id: int32"
 
 
+def test_projection_no_columns_keeps_row_count(schema_int: Schema, file_int: str) -> None:
+    result_table = project(Schema(), [file_int, file_int], table_schema=schema_int)
+
+    assert result_table.num_columns == 0
+    assert result_table.num_rows == 6
+
+
+def test_projection_no_columns_with_filter(schema_int: Schema, file_int: str) -> None:
+    result_table = project(Schema(), [file_int], expr=GreaterThan("id", 0), table_schema=schema_int)
+
+    assert result_table.num_columns == 0
+    assert result_table.num_rows == 2
+
+
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
 def test_identity_transform_column_projection(tmp_path: str, catalog: InMemoryCatalog, with_field_ids: bool) -> None:
     # Test by adding a non-partitioned data file to a partitioned table, verifying partition value
@@ -1718,6 +1803,55 @@ def test_identity_transform_column_projection_uuid(tmp_path: str, catalog: InMem
     ]:
         result = table.scan(row_filter=row_filter, selected_fields=("other_field",)).to_arrow()
         assert result["other_field"].to_pylist() == expected, row_filter
+
+
+def test_initial_default_temporal_filter_matches_projected_value(tmpdir: str) -> None:
+    """A filter on a temporal column with an initial-default keeps the rows that project that default."""
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "date_col", DateType(), required=False, initial_default=date(2020, 1, 1)),
+        NestedField(3, "time_col", TimeType(), required=False, initial_default=time(7, 15, 30)),
+        NestedField(4, "ts_col", TimestampType(), required=False, initial_default=datetime(2020, 1, 1, 12, 30)),
+        NestedField(5, "tstz_col", TimestamptzType(), required=False, initial_default=datetime(2020, 1, 1, 12, 30, tzinfo=UTC)),
+    )
+    partition_spec = PartitionSpec()
+    table_metadata = TableMetadataV3(
+        location=str(tmpdir), last_column_id=5, schemas=[table_schema], partition_specs=[partition_spec], next_row_id=0
+    )
+
+    # The file was written before the temporal columns were added, so it only has `id`
+    arrow_schema = pa.schema([pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})])
+    file_path = _write_table_to_file(f"{tmpdir}/old.parquet", arrow_schema, pa.table({"id": [1, 2, 3]}, schema=arrow_schema))
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=file_path,
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=os.path.getsize(file_path),
+        spec_id=partition_spec.spec_id,
+    )
+
+    def scan(row_filter: BooleanExpression) -> pa.Table:
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter).to_table([FileScanTask(data_file)])
+
+    assert scan(AlwaysTrue()).to_pydict() == {
+        "id": [1, 2, 3],
+        "date_col": [date(2020, 1, 1)] * 3,
+        "time_col": [time(7, 15, 30)] * 3,
+        "ts_col": [datetime(2020, 1, 1, 12, 30)] * 3,
+        "tstz_col": [datetime(2020, 1, 1, 12, 30, tzinfo=UTC)] * 3,
+    }
+
+    for row_filter, expected in [
+        (EqualTo("date_col", date(2020, 1, 1)), [1, 2, 3]),
+        (Not(EqualTo("date_col", date(2020, 1, 1))), []),
+        (GreaterThan("date_col", date(2019, 12, 31)), [1, 2, 3]),
+        (EqualTo("time_col", time(7, 15, 30)), [1, 2, 3]),
+        (EqualTo("ts_col", datetime(2020, 1, 1, 12, 30)), [1, 2, 3]),
+        (EqualTo("tstz_col", datetime(2020, 1, 1, 12, 30, tzinfo=UTC)), [1, 2, 3]),
+    ]:
+        assert scan(row_filter)["id"].to_pylist() == expected, row_filter
 
 
 def test_identity_transform_null_partition_value_takes_precedence_over_initial_default(tmpdir: str) -> None:
@@ -3700,6 +3834,34 @@ def test_partition_for_deep_nested_field() -> None:
     assert partition_values == {"data-1", "data-2"}
 
 
+def test_determine_partitions_identity_nan_sign_bits() -> None:
+    for field_type in (DoubleType(), FloatType()):
+        schema = Schema(
+            NestedField(id=1, name="id", field_type=IntegerType(), required=False),
+            NestedField(id=2, name="value", field_type=field_type, required=False),
+        )
+        spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        arrow_table = pa.Table.from_pydict(
+            {"id": [1, 2, 3, 4], "value": [float("nan"), -float("nan"), 1.0, None]},
+            schema=schema.as_arrow(),
+        )
+
+        partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+        # Both NaNs are one partition value, so each row is in exactly one partition
+        rows_by_partition = sorted(
+            (repr(p.partition_key.partition[0]), sorted(p.arrow_table_partition["id"].to_pylist())) for p in partitions
+        )
+        assert rows_by_partition == [("1.0", [3]), ("None", [4]), ("nan", [1, 2])], field_type
+
+        # Only the partition value is normalized, the data keeps the sign bit of each NaN
+        nan_partition = next(p for p in partitions if repr(p.partition_key.partition[0]) == "nan")
+        assert [struct.pack(">d", v).hex() for v in nan_partition.arrow_table_partition["value"].to_pylist()] == [
+            "7ff8000000000000",
+            "fff8000000000000",
+        ], field_type
+
+
 def test_determine_partitions_identity_nan() -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=IntegerType(), required=False),
@@ -3718,6 +3880,27 @@ def test_determine_partitions_identity_nan() -> None:
         repr(p.partition_key.partition[0]): sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions
     }
     assert rows_by_partition == {"1.0": [1], "nan": [2, 4], "None": [3]}
+
+
+def test_determine_partitions_identity_signed_zero() -> None:
+    for field_type in (DoubleType(), FloatType()):
+        schema = Schema(
+            NestedField(id=1, name="id", field_type=IntegerType(), required=False),
+            NestedField(id=2, name="value", field_type=field_type, required=False),
+        )
+        spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        arrow_table = pa.Table.from_pydict(
+            {"id": [1, 2, 3, 4], "value": [-0.0, 0.0, 1.0, -0.0]},
+            schema=schema.as_arrow(),
+        )
+
+        partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+        # -0.0 == 0.0, but they are separate partitions, so each row must land in exactly one of them
+        rows_by_partition = {
+            repr(p.partition_key.partition[0]): sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions
+        }
+        assert rows_by_partition == {"-0.0": [1, 4], "0.0": [2], "1.0": [3]}, field_type
 
 
 def test_determine_partitions_with_column_named_like_partition_helper() -> None:
