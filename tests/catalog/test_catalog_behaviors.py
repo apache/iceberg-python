@@ -22,6 +22,7 @@ Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 import json
 import os
 from collections.abc import Callable, Generator
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -829,6 +830,39 @@ def test_append_table(catalog: Catalog, table_schema_simple: Schema, test_table_
 
     # read back the data
     assert df == table.scan().to_arrow()
+
+
+# Expire snapshots
+
+
+def test_expire_snapshots_with_nothing_to_expire_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    df = pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple))
+    table.append(df)
+    table.append(df)
+
+    metadata_location = table.metadata_location
+    metadata_log = table.metadata.metadata_log
+    table.maintenance.expire_snapshots().older_than(datetime.now() - timedelta(days=5)).commit()
+    table.maintenance.expire_snapshots().commit()
+
+    loaded = catalog.load_table(test_table_identifier)
+    # Nothing was expired, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+    assert loaded.metadata.metadata_log == metadata_log
+    assert len(loaded.metadata.snapshots) == 2
+
+    # Expiring a snapshot still commits
+    first_snapshot_id = loaded.metadata.snapshots[0].snapshot_id
+    loaded.maintenance.expire_snapshots().by_id(first_snapshot_id).commit()
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.metadata_location != metadata_location
+    assert [snapshot.snapshot_id for snapshot in loaded.metadata.snapshots] == [loaded.metadata.current_snapshot_id]
 
 
 # Test writes
