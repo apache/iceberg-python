@@ -292,16 +292,6 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 
 <!-- markdown-link-check-enable-->
 
-### PyArrow
-
-<!-- markdown-link-check-disable -->
-
-| Key                             | Example | Description                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| pyarrow.use-large-types-on-read | True    | Use large PyArrow types i.e. [large_string](https://arrow.apache.org/docs/python/generated/pyarrow.large_string.html), [large_binary](https://arrow.apache.org/docs/python/generated/pyarrow.large_binary.html) and [large_list](https://arrow.apache.org/docs/python/generated/pyarrow.large_list.html) field types on table scans. The default value is True. |
-
-<!-- markdown-link-check-enable-->
-
 ## Location Providers
 
 Apache Iceberg uses the concept of a `LocationProvider` to manage file paths for a table's data files. In PyIceberg, the
