@@ -24,7 +24,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Generic
 
 from pyiceberg.avro.codecs import AvroCompressionCodec
@@ -40,8 +40,10 @@ from pyiceberg.expressions.visitors import (
     ROWS_MUST_MATCH,
     _InclusiveMetricsEvaluator,
     _StrictMetricsEvaluator,
+    expression_evaluator,
     inclusive_projection,
     manifest_evaluator,
+    residual_evaluator_of,
 )
 from pyiceberg.io import FileIO, OutputFile
 from pyiceberg.manifest import (
@@ -619,6 +621,32 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             schema, self._predicate, case_sensitive=self._case_sensitive
         ).eval
 
+        def _build_partition_evaluator(spec_id: int) -> Callable[[Record], bool]:
+            partition_schema = Schema(*self.spec(spec_id).partition_type(schema).fields)
+            return expression_evaluator(partition_schema, self.partition_filters[spec_id], self._case_sensitive)
+
+        partition_evaluators: dict[int, Callable[[Record], bool]] = KeyDefaultDict(_build_partition_evaluator)
+
+        @lru_cache(maxsize=128)
+        def _residual_metrics_evaluator(spec_id: int, partition: Record) -> Callable[[DataFile], bool]:
+            residual_evaluator = residual_evaluator_of(self.spec(spec_id), self._predicate, self._case_sensitive, schema)
+            residual = residual_evaluator.residual_for(partition)
+            return _StrictMetricsEvaluator(schema, residual, case_sensitive=self._case_sensitive).eval
+
+        def _evaluate(spec_id: int, data_file: DataFile) -> tuple[bool, bool]:
+            """Return whether all rows of the file match the predicate and, if not, whether some rows might match."""
+            if strict_metrics_evaluator(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            if inclusive_metrics_evaluator(data_file) == ROWS_MIGHT_NOT_MATCH:
+                return False, False
+            # The column bounds cannot decide, for example because they are truncated. Like Java's ManifestFilterManager,
+            # let the partition of the file decide what it can, and evaluate the metrics on the rest of the predicate.
+            if not partition_evaluators[spec_id](data_file.partition):
+                return False, False
+            if _residual_metrics_evaluator(spec_id, data_file.partition)(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            return False, True
+
         existing_manifests = []
         total_deleted_entries = []
         partial_rewrites_needed = False
@@ -647,8 +675,9 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 # replanned against a newer head under snapshot isolation.
                                 if self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
+                                    might_match = False
                                 else:
-                                    should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
+                                    should_delete, might_match = _evaluate(manifest_file.partition_spec_id, entry.data_file)
 
                                 if should_delete:
                                     # Based on the metadata, it can be dropped right away
@@ -657,10 +686,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 else:
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
-                                    if (
-                                        self._planned_delete_files is None
-                                        and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
-                                    ):
+                                    if might_match:
                                         partial_rewrites_needed = True
 
                             if len(deleted_entries) > 0:
