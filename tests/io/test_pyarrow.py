@@ -4675,6 +4675,26 @@ def test__to_requested_schema_timestamps_without_downcast_raises_exception(
     assert "Unsupported schema projection from timestamp[ns] to timestamp[us]" in str(exc_info.value)
 
 
+def test__to_requested_schema_timestamp_ns_downcast_floors() -> None:
+    """Nanosecond timestamps round down to microseconds, also before 1970, as Java reads INT96 timestamps."""
+    # -1 ns is 1969-12-31T23:59:59.999999999, -1001 ns is 23:59:59.999998999
+    nanos = [-1, -1000, -1001, 1718454600123456789, None]
+    expected = [-1, -1, -2, 1718454600123456, None]
+    for iceberg_type, arrow_tz in ((TimestampType(), None), (TimestamptzType(), "UTC")):
+        requested_schema = Schema(NestedField(1, "ts", iceberg_type, required=False))
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array(nanos, type=pa.timestamp("ns", arrow_tz))],
+            schema=pa.schema([pa.field("ts", pa.timestamp("ns", arrow_tz))]),
+        )
+
+        result = _to_requested_schema(
+            requested_schema, requested_schema, batch, downcast_ns_timestamp_to_us=True, include_field_ids=False
+        )
+
+        assert result.schema[0].type == pa.timestamp("us", arrow_tz)
+        assert result.column(0).cast(pa.int64()).to_pylist() == expected, iceberg_type
+
+
 def test__to_requested_schema_time_ns_downcast() -> None:
     """Test that a time64[ns] column is downcast to time64[us] on write when the flag is set."""
     requested_schema = Schema(NestedField(1, "time_field", TimeType(), required=False))

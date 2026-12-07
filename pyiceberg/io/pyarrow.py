@@ -2246,6 +2246,19 @@ def _to_requested_schema(
     return pa.RecordBatch.from_struct_array(struct_array)
 
 
+def _floor_ns_timestamp_to_us(values: pa.Array, target_type: pa.TimestampType) -> pa.Array:
+    """Downcast nanosecond timestamps to microseconds, rounding down as Java reads INT96 timestamps.
+
+    A plain unsafe cast truncates toward zero, which moves a value before 1970 with a sub-microsecond
+    part one microsecond later, e.g. 1969-12-31T23:59:59.999999999 to 1970-01-01T00:00:00.
+    """
+    # Divide the epoch nanoseconds rather than use floor_temporal, which cannot parse some UTC aliases such as "Z".
+    nanos = values.cast(pa.int64())
+    quotient = pc.divide(nanos, 1000)  # truncates toward zero
+    remainder = pc.subtract(nanos, pc.multiply(quotient, 1000))
+    return pc.subtract(quotient, pc.cast(pc.less(remainder, 0), pa.int64())).cast(target_type)
+
+
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):
     _file_schema: Schema
     _include_field_ids: bool
@@ -2291,7 +2304,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
@@ -2304,7 +2317,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
