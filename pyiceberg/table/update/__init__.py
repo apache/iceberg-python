@@ -478,6 +478,18 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
+    elif base_metadata.format_version < 3:
+        invalid_fields = [
+            field_name
+            for field_name, value in (
+                ("added-rows", update.snapshot.added_rows),
+                ("first-row-id", update.snapshot.first_row_id),
+                ("key-id", update.snapshot.key_id),
+            )
+            if value is not None
+        ]
+        if invalid_fields:
+            raise ValueError(f"Invalid snapshot fields for v{base_metadata.format_version}: {invalid_fields}")
     elif base_metadata.format_version >= 3 and update.snapshot.first_row_id is None:
         raise ValueError("Cannot add snapshot without first row id")
     elif (
