@@ -367,6 +367,11 @@ def _(update: SetPropertiesUpdate, base_metadata: TableMetadata, context: _Table
     properties = dict(base_metadata.properties)
     properties.update(update.updates)
 
+    if properties == base_metadata.properties:
+        # Every key already has the requested value, so there is no change to record. Recording the
+        # update anyway would bump last_updated_ms and defeat the catalogs' skip-commit check.
+        return base_metadata
+
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
 
