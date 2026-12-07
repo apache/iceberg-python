@@ -46,7 +46,7 @@ export PYICEBERG_CATALOG__DEFAULT__S3__SECRET_ACCESS_KEY=password
 
 The environment variable picked up by Iceberg starts with `PYICEBERG_` and then follows the yaml structure below, where a double underscore `__` represents a nested field, and the underscore `_` is converted into a dash `-`.
 
-For example, `PYICEBERG_CATALOG__DEFAULT__S3__ACCESS_KEY_ID`, sets `s3.access-key-id` on the `default` catalog.
+For example, `PYICEBERG_CATALOG__DEFAULT__S3__ACCESS_KEY_ID`, sets `s3.access-key-id` on the `default` catalog. A catalog whose name has an underscore is configured the same way: `PYICEBERG_CATALOG__MY_CATALOG__URI` sets `uri` on `my_catalog`, unless the configuration file defines a catalog `my-catalog`.
 
 ## Manifest Caching
 

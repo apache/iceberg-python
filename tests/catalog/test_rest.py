@@ -3077,6 +3077,15 @@ def test_catalog_from_environment_variables_override(catalog_config_mock: mock.M
     assert catalog.uri == "https://other-service.io/api"
 
 
+def test_catalog_from_environment_variables_with_underscore_in_name(rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_CATALOG__MY_CATALOG__URI", TEST_URI)
+    with mock.patch.object(Config, "_from_configuration_files", return_value=None):
+        monkeypatch.setattr("pyiceberg.catalog._ENV_CONFIG", Config())
+    catalog = cast(RestCatalog, load_catalog("my_catalog"))
+    assert catalog.name == "my_catalog"
+    assert catalog.uri == TEST_URI
+
+
 def test_catalog_from_parameters_empty_env(rest_mock: Mocker) -> None:
     rest_mock.get(
         "https://other-service.io/api/v1/config",
