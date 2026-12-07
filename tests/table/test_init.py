@@ -1555,6 +1555,14 @@ def test_update_remove_snapshots(table_v2: Table) -> None:
     assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
 
 
+def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:
+    new_metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[]),))
+
+    # Removing no snapshots is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata == table_v2.metadata
+
+
 def test_update_remove_snapshots_doesnt_exist(table_v2: Table) -> None:
     update = RemoveSnapshotsUpdate(
         snapshot_ids=[123],

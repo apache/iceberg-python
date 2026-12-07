@@ -547,6 +547,12 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
 
 @_apply_table_update.register(RemoveSnapshotsUpdate)
 def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    if not update.snapshot_ids:
+        # Nothing is removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
+
     for remove_snapshot_id in update.snapshot_ids:
         if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
