@@ -78,6 +78,7 @@ from pyiceberg.expressions import (
     LessThanOrEqual,
     Not,
     NotEqualTo,
+    NotIn,
     Or,
 )
 from pyiceberg.expressions.literals import literal
@@ -5058,6 +5059,117 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
         )
 
     assert _expected_batch("ns" if format_version > 2 else "us").equals(actual_result)
+
+
+def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str) -> None:
+    """A row filter on an INT96 column compares the microseconds the scan returns, not the file's nanoseconds."""
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        (
+            pa.field("ts", pa.timestamp("ns", "UTC"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "s",
+                pa.struct(
+                    [pa.field("ts", pa.timestamp("ns", "UTC"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]
+                ),
+                nullable=True,
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        )
+    )
+    # 2024-01-01T00:00:00Z, 2024-06-15T12:30:00.123456789Z, which the scan returns as 12:30:00.123456, and
+    # 1969-12-31T23:59:59.999999999Z, which it rounds down to 23:59:59.999999
+    nanos = [1704067200000000000, 1718454600123456789, -1]
+    arrow_table = pa.table(
+        [
+            pa.array(nanos, pa.timestamp("ns", "UTC")),
+            pa.array([{"ts": v} for v in nanos], arrow_schema.field("s").type),
+        ],
+        schema=arrow_schema,
+    )
+    filepath = f"{tmpdir}/int96.parquet"
+    # INT96 carries no time zone, so PyArrow reads these columns back as naive timestamp[ns]
+    pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=True)
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=filepath,
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=len(arrow_table),
+        file_size_in_bytes=os.path.getsize(filepath),
+    )
+    table_schema = Schema(
+        NestedField(1, "ts", TimestamptzType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "ts", TimestamptzType(), required=False)), required=False),
+    )
+
+    first, shown, before_1970 = 1704067200000000, 1718454600123456, -1
+    cases = [
+        (EqualTo("ts", shown), [shown]),
+        (NotEqualTo("ts", shown), [first, before_1970]),
+        (GreaterThan("ts", shown), []),
+        (GreaterThanOrEqual("ts", shown), [shown]),
+        (LessThan("ts", shown), [first, before_1970]),
+        (LessThanOrEqual("ts", shown), [first, shown, before_1970]),
+        (In("ts", {shown}), [shown]),
+        (NotIn("ts", {shown}), [first, before_1970]),
+        (EqualTo("ts", before_1970), [before_1970]),
+        (GreaterThanOrEqual("ts", 0), [first, shown]),
+        (EqualTo("s.ts", shown), [shown]),
+        (GreaterThan("s.ts", shown), []),
+    ]
+    for row_filter, expected in cases:
+        # Positional deletes move the filter out of the scanner and after the read.
+        for positional_deletes in (None, [pa.chunked_array([pa.array([], type=pa.int64())])]):
+            batches = list(
+                _task_to_record_batches(
+                    PyArrowFileIO(),
+                    FileScanTask(data_file),
+                    bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                    projected_schema=table_schema,
+                    table_schema=table_schema,
+                    projected_field_ids={1, 3},
+                    positional_deletes=positional_deletes,
+                    case_sensitive=True,
+                    format_version=2,
+                )
+            )
+            actual = [v for batch in batches for v in batch.column("ts").cast(pa.int64()).to_pylist()]
+            assert actual == expected, f"{row_filter} with positional_deletes={positional_deletes is not None}"
+
+
+def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) -> None:
+    """A row filter on a time64[ns] column compares the microseconds the scan returns, not the file's nanoseconds."""
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema((pa.field("t", pa.time64("ns"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),))
+    # 1500 ns and 2000 ns, which the scan returns as 1 µs and 2 µs
+    arrow_table = pa.table([pa.array([1500, 2000], type=pa.time64("ns"))], schema=arrow_schema)
+    data_file = _write_table_to_data_file(f"{tmpdir}/time_ns.parquet", arrow_schema, arrow_table)
+    table_schema = Schema(NestedField(1, "t", TimeType(), required=False))
+
+    for row_filter, expected in [
+        (EqualTo("t", 1), [1]),
+        (GreaterThan("t", 1), [2]),
+        (LessThanOrEqual("t", 1), [1]),
+        (In("t", {2}), [2]),
+    ]:
+        batches = list(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1},
+                positional_deletes=None,
+                case_sensitive=True,
+                format_version=2,
+            )
+        )
+        actual = [v for batch in batches for v in batch.column("t").cast(pa.int64()).to_pylist()]
+        assert actual == expected, row_filter
 
 
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:

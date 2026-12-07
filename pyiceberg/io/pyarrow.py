@@ -148,6 +148,7 @@ from pyiceberg.schema import (
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
     build_position_accessors,
+    index_by_id,
     pre_order_visit,
     promote,
     prune_columns,
@@ -945,9 +946,26 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     """
 
     _schema: Schema | None
+    _downcast_ns_types: dict[int, pa.DataType]
 
-    def __init__(self, schema: Schema | None = None):
+    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] | None = None):
         self._schema = schema
+        self._downcast_ns_types = downcast_ns_types or {}
+
+    def _field_ref(self, term: BoundTerm) -> pc.Expression:
+        """Return a reference to the field holding the values the scan returns.
+
+        A nanosecond file column that the scan downcasts to microseconds is compared after the same
+        downcast, so a filter matches the value the scan returns rather than the nanoseconds in the file.
+        """
+        ref = pc.field(self._get_field_name(term))
+        target = self._downcast_ns_types.get(term.ref().field.field_id)
+        if target is None:
+            return ref
+        if pa.types.is_timestamp(target):
+            return _floor_ns_timestamp_to_us(ref, target)
+        # A time of day is never negative, so the plain cast rounds down as the projection does
+        return ref.cast(target, safe=False)
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -973,13 +991,13 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return self._field_ref(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return ~pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return ~self._field_ref(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -996,22 +1014,22 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.field(self._get_field_name(term)).is_valid()
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) == _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) != _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) >= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) >= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) > _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) > _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) < _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) < _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._field_ref(term) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
         # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
@@ -1161,18 +1179,44 @@ class _NullNaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
         boolean_expression_visit(expr, self)
 
 
-def expression_to_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
+def expression_to_pyarrow(
+    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] | None = None
+) -> pc.Expression:
     """Convert an Iceberg boolean expression to a PyArrow expression.
 
     Args:
         expr: The Iceberg boolean expression to convert.
         schema: Optional Iceberg schema to resolve full field paths for nested fields.
                 If provided, nested struct fields will use dotted paths (e.g., "parent.child").
+        downcast_ns_types: Optional microsecond Arrow types by field ID for nanosecond timestamp and time file columns
+                that the scan downcasts. Comparisons on these fields use the downcast values.
 
     Returns:
         A PyArrow compute expression.
     """
-    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema))
+    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema, downcast_ns_types))
+
+
+def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[int, pa.DataType]:
+    """Return the microsecond Arrow type, by field ID, of each nanosecond timestamp or time file column the scan downcasts."""
+    downcast: dict[int, pa.DataType] = {}
+    for field_id, field in index_by_id(file_schema).items():
+        if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
+            continue
+        name = file_schema.find_column_name(field_id)
+        if name is None:
+            continue
+        arrow_type: pa.DataType = pa.struct(list(physical_schema))
+        for part in name.split("."):
+            if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
+                break
+            arrow_type = arrow_type.field(part).type
+        else:
+            if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.timestamp("us", tz=arrow_type.tz)
+            elif pa.types.is_time64(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.time64("us")
+    return downcast
 
 
 def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
@@ -1901,7 +1945,11 @@ def _task_to_record_batches(
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
             bound_file_filter = rewrite_not(bind(file_schema, translated_row_filter, case_sensitive=case_sensitive))
-            pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
+            pyarrow_filter = expression_to_pyarrow(
+                bound_file_filter,
+                file_schema,
+                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else None,
+            )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -2246,17 +2294,21 @@ def _to_requested_schema(
     return pa.RecordBatch.from_struct_array(struct_array)
 
 
-def _floor_ns_timestamp_to_us(values: pa.Array, target_type: pa.TimestampType) -> pa.Array:
+_NsTimestamps = TypeVar("_NsTimestamps", pa.Array, pc.Expression)
+
+
+def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampType) -> _NsTimestamps:
     """Downcast nanosecond timestamps to microseconds, rounding down as Java reads INT96 timestamps.
 
     A plain unsafe cast truncates toward zero, which moves a value before 1970 with a sub-microsecond
-    part one microsecond later, e.g. 1969-12-31T23:59:59.999999999 to 1970-01-01T00:00:00.
+    part one microsecond later, e.g. 1969-12-31T23:59:59.999999999 to 1970-01-01T00:00:00. Accepts an
+    array, for the projection, or an expression, for a row filter, so both see the same values.
     """
     # Divide the epoch nanoseconds rather than use floor_temporal, which cannot parse some UTC aliases such as "Z".
     nanos = values.cast(pa.int64())
     quotient = pc.divide(nanos, 1000)  # truncates toward zero
     remainder = pc.subtract(nanos, pc.multiply(quotient, 1000))
-    return pc.subtract(quotient, pc.cast(pc.less(remainder, 0), pa.int64())).cast(target_type)
+    return pc.subtract(quotient, pc.less(remainder, 0).cast(pa.int64())).cast(target_type)
 
 
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):
