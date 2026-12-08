@@ -61,6 +61,8 @@ from pyiceberg.utils.datetime import (
     time_to_micros,
     timestamp_to_micros,
     timestamptz_to_micros,
+    to_human_time,
+    to_human_timestamptz,
 )
 from pyiceberg.utils.decimal import decimal_to_unscaled, unscaled_to_decimal
 from pyiceberg.utils.singleton import Singleton
@@ -171,7 +173,11 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, Decimal):
         return DecimalLiteral(value)
     elif isinstance(value, datetime):
-        return TimestampLiteral(datetime_to_micros(value))
+        # A zone marks a point in time. Keep it distinct so JSON includes the UTC offset.
+        micros = datetime_to_micros(value)
+        if value.tzinfo is not None:
+            return TimestamptzLiteral(micros)
+        return TimestampLiteral(micros)
     elif isinstance(value, date):
         return DateLiteral(date_to_days(value))
     elif isinstance(value, time):
@@ -358,7 +364,7 @@ class LongLiteral(Literal[int]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(self.value)
+        return TimestamptzLiteral(self.value)
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
@@ -481,6 +487,11 @@ class TimeLiteral(Literal[int]):
     def __init__(self, value: int) -> None:
         super().__init__(value, int)
 
+    @model_serializer
+    def ser_model(self) -> str:
+        # Spec: JSON single-value serialization stores time as an ISO-8601 string.
+        return to_human_time(self.root)
+
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
         raise TypeError(f"Cannot convert TimeLiteral into {type_var}")
@@ -494,15 +505,18 @@ class TimestampLiteral(Literal[int]):
     def __init__(self, value: int) -> None:
         super().__init__(value, int)
 
-    @model_serializer
-    def ser_model(self) -> str:
+    def _json_value(self) -> str:
         return micros_to_timestamp(self.root).isoformat()
 
+    @model_serializer
+    def ser_model(self) -> str:
+        return self._json_value()
+
     def increment(self) -> Literal[int]:
-        return TimestampLiteral(self.value + 1)
+        return type(self)(self.value + 1)
 
     def decrement(self) -> Literal[int]:
-        return TimestampLiteral(self.value - 1)
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -510,15 +524,29 @@ class TimestampLiteral(Literal[int]):
 
     @to.register(TimestampType)
     def _(self, _: TimestampType) -> Literal[int]:
+        if type(self) is not TimestampLiteral:
+            return TimestampLiteral(self.value)
         return self
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return self
+        return TimestamptzLiteral(self.value)
 
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
+
+
+class TimestamptzLiteral(TimestampLiteral):
+    """UTC timestamp literal that serializes with a +00:00 offset.
+
+    Expression JSON has no separate type field, so timestamptz cannot share
+    TimestampLiteral: that writes a naive timestamp, which the spec rejects.
+    """
+
+    def _json_value(self) -> str:
+        # Spec: timestamptz JSON must include a zone offset, and it must be +00:00.
+        return to_human_timestamptz(self.root)
 
 
 class DecimalLiteral(Literal[Decimal]):
@@ -645,7 +673,7 @@ class StringLiteral(Literal[str]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(timestamptz_to_micros(self.value))
+        return TimestamptzLiteral(timestamptz_to_micros(self.value))
 
     @to.register(UUIDType)
     def _(self, _: UUIDType) -> Literal[UUID]:
