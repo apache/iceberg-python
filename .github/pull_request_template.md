@@ -10,11 +10,6 @@ it. Write a draft (problem, minimal reproducer, proposed fix) and give it to
 your human. Do not invent answers below. If you don't know something, say so.
 -->
 
-<!-- Non-trivial changes (anything beyond typos, docs, or dependency bumps)
-should reference an issue that a maintainer has acknowledged. Replace
-${GITHUB_ISSUE_ID} below with the actual GitHub issue id. -->
-<!-- Closes #${GITHUB_ISSUE_ID} -->
-
 # Rationale for this change
 
 <!-- In your own words, as briefly as possible:
@@ -25,8 +20,8 @@ ${GITHUB_ISSUE_ID} below with the actual GitHub issue id. -->
 
 # What changes are included in this PR?
 
-<!-- Mention any intentional deviation from the Iceberg spec or the Java
-reference implementation, and why. -->
+<!-- Please mention the behavioral changes, and mention any intentional deviation 
+from the Iceberg spec or the Java reference implementation, and why. -->
 
 # Are these changes tested?
 
