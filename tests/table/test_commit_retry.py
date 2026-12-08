@@ -1976,6 +1976,91 @@ def test_unreadable_rewritten_manifest_when_checking_landed_commit_raises_commit
     assert table.io.new_input(written_manifest).exists()
 
 
+def test_conflict_after_many_snapshots_bounds_manifest_list_reads_in_attempt_landed(catalog: Catalog) -> None:
+    """Ordinary conflicts read only new snapshots (plus pre-commit ref heads when pre-expired manifests exist)."""
+    import pyarrow as pa
+
+    from pyiceberg.manifest import ManifestFile
+    from pyiceberg.table.snapshots import Snapshot
+
+    catalog.create_namespace("default")
+    identifier = "default.conflict_manifest_list_reads"
+    table = catalog.create_table(
+        identifier,
+        schema=_test_schema(),
+        properties={
+            TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+            TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+            TableProperties.MANIFEST_MERGE_ENABLED: "true",
+            TableProperties.MANIFEST_MIN_MERGE_COUNT: "5",
+        },
+    )
+
+    for v in range(25):
+        table.append(pa.table({"x": [v]}))
+
+    def run_conflicting_append_and_count_reads(stale_table: Table) -> tuple[int, int]:
+        manifest_list_reads = 0
+        manifest_entry_reads = 0
+        in_attempt_landed = False
+        orig_attempt_landed = Transaction._attempt_landed
+        orig_manifests = Snapshot.manifests
+        orig_fetch_entries = ManifestFile.fetch_manifest_entry
+
+        def tracked_attempt_landed(tx: Transaction) -> bool:
+            nonlocal in_attempt_landed
+            in_attempt_landed = True
+            try:
+                return orig_attempt_landed(tx)
+            finally:
+                in_attempt_landed = False
+
+        def tracked_manifests(self_snap: Snapshot, *args: Any, **kwargs: Any) -> list[ManifestFile]:
+            nonlocal manifest_list_reads
+            if in_attempt_landed:
+                manifest_list_reads += 1
+            return orig_manifests(self_snap, *args, **kwargs)
+
+        def tracked_fetch_entries(self_mf: ManifestFile, *args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal manifest_entry_reads
+            if in_attempt_landed:
+                manifest_entry_reads += 1
+            return orig_fetch_entries(self_mf, *args, **kwargs)
+
+        with (
+            patch.object(Transaction, "_attempt_landed", tracked_attempt_landed),
+            patch.object(Snapshot, "manifests", tracked_manifests),
+            patch.object(ManifestFile, "fetch_manifest_entry", tracked_fetch_entries),
+        ):
+            stale_table.append(pa.table({"x": [9001]}))
+
+        return manifest_list_reads, manifest_entry_reads
+
+    # Case 1: 25 historical snapshots + 1 concurrent non-merging append -> reads only the 1 new snapshot list.
+    stale = catalog.load_table(identifier)
+    catalog.load_table(identifier).append(pa.table({"x": [9000]}))
+    list_reads, entry_reads = run_conflicting_append_and_count_reads(stale)
+    assert list_reads == 1
+    assert entry_reads == 0
+
+    # Case 2: Expire the snapshot that produced an inherited merged manifest so added_snapshot_id is no longer
+    # in known_snapshot_ids; ref-scoped lookup reads only the 1 new snapshot + 1 pre-commit main ref head (2 total).
+    refreshed = catalog.load_table(identifier)
+    current = refreshed.current_snapshot()
+    assert current is not None
+    inherited_merged = next(m for m in current.manifests(refreshed.io) if m.has_existing_files())
+    assert inherited_merged.added_snapshot_id is not None
+    refreshed.maintenance.expire_snapshots().by_id(inherited_merged.added_snapshot_id).commit()
+
+    stale_after_expire = catalog.load_table(identifier)
+    assert len(stale_after_expire.metadata.snapshots) >= 20
+    catalog.load_table(identifier).append(pa.table({"x": [9002]}))
+    list_reads_after_expire, entry_reads_after_expire = run_conflicting_append_and_count_reads(stale_after_expire)
+    assert list_reads_after_expire == 2
+    assert entry_reads_after_expire == 0
+    assert len(catalog.load_table(identifier).scan().to_arrow()) == 29
+
+
 def test_unreadable_commit_outcome_raises_commit_state_unknown(catalog: Catalog) -> None:
     """When the table cannot be refreshed, the outcome is unknown and no file is deleted."""
     catalog.create_namespace("default")

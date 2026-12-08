@@ -284,6 +284,7 @@ class Transaction:
         self._requirements = ()
         self._snapshot_producers: list[_SnapshotProducer[Any]] = []
         self._known_snapshot_ids: set[int] = set()
+        self._known_ref_snapshot_ids: set[int] = set()
         self._failed = False
 
     @property
@@ -1203,6 +1204,7 @@ class Transaction:
                 try:
                     for attempt in range(num_retries + 1):
                         self._known_snapshot_ids = {snapshot.snapshot_id for snapshot in self._table.metadata.snapshots}
+                        self._known_ref_snapshot_ids = {ref.snapshot_id for ref in self._table.metadata.refs.values()}
                         try:
                             self._table._do_commit(  # pylint: disable=W0212
                                 updates=self._updates,
@@ -1286,6 +1288,7 @@ class Transaction:
                 must not be deleted.
         """
         known_snapshot_ids = self._known_snapshot_ids
+        known_ref_snapshot_ids = self._known_ref_snapshot_ids
         try:
             self._table.refresh()
         except Exception as e:
@@ -1321,26 +1324,30 @@ class Transaction:
             new_snapshot_manifests.append(manifests)
 
         if new_snapshot_manifests:
-            known_manifest_paths: set[str] = set()
-            for snapshot in self._table.metadata.snapshots:
-                if snapshot.snapshot_id not in known_snapshot_ids:
-                    continue
-                try:
-                    known_manifest_paths.update(
-                        manifest.manifest_path for manifest in snapshot.manifests(self._table.io, self._table.encryption_manager)
-                    )
-                except Exception:
-                    continue
-
+            known_manifest_paths: set[str] | None = None
             checked_manifest_paths: set[str] = set()
             for manifests in new_snapshot_manifests:
                 for manifest in manifests:
                     if (
-                        manifest.manifest_path in known_manifest_paths
-                        or manifest.manifest_path in checked_manifest_paths
+                        manifest.manifest_path in checked_manifest_paths
                         or manifest.added_snapshot_id in known_snapshot_ids
                         or not manifest.has_existing_files()
                     ):
+                        continue
+                    if known_manifest_paths is None:
+                        known_manifest_paths = set()
+                        for ref_snapshot_id in known_ref_snapshot_ids:
+                            ref_snapshot = self._table.metadata.snapshot_by_id(ref_snapshot_id)
+                            if ref_snapshot is None:
+                                continue
+                            try:
+                                known_manifest_paths.update(
+                                    ref_manifest.manifest_path
+                                    for ref_manifest in ref_snapshot.manifests(self._table.io, self._table.encryption_manager)
+                                )
+                            except Exception:
+                                continue
+                    if manifest.manifest_path in known_manifest_paths:
                         continue
                     checked_manifest_paths.add(manifest.manifest_path)
                     try:
