@@ -1219,7 +1219,7 @@ Data files can be removed from the current snapshot by path without rewriting th
 | `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
 | `branch`                |           | str            | Branch to remove the files from. Defaults to `main`                     |
 
-### Example
+### Removing files by path
 
 ```python
 # Assume an existing Iceberg table object `tbl`
