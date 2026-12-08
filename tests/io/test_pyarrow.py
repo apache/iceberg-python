@@ -1199,6 +1199,8 @@ def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
         ("f < 0.1", []),
         ("f > 0.1 AND id = 2", [2]),
         ("NOT (f > 0.1)", []),
+        ("f IN (0.1, 2.5)", [2]),
+        ("f NOT IN (2.5)", [1]),
         ("amt < 1000.00", [1, 2]),
         ("amt > 1.00", [2]),
     ]:

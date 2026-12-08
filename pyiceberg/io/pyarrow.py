@@ -969,17 +969,30 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         # Fallback to just the field name if schema is not available
         return term.ref().field.name
 
+    def _get_field(self, term: BoundTerm) -> pc.Expression:
+        """Get the field, cast to the table's type when the file holds a narrower promoted type."""
+        field_ref = pc.field(self._get_field_name(term))
+        table_type = term.ref().field.field_type
+        if self._schema is not None:
+            try:
+                file_type = self._schema.find_type(term.ref().field.field_id)
+            except ValueError:
+                return field_ref
+            if file_type != table_type:
+                return field_ref.cast(visit(table_type, _ConvertToArrowSchema()))
+        return field_ref
+
     def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return self._get_field(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return ~pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -996,22 +1009,22 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.field(self._get_field_name(term)).is_valid()
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) == _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) != _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) >= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) >= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) > _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) > _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) < _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) < _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
         # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
