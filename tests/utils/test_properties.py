@@ -40,10 +40,8 @@ def test_property_as_int_with_invalid_value() -> None:
         "some_int_prop": "invalid",
     }
 
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match="Could not parse table property some_int_prop to an integer: invalid"):
         property_as_int(properties, "some_int_prop")
-
-        assert "Could not parse table property some_int_prop to an integer: invalid" in str(exc.value)
 
 
 def test_property_as_float() -> None:
@@ -61,10 +59,8 @@ def test_property_as_float_with_invalid_value() -> None:
         "some_float_prop": "invalid",
     }
 
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match="Could not parse table property some_float_prop to a float: invalid"):
         property_as_float(properties, "some_float_prop")
-
-        assert "Could not parse table property some_float_prop to a float: invalid" in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -87,14 +83,16 @@ def test_property_as_bool(value: str | bool, expected: bool) -> None:
 
 
 def test_property_as_bool_with_invalid_value() -> None:
-    properties = {
-        "some_bool_prop": "invalid",
-    }
+    for value in ("invalid", "", "false", "FALSE", "0", "no"):
+        assert property_as_bool({"some_bool_prop": value}, "some_bool_prop", True) is False
+    for value in ("true", "TRUE", "True"):
+        assert property_as_bool({"some_bool_prop": value}, "some_bool_prop", False) is True
 
-    with pytest.raises(ValueError) as exc:
-        property_as_bool(properties, "some_bool_prop", True)
 
-        assert "Could not parse table property some_bool_prop to a boolean: invalid" in str(exc.value)
+def test_property_as_bool_warns_on_changed_parsing() -> None:
+    for value in ("1", "yes", "on", "y", "t"):
+        with pytest.warns(DeprecationWarning, match=f"Property some_bool_prop='{value}' is parsed as False, previously True"):
+            assert property_as_bool({"some_bool_prop": value}, "some_bool_prop", True) is False
 
 
 def test_get_first_property_value() -> None:
@@ -107,22 +105,25 @@ def test_get_first_property_value() -> None:
     assert get_first_property_value(properties, "missing", "prop_1") == "value_1"
 
 
-def test_property_as_int_preserves_zero_and_treats_empty_as_unset() -> None:
+def test_property_as_int_preserves_zero_and_treats_only_none_as_unset() -> None:
     for value in (0, "0"):
         assert property_as_int({"retries": value}, "retries", default=4) == 0
-    for unset in (None, ""):
-        assert property_as_int({"retries": unset}, "retries", default=4) == 4
+    assert property_as_int({"retries": None}, "retries", default=4) == 4
+    for invalid in ("", False, 1.5):
+        with pytest.raises(ValueError, match="Could not parse table property retries to an integer"):
+            property_as_int({"retries": invalid}, "retries", default=4)
 
 
-def test_property_as_float_preserves_zero_and_treats_empty_as_unset() -> None:
+def test_property_as_float_preserves_zero_and_treats_only_none_as_unset() -> None:
     for value in (0.0, 0, "0.0"):
         assert property_as_float({"ratio": value}, "ratio", default=1.5) == 0.0
-    for unset in (None, ""):
-        assert property_as_float({"ratio": unset}, "ratio", default=1.5) == 1.5
+    assert property_as_float({"ratio": None}, "ratio", default=1.5) == 1.5
+    for invalid in ("", False):
+        with pytest.raises(ValueError, match="Could not parse table property ratio to a float"):
+            property_as_float({"ratio": invalid}, "ratio", default=1.5)
 
 
-def test_get_first_property_value_preserves_falsy_non_empty_values() -> None:
-    for value in (0, 0.0, False):
+def test_get_first_property_value_only_skips_none() -> None:
+    for value in (0, 0.0, False, ""):
         assert get_first_property_value({"primary": value, "fallback": "fallback"}, "primary", "fallback") is value
-    for unset in (None, ""):
-        assert get_first_property_value({"primary": unset, "fallback": "fallback"}, "primary", "fallback") == "fallback"
+    assert get_first_property_value({"primary": None, "fallback": "fallback"}, "primary", "fallback") == "fallback"

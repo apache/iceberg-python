@@ -15,25 +15,25 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from collections.abc import Mapping
 from typing import (
     Any,
 )
 
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
+from pyiceberg.utils.deprecated import deprecation_message
 
 HEADER_PREFIX = "header."
 
 
 def property_as_int(
-    properties: Mapping[str, Any],
+    properties: Properties,
     property_name: str,
     default: int | None = None,
 ) -> int | None:
-    if (value := properties.get(property_name)) is not None and value != "":
+    if (value := properties.get(property_name)) is not None:
         try:
-            return int(value)
+            return int(str(value))
         except ValueError as e:
             raise ValueError(f"Could not parse table property {property_name} to an integer: {value}") from e
     else:
@@ -41,13 +41,13 @@ def property_as_int(
 
 
 def property_as_float(
-    properties: Mapping[str, Any],
+    properties: Properties,
     property_name: str,
     default: float | None = None,
 ) -> float | None:
-    if (value := properties.get(property_name)) is not None and value != "":
+    if (value := properties.get(property_name)) is not None:
         try:
-            return float(value)
+            return float(str(value))
         except ValueError as e:
             raise ValueError(f"Could not parse table property {property_name} to a float: {value}") from e
     else:
@@ -59,11 +59,21 @@ def property_as_bool(
     property_name: str,
     default: bool,
 ) -> bool:
-    if (value := properties.get(property_name)) not in (None, ""):
+    if (value := properties.get(property_name)) is not None:
+        # Matches Java's Boolean.parseBoolean: only "true" (case-insensitive) is true
+        result = str(value).lower() == "true"
         try:
-            return strtobool(str(value))
-        except ValueError as e:
-            raise ValueError(f"Could not parse table property {property_name} to a boolean: {value}") from e
+            legacy_result = strtobool(str(value))
+        except ValueError:
+            legacy_result = result
+        if legacy_result != result:
+            deprecation_message(
+                deprecated_in="0.12.0",
+                removed_in="0.13.0",
+                help_message=f"Property {property_name}={value!r} is parsed as {result}, previously {legacy_result}. "
+                "Only 'true' (case-insensitive) is parsed as True",
+            )
+        return result
     return default
 
 
@@ -72,7 +82,7 @@ def get_first_property_value(
     *property_names: str,
 ) -> Any | None:
     for property_name in property_names:
-        if (property_value := properties.get(property_name)) is not None and property_value != "":
+        if (property_value := properties.get(property_name)) is not None:
             return property_value
     return None
 

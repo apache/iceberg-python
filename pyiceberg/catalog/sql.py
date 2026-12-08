@@ -75,7 +75,7 @@ from pyiceberg.table.update import (
     TableUpdate,
 )
 from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
-from pyiceberg.types import strtobool
+from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -138,8 +138,8 @@ class SqlCatalog(MetastoreCatalog):
                 raise NoSuchPropertyException("SQL connection URI is required")
 
             echo_str = str(self.properties.get("echo", DEFAULT_ECHO_VALUE)).lower()
-            echo = strtobool(echo_str) if echo_str != "debug" else "debug"
-            pool_pre_ping = strtobool(self.properties.get("pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE))
+            echo = property_as_bool(self.properties, "echo", DEFAULT_ECHO_VALUE == "true") if echo_str != "debug" else "debug"
+            pool_pre_ping = property_as_bool(self.properties, "pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE == "true")
 
             self.engine = create_engine(uri_prop, echo=echo, pool_pre_ping=pool_pre_ping)
 
@@ -158,7 +158,7 @@ class SqlCatalog(MetastoreCatalog):
             raise ValueError(f"Invalid schema_version property: '{schema_version_prop}'. Must be 'v0' or 'v1'.")
 
         # Determine if catalog tables should be created if absent
-        init_catalog_tables = strtobool(self.properties.get("init_catalog_tables", DEFAULT_INIT_CATALOG_TABLES))
+        init_catalog_tables = property_as_bool(self.properties, "init_catalog_tables", DEFAULT_INIT_CATALOG_TABLES == "true")
 
         with Session(self.engine) as session:
             # 1. Check if catalog tables exist; create if absent

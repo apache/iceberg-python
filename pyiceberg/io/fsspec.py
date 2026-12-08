@@ -95,7 +95,6 @@ from pyiceberg.io import (
     _is_local_path,
 )
 from pyiceberg.typedef import Properties
-from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
 
@@ -182,10 +181,10 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     client_kwargs = {
         "endpoint_url": properties.get(S3_ENDPOINT),
-        "aws_access_key_id": get_first_property_value(properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
-        "aws_secret_access_key": get_first_property_value(properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
-        "aws_session_token": get_first_property_value(properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN),
-        "region_name": get_first_property_value(properties, S3_REGION, AWS_REGION),
+        "aws_access_key_id": get_first_property_value(properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID) or None,
+        "aws_secret_access_key": get_first_property_value(properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY) or None,
+        "aws_session_token": get_first_property_value(properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN) or None,
+        "region_name": get_first_property_value(properties, S3_REGION, AWS_REGION) or None,
     }
     config_kwargs = {}
     s3_additional_kwargs = {}
@@ -216,10 +215,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
 
-    if s3_anonymous := properties.get(S3_ANONYMOUS):
-        anon = strtobool(s3_anonymous)
-    else:
-        anon = False
+    anon = property_as_bool(properties, S3_ANONYMOUS, False)
 
     if server_side_encryption := properties.get(S3_SERVER_SIDE_ENCRYPTION):
         s3_additional_kwargs["ServerSideEncryption"] = server_side_encryption
