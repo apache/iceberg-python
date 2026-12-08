@@ -1230,6 +1230,23 @@ def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) ->
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
 
 
+def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
+    """A uuid table filters a file written as fixed(16) without a mismatched comparison kernel."""
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+    from pyiceberg.types import FixedType, UUIDType
+
+    value = uuid.uuid4()
+    table_schema = Schema(NestedField(1, "id", UUIDType(), required=False))
+    file_schema = Schema(NestedField(1, "id", FixedType(16), required=False))
+
+    bound_filter = bind(table_schema, EqualTo("id", value), case_sensitive=True)
+    resolved_filter = resolve_missing_columns(bound_filter, file_schema)
+    arrow_table = pa.table({"id": pa.array([value.bytes], type=pa.binary(16))})
+
+    filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))
+    assert filtered["id"].to_pylist() == [value.bytes]
+
+
 @pytest.fixture
 def schema_int() -> Schema:
     return Schema(NestedField(1, "id", IntegerType(), required=False))

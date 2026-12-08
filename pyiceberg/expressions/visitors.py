@@ -61,6 +61,7 @@ from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, L, LiteralValue, Record, StructProtocol
 from pyiceberg.types import (
+    DecimalType,
     DoubleType,
     FloatType,
     IcebergType,
@@ -934,25 +935,32 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
         return self._visit_present_column(predicate, file_column_name)
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        return self._as_unbound(predicate, file_column_name)
+
+    def _as_unbound(self, predicate: BoundPredicate, column_name: str) -> BooleanExpression:
         if isinstance(predicate, BoundUnaryPredicate):
-            return predicate.as_unbound(file_column_name)
+            return predicate.as_unbound(column_name)
         elif isinstance(predicate, BoundLiteralPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literal)
+            return predicate.as_unbound(column_name, predicate.literal)
         elif isinstance(predicate, BoundSetPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literals)
+            return predicate.as_unbound(column_name, predicate.literals)
         else:
             raise ValueError(f"Unsupported predicate: {predicate}")
 
 
 class _MissingColumnResolver(_ColumnNameTranslator):
-    """Resolves predicates on columns missing from the file, keeping the other predicates bound.
+    """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
-    The predicates on columns present in the file keep the field types they were bound to, so their literals are not
-    narrowed to the types of a file written before a type promotion.
+    A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
+    float to double and decimal precision promotions. Every other predicate is bound to the file's type, as before.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
-        return predicate
+        field = predicate.term.ref().field
+        file_type = self.file_schema.find_type(field.field_id)
+        if _widens_literal(file_type, field.field_type):
+            return predicate
+        return bind(self.file_schema, self._as_unbound(predicate, file_column_name), case_sensitive=self.case_sensitive)
 
 
 def translate_column_names(
@@ -961,13 +969,25 @@ def translate_column_names(
     return visit(expr, _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
 
 
+def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
+    """Whether a predicate must stay bound to the table type so its literal is not narrowed to the file's type."""
+    if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
+        return True
+    return (
+        isinstance(file_type, DecimalType)
+        and isinstance(table_type, DecimalType)
+        and file_type.scale == table_type.scale
+        and file_type.precision < table_type.precision
+    )
+
+
 def resolve_missing_columns(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
     """Replace predicates on columns missing from the file with constants.
 
-    Predicates on columns present in the file stay bound to the schema they were bound to, so literals keep the
-    table's types instead of being narrowed to an older file's types after type promotion.
+    A predicate on a column whose file type would narrow a promoted literal stays bound to the schema it was bound
+    to. Every other predicate is bound to the file's type.
     """
     return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
