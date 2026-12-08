@@ -447,6 +447,22 @@ def test_config_sets_headers(requests_mock: Mocker) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+        pytest.param({"header.authorization": f"Bearer {TEST_TOKEN}"}, f"Bearer {TEST_TOKEN}", id="lower-case-header"),
+    ],
+)
+def test_authorization_header_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    rest_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": []}, status_code=200)
+
+    RestCatalog("rest", uri=TEST_URI, **properties).list_namespaces()
+
+    assert [request.headers.get("Authorization") for request in rest_mock.request_history] == [expected_header, expected_header]
+
+
 @pytest.mark.filterwarnings(
     "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
     "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
@@ -732,6 +748,35 @@ def test_sigv4_sign_request_with_body(rest_mock: Mocker) -> None:
     assert prepared.headers["Original-Authorization"] == f"Bearer {existing_token}"
     assert isinstance(prepared.body, str)
     assert prepared.headers["x-amz-content-sha256"] == hashlib.sha256(prepared.body.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+    ],
+)
+def test_sigv4_sign_request_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "rest.sigv4-enabled": "true",
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+            **properties,
+        },
+    )
+
+    prepared = catalog._session.prepare_request(Request("GET", f"{TEST_URI}v1/config"))
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    adapter.add_headers(prepared)
+
+    assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+    assert prepared.headers.get("Original-Authorization") == expected_header
 
 
 @pytest.mark.parametrize(
