@@ -86,7 +86,7 @@ def test_isnull_inverse() -> None:
 
 def test_isnull_bind() -> None:
     schema = Schema(NestedField(2, "a", IntegerType()), schema_id=1)
-    bound = BoundIsNull(term=BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
+    bound = BoundIsNull(BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
     assert IsNull(Reference("a")).bind(schema) == bound
 
 
@@ -137,7 +137,7 @@ def test_notnull_inverse() -> None:
 
 def test_notnull_bind() -> None:
     schema = Schema(NestedField(2, "a", IntegerType()), schema_id=1)
-    bound = BoundNotNull(term=BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
+    bound = BoundNotNull(BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
     assert NotNull(Reference("a")).bind(schema) == bound
 
 
@@ -159,7 +159,7 @@ def test_notnull_bind_top_struct() -> None:
         ),
         schema_id=1,
     )
-    bound = BoundNotNull(term=BoundReference(schema.find_field(3), schema.accessor_for_field(3)))
+    bound = BoundNotNull(BoundReference(schema.find_field(3), schema.accessor_for_field(3)))
     assert NotNull(Reference("struct_col")).bind(schema) == bound
 
 
@@ -819,14 +819,14 @@ def test_bound_reference_field_property() -> None:
 
 
 def test_bound_is_null(term: BoundReference) -> None:
-    bound_is_null = BoundIsNull(term=term)
+    bound_is_null = BoundIsNull(term)
     assert str(bound_is_null) == f"BoundIsNull(term={str(term)})"
     assert repr(bound_is_null) == f"BoundIsNull(term={repr(term)})"
     assert bound_is_null == eval(repr(bound_is_null))
 
 
 def test_bound_is_not_null(term: BoundReference) -> None:
-    bound_not_null = BoundNotNull(term=term)
+    bound_not_null = BoundNotNull(term)
     assert str(bound_not_null) == f"BoundNotNull(term={str(term)})"
     assert repr(bound_not_null) == f"BoundNotNull(term={repr(term)})"
     assert bound_not_null == eval(repr(bound_not_null))
@@ -838,8 +838,8 @@ def test_bound_null_predicates_do_not_fold_on_construction() -> None:
         accessor=Accessor(position=0),
     )
 
-    assert isinstance(BoundIsNull(term=term), BoundIsNull)
-    assert isinstance(BoundNotNull(term=term), BoundNotNull)
+    assert isinstance(BoundIsNull(term), BoundIsNull)
+    assert isinstance(BoundNotNull(term), BoundNotNull)
 
 
 def test_is_null() -> None:
@@ -1312,7 +1312,7 @@ def test_eq_bound_expression(bound_reference_str: BoundReference) -> None:
 
 def test_nested_bind() -> None:
     schema = Schema(NestedField(1, "foo", StructType(NestedField(2, "bar", StringType()))), schema_id=1)
-    bound = BoundIsNull(term=BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
+    bound = BoundIsNull(BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
     assert IsNull(Reference("foo.bar")).bind(schema) == bound
 
 
@@ -1360,13 +1360,13 @@ def test_is_null_required_field_under_required_ancestor_folds() -> None:
 
 def test_bind_dot_name() -> None:
     schema = Schema(NestedField(1, "foo.bar", StringType()), schema_id=1)
-    bound = BoundIsNull(term=BoundReference(schema.find_field(1), schema.accessor_for_field(1)))
+    bound = BoundIsNull(BoundReference(schema.find_field(1), schema.accessor_for_field(1)))
     assert IsNull(Reference("foo.bar")).bind(schema) == bound
 
 
 def test_nested_bind_with_dot_name() -> None:
     schema = Schema(NestedField(1, "foo.bar", StructType(NestedField(2, "baz", StringType()))), schema_id=1)
-    bound = BoundIsNull(term=BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
+    bound = BoundIsNull(BoundReference(schema.find_field(2), schema.accessor_for_field(2)))
     assert IsNull(Reference("foo.bar.baz")).bind(schema) == bound
 
 

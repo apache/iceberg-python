@@ -569,9 +569,12 @@ class BoundUnaryPredicate(BoundPredicate, ABC):
 
 
 class BoundIsNull(BoundUnaryPredicate):
+    def __init__(self, term: BoundTerm, **kwargs: Any) -> None:
+        super().__init__(term=term, **kwargs)
+
     def __invert__(self) -> BoundNotNull:
         """Transform the Expression into its negated version."""
-        return BoundNotNull(term=self.term)
+        return BoundNotNull(self.term)
 
     @property
     def as_unbound(self) -> type[IsNull]:
@@ -579,9 +582,12 @@ class BoundIsNull(BoundUnaryPredicate):
 
 
 class BoundNotNull(BoundUnaryPredicate):
+    def __init__(self, term: BoundTerm, **kwargs: Any) -> None:
+        super().__init__(term=term, **kwargs)
+
     def __invert__(self) -> BoundIsNull:
         """Transform the Expression into its negated version."""
-        return BoundIsNull(term=self.term)
+        return BoundIsNull(self.term)
 
     @property
     def as_unbound(self) -> type[NotNull]:
@@ -599,7 +605,7 @@ class IsNull(UnaryPredicate):
         bound_term = self.term.bind(schema, case_sensitive)
         if schema.is_field_required_in_path(bound_term.ref().field.field_id):
             return AlwaysFalse()
-        return BoundIsNull(term=bound_term)
+        return BoundIsNull(bound_term)
 
     def __invert__(self) -> NotNull:
         """Transform the Expression into its negated version."""
@@ -621,7 +627,7 @@ class NotNull(UnaryPredicate):
         bound_term = self.term.bind(schema, case_sensitive)
         if schema.is_field_required_in_path(bound_term.ref().field.field_id):
             return AlwaysTrue()
-        return BoundNotNull(term=bound_term)
+        return BoundNotNull(bound_term)
 
     def __invert__(self) -> IsNull:
         """Transform the Expression into its negated version."""
