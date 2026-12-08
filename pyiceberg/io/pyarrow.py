@@ -3249,7 +3249,6 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
     for batch in batches:
         batch_bytes = batch.nbytes
         if batch.num_rows == 0:
-            buffer.append(batch)
             continue
         if batch_bytes == 0:
             buffer.append(batch)

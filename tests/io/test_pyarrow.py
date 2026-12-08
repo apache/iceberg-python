@@ -3215,13 +3215,24 @@ def test_bin_pack_record_batches_dictionary_column() -> None:
 
     bins = list(bin_pack_record_batches(iter([batch]), target_file_size=64 * 1024))
 
-    assert len(bins) <= 10
+    assert 1 < len(bins) <= 10
     assert sum(b.num_rows for bin_ in bins for b in bin_) == batch.num_rows
     assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(pa.Table.from_batches([batch]))
 
 
 def test_bin_pack_record_batches_empty() -> None:
     assert list(bin_pack_record_batches(iter([]), target_file_size=1024)) == []
+
+
+def test_bin_pack_record_batches_skips_empty_batches() -> None:
+    empty = pa.table({"x": ["a"]}).to_batches()[0].slice(0, 0)
+    oversized_row = pa.table({"x": ["a" * 1024]}).to_batches()[0]
+
+    for batches in ([empty, oversized_row], [oversized_row, empty], [empty, empty, oversized_row]):
+        bins = list(bin_pack_record_batches(iter(batches), target_file_size=64))
+        assert [sum(b.num_rows for b in bin_) for bin_ in bins] == [1]
+
+    assert list(bin_pack_record_batches(iter([empty]), target_file_size=64)) == []
 
 
 def test_bin_pack_record_batches_is_lazy(arrow_table_with_null: pa.Table) -> None:
