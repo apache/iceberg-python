@@ -2565,46 +2565,68 @@ def match_metrics_mode(mode: str) -> MetricsMode:
         raise ValueError(f"Unsupported metrics mode: {mode}")
 
 
-def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
-    """Return the primitive field ids that get the default metrics mode, in schema order.
+class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
+    """Collect the primitive field ids that get the default metrics mode.
 
     Mirrors Java's MetricsConfig.limitFieldIds: struct fields add their primitive children
     before descending into nested fields, and list and map add their primitive element, key,
     or value ids before descending.
     """
-    field_ids: set[int] = set()
 
-    def add(field_id: int) -> None:
-        if len(field_ids) < limit:
-            field_ids.add(field_id)
+    limit: int
+    field_ids: set[int]
 
-    def visit(iceberg_type: IcebergType) -> None:
-        if isinstance(iceberg_type, StructType):
-            for field in iceberg_type.fields:
-                if isinstance(field.field_type, PrimitiveType):
-                    add(field.field_id)
-            for field in iceberg_type.fields:
-                if len(field_ids) >= limit:
-                    return
-                if not isinstance(field.field_type, PrimitiveType):
-                    visit(field.field_type)
-        elif isinstance(iceberg_type, ListType):
-            if isinstance(iceberg_type.element_type, PrimitiveType):
-                add(iceberg_type.element_id)
-            else:
-                visit(iceberg_type.element_type)
-        elif isinstance(iceberg_type, MapType):
-            if isinstance(iceberg_type.key_type, PrimitiveType):
-                add(iceberg_type.key_id)
-            if isinstance(iceberg_type.value_type, PrimitiveType):
-                add(iceberg_type.value_id)
-            if not isinstance(iceberg_type.key_type, PrimitiveType):
-                visit(iceberg_type.key_type)
-            if not isinstance(iceberg_type.value_type, PrimitiveType):
-                visit(iceberg_type.value_type)
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.field_ids = set()
 
-    visit(schema.as_struct())
-    return field_ids
+    def _should_continue(self) -> bool:
+        return len(self.field_ids) < self.limit
+
+    def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
+        struct_result()
+        return None
+
+    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+        for field in struct.fields:
+            if not self._should_continue():
+                break
+            if isinstance(field.field_type, PrimitiveType):
+                self.field_ids.add(field.field_id)
+        for field_result in field_results:
+            if not self._should_continue():
+                break
+            field_result()
+        return None
+
+    def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
+        field_result()
+        return None
+
+    def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
+            self.field_ids.add(list_type.element_id)
+        element_result()
+        return None
+
+    def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
+            self.field_ids.add(map_type.key_id)
+        if self._should_continue() and isinstance(map_type.value_type, PrimitiveType):
+            self.field_ids.add(map_type.value_id)
+        key_result()
+        value_result()
+        return None
+
+    def primitive(self, primitive: PrimitiveType) -> None:
+        return None
+
+
+def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
+    """Return the primitive field ids that get the default metrics mode, in schema order."""
+    limiter = _LimitMetricsFieldIds(limit)
+    pre_order_visit(schema, limiter)
+    return limiter.field_ids
 
 
 @dataclass(frozen=True)
