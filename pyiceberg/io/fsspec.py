@@ -267,7 +267,7 @@ def _gs(properties: Properties) -> AbstractFileSystem:
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
     requester_pays: bool | str
-    if GCS_REQUESTER_PAYS in properties:
+    if properties.get(GCS_REQUESTER_PAYS) not in (None, ""):
         requester_pays = property_as_bool(properties, GCS_REQUESTER_PAYS, False)
     elif user_project := properties.get(GCS_USER_PROJECT):
         requester_pays = user_project

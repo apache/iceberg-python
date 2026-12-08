@@ -796,6 +796,8 @@ def test_fsspec_gcs_token_without_expiry() -> None:
         ({"gcs.requester-pays": "false"}, False),
         ({"gcs.user-project": "my-billing-project"}, "my-billing-project"),
         ({"gcs.user-project": ""}, False),
+        ({"gcs.requester-pays": ""}, False),
+        ({"gcs.requester-pays": "", "gcs.user-project": "my-billing-project"}, "my-billing-project"),
         ({"gcs.requester-pays": "false", "gcs.user-project": "my-billing-project"}, False),
         ({"gcs.requester-pays": "true", "gcs.user-project": "my-billing-project"}, True),
     ],
