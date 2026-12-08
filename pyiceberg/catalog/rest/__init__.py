@@ -832,7 +832,12 @@ class RestCatalog(Catalog):
         retries = 0
 
         while True:
-            response = self._fetch_planning_result(identifier, plan_id)
+            try:
+                response = self._fetch_planning_result(identifier, plan_id)
+            except Exception:
+                # Release the plan, which may still be running on the server.
+                self._cancel_planning(identifier, plan_id)
+                raise
 
             if isinstance(response, PlanCompleted):
                 return response
@@ -896,15 +901,23 @@ class RestCatalog(Catalog):
         if isinstance(response, PlanCancelled):
             raise RuntimeError("Received status: cancelled")
 
+        # The fetchPlanningResult response has no plan-id, so keep the one from the submit response.
+        plan_id = response.plan_id
         if isinstance(response, PlanSubmitted):
-            if not response.plan_id:
+            if not plan_id:
                 raise ValueError("Async scan planning submitted without plan-id")
-            response = self._poll_until_completed(identifier, response.plan_id)
+            response = self._poll_until_completed(identifier, plan_id)
 
         if not isinstance(response, PlanCompleted):
             raise RuntimeError(f"Invalid planStatus for response: {type(response).__name__}")
 
-        tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        try:
+            tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        except Exception:
+            # Release the plan tasks that the server still holds for this plan.
+            if plan_id:
+                self._cancel_planning(identifier, plan_id)
+            raise
         return PlannedScanResult(
             tasks=tasks,
             storage_credentials=response.storage_credentials,

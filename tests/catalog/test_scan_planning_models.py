@@ -41,6 +41,7 @@ from pyiceberg.catalog.rest.scan_planning import (
     StorageCredential,
     ValueMap,
 )
+from pyiceberg.exceptions import ServerError
 from pyiceberg.expressions import AlwaysTrue, EqualTo, Reference
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.manifest import FileFormat
@@ -769,6 +770,53 @@ def test_plan_scan_async_cancelled(rest_scan_catalog: RestCatalog, requests_mock
     request = PlanTableScanRequest()
     with pytest.raises(RuntimeError, match="cancelled"):
         rest_scan_catalog.plan_scan(("db", "tbl"), request)
+
+
+def test_plan_scan_cancels_plan_when_polling_fails(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "submitted", "plan-id": "plan-poll"},
+        status_code=200,
+    )
+    requests_mock.get(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-poll",
+        json={"error": {"message": "plan store is down", "type": "ServerError", "code": 500}},
+        status_code=500,
+    )
+    cancel_mock = requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-poll", status_code=204)
+
+    with pytest.raises(ServerError, match="plan store is down"):
+        rest_scan_catalog.plan_scan(("db", "tbl"), PlanTableScanRequest())
+    assert cancel_mock.call_count == 1
+
+
+def test_plan_scan_cancels_plan_when_fetching_plan_tasks_fails(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "submitted", "plan-id": "plan-123"},
+        status_code=200,
+    )
+    # The completed fetchPlanningResult response has no plan-id.
+    requests_mock.get(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123",
+        json={
+            "status": "completed",
+            "delete-files": [],
+            "file-scan-tasks": [{"data-file": _rest_data_file()}],
+            "plan-tasks": ["token-batch-2"],
+        },
+        status_code=200,
+    )
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/tasks",
+        json={"error": {"message": "task store is down", "type": "ServerError", "code": 500}},
+        status_code=500,
+    )
+    cancel_mock = requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123", status_code=204)
+
+    with pytest.raises(ServerError, match="task store is down"):
+        rest_scan_catalog.plan_scan(("db", "tbl"), PlanTableScanRequest())
+    assert cancel_mock.call_count == 1
 
 
 def test_plan_scan_empty_result(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
