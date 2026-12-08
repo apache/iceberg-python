@@ -222,8 +222,14 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
         return GLUE_PRIMITIVE_TYPES[primitive_type]
 
 
-def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
+def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = None) -> list["ColumnTypeDef"]:
     results: dict[str, ColumnTypeDef] = {}
+    # Keep comments set on the Glue columns, as Java's IcebergToGlueConverter does
+    glue_comments = {
+        column["Name"]: column["Comment"]
+        for column in (glue_table or {}).get("StorageDescriptor", {}).get("Columns", [])
+        if "Comment" in column
+    }
 
     def _append_to_results(field: NestedField, is_current: bool) -> None:
         if field.name in results:
@@ -243,6 +249,8 @@ def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
         )
         if field.doc:
             results[field.name]["Comment"] = field.doc
+        elif field.name in glue_comments:
+            results[field.name]["Comment"] = glue_comments[field.name]
 
     if current_schema := metadata.schema_by_id(metadata.current_schema_id):
         for field in current_schema.columns:
@@ -277,7 +285,7 @@ def _construct_table_input(
             prev_metadata_properties=prev_metadata_properties,
         ),
         "StorageDescriptor": {
-            "Columns": _to_columns(metadata),
+            "Columns": _to_columns(metadata, glue_table),
             "Location": metadata.location,
         },
     }
