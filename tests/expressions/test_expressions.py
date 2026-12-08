@@ -63,7 +63,7 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, TimeLiteral, literal
+from pyiceberg.expressions.literals import Literal, TimeLiteral, TimestampLiteral, literal
 from pyiceberg.expressions.visitors import _from_byte_buffer, bind
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
@@ -818,6 +818,30 @@ def test_timestamptz_literal_json_round_trip(table_schema_with_all_types: Schema
         bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
         assert isinstance(bound, BoundGreaterThanOrEqual)
         assert bound.literal == literal(value)
+
+
+def test_datetime_json_round_trip_on_timestamp_column(table_schema_with_all_types: Schema) -> None:
+    predicate = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1, tzinfo=UTC))
+
+    # Binding directly drops the zone
+    bound = bind(table_schema_with_all_types, predicate, case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert type(bound.literal) is TimestampLiteral
+    assert bound.literal.value == 1704067200000000
+
+    # The JSON keeps the +00:00 offset, which a timestamp value must not include
+    json_str = predicate.model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00+00:00"}'
+    with pytest.raises(ValueError) as exc_info:
+        bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert str(exc_info.value) == "Zone offset provided, but not expected: 2024-01-01T00:00:00+00:00"
+
+    # A naive datetime still round-trips
+    json_str = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1)).model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00"}'
+    bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert bound.literal == TimestampLiteral(1704067200000000)
 
 
 def test_always_true() -> None:
