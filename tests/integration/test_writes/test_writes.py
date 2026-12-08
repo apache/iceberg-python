@@ -670,6 +670,7 @@ def test_write_parquet_compression_properties(
         ({"write.parquet.page-size-bytes": "42"}, {"data_page_size": 42}),
         ({"write.parquet.dict-size-bytes": "42"}, {"dictionary_pagesize_limit": 42}),
         ({"write.parquet.page-row-limit": "42"}, {"max_rows_per_page": 42, "write_batch_size": None}),
+        ({"write.parquet.bloom-filter-enabled.column.string": "true"}, {"bloom_filter_options": {"string": True}}),
     ],
 )
 def test_write_parquet_other_properties(
@@ -696,7 +697,6 @@ def test_write_parquet_other_properties(
     "properties",
     [
         {"write.parquet.row-group-size-bytes": "42"},
-        {"write.parquet.bloom-filter-enabled.column.bool": "42"},
         {"write.parquet.bloom-filter-max-bytes": "42"},
     ],
 )

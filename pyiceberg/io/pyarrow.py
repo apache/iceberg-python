@@ -3382,7 +3382,6 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     for key_pattern in [
         TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES,
         TableProperties.PARQUET_BLOOM_FILTER_MAX_BYTES,
-        f"{TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX}.*",
     ]:
         if unsupported_keys := fnmatch.filter(table_properties, key_pattern):
             warnings.warn(f"Parquet writer option(s) {unsupported_keys} not implemented", stacklevel=2)
@@ -3424,6 +3423,22 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
         )
     elif TableProperties.PARQUET_PAGE_ROW_LIMIT in table_properties:
         warnings.warn(f"{TableProperties.PARQUET_PAGE_ROW_LIMIT} requires pyarrow >= 23.0.0", stacklevel=2)
+
+    enabled_prefix = f"{TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX}."
+    bloom_filter_columns = [
+        key[len(enabled_prefix) :]
+        for key in table_properties
+        if key.startswith(enabled_prefix) and property_as_bool(properties=table_properties, property_name=key, default=False)
+    ]
+    if bloom_filter_columns:
+        # pyarrow creates bloom filters per column through bloom_filter_options in 25.0.0.
+        if tuple(map(int, pa.__version__.split(".")[:2])) >= (25, 0):
+            kwargs["bloom_filter_options"] = dict.fromkeys(bloom_filter_columns, True)
+        else:
+            warnings.warn(
+                f"{TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX} requires pyarrow >= 25.0.0", stacklevel=2
+            )
+
     return kwargs
 
 

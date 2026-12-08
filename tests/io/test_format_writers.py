@@ -18,16 +18,19 @@
 """Parametrized format writer tests, modeled after Java's BaseFormatModelTests."""
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.io.fileformat import FileFormatFactory, FileFormatModel
 from pyiceberg.io.pyarrow import ParquetFormatModel, PyArrowFileIO, schema_to_pyarrow
 from pyiceberg.manifest import FileFormat
 from pyiceberg.schema import Schema
-from pyiceberg.types import DoubleType, FloatType, LongType, NestedField
+from pyiceberg.table import TableProperties
+from pyiceberg.types import DoubleType, FloatType, LongType, NestedField, StringType
 
 
 @pytest.fixture(params=FileFormatFactory.available_formats(), ids=lambda f: f.name.lower())
@@ -193,3 +196,41 @@ def test_parquet_writer_default_none_metrics_mode_reports_no_nan_counts(tmp_path
     statistics = writer.close()
 
     assert dict(statistics.nan_value_counts) == {}
+
+
+def test_parquet_writer_writes_bloom_filters_for_enabled_columns(tmp_path: Path) -> None:
+    """Only the columns named in write.parquet.bloom-filter-enabled.column.* get a bloom filter."""
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "data", StringType(), required=False),
+    )
+    table = pa.table({"id": [1, 2, 3], "data": ["a", "b", "c"]})
+    prefix = TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX
+    properties = {f"{prefix}.data": "true", f"{prefix}.id": "false"}
+    file_path = tmp_path / "bloom.parquet"
+
+    writer = ParquetFormatModel().create_writer(PyArrowFileIO().new_output(str(file_path)), schema, properties)
+    writer.write(table)
+    writer.close()
+
+    row_group = pq.ParquetFile(file_path).metadata.row_group(0)
+    columns = {row_group.column(index).path_in_schema: row_group.column(index) for index in range(row_group.num_columns)}
+
+    assert columns["data"].bloom_filter_offset is not None
+    assert columns["id"].bloom_filter_offset is None
+
+
+def test_parquet_writer_bloom_filters_require_supported_pyarrow_version(tmp_path: Path) -> None:
+    """An older pyarrow gets a warning and no bloom filter instead of an unknown writer option."""
+    schema = Schema(NestedField(1, "data", StringType(), required=False))
+    table = pa.table({"data": ["a", "b"]})
+    properties = {f"{TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX}.data": "true"}
+    file_path = tmp_path / "bloom.parquet"
+
+    with patch("pyiceberg.io.pyarrow.pa.__version__", "24.0.0"), pytest.warns(UserWarning, match="requires pyarrow >= 25.0.0"):
+        writer = ParquetFormatModel().create_writer(PyArrowFileIO().new_output(str(file_path)), schema, properties)
+        writer.write(table)
+        writer.close()
+
+    row_group = pq.ParquetFile(file_path).metadata.row_group(0)
+    assert row_group.column(0).bloom_filter_offset is None
