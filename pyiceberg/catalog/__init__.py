@@ -366,7 +366,12 @@ def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> No
     """
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
-        for entry in manifest_file.fetch_manifest_entry(io, discard_deleted=False):
+        try:
+            entries = manifest_file.fetch_manifest_entry(io, discard_deleted=False)
+        except FileNotFoundError:
+            logger.debug(f"Manifest file already deleted: {manifest_file.manifest_path}")
+            continue
+        for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
                 try:
@@ -1037,7 +1042,11 @@ class MetastoreCatalog(Catalog, ABC):
         manifest_lists_to_delete = set()
         manifests_to_delete: list[ManifestFile] = []
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            try:
+                manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            except FileNotFoundError:
+                logger.debug(f"Manifest list file already deleted: {snapshot.manifest_list}")
+                continue
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
