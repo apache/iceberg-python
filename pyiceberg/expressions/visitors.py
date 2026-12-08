@@ -931,6 +931,9 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 else AlwaysFalse()
             )
 
+        return self._visit_present_column(predicate, file_column_name)
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
         if isinstance(predicate, BoundUnaryPredicate):
             return predicate.as_unbound(file_column_name)
         elif isinstance(predicate, BoundLiteralPredicate):
@@ -941,10 +944,32 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
             raise ValueError(f"Unsupported predicate: {predicate}")
 
 
+class _MissingColumnResolver(_ColumnNameTranslator):
+    """Resolves predicates on columns missing from the file, keeping the other predicates bound.
+
+    The predicates on columns present in the file keep the field types they were bound to, so their literals are not
+    narrowed to the types of a file written before a type promotion.
+    """
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        return predicate
+
+
 def translate_column_names(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
     return visit(expr, _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
+
+
+def resolve_missing_columns(
+    expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
+) -> BooleanExpression:
+    """Replace predicates on columns missing from the file with constants.
+
+    Predicates on columns present in the file stay bound to the schema they were bound to, so literals keep the
+    table's types instead of being narrowed to an older file's types after type promotion.
+    """
+    return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
 
 class _ExpressionFieldIDs(BooleanExpressionVisitor[set[int]]):

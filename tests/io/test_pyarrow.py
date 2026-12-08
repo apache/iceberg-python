@@ -1166,6 +1166,70 @@ def test_row_filter_decimal_literal_wider_than_column(catalog: InMemoryCatalog) 
         assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
 
 
+def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
+    """Filters compare in the table's types, not in the file's types after a type promotion."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+            NestedField(3, "amt", DecimalType(5, 2), required=False),
+        ),
+    )
+    table.append(
+        pa.table(
+            {
+                "id": pa.array([1, 2], pa.int64()),
+                "f": pa.array([0.1, 2.5], pa.float32()),
+                "amt": pa.array([Decimal("1.00"), Decimal("999.99")], pa.decimal128(5, 2)),
+            }
+        )
+    )
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+        update.update_column("amt", DecimalType(12, 2))
+    table = catalog.load_table("default.test_row_filter_after_type_promotion")
+
+    # Float32 0.1 is stored as 0.10000000149011612, which is greater than and not equal to the double 0.1
+    for row_filter, expected in [
+        ("f > 0.1", [1, 2]),
+        ("f != 0.1", [1, 2]),
+        ("f = 0.1", []),
+        ("f < 0.1", []),
+        ("f > 0.1 AND id = 2", [2]),
+        ("NOT (f > 0.1)", []),
+        ("amt < 1000.00", [1, 2]),
+        ("amt > 1.00", [2]),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:
+    """Filters keep the table's types after the promoted column is also renamed."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion_and_rename",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "f": pa.array([0.1, 2.5], pa.float32())}))
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+    with table.update_schema() as update:
+        update.rename_column("f", "g")
+    table = catalog.load_table("default.test_row_filter_after_type_promotion_and_rename")
+
+    for row_filter, expected in [
+        ("g > 0.1", [1, 2]),
+        ("g != 0.1", [1, 2]),
+        ("g = 0.1", []),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
 @pytest.fixture
 def schema_int() -> Schema:
     return Schema(NestedField(1, "id", IntegerType(), required=False))
