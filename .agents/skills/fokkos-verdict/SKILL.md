@@ -1,5 +1,5 @@
 ---
-name: fokko-review
+name: fokkos-verdict
 description: Review an apache/iceberg-python pull request (or the local branch diff) the way Fokko Driesprong reviews, covering what he checks, what he blocks on, and how he words comments. Use when asked for a "Fokko review", to review a PyIceberg PR "like Fokko", or to pre-review a branch before asking Fokko. Produces draft comments only and never posts to GitHub without explicit approval.
 ---
 

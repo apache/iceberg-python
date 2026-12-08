@@ -107,7 +107,7 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 
 ## Skills
 
-Project skills live in `.agents/skills/` (symlinked as `.claude/skills/`). For a Fokko-style PR review, follow `.agents/skills/fokko-review/SKILL.md`.
+Project skills live in `.agents/skills/` (symlinked as `.claude/skills/`). For a Fokko-style PR review, follow `.agents/skills/fokkos-verdict/SKILL.md`.
 
 ## PR & Commit Conventions
 
