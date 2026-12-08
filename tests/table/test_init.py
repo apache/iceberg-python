@@ -16,6 +16,7 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 import json
+import re
 import uuid
 from copy import copy
 from pathlib import Path
@@ -2759,6 +2760,76 @@ def test_add_snapshot_update_keeps_next_row_id_unset_below_v3(table_v2: Table) -
 
     new_metadata = update_table_metadata(table_v2.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
     assert "next-row-id" not in json.loads(new_metadata.model_dump_json())
+
+
+@pytest.mark.parametrize("table", [lf("table_v1"), lf("table_v2")])
+def test_add_snapshot_update_rejects_v3_fields_before_v3(table: Table) -> None:
+    cases: list[tuple[int | None, int | None, str | None, list[str]]] = [
+        (0, None, None, ["first-row-id"]),
+        (None, 0, None, ["added-rows"]),
+        (None, None, "key-1", ["key-id"]),
+        (2, 10, "key-1", ["added-rows", "first-row-id", "key-id"]),
+    ]
+
+    for first_row_id, added_rows, key_id, expected_fields in cases:
+        new_snapshot = Snapshot(
+            snapshot_id=25,
+            parent_snapshot_id=table.metadata.current_snapshot_id,
+            sequence_number=table.metadata.next_sequence_number(),
+            timestamp_ms=1602638593590,
+            manifest_list="s3:/a/b/c.avro",
+            summary=Summary(Operation.APPEND),
+            schema_id=table.metadata.current_schema_id,
+            first_row_id=first_row_id,
+            added_rows=added_rows,
+            key_id=key_id,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape(f"Invalid snapshot fields for v{table.format_version}: {expected_fields}"),
+        ):
+            update_table_metadata(table.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+
+
+def test_add_snapshot_update_allows_v3_fields_on_v3(table_v3: Table) -> None:
+    new_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=200,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+
+    new_metadata = update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+    assert new_metadata.snapshots[-1].key_id == "key-1"
+    assert new_metadata.snapshots[-1].first_row_id == 2
+    assert new_metadata.snapshots[-1].added_rows == 10
+    assert new_metadata.next_row_id == 11
+
+
+def test_remove_snapshot_with_v3_fields_before_v3(table_v2: Table) -> None:
+    invalid_snapshot = Snapshot(
+        snapshot_id=999,
+        parent_snapshot_id=table_v2.metadata.current_snapshot_id,
+        sequence_number=table_v2.metadata.next_sequence_number(),
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=table_v2.metadata.current_schema_id,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+    base_metadata = table_v2.metadata.model_copy(update={"snapshots": [*table_v2.metadata.snapshots, invalid_snapshot]})
+
+    new_metadata = update_table_metadata(base_metadata, (RemoveSnapshotsUpdate(snapshot_ids=[999]),))
+    assert new_metadata.snapshot_by_id(999) is None
 
 
 def model_roundtrips(model: BaseModel) -> bool:
