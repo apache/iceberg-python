@@ -20,6 +20,7 @@ import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -1399,12 +1400,6 @@ def test_integer_in_above_limit(schema: Schema, manifest: ManifestFile) -> None:
 
 
 def test_manifest_eval_in_reuses_sorted_literals_and_handles_missing_upper_bound(schema: Schema) -> None:
-    evaluator = _ManifestEvalVisitor(
-        schema,
-        Or(In(Reference("id"), {10, 50, 90}), In(Reference("id"), {200, 300})),
-        case_sensitive=True,
-    )
-
     def _id_manifest(lower: int | None, upper: int | None) -> ManifestFile:
         return _to_manifest_file(
             PartitionFieldSummary.from_args(
@@ -1415,14 +1410,24 @@ def test_manifest_eval_in_reuses_sorted_literals_and_handles_missing_upper_bound
             )
         )
 
-    assert not evaluator.eval(_id_manifest(0, 9)), "All literals above upper bound"
-    assert evaluator.eval(_id_manifest(10, 20)), "Matches lower bound"
-    assert not evaluator.eval(_id_manifest(11, 49)), "Literals straddle bounds with no overlap"
-    assert evaluator.eval(_id_manifest(40, 60)), "Matches interior literal"
-    assert evaluator.eval(_id_manifest(250, 300)), "Matches second In branch in Or"
-    assert not evaluator.eval(_id_manifest(301, 400)), "All literals below lower bound"
-    assert evaluator.eval(_id_manifest(90, None)), "Missing upper bound with literal >= lower bound"
-    assert not evaluator.eval(_id_manifest(301, None)), "Missing upper bound with all literals < lower bound"
+    with patch("pyiceberg.expressions.visitors.sorted", wraps=sorted, create=True) as mock_sorted:
+        evaluator = _ManifestEvalVisitor(
+            schema,
+            Or(In(Reference("id"), {10, 50, 90}), In(Reference("id"), {200, 300})),
+            case_sensitive=True,
+        )
+        assert mock_sorted.call_count == 2, "Each In predicate should be sorted once at evaluator init"
+
+        assert not evaluator.eval(_id_manifest(0, 9)), "All literals above upper bound"
+        assert evaluator.eval(_id_manifest(10, 20)), "Matches lower bound"
+        assert not evaluator.eval(_id_manifest(11, 49)), "Literals straddle bounds with no overlap"
+        assert evaluator.eval(_id_manifest(40, 60)), "Matches interior literal"
+        assert evaluator.eval(_id_manifest(250, 300)), "Matches second In branch in Or"
+        assert not evaluator.eval(_id_manifest(301, 400)), "All literals below lower bound"
+        assert evaluator.eval(_id_manifest(90, None)), "Missing upper bound with literal >= lower bound"
+        assert not evaluator.eval(_id_manifest(301, None)), "Missing upper bound with all literals < lower bound"
+
+        assert mock_sorted.call_count == 2, "Cached sorted literals should be reused across eval() calls"
 
 
 def test_integer_not_in(schema: Schema, manifest: ManifestFile) -> None:
