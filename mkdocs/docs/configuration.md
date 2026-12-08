@@ -925,6 +925,29 @@ catalog:
 
 <!-- prettier-ignore-end -->
 
+### Hadoop Catalog
+
+`HadoopCatalog` reads tables from a warehouse with no metastore, using the layout of Java's HadoopCatalog: a table lives at `<warehouse>/<namespace>.db/<table>` and its metadata at `metadata/v<n>.metadata.json`, with `metadata/version-hint.text` naming the current version.
+
+```yaml
+catalog:
+  default:
+    type: hadoop
+    warehouse: /tmp/warehouse
+```
+
+```python
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog("default")
+table = catalog.load_table("default.tbl")
+
+# A table can also be opened by its location, without a warehouse
+table = catalog.load_table("s3://bucket/default.db/tbl")
+```
+
+The catalog is read-only: creating, committing, dropping, renaming and listing tables and namespaces are not implemented yet. Tables without a `version-hint.text` cannot be loaded.
+
 ### Custom Catalog Implementations
 
 If you want to load any custom catalog implementation, you can set catalog configurations like the following:
