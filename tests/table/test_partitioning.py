@@ -236,6 +236,21 @@ def test_partition_from_path_field_name_mismatch() -> None:
     assert spec.partition_from_path("s3://bucket/table/data/wrong=hello/00000-0.parquet", schema) is None
 
 
+def test_partition_from_path_field_name_case_insensitive() -> None:
+    schema = Schema(NestedField(field_id=1, name="i", field_type=IntegerType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="i"), spec_id=0)
+
+    assert spec.partition_from_path("s3://bucket/table/data/I=123/00000-0.parquet", schema) == Record(123)
+
+
+def test_partition_from_path_unparsable_value() -> None:
+    schema = Schema(NestedField(field_id=1, name="dt", field_type=DateType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"), spec_id=0)
+
+    # calendar string for a date column is not supported yet
+    assert spec.partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
+
+
 def test_partition_from_path_bucket_transform() -> None:
     schema = Schema(NestedField(field_id=1, name="int", field_type=IntegerType(), required=True))
     spec = PartitionSpec(

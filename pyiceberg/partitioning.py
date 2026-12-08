@@ -303,11 +303,15 @@ class PartitionSpec(IcebergBaseModel):
         for partition_field, segment, field_type in zip(self.fields, partition_segments, field_types, strict=True):
             key, _, raw_value = segment.partition("=")
             key = unquote_plus(key)
-            if key != partition_field.name:
+            if key.lower() != partition_field.name.lower():
                 return None
 
             value_str = unquote_plus(raw_value)
-            value = partition_to_py(field_type.field_type, value_str) if value_str else None
+            try:
+                value = partition_to_py(field_type.field_type, value_str) if value_str else None
+            except (ValueError, ArithmeticError):
+                # e.g. calendar strings for date/time types are not supported yet
+                return None
             values.append(value)
 
         return Record(*values)
