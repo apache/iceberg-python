@@ -136,6 +136,8 @@ HIVE_KERBEROS_SERVICE_HOST = "hive.kerberos-service-host"
 
 LOCK_CHECK_MIN_WAIT_TIME = "lock-check-min-wait-time"
 LOCK_CHECK_MAX_WAIT_TIME = "lock-check-max-wait-time"
+LOCK_CHECK_MIN_WAIT_TIME_MS = "iceberg.hive.lock-check-min-wait-ms"
+LOCK_CHECK_MAX_WAIT_TIME_MS = "iceberg.hive.lock-check-max-wait-ms"
 LOCK_CHECK_RETRIES = "lock-check-retries"
 DEFAULT_LOCK_CHECK_MIN_WAIT_TIME = 0.1  # 100 milliseconds
 DEFAULT_LOCK_CHECK_MAX_WAIT_TIME = 60  # 1 min
@@ -144,6 +146,19 @@ DO_NOT_UPDATE_STATS = "DO_NOT_UPDATE_STATS"
 DO_NOT_UPDATE_STATS_DEFAULT = "true"
 
 logger = logging.getLogger(__name__)
+
+
+def _lock_check_wait_time(
+    properties: Properties,
+    seconds_property: str,
+    milliseconds_property: str,
+    default: float,
+) -> float:
+    if (seconds := property_as_float(properties, seconds_property)) is not None:
+        return seconds
+    if (milliseconds := property_as_float(properties, milliseconds_property)) is not None:
+        return milliseconds / 1000
+    return default
 
 
 class _HiveClient:
@@ -305,8 +320,12 @@ class HiveCatalog(MetastoreCatalog):
         self._client = self._create_hive_client(properties)
         self._hive2_compatible = property_as_bool(properties, HIVE2_COMPATIBLE, HIVE2_COMPATIBLE_DEFAULT)
 
-        self._lock_check_min_wait_time = property_as_float(properties, LOCK_CHECK_MIN_WAIT_TIME, DEFAULT_LOCK_CHECK_MIN_WAIT_TIME)
-        self._lock_check_max_wait_time = property_as_float(properties, LOCK_CHECK_MAX_WAIT_TIME, DEFAULT_LOCK_CHECK_MAX_WAIT_TIME)
+        self._lock_check_min_wait_time = _lock_check_wait_time(
+            properties, LOCK_CHECK_MIN_WAIT_TIME, LOCK_CHECK_MIN_WAIT_TIME_MS, DEFAULT_LOCK_CHECK_MIN_WAIT_TIME
+        )
+        self._lock_check_max_wait_time = _lock_check_wait_time(
+            properties, LOCK_CHECK_MAX_WAIT_TIME, LOCK_CHECK_MAX_WAIT_TIME_MS, DEFAULT_LOCK_CHECK_MAX_WAIT_TIME
+        )
         self._lock_check_retries = property_as_float(
             properties,
             LOCK_CHECK_RETRIES,

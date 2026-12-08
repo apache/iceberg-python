@@ -145,6 +145,16 @@ def _pyiceberg_transform_wrapper(
     return _transform
 
 
+def _decode_dictionary(array: "ArrayLike") -> "ArrayLike":
+    pa = try_import("pyarrow")
+
+    if isinstance(array, pa.Array) and pa.types.is_dictionary(array.type):
+        return array.dictionary_decode()
+    if isinstance(array, pa.ChunkedArray) and pa.types.is_dictionary(array.type):
+        return pa.chunked_array([chunk.dictionary_decode() for chunk in array.iterchunks()])
+    return array
+
+
 class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
     """Transform base class for concrete transforms.
 
@@ -383,7 +393,8 @@ class BucketTransform(Transform[S, int]):
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.bucket, self._num_buckets)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.bucket, self._num_buckets)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class TimeResolution(IntEnum):
@@ -498,7 +509,8 @@ class YearTransform(TimeTransform[S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pa = try_import("pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.year, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.year, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class MonthTransform(TimeTransform[S]):
@@ -559,7 +571,8 @@ class MonthTransform(TimeTransform[S]):
         pa = try_import("pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.month, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.month, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class DayTransform(TimeTransform[S]):
@@ -628,7 +641,8 @@ class DayTransform(TimeTransform[S]):
         pa = try_import("pyarrow", extras_name="pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.day, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.day, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class HourTransform(TimeTransform[S]):
@@ -680,7 +694,8 @@ class HourTransform(TimeTransform[S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.hour)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.hour)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 def _base64encode(buffer: bytes) -> str:
@@ -906,7 +921,8 @@ class TruncateTransform(Transform[S, S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.truncate, self._width)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.truncate, self._width)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 @singledispatch
