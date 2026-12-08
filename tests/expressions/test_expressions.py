@@ -62,7 +62,7 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, literal
+from pyiceberg.expressions.literals import Literal, TimeLiteral, TimestamptzLiteral, literal
 from pyiceberg.expressions.visitors import _from_byte_buffer
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
@@ -77,6 +77,7 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestamptzType,
 )
 
 
@@ -789,6 +790,39 @@ def test_not_json_serialization_and_deserialization() -> None:
     not_expr = Not(GreaterThan("a", 22))
     json_str = not_expr.model_dump_json()
     assert json_str == """{"type":"not","child":{"term":"a","type":"gt","value":22}}"""
+
+
+def test_time_predicate_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    """ISO-8601 time JSON binds back to the original TimeLiteral."""
+    cases = (
+        (TimeLiteral(36_930_123_456), '{"term":"time","type":"eq","value":"10:15:30.123456"}'),
+        (TimeLiteral(0), '{"term":"time","type":"eq","value":"00:00:00"}'),
+    )
+    for original, expected_json in cases:
+        json_str = EqualTo("time", original).model_dump_json()
+        assert json_str == expected_json
+        # The value has no type tag, so parsing yields a StringLiteral. Binding to the time column restores it.
+        bound = BooleanExpression.model_validate_json(json_str).bind(table_schema_with_all_types)
+        assert isinstance(bound, BoundEqualTo)
+        assert type(bound.literal) is TimeLiteral
+        assert bound.literal == original
+
+
+def test_timestamptz_predicate_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    """Timestamptz JSON keeps +00:00 and binds back to the same UTC microseconds."""
+    utc = literal("2007-12-03T10:15:30.123456+00:00").to(TimestamptzType())
+    shifted = literal("2017-08-18T14:21:01.919234-07:00").to(TimestamptzType())
+    cases = (
+        (utc, '{"term":"timestamptz","type":"eq","value":"2007-12-03T10:15:30.123456+00:00"}'),
+        (shifted, '{"term":"timestamptz","type":"eq","value":"2017-08-18T21:21:01.919234+00:00"}'),
+    )
+    for original, expected_json in cases:
+        json_str = EqualTo("timestamptz", original).model_dump_json()
+        assert json_str == expected_json
+        bound = BooleanExpression.model_validate_json(json_str).bind(table_schema_with_all_types)
+        assert isinstance(bound, BoundEqualTo)
+        assert type(bound.literal) is TimestamptzLiteral
+        assert bound.literal == original
 
 
 def test_always_true() -> None:
