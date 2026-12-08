@@ -292,6 +292,17 @@ class _TableMetadataUpdateContext:
             update.sort_order.order_id == sort_order_id for update in self._updates if isinstance(update, AddSortOrderUpdate)
         )
 
+    def intermediate_snapshot_ids(self, current_snapshot_id: int | None) -> set[int]:
+        """Return the added snapshots that were set as the current snapshot, but replaced by a later update."""
+        return {
+            update.snapshot_id
+            for update in self._updates
+            if isinstance(update, SetSnapshotRefUpdate)
+            and update.ref_name == MAIN_BRANCH
+            and update.snapshot_id != current_snapshot_id
+            and self.is_added_snapshot(update.snapshot_id)
+        }
+
     def has_changes(self) -> bool:
         return len(self._updates) > 0
 
@@ -356,6 +367,11 @@ def _(update: SetPropertiesUpdate, base_metadata: TableMetadata, context: _Table
     properties = dict(base_metadata.properties)
     properties.update(update.updates)
 
+    if properties == base_metadata.properties:
+        # Every key already has the requested value, so there is no change to record. Recording the
+        # update anyway would bump last_updated_ms and defeat the catalogs' skip-commit check.
+        return base_metadata
+
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
 
@@ -367,7 +383,8 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 
     properties = dict(base_metadata.properties)
     for key in update.removals:
-        properties.pop(key)
+        # Ignore keys that aren't set, since a concurrent commit may have removed them
+        properties.pop(key, None)
 
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
@@ -375,6 +392,7 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 
 @_apply_table_update.register(AddSchemaUpdate)
 def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    update.schema_.check_format_version_compatibility(base_metadata.format_version)
     metadata_updates: dict[str, Any] = {
         "last_column_id": max(base_metadata.last_column_id, update.schema_.highest_field_id),
         "schemas": base_metadata.schemas + [update.schema_],
@@ -465,6 +483,18 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
+    elif base_metadata.format_version < 3:
+        invalid_fields = [
+            field_name
+            for field_name, value in (
+                ("added-rows", update.snapshot.added_rows),
+                ("first-row-id", update.snapshot.first_row_id),
+                ("key-id", update.snapshot.key_id),
+            )
+            if value is not None
+        ]
+        if invalid_fields:
+            raise ValueError(f"Invalid snapshot fields for v{base_metadata.format_version}: {invalid_fields}")
     elif base_metadata.format_version >= 3 and update.snapshot.first_row_id is None:
         raise ValueError("Cannot add snapshot without first row id")
     elif (
@@ -534,6 +564,12 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
 
 @_apply_table_update.register(RemoveSnapshotsUpdate)
 def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    if not update.snapshot_ids:
+        # Nothing is removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
+
     for remove_snapshot_id in update.snapshot_ids:
         if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
@@ -754,6 +790,11 @@ def update_table_metadata(
 
     for update in updates:
         new_metadata = _apply_table_update(update, new_metadata, context)
+
+    # Intermediate snapshots are never committed as the current snapshot, so they are not part of the history
+    if intermediate_snapshot_ids := context.intermediate_snapshot_ids(new_metadata.current_snapshot_id):
+        snapshot_log = [entry for entry in new_metadata.snapshot_log if entry.snapshot_id not in intermediate_snapshot_ids]
+        new_metadata = new_metadata.model_copy(update={"snapshot_log": snapshot_log})
 
     # last_updated_ms must not precede the base's, which becomes the latest metadata-log entry
     if context.has_changes():

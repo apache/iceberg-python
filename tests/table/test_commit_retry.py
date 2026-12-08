@@ -15,9 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 import uuid
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.catalog import Catalog
@@ -95,6 +98,28 @@ def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
     refreshed = catalog.load_table("default.retry_test")
     result = refreshed.scan().to_arrow()
     assert len(result) == 6
+
+
+def test_concurrent_add_files_retry_rechecks_duplicate_paths(catalog: Catalog, tmp_path: Path) -> None:
+    """A retried add_files call rejects a file committed concurrently."""
+    catalog.create_namespace("default")
+    catalog.create_table("default.add_files_retry_test", schema=_test_schema())
+
+    import pyarrow as pa
+
+    data_file = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"x": [1, 2]}), data_file)
+
+    tbl1 = catalog.load_table("default.add_files_retry_test")
+    tbl2 = catalog.load_table("default.add_files_retry_test")
+
+    tbl1.add_files([str(data_file)])
+
+    with pytest.raises(ValidationException, match="Cannot add files that are already referenced by table"):
+        tbl2.add_files([str(data_file)])
+
+    refreshed = catalog.load_table("default.add_files_retry_test")
+    assert refreshed.scan().to_arrow()["x"].to_pylist() == [1, 2]
 
 
 def test_no_retry_without_snapshot_producers(catalog: Catalog) -> None:
@@ -992,14 +1017,15 @@ def test_validate_concurrency_skips_when_commit_window_is_empty(catalog: Catalog
     # CommitWindow where base == head means no concurrent commits occurred
     assert table.metadata.current_snapshot_id is not None
     current = table.metadata.snapshot_by_id(table.metadata.current_snapshot_id)
-    producer._commit_window = CommitWindow(base=current, head=current)
+    assert current is not None
+    producer._commit_window = CommitWindow(head=current, base_id=current.snapshot_id)
 
     # Should not raise (validation is skipped)
     producer._validate_concurrency()
 
 
-def test_validate_concurrency_raises_on_missing_starting_snapshot(catalog: Catalog) -> None:
-    """CommitWindow.resolve should raise when starting_snapshot_id cannot be resolved."""
+def test_commit_window_keeps_missing_starting_snapshot_id(catalog: Catalog) -> None:
+    """CommitWindow.resolve should record a starting snapshot the refreshed metadata does not expose."""
     catalog.create_namespace("default")
     schema = _test_schema()
     table = catalog.create_table("default.missing_starting_test", schema=schema)
@@ -1010,8 +1036,159 @@ def test_validate_concurrency_raises_on_missing_starting_snapshot(catalog: Catal
 
     from pyiceberg.table.update.snapshot import CommitWindow
 
-    with pytest.raises(ValidationException, match="Cannot find starting snapshot"):
-        CommitWindow.resolve(table.metadata, base_id=99999999, branch="main")
+    window = CommitWindow.resolve(table.metadata, base_id=99999999, branch="main")
+
+    assert window.base_id == 99999999
+    assert window.head is not None
+    assert not window.is_empty()
+
+
+def _hiding_snapshots(rebuild: Any, hidden_ids: Callable[[Any], set[int]]) -> Any:
+    def patched_rebuild(self_tx: Any) -> None:
+        metadata_cls = type(self_tx._table.metadata)
+        original_snapshot_by_id = metadata_cls.snapshot_by_id
+        hidden = hidden_ids(self_tx)
+
+        def snapshot_by_id(self_md: Any, snapshot_id: int) -> Any:
+            return None if snapshot_id in hidden else original_snapshot_by_id(self_md, snapshot_id)
+
+        with patch.object(metadata_cls, "snapshot_by_id", snapshot_by_id):
+            rebuild(self_tx)
+
+    return patched_rebuild
+
+
+def _hiding_starting_snapshot(rebuild: Any) -> Any:
+    """Hide only the starting snapshot, as a catalog that keeps older history but drops the base would."""
+
+    def hidden_ids(self_tx: Any) -> set[int]:
+        return {self_tx._snapshot_producers[0]._starting_snapshot_id}
+
+    return _hiding_snapshots(rebuild, hidden_ids)
+
+
+def _hiding_all_but_head(rebuild: Any) -> Any:
+    """Expose only the current snapshot, as a catalog with no reachable history would."""
+
+    def hidden_ids(self_tx: Any) -> set[int]:
+        metadata = self_tx._table.metadata
+        return {snapshot.snapshot_id for snapshot in metadata.snapshots if snapshot.snapshot_id != metadata.current_snapshot_id}
+
+    return _hiding_snapshots(rebuild, hidden_ids)
+
+
+def test_append_retry_without_starting_snapshot(catalog: Catalog) -> None:
+    """An append retries on catalogs that only expose the current snapshot."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_append_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_append_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_append_test")
+    tbl2 = catalog.load_table("default.hidden_history_append_test")
+
+    tbl1.append(df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+        tbl2.append(df)
+
+    assert len(catalog.load_table("default.hidden_history_append_test").scan().to_arrow()) == 9
+
+
+def test_delete_retry_without_starting_snapshot_succeeds(catalog: Catalog) -> None:
+    """A delete retries when the history between the starting snapshot and the head is still reachable."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    other_df = pa.table({"x": [10, 20, 30]})
+    table = catalog.load_table("default.hidden_history_delete_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_test")
+
+    tbl1.append(other_df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        tbl2.delete("x == 1")
+
+    result = catalog.load_table("default.hidden_history_delete_test").scan().to_arrow()
+    assert sorted(result.column("x").to_pylist()) == [2, 3, 10, 20, 30]
+
+
+def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog: Catalog) -> None:
+    """A delete still detects a conflicting commit when the starting snapshot is hidden."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_conflict_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_delete_conflict_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_conflict_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_conflict_test")
+
+    tbl1.delete("x == 1")
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        with pytest.raises(ValidationException, match="Deleted data files were found matching the filter"):
+            tbl2.delete("x == 1")
+
+
+def test_delete_retry_without_history_raises_validation_exception(catalog: Catalog) -> None:
+    """A delete cannot validate when two concurrent commits leave the history unresolvable."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_unresolvable_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    tbl3 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+
+    tbl1.append(df)
+    tbl2.append(df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+        with pytest.raises(ValidationException, match="Cannot determine history between starting snapshot"):
+            tbl3.delete("x == 1")
 
 
 def test_mixed_delete_overwrite_retries_successfully(catalog: Catalog) -> None:
@@ -1555,8 +1732,11 @@ def test_negative_wait_properties_do_not_mask_commit_failure(catalog: Catalog) -
     assert len(result) == 6
 
 
-def _commit_outcomes(catalog: Catalog, *outcomes: str) -> Any:
-    """Simulate a commit failing before ("conflict") or after ("lost") the catalog applied it."""
+def _commit_outcomes(catalog: Catalog, *outcomes: str, after_lost: Callable[[], None] | None = None) -> Any:
+    """Simulate a commit failing before ("conflict") or after ("lost") the catalog applied it.
+
+    ``after_lost`` runs between a lost commit and its response, for example to make a concurrent commit.
+    """
     real_commit = catalog.commit_table
     remaining = iter(outcomes)
 
@@ -1566,6 +1746,8 @@ def _commit_outcomes(catalog: Catalog, *outcomes: str) -> Any:
             raise CommitFailedException("concurrent update")
         result = real_commit(*args, **kwargs)
         if outcome == "lost":
+            if after_lost is not None:
+                after_lost()
             raise CommitFailedException("response lost after the commit landed")
         return result
 
@@ -1613,6 +1795,117 @@ def test_lost_response_on_the_final_retry_keeps_the_landed_snapshot(catalog: Cat
         table.append(pa.table({"x": [1, 2, 3]}))
 
     _assert_single_readable_snapshot(catalog, "default.lost_response_final_retry", [{"x": 1}, {"x": 2}, {"x": 3}])
+
+
+def test_lost_response_on_overwrite_of_an_empty_table_keeps_the_landed_snapshot(catalog: Catalog) -> None:
+    """A producer that stages no snapshot must not make the landed-attempt check fail."""
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.lost_response_empty_overwrite", schema=_test_schema())
+
+    import pyarrow as pa
+
+    with _commit_outcomes(catalog, "lost"), pytest.warns(UserWarning, match="Delete operation did not match any records"):
+        table.overwrite(pa.table({"x": [1, 2, 3]}))
+
+    _assert_single_readable_snapshot(catalog, "default.lost_response_empty_overwrite", [{"x": 1}, {"x": 2}, {"x": 3}])
+
+
+def test_lost_response_on_empty_table_overwrite_before_any_retry_keeps_the_landed_snapshot(catalog: Catalog) -> None:
+    """The landed attempt is detected before the retry budget is consulted."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.lost_response_empty_overwrite_no_retries",
+        schema=_test_schema(),
+        properties={TableProperties.COMMIT_NUM_RETRIES: "0"},
+    )
+
+    import pyarrow as pa
+
+    with _commit_outcomes(catalog, "lost"), pytest.warns(UserWarning, match="Delete operation did not match any records"):
+        table.overwrite(pa.table({"x": [1, 2, 3]}))
+
+    _assert_single_readable_snapshot(catalog, "default.lost_response_empty_overwrite_no_retries", [{"x": 1}, {"x": 2}, {"x": 3}])
+
+
+def test_lost_response_after_another_writer_expires_the_first_snapshot_keeps_the_landed_commit(catalog: Catalog) -> None:
+    """A landed commit is detected even if another writer expired one of its snapshots before the check."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_first_snapshot_expired"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={TableProperties.COMMIT_NUM_RETRIES: "0"})
+
+    # Two appends add two snapshots, and once both are committed no ref points at the first
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    first_snapshot_id = txn.table_metadata.current_snapshot_id
+    assert first_snapshot_id is not None
+    txn.append(pa.table({"x": [2]}))
+
+    def expire_first_snapshot() -> None:
+        catalog.load_table(identifier).maintenance.expire_snapshots().by_id(first_snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "lost", after_lost=expire_first_snapshot):
+        txn.commit_transaction()
+
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 2]
+
+
+def test_lost_response_after_another_writer_expires_the_first_snapshot_is_not_committed_twice(catalog: Catalog) -> None:
+    """With retries left, a landed commit whose first snapshot was expired is not committed again."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_first_snapshot_expired_with_retries"
+    table = catalog.create_table(
+        identifier,
+        schema=_test_schema(),
+        properties={
+            TableProperties.COMMIT_NUM_RETRIES: "1",
+            TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1",
+            TableProperties.COMMIT_MAX_RETRY_WAIT_MS: "2",
+        },
+    )
+
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    first_snapshot_id = txn.table_metadata.current_snapshot_id
+    assert first_snapshot_id is not None
+    txn.append(pa.table({"x": [2]}))
+
+    def expire_first_snapshot() -> None:
+        catalog.load_table(identifier).maintenance.expire_snapshots().by_id(first_snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "lost", after_lost=expire_first_snapshot):
+        txn.commit_transaction()
+
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 2]
+
+
+def test_lost_response_after_another_writer_expires_the_last_snapshot_keeps_the_landed_commit(catalog: Catalog) -> None:
+    """A landed commit is detected when only its first snapshot is left, after another writer commits on top."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    identifier = "default.lost_response_last_snapshot_expired"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={TableProperties.COMMIT_NUM_RETRIES: "0"})
+
+    txn = table.transaction()
+    txn.append(pa.table({"x": [1]}))
+    txn.append(pa.table({"x": [2]}))
+    last_snapshot_id = txn.table_metadata.current_snapshot_id
+    assert last_snapshot_id is not None
+
+    # Once another writer commits on top, no ref points at the transaction's last snapshot either
+    def append_on_top_and_expire_last_snapshot() -> None:
+        other = catalog.load_table(identifier)
+        other.append(pa.table({"x": [9]}))
+        other.maintenance.expire_snapshots().by_id(last_snapshot_id).commit()
+
+    with _commit_outcomes(catalog, "lost", after_lost=append_on_top_and_expire_last_snapshot):
+        txn.commit_transaction()
+
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [1, 2, 9]
 
 
 def test_unreadable_commit_outcome_raises_commit_state_unknown(catalog: Catalog) -> None:

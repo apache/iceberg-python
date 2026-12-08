@@ -68,6 +68,11 @@ INITIAL_PARTITION_SPEC_ID = 0
 PARTITION_FIELD_ID_START: int = 1000
 
 
+def _url_encode(value: str) -> str:
+    # Unlike quote_plus, java.net.URLEncoder leaves "*" as is and escapes "~"
+    return quote_plus(value, safe="*").replace("~", "%7E")
+
+
 class PartitionField(IcebergBaseModel):
     """PartitionField represents how one partition value is derived from the source column via transformation.
 
@@ -232,7 +237,7 @@ class PartitionSpec(IcebergBaseModel):
         for field in self.fields:
             if source_field := schema_ids.get(field.source_id):
                 result_type = field.transform.result_type(source_field.field_type)
-                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=source_field.required))
+                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=False))
             else:
                 # Since the source field has been drop we cannot determine the type
                 nested_fields.append(NestedField(field.field_id, field.name, UnknownType()))
@@ -248,8 +253,8 @@ class PartitionSpec(IcebergBaseModel):
             partition_field = self.fields[pos]
             value_str = partition_field.transform.to_human_string(field_types[pos].field_type, value=data[pos])
 
-            value_strs.append(quote_plus(value_str, safe=""))
-            field_strs.append(quote_plus(partition_field.name, safe=""))
+            value_strs.append(_url_encode(value_str))
+            field_strs.append(_url_encode(partition_field.name))
 
         path = "/".join([field_str + "=" + value_str for field_str, value_str in zip(field_strs, value_strs, strict=True)])
         return path
@@ -465,13 +470,9 @@ class PartitionKey:
     def partition(self) -> Record:  # partition key transformed with iceberg internal representation as input
         iceberg_typed_key_values = []
         for raw_partition_field_value in self.field_values:
-            partition_fields = self.partition_spec.source_id_to_fields_map[raw_partition_field_value.field.source_id]
-            if len(partition_fields) != 1:
-                raise ValueError(f"Cannot have redundant partitions: {partition_fields}")
-            partition_field = partition_fields[0]
             iceberg_typed_key_values.append(
                 partition_record_value(
-                    partition_field=partition_field,
+                    partition_field=raw_partition_field_value.field,
                     value=raw_partition_field_value.value,
                     schema=self.schema,
                 )
