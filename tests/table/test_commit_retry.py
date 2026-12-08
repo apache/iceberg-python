@@ -2000,14 +2000,17 @@ def test_conflict_after_many_snapshots_bounds_manifest_list_reads_in_attempt_lan
         table.append(pa.table({"x": [v]}))
 
     def run_conflicting_append_and_count_reads(stale_table: Table) -> tuple[int, int]:
+        import pyiceberg.table as _table_module
+
+        runtime_transaction = _table_module.Transaction
         manifest_list_reads = 0
         manifest_entry_reads = 0
         in_attempt_landed = False
-        orig_attempt_landed = Transaction._attempt_landed
+        orig_attempt_landed = runtime_transaction._attempt_landed
         orig_manifests = Snapshot.manifests
         orig_fetch_entries = ManifestFile.fetch_manifest_entry
 
-        def tracked_attempt_landed(tx: Transaction) -> bool:
+        def tracked_attempt_landed(tx: Any) -> bool:
             nonlocal in_attempt_landed
             in_attempt_landed = True
             try:
@@ -2028,7 +2031,7 @@ def test_conflict_after_many_snapshots_bounds_manifest_list_reads_in_attempt_lan
             return orig_fetch_entries(self_mf, *args, **kwargs)
 
         with (
-            patch.object(Transaction, "_attempt_landed", tracked_attempt_landed),
+            patch.object(runtime_transaction, "_attempt_landed", tracked_attempt_landed),
             patch.object(Snapshot, "manifests", tracked_manifests),
             patch.object(ManifestFile, "fetch_manifest_entry", tracked_fetch_entries),
         ):
