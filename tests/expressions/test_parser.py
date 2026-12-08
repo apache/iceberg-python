@@ -205,6 +205,9 @@ def test_like_escaped_underscore() -> None:
     assert EqualTo("foo", "some_data") == parser.parse("foo LIKE 'some\\_data'")
     assert StartsWith("foo", "some_") == parser.parse("foo LIKE 'some\\_%'")
     assert NotStartsWith("foo", "some_") == parser.parse("foo NOT LIKE 'some\\_%'")
+    assert StartsWith("foo", "a%_") == parser.parse("foo LIKE 'a\\%\\_%'")
+    # an unescaped underscore stays a literal, it is not a wildcard
+    assert EqualTo("foo", "some_data") == parser.parse("foo LIKE 'some_data'")
 
 
 def test_invalid_likes() -> None:
