@@ -5061,8 +5061,9 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
     assert _expected_batch("ns" if format_version > 2 else "us").equals(actual_result)
 
 
-def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str) -> None:
-    """A row filter on an INT96 column compares the microseconds the scan returns, not the file's nanoseconds."""
+@pytest.mark.parametrize("int96", [True, False])
+def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str, int96: bool) -> None:
+    """A row filter on a nanosecond column compares the microseconds the scan returns, not the file's nanoseconds."""
     from pyiceberg.expressions.visitors import bind
 
     arrow_schema = pa.schema(
@@ -5088,9 +5089,9 @@ def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str) ->
         ],
         schema=arrow_schema,
     )
-    filepath = f"{tmpdir}/int96.parquet"
-    # INT96 carries no time zone, so PyArrow reads these columns back as naive timestamp[ns]
-    pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=True)
+    filepath = f"{tmpdir}/ns.parquet"
+    # INT96 carries no time zone, so PyArrow reads these columns back as naive timestamp[ns]; INT64 keeps the UTC zone
+    pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=int96)
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
         file_path=filepath,
@@ -5112,8 +5113,9 @@ def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str) ->
         (GreaterThanOrEqual("ts", shown), [shown]),
         (LessThan("ts", shown), [first, before_1970]),
         (LessThanOrEqual("ts", shown), [first, shown, before_1970]),
-        (In("ts", {shown}), [shown]),
-        (NotIn("ts", {shown}), [first, before_1970]),
+        # Two literals each, since a single-literal set binds to EqualTo or NotEqualTo
+        (In("ts", {shown, before_1970}), [shown, before_1970]),
+        (NotIn("ts", {shown, before_1970}), [first]),
         (EqualTo("ts", before_1970), [before_1970]),
         (GreaterThanOrEqual("ts", 0), [first, shown]),
         (EqualTo("s.ts", shown), [shown]),
