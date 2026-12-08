@@ -1980,6 +1980,25 @@ def test_replace_files_in_nan_identity_partition(catalog: Catalog) -> None:
         assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == expected_nan_ids, name
 
 
+def test_delete_not_null_removes_nan_rows(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.delete_not_null_nan_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema)
+    # The null row means the file is rewritten rather than dropped as a whole
+    tbl.append(
+        pa.Table.from_pydict({"id": [1, 2, 3], "value": [1.0, float("nan"), None]}, schema=schema_to_pyarrow(iceberg_schema))
+    )
+
+    # NaN is not null, so the delete removes the same rows that the scan returns
+    assert sorted(tbl.scan(row_filter="value is not null").to_arrow()["id"].to_pylist()) == [1, 2]
+    tbl.delete("value is not null")
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [3]
+
+
 def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.scan_integer_decimal_literal_{catalog.name}"

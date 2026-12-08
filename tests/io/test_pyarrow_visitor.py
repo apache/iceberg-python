@@ -1031,9 +1031,9 @@ def test_collect_null_nan_unmentioned_terms(
         "float_field",
         "string_field",
     }
+    # double_field only appears in is_null, which already decides its NaN rows
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
     }
     assert {t.ref().field.name for t in collector.is_null_or_not_bound_terms} == {
         "double_field",

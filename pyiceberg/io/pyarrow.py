@@ -1108,13 +1108,12 @@ class _NullNaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
         self._handle_null_unmentioned(term)
         self._handle_explicit_is_nan_or_not(term)
 
+    # NaN is a non-null value, so a null check decides NaN rows by itself and does not mark the term as NaN unmentioned
     def visit_is_null(self, term: BoundTerm) -> None:
         self._handle_explicit_is_null_or_not(term)
-        self._handle_nan_unmentioned(term)
 
     def visit_not_null(self, term: BoundTerm) -> None:
         self._handle_explicit_is_null_or_not(term)
-        self._handle_nan_unmentioned(term)
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
         self._handle_null_unmentioned(term)
