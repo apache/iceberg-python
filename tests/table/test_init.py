@@ -27,7 +27,7 @@ from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
@@ -2619,6 +2619,7 @@ def test_delete_files_removes_data_files(catalog: Catalog) -> None:
     assert snapshot is not None
     assert snapshot.summary is not None
     assert snapshot.summary.additional_properties["source"] == "test"
+    assert snapshot.summary.operation == Operation.DELETE
 
 
 def test_delete_files_rejects_missing_and_duplicate_paths(catalog: Catalog) -> None:
@@ -2635,8 +2636,11 @@ def test_delete_files_rejects_missing_and_duplicate_paths(catalog: Catalog) -> N
     with pytest.raises(ValueError, match="File paths must be unique"):
         table.delete_files([file_path, file_path])
 
-    with pytest.raises(ValueError, match="not referenced by table"):
+    with pytest.raises(ValidationException, match="Missing required files to delete"):
         table.delete_files(["file:///missing.parquet"])
+
+    with pytest.raises(ValueError, match="Branch does not exist: missing"):
+        table.delete_files([file_path], branch="missing")
 
 
 def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalog) -> None:

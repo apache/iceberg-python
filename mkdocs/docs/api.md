@@ -1181,7 +1181,7 @@ tbl.delete_files(file_paths=file_paths)
 ```
 
 !!! note "Concurrent changes"
-    If a file is no longer referenced when the delete commits, the commit fails. Reload the table and retry.
+    A concurrent append is retried against the new snapshot with the same files. If a listed file was removed concurrently, the commit fails with a `ValidationException`; reload the table and retry.
 
 ## Schema evolution
 

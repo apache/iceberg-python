@@ -1031,9 +1031,9 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_referenced_data_files(self, file_paths: list[str]) -> list[str]:
-        """Return file_paths already referenced by data files in the current snapshot."""
-        snapshot = self.table_metadata.current_snapshot()
+    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
+        """Return the live data files in a branch whose paths are in `file_paths`."""
+        snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
 
@@ -1051,7 +1051,7 @@ class Transaction:
                 [(io, manifest, path_filter, lambda _: True) for manifest in data_manifests],
             )
         )
-        return [entry.data_file.file_path for entry in entries]
+        return [entry.data_file for entry in entries]
 
     def add_files(
         self,
@@ -1075,7 +1075,7 @@ class Transaction:
             raise ValueError("File paths must be unique")
 
         if check_duplicate_files:
-            referenced_files = self._find_referenced_data_files(file_paths)
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
@@ -1104,7 +1104,8 @@ class Transaction:
             branch: Branch Reference to run the delete operation.
 
         Raises:
-            ValueError: If a path is duplicated, or is not referenced by the table.
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
         """
         if not file_paths:
             return
@@ -1112,33 +1113,21 @@ class Transaction:
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("File paths must be unique")
 
-        snapshot = self.table_metadata.snapshot_by_name(branch) if branch is not None else self.table_metadata.current_snapshot()
+        if branch is not None and branch not in self.table_metadata.refs:
+            raise ValueError(f"Branch does not exist: {branch}")
+
+        snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             raise ValueError("Cannot delete files from a table without a snapshot")
 
-        candidates = set(file_paths)
-        io = self._table.io
-        data_manifests = [manifest for manifest in snapshot.manifests(io) if manifest.content == ManifestContent.DATA]
+        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
 
-        def path_filter(data_file: DataFile) -> bool:
-            return data_file.file_path in candidates
-
-        executor = ExecutorFactory.get_or_create()
-        entries = chain.from_iterable(
-            executor.map(
-                lambda args: _open_manifest(*args),
-                [(io, manifest, path_filter, lambda _: True) for manifest in data_manifests],
-            )
-        )
-        data_files = {entry.data_file.file_path: entry.data_file for entry in entries}
-
-        missing = candidates - data_files.keys()
+        missing = set(file_paths) - data_files.keys()
         if missing:
-            raise ValueError(f"Cannot delete files that are not referenced by table, files: {', '.join(sorted(missing))}")
+            raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
 
-        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).overwrite() as overwrite:
-            for data_file in data_files.values():
-                overwrite.delete_data_file(data_file)
+        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(set(data_files.values())):
+            pass
 
     def update_spec(self) -> UpdateSpec:
         """Create a new UpdateSpec to update the partitioning of the table.
@@ -1999,7 +1988,8 @@ class Table:
             branch: Branch Reference to run the delete operation.
 
         Raises:
-            ValueError: If a path is duplicated, or is not referenced by the table.
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
         """
         with self.transaction() as tx:
             tx.delete_files(file_paths=file_paths, snapshot_properties=snapshot_properties, branch=branch)
