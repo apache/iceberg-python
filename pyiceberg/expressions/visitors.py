@@ -53,6 +53,7 @@ from pyiceberg.expressions import (
     IsNull,
     Not,
     NotIn,
+    NotNaN,
     NotNull,
     Or,
     UnboundPredicate,
@@ -926,9 +927,10 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 if field.field_id in self.projected_field_values
                 else field.initial_default_value
             )
-            if field_value is None and not isinstance(pred, (IsNull, NotNull, NotIn)):
+            if field_value is None and not isinstance(pred, (IsNull, NotNull, NotNaN, NotIn)):
                 # A null value only decides IsNull and NotNull. The other predicates do not match it,
-                # as in a file that stores the null. NotIn is evaluated below, as it keeps nulls there too.
+                # as in a file that stores the null. NotNaN is true for null per the spec, and NotIn
+                # keeps nulls in the PyArrow filter, so both are evaluated below.
                 return AlwaysFalse()
             return (
                 AlwaysTrue()

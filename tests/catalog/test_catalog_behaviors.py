@@ -1863,6 +1863,24 @@ def test_scan_null_from_missing_column_matches_stored_null(catalog: Catalog) -> 
         assert scan.count() == len(before[row_filter]), row_filter
 
 
+def test_scan_not_nan_matches_missing_column(catalog: Catalog) -> None:
+    catalog.create_namespace_if_not_exists("default")
+    tbl = catalog.create_table(
+        f"default.scan_not_nan_missing_column_{catalog.name}", Schema(NestedField(1, "id", LongType(), required=False))
+    )
+    # This file has no score column
+    tbl.append(pa.Table.from_pydict({"id": [1, 2]}, schema=schema_to_pyarrow(tbl.schema())))
+    with tbl.update_schema() as update:
+        update.add_column("score", DoubleType())
+    tbl.append(pa.Table.from_pydict({"id": [3, 4], "score": [1.0, float("nan")]}, schema=schema_to_pyarrow(tbl.schema())))
+
+    # A missing value is null, and null is not NaN
+    for row_filter in ["score is not nan", "not score is nan"]:
+        scan = tbl.scan(row_filter=row_filter)
+        assert sorted(scan.to_arrow()["id"].to_pylist()) == [1, 2, 3], row_filter
+        assert scan.count() == 3, row_filter
+
+
 def _nan_partitioned_table(catalog: Catalog, name: str) -> Table:
     iceberg_schema = Schema(
         NestedField(1, "id", IntegerType(), required=False),

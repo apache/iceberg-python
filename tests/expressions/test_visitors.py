@@ -1901,9 +1901,14 @@ def test_translate_column_names_missing_column_match_explicit_null() -> None:
         (StartsWith("missing_col", "a"), AlwaysFalse()),
         (NotStartsWith("missing_col", "a"), AlwaysFalse()),
         (IsNaN("missing_double"), AlwaysFalse()),
-        (NotNaN("missing_double"), AlwaysFalse()),
         (Not(EqualTo("missing_col", "a")), AlwaysFalse()),
         (Not(IsNull("missing_col")), AlwaysFalse()),
+        (Not(NotNaN("missing_double")), AlwaysFalse()),
+        # A NotIn with one value is a NotEqualTo
+        (NotIn("missing_col", {"a"}), AlwaysFalse()),
+        # NotNaN is true for null per the spec
+        (NotNaN("missing_double"), AlwaysTrue()),
+        (Not(IsNaN("missing_double")), AlwaysTrue()),
         # The PyArrow filter keeps nulls for NotIn
         (NotIn("missing_col", {"a", "b"}), AlwaysTrue()),
     ],
