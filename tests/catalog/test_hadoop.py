@@ -52,7 +52,7 @@ def write_hadoop_table(warehouse: str, database: str, table: str, version: int =
 
 @pytest.fixture
 def warehouse(tmp_path: Path) -> str:
-    return tmp_path.as_uri()
+    return tmp_path.as_posix()
 
 
 def test_load_table_by_identifier(warehouse: str) -> None:
@@ -68,7 +68,7 @@ def test_load_table_by_identifier(warehouse: str) -> None:
 
 
 def test_load_table_by_location(tmp_path: Path) -> None:
-    table_location = write_hadoop_table(tmp_path.as_uri(), "default", "tbl")
+    table_location = write_hadoop_table(tmp_path.as_posix(), "default", "tbl")
 
     # A location is enough to open the table, no warehouse is configured
     catalog = HadoopCatalog("test")
@@ -94,7 +94,7 @@ def test_load_table_missing(warehouse: str) -> None:
 
 
 def test_load_table_without_version_hint(tmp_path: Path) -> None:
-    table_location = write_hadoop_table(tmp_path.as_uri(), "default", "tbl", version_hint=False)
+    table_location = write_hadoop_table(tmp_path.as_posix(), "default", "tbl", version_hint=False)
 
     catalog = HadoopCatalog("test")
     with pytest.raises(NoSuchTableError, match="no version-hint.text"):
@@ -102,7 +102,7 @@ def test_load_table_without_version_hint(tmp_path: Path) -> None:
 
 
 def test_load_table_points_at_a_missing_metadata_file(tmp_path: Path) -> None:
-    table_location = f"{tmp_path.as_uri()}/default.db/tbl"
+    table_location = f"{tmp_path.as_posix()}/default.db/tbl"
     io = load_file_io({}, table_location)
     with io.new_output(f"{table_location}/metadata/version-hint.text").create() as output:
         output.write(b"1")

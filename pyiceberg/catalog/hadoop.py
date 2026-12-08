@@ -23,6 +23,7 @@ This module opens tables in that layout and leaves namespace and table administr
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -120,7 +121,7 @@ class HadoopCatalog(MetastoreCatalog):
 
     @staticmethod
     def _is_location(identifier: str) -> bool:
-        return "://" in identifier or identifier.startswith("/")
+        return "://" in identifier or identifier.startswith("/") or bool(os.path.splitdrive(identifier)[0])
 
     def _identifier_from_location(self, identifier: str | Identifier, table_location: str) -> Identifier:
         if not (isinstance(identifier, str) and self._is_location(identifier)):
