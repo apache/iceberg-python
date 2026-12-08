@@ -377,6 +377,8 @@ SCHEMA_TO_FILE_IO: dict[str, list[str]] = {
     "s3a": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "s3n": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "oss": [ARROW_FILE_IO],
+    "cos": [ARROW_FILE_IO],
+    "cosn": [ARROW_FILE_IO],
     "gs": [ARROW_FILE_IO],
     "file": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "hdfs": [ARROW_FILE_IO],
