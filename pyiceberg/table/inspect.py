@@ -1032,16 +1032,21 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        return pa.schema(
+        fields = [
+            pa.field("file_path", pa.string(), nullable=False),
+            pa.field("pos", pa.int64(), nullable=False),
+            pa.field("row", cast(pa.DataType, schema_to_pyarrow(self.tbl.metadata.schema().as_struct())), nullable=True),
+        ]
+        partition_type = self.tbl.metadata.specs_struct()
+        if partition_type.fields:
+            fields.append(pa.field("partition", cast(pa.DataType, schema_to_pyarrow(partition_type)), nullable=False))
+        fields.extend(
             [
-                pa.field("file_path", pa.string(), nullable=False),
-                pa.field("pos", pa.int64(), nullable=False),
-                pa.field("row", cast(pa.DataType, schema_to_pyarrow(self.tbl.metadata.schema().as_struct())), nullable=True),
-                pa.field("partition", cast(pa.DataType, schema_to_pyarrow(self.tbl.metadata.specs_struct())), nullable=False),
                 pa.field("spec_id", pa.int32(), nullable=False),
                 pa.field("delete_file_path", pa.string(), nullable=False),
             ]
         )
+        return pa.schema(fields)
 
     def _position_deletes_from_manifest(self, manifest: ManifestFile) -> pa.Table:
         """Read the position delete records from a single manifest.
@@ -1061,6 +1066,7 @@ class InspectTable:
             return schema.empty_table()
 
         spec = self.tbl.metadata.specs()[manifest.partition_spec_id]
+        include_partition = "partition" in schema.names
         records = []
         for entry in manifest.fetch_manifest_entry(io=self.tbl.io, discard_deleted=False):
             if entry.status == ManifestEntryStatus.DELETED:
@@ -1073,16 +1079,16 @@ class InspectTable:
             partition = {field.name: data_file.partition[pos] for pos, field in enumerate(spec.fields)}
             for file_path, positions in _read_deletes(self.tbl.io, data_file).items():
                 for pos in positions.to_pylist():
-                    records.append(
-                        {
-                            "file_path": file_path,
-                            "pos": pos,
-                            "row": None,
-                            "partition": partition,
-                            "spec_id": manifest.partition_spec_id,
-                            "delete_file_path": data_file.file_path,
-                        }
-                    )
+                    record = {
+                        "file_path": file_path,
+                        "pos": pos,
+                        "row": None,
+                        "spec_id": manifest.partition_spec_id,
+                        "delete_file_path": data_file.file_path,
+                    }
+                    if include_partition:
+                        record["partition"] = partition
+                    records.append(record)
 
         return pa.Table.from_pylist(records, schema=schema)
 
@@ -1098,9 +1104,10 @@ class InspectTable:
 
         Returns:
             pa.Table: A table with columns: ``file_path`` (string), ``pos``
-                (int64), ``row`` (struct, nullable), ``partition`` (struct),
-                ``spec_id`` (int32), and ``delete_file_path`` (string). Returns
-                an empty table when the table has no snapshots.
+                (int64), ``row`` (struct, nullable), ``partition`` (struct,
+                only when the table is partitioned), ``spec_id`` (int32), and
+                ``delete_file_path`` (string). Returns an empty table when the
+                table has no snapshots.
         """
         import pyarrow as pa
 
