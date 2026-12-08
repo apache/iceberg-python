@@ -920,6 +920,8 @@ class Accessor:
         inner = self
         while inner.inner:
             inner = inner.inner
+            if val is None:
+                return None
             val = val[inner.position]
 
         return val
