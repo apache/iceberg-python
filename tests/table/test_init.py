@@ -1304,6 +1304,27 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
 
 
+def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    # The property already has this value, so nothing changes and nothing is recorded
+    unchanged = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728"}),))
+    assert unchanged == base_metadata
+
+    # A new key, or a new value for an existing key, is a real change
+    added = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"test_a": "test_a"}),))
+    assert added.properties == {"read.split.target.size": "134217728", "test_a": "test_a"}
+
+    changed = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "1"}),))
+    assert changed.properties == {"read.split.target.size": "1"}
+
+    # Mixed: one unchanged key and one new key still commits both
+    mixed = update_table_metadata(
+        base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728", "test_b": "test_b"}),)
+    )
+    assert mixed.properties == {"read.split.target.size": "134217728", "test_b": "test_b"}
+
+
 @pytest.mark.parametrize("table_fixture", ["table_v1", "table_v2"])
 @pytest.mark.parametrize("property_name", ["encryption.key-id", "encryption.data-key-length"])
 def test_apply_set_properties_update_rejects_encryption_before_v3(
@@ -1553,6 +1574,14 @@ def test_update_remove_snapshots(table_v2: Table) -> None:
     assert new_metadata.snapshot_log[0].snapshot_id == KEEP_SNAPSHOT
     assert len(new_metadata.refs) == 1
     assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
+
+
+def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:
+    new_metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[]),))
+
+    # Removing no snapshots is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata == table_v2.metadata
 
 
 def test_update_remove_snapshots_doesnt_exist(table_v2: Table) -> None:

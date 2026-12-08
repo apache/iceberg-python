@@ -78,8 +78,8 @@ from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
     bind,
     extract_field_ids,
+    resolve_missing_columns,
     rewrite_not,
-    translate_column_names,
 )
 from pyiceberg.expressions.visitors import visit as boolean_expression_visit
 from pyiceberg.io import (
@@ -952,21 +952,6 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         self._schema = schema
         self._downcast_ns_types = downcast_ns_types or {}
 
-    def _field_ref(self, term: BoundTerm) -> pc.Expression:
-        """Return a reference to the field holding the values the scan returns.
-
-        A nanosecond file column that the scan downcasts to microseconds is compared after the same
-        downcast, so a filter matches the value the scan returns rather than the nanoseconds in the file.
-        """
-        ref = pc.field(self._get_field_name(term))
-        target = self._downcast_ns_types.get(term.ref().field.field_id)
-        if target is None:
-            return ref
-        if pa.types.is_timestamp(target):
-            return _floor_ns_timestamp_to_us(ref, target)
-        # A time of day is never negative, so the plain cast rounds down as the projection does
-        return ref.cast(target, safe=False)
-
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
 
@@ -987,17 +972,42 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         # Fallback to just the field name if schema is not available
         return term.ref().field.name
 
+    def _get_field(self, term: BoundTerm) -> pc.Expression:
+        """Get the field holding the values the scan returns.
+
+        A nanosecond file column that the scan downcasts to microseconds is compared after the same downcast, so a
+        filter matches the value the scan returns rather than the nanoseconds in the file. A file that holds a narrower
+        promoted type is then cast to the table's type.
+        """
+        field_ref = pc.field(self._get_field_name(term))
+        downcast = self._downcast_ns_types.get(term.ref().field.field_id)
+        if downcast is not None:
+            if pa.types.is_timestamp(downcast):
+                field_ref = _floor_ns_timestamp_to_us(field_ref, downcast)
+            else:
+                # A time of day is never negative, so the plain cast rounds down as the projection does
+                field_ref = field_ref.cast(downcast, safe=False)
+        table_type = term.ref().field.field_type
+        if self._schema is not None:
+            try:
+                file_type = self._schema.find_type(term.ref().field.field_id)
+            except ValueError:
+                return field_ref
+            if file_type != table_type:
+                return field_ref.cast(visit(table_type, _ConvertToArrowSchema()))
+        return field_ref
+
     def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return self._field_ref(term).isin(pyarrow_literals)
+        return self._get_field(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return ~self._field_ref(term).isin(pyarrow_literals)
+        return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -1014,22 +1024,22 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.field(self._get_field_name(term)).is_valid()
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) == _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) != _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) >= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) >= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) > _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) > _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) < _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) < _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._field_ref(term) <= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) <= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
         # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
@@ -1939,14 +1949,16 @@ def _task_to_record_batches(
 
         pyarrow_filter = None
         if bound_row_filter is not AlwaysTrue():
-            translated_row_filter = translate_column_names(
+            # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
+            # so float to double and decimal precision promotions compare in the table's type. Arrow compares the
+            # file's type with the wider literal.
+            file_row_filter = resolve_missing_columns(
                 bound_row_filter, file_schema, case_sensitive=case_sensitive, projected_field_values=projected_missing_fields
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            bound_file_filter = rewrite_not(bind(file_schema, translated_row_filter, case_sensitive=case_sensitive))
             pyarrow_filter = expression_to_pyarrow(
-                bound_file_filter,
+                rewrite_not(file_row_filter),
                 file_schema,
                 _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else None,
             )
@@ -2662,8 +2674,8 @@ class StatsAggregator:
                 physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE"
             ):
                 pass
-            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64
-            elif physical_type_string == "FIXED_LEN_BYTE_ARRAY" and expected_physical_type in ("INT32", "INT64"):
+            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
+            elif isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"):
                 pass
             else:
                 raise ValueError(
