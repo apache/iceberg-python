@@ -17,7 +17,7 @@
 
 from pathlib import PosixPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -33,6 +33,7 @@ from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
 from tests.catalog.test_base import InMemoryCatalog
+from tests.table.test_commit_retry import commit_partition_position_delete
 
 
 def test_readable_bound_with_empty_bytes() -> None:
@@ -177,7 +178,26 @@ def test_position_deletes_empty_table(catalog: InMemoryCatalog) -> None:
     result = tbl.inspect.position_deletes()
 
     assert result.num_rows == 0
-    assert result.column_names == ["file_path", "pos", "row", "partition", "spec_id", "delete_file_path"]
+    assert result.column_names == ["file_path", "pos", "row", "spec_id", "delete_file_path"]
+
+
+def test_position_deletes_reads_committed_delete_files(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    tbl = catalog.create_table("default.position_deletes_committed", schema, partition_spec=spec)
+    tbl.append(pa.table({"x": [1, 2]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=True)])))
+
+    appended_snapshot_id = cast(Snapshot, tbl.current_snapshot()).snapshot_id
+    data_file_path = next(iter(tbl.scan().plan_files())).file.file_path
+    commit_partition_position_delete(tbl, Record(1), data_file_path, 0)
+
+    rows = tbl.inspect.position_deletes().to_pylist()
+    assert [(row["file_path"], row["pos"]) for row in rows] == [(data_file_path, 0)]
+    assert rows[0]["partition"] == {"x": 1}
+    assert rows[0]["spec_id"] == tbl.metadata.default_spec_id
+    assert rows[0]["delete_file_path"] != data_file_path
+
+    assert tbl.inspect.position_deletes(snapshot_id=appended_snapshot_id).num_rows == 0
 
 
 def test_position_deletes_reads_live_delete_files(catalog: InMemoryCatalog) -> None:
