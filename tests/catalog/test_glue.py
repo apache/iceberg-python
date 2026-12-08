@@ -1029,6 +1029,42 @@ def test_commit_table_prunes_removed_properties(
 
 
 @mock_aws
+def test_commit_table_keeps_glue_column_comments(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    catalog_name = "glue"
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog(
+        catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested)
+
+    glue_table = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    glue_table["StorageDescriptor"]["Columns"][0]["Comment"] = "comment set in Glue"
+    _glue.update_table(
+        DatabaseName=database_name,
+        TableInput={
+            "Name": table_name,
+            "TableType": glue_table["TableType"],
+            "Parameters": glue_table["Parameters"],
+            "StorageDescriptor": glue_table["StorageDescriptor"],
+        },
+    )
+
+    table.transaction().set_properties(test_a="test_a").commit_transaction()
+
+    columns = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"]
+    assert columns[0]["Name"] == "foo"
+    assert columns[0]["Comment"] == "comment set in Glue"
+
+
+@mock_aws
 def test_commit_table_properties_do_not_overwrite_reserved_parameters(
     _glue: boto3.client,
     _bucket_initialize: None,

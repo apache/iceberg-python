@@ -26,7 +26,7 @@ from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile, PartitionFieldSummary
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.snapshots import Snapshot, ancestors_of
-from pyiceberg.types import PrimitiveType
+from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.singleton import _convert_to_hashable_type
 
@@ -233,6 +233,8 @@ class InspectTable:
         schema = self.tbl.metadata.schema()
         entries_schema = self._get_entries_schema()
         io = self.tbl.io
+        partition_record = self.tbl.metadata.specs_struct()
+        id_to_name = {field.field_id: field.name for field in partition_record.fields}
 
         def _entries_from_manifest(manifest: ManifestFile) -> pa.Table:
             entries = []
@@ -249,6 +251,7 @@ class InspectTable:
                         "value_count": value_counts.get(field.field_id),
                         "null_value_count": null_value_counts.get(field.field_id),
                         "nan_value_count": nan_value_counts.get(field.field_id),
+                        # Makes them readable
                         "lower_bound": _readable_bound(field.field_type, lower_bounds.get(field.field_id)),
                         "upper_bound": _readable_bound(field.field_type, upper_bounds.get(field.field_id)),
                     }
@@ -256,8 +259,9 @@ class InspectTable:
                 }
 
                 partition = entry.data_file.partition
+                # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
                 partition_record_dict = {
-                    field.name: partition[pos]
+                    id_to_name[field.field_id]: partition[pos]
                     for pos, field in enumerate(self.tbl.metadata.specs()[manifest.partition_spec_id].fields)
                 }
 
@@ -431,6 +435,7 @@ class InspectTable:
         spec_ids = {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
         partition_record = self.tbl.metadata.specs_struct(spec_ids=spec_ids)
         has_partitions = len(partition_record.fields) > 0
+        id_to_name = {field.field_id: field.name for field in partition_record.fields}
 
         if has_partitions:
             pa_record_struct = schema_to_pyarrow(partition_record)
@@ -452,13 +457,15 @@ class InspectTable:
             encryption_manager=self.tbl.encryption_manager,
         )
 
-        partitions_map: dict[tuple[str, Any], Any] = {}
+        partitions_map: dict[tuple[int, Any], Any] = {}
         snapshots_by_id = self._get_snapshots_by_id()
 
         for entry in itertools.chain.from_iterable(scan._plan_manifest_entries()):
             partition = entry.data_file.partition
+            # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                field.name: partition[pos] for pos, field in enumerate(self.tbl.metadata.specs()[entry.data_file.spec_id].fields)
+                id_to_name[field.field_id]: partition[pos]
+                for pos, field in enumerate(self.tbl.metadata.specs()[entry.data_file.spec_id].fields)
             }
             entry_snapshot = snapshots_by_id.get(entry.snapshot_id) if entry.snapshot_id is not None else None
             self._update_partitions_map_from_manifest_entry(
@@ -472,7 +479,7 @@ class InspectTable:
 
     def _update_partitions_map_from_manifest_entry(
         self,
-        partitions_map: dict[tuple[str, Any], Any],
+        partitions_map: dict[tuple[int, Any], Any],
         file: DataFile,
         partition_record_dict: dict[str, Any],
         snapshot: Snapshot | None,
@@ -489,7 +496,7 @@ class InspectTable:
             partition_record_dict: Maps partition field names to their values.
             snapshot: The owning snapshot, used to track last-updated timestamps.
         """
-        partition_record_key = _convert_to_hashable_type(partition_record_dict)
+        partition_record_key = (file.spec_id, _convert_to_hashable_type(partition_record_dict))
         if partition_record_key not in partitions_map:
             partitions_map[partition_record_key] = {
                 "partition": partition_record_dict,
@@ -598,13 +605,23 @@ class InspectTable:
         """
         import pyarrow as pa
 
+        partition_types_by_spec_id: dict[int, dict[int, IcebergType]] = {}
+
         def _partition_summaries_to_rows(
             spec: PartitionSpec, partition_summaries: list[PartitionFieldSummary]
         ) -> list[dict[str, Any]]:
+            partition_field_types = partition_types_by_spec_id.get(spec.spec_id)
+            if partition_field_types is None:
+                partition_field_types = {
+                    struct_field.field_id: struct_field.field_type
+                    for struct_field in self.tbl.metadata.specs_struct([spec.spec_id]).fields
+                }
+                partition_types_by_spec_id[spec.spec_id] = partition_field_types
+
             rows = []
             for i, field_summary in enumerate(partition_summaries):
                 field = spec.fields[i]
-                partition_field_type = spec.partition_type(self.tbl.schema()).fields[i].field_type
+                partition_field_type = partition_field_types[field.field_id]
                 lower_bound = (
                     (
                         field.transform.to_human_string(
@@ -782,6 +799,7 @@ class InspectTable:
 
         files: list[dict[str, Any]] = []
         schema = self.tbl.metadata.schema()
+        id_to_name = {field.field_id: field.name for field in self.tbl.metadata.specs_struct().fields}
         io = self.tbl.io
 
         for manifest_entry in manifest_list.fetch_manifest_entry(io):
@@ -806,8 +824,9 @@ class InspectTable:
                 for field in self.tbl.metadata.schema().fields
             }
             partition = data_file.partition
+            # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                field.name: partition[pos]
+                id_to_name[field.field_id]: partition[pos]
                 for pos, field in enumerate(self.tbl.metadata.specs()[manifest_list.partition_spec_id].fields)
             }
             files.append(
@@ -934,6 +953,8 @@ class InspectTable:
                 snapshot.manifests(io, self.tbl.encryption_manager),
             )
         )
+        if not results:
+            return self._get_files_schema().empty_table()
         return pa.concat_tables(results)
 
     def files(self, snapshot_id: int | None = None) -> pa.Table:
@@ -1014,15 +1035,13 @@ class InspectTable:
         """
         import pyarrow as pa
 
-        snapshots = self.tbl.snapshots()
-        if not snapshots:
-            return pa.Table.from_pylist([], schema=self._get_files_schema())
-
         executor = ExecutorFactory.get_or_create()
         encryption_manager = self.tbl.encryption_manager
-        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), snapshots)
+        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), self.tbl.snapshots())
 
         unique_manifests = {(manifest.manifest_path, manifest) for manifest_list in manifest_lists for manifest in manifest_list}
+        if not unique_manifests:
+            return self._get_files_schema().empty_table()
 
         file_lists = executor.map(
             lambda args: self._get_files_from_manifest(*args), [(manifest, data_file_filter) for _, manifest in unique_manifests]

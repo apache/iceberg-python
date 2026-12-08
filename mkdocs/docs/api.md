@@ -161,7 +161,7 @@ To create a table using a pyarrow schema:
 import pyarrow as pa
 
 schema = pa.schema([
-        pa.field("foo", pa.string(), nullable=True),
+        pa.field("foo", pa.string(), nullable=True, metadata={"doc": "Description of foo"}),
         pa.field("bar", pa.int32(), nullable=False),
         pa.field("baz", pa.bool_(), nullable=True),
 ])
@@ -171,6 +171,8 @@ catalog.create_table(
     schema=schema,
 )
 ```
+
+With a PyArrow schema, a column's description is read only from the `doc` key in the field's metadata and stored as the field's `doc` in the Iceberg schema. [`union_by_name`](#union-by-name) reads the same key, and reading a table back into PyArrow sets it on each field that has a description.
 
 Another API to create a table is using the `create_table_transaction`. This follows the same APIs when making updates to a table. This is a friendly API for both setting the partition specification and sort-order, because you don't have to deal with field-IDs.
 
@@ -365,6 +367,34 @@ for buf in tbl.scan().to_arrow_batch_reader():
     print(f"Buffer contains {len(buf)} rows")
 ```
 
+### Write API modes: `Table` and `Transaction`
+
+Every write operation is available through two APIs.
+
+The **`Table` API** exposes each operation directly on the table object: `tbl.append(...)`, `tbl.overwrite(...)`, `tbl.delete(...)`, `tbl.dynamic_partition_overwrite(...)` and `tbl.upsert(...)`. Each call opens a transaction, applies the operation, and commits atomically. This is the simplest mode and the right default when you only need a single write.
+
+The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together. On failure, none of the operations occur and readers never observe an intermediate state.
+
+```python
+with tbl.transaction() as txn:
+    txn.delete(delete_filter="city == 'Paris'")
+    txn.append(df_new_cities)
+    # both changes commit together when the block exits
+```
+
+A transaction can also combine data and metadata changes, for example evolving the schema and writing in the same commit:
+
+```python
+from pyiceberg.types import LongType
+
+with tbl.transaction() as txn:
+    with txn.update_schema() as update_schema:
+        update_schema.add_column("population", LongType())
+    txn.append(df_with_population)
+```
+
+If any statement inside the block raises, the whole transaction is discarded and the table is left untouched. The examples in the rest of this section use the `Table` API for brevity; each one has an equivalent method on the transaction object.
+
 ### Streaming writes from a `RecordBatchReader`
 
 `tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and microbatches it into Parquet files of approximately `write.target-file-size-bytes` (default 512 MiB), keeping memory usage bounded by the target size. All files are committed in a single snapshot.
@@ -386,6 +416,8 @@ df = pa.Table.from_pylist(
 tbl.append(df)
 ```
 
+### Delete
+
 You can delete some of the data from the table by calling `tbl.delete()` with a desired `delete_filter`. This will use the Iceberg metadata to only open up the Parquet files that contain relevant information.
 
 ```python
@@ -406,6 +438,27 @@ long: [[4.896029,-122.431297,6.0989],[6.56667]]
 ```
 
 In the case of `tbl.delete(delete_filter="city == 'Groningen'")`, the whole Parquet file will be dropped without checking it contents, since from the Iceberg metadata PyIceberg can derive that all the content in the file matches the predicate.
+
+### Arrow PyCapsule interface
+
+<!-- markdown-link-check-disable-next-line -->
+`tbl.append()` and `tbl.overwrite()` accept any object that implements the [Arrow PyCapsule stream interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`), so a dataframe from a library such as Polars can be written without converting it to PyArrow first:
+
+```python
+import polars as pl
+
+tbl.append(pl.DataFrame({"city": ["Groningen"], "lat": [53.21917], "long": [6.56667]}))
+```
+
+Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one. A streamed batch is never split, so a dataframe that exports one large batch is written as one file.
+
+The stream's schema must match the table's, including nullability. Polars exports every column as optional, so a Polars dataframe cannot be written to a table with required fields.
+
+Scans implement the same interface, so any Arrow consumer can read one directly:
+
+```python
+df = pl.DataFrame(tbl.scan(row_filter="lat > 50"))
+```
 
 ### Partial overwrites
 
@@ -2253,69 +2306,6 @@ shape: (11, 4)
 │ 20        ┆ 565         ┆ Unable to download invoice ┆ 2022-04-17 08:29:20 │
 │ 21        ┆ 566         ┆ Incorrect billing amount   ┆ 2022-04-17 10:53:20 │
 └───────────┴─────────────┴────────────────────────────┴─────────────────────┘
-```
-
-### Apache DataFusion
-
-PyIceberg integrates with [Apache DataFusion](https://datafusion.apache.org/) through the Custom Table Provider interface ([FFI_TableProvider](https://datafusion.apache.org/python/user-guide/io/table_provider.html)) exposed through `iceberg-rust`.
-
-<!-- prettier-ignore-start -->
-
-!!! note "Requirements"
-    This requires [`datafusion` and `pyiceberg-core` to be installed](index.md).
-
-<!-- prettier-ignore-end -->
-
-<!-- markdownlint-disable MD046 -- Allowing indented multi-line formatting in admonition-->
-
-!!! warning "Experimental Feature"
-    The DataFusion integration is considered **experimental**.
-
-    The integration has a few caveats:
-
-    - Only works with `datafusion == 53`, aligns with the version used in `pyiceberg-core`
-    - Depends directly on `iceberg-rust` instead of PyIceberg's implementation
-    - Has limited features compared to the full PyIceberg API
-
-    The integration will improve as both DataFusion and `iceberg-rust` matures.
-
-<!-- markdownlint-enable MD046 -->
-
-PyIceberg tables can be registered directly with DataFusion's SessionContext using the table provider interface.
-
-```python
-from datafusion import SessionContext
-from pyiceberg.catalog import load_catalog
-import pyarrow as pa
-
-# Load catalog and create/load a table
-catalog = load_catalog("catalog", type="in-memory")
-catalog.create_namespace_if_not_exists("default")
-
-# Create some sample data
-data = pa.table({"x": [1, 2, 3], "y": [4, 5, 6]})
-iceberg_table = catalog.create_table("default.test", schema=data.schema)
-iceberg_table.append(data)
-
-# Register the table with DataFusion
-ctx = SessionContext()
-ctx.register_table("test", iceberg_table)
-
-# Query the table using DataFusion SQL
-ctx.table("test").show()
-```
-
-This will output:
-
-```python
-DataFrame()
-+---+---+
-| x | y |
-+---+---+
-| 1 | 4 |
-| 2 | 5 |
-| 3 | 6 |
-+---+---+
 ```
 
 ## Type mapping
