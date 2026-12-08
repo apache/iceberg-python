@@ -765,6 +765,35 @@ def test_adls_account_name_not_overridden_when_in_properties() -> None:
         )
 
 
+def test_adls_anon_parsed_as_bool() -> None:
+    """Test that adls.anon reaches adlfs as a bool, and stays None so adlfs can resolve the credential itself."""
+    cases: list[tuple[Properties, bool | None]] = [
+        ({}, None),
+        ({"adls.anon": ""}, None),
+        ({"adls.anon": "true"}, True),
+        ({"adls.anon": "false"}, False),
+        ({"adls.anon": True}, True),
+        ({"adls.anon": False}, False),
+    ]
+
+    for anon_properties, expected_anon in cases:
+        with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+            adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", **anon_properties})
+
+            adls_fileio.new_input(location="abfss://tests/foo.parquet")
+
+            assert mock_adlfs.call_args.kwargs["anon"] is expected_anon, anon_properties
+
+
+def test_adls_anon_rejects_invalid_value() -> None:
+    """Test that a non-boolean adls.anon raises instead of being passed to adlfs as a truthy string."""
+    with mock.patch("adlfs.AzureBlobFileSystem"):
+        adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
+
+        with pytest.raises(ValueError, match="adls.anon"):
+            adls_fileio.new_input(location="abfss://tests/foo.parquet")
+
+
 def test_fsspec_gcs_token_with_expiry() -> None:
     """Test that a GCS token with an expiry is passed to gcsfs as google-auth credentials."""
     properties: Properties = {"gcs.oauth2.token": "token", "gcs.oauth2.token-expires-at": "1700000000000"}
