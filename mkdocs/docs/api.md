@@ -1500,7 +1500,7 @@ table.scan().use_ref("dev").to_arrow()
 table.scan().use_ref("v1.0.0").to_arrow()
 ```
 
-This is equivalent to looking up the ref's snapshot id and passing it to `table.scan(snapshot_id=...)`. Scanning an unknown ref raises a `ValueError`.
+This is equivalent to looking up the ref's snapshot id and passing it to `table.scan(snapshot_id=...)`. Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
 
 #### Fast-forwarding a branch
 
