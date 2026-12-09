@@ -515,7 +515,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         isolation_level = table.metadata.isolation_level(self._isolation_operation)
         conflict_detection_filter = self._predicate if self._predicate != AlwaysFalse() else None
 
-        if isolation_level == IsolationLevel.SERIALIZABLE:
+        if isolation_level == IsolationLevel.SERIALIZABLE and self._conflicts_with_added_data_files():
             _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive)
 
         if self._predicate != AlwaysFalse():
@@ -532,6 +532,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         if self._deleted_data_files:
             _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
             _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this operation."""
+        return True
 
     def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
         project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
@@ -595,6 +599,10 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
     ) -> None:
         super().__init__(operation, transaction, io, commit_uuid, snapshot_properties, branch)
         self._explicit_delete_files = set(explicit_delete_files) if explicit_delete_files is not None else None
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this path-based delete."""
+        return self._explicit_delete_files is None
 
     def _commit(self) -> UpdatesAndRequirements:
         # Only produce a commit when there is something to delete
