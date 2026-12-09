@@ -1453,7 +1453,7 @@ def test_load_namespace_properties_non_existing_namespace(catalog: Catalog) -> N
 def test_load_empty_namespace_properties(catalog: Catalog, test_namespace: Identifier) -> None:
     catalog.create_namespace(test_namespace)
     listed_properties = catalog.load_namespace_properties(test_namespace)
-    assert listed_properties == {"exists": "true"}
+    assert listed_properties == {}
 
 
 # List namespaces tests
@@ -1532,7 +1532,23 @@ def test_update_namespace_properties_removes_all_properties(catalog: Catalog, te
     assert update_report.removed == ["comment"]
     assert catalog.namespace_exists(test_namespace)
     assert test_namespace in catalog.list_namespaces(test_namespace[:-1])
-    assert catalog.load_namespace_properties(test_namespace) == {"exists": "true"}
+    assert catalog.load_namespace_properties(test_namespace) == {}
+
+
+def test_namespace_rejects_reserved_exists_property(catalog: Catalog, test_namespace: Identifier) -> None:
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.create_namespace(test_namespace, {"exists": "false"})
+    assert not catalog.namespace_exists(test_namespace)
+
+    catalog.create_namespace(test_namespace, {"comment": "this is a test description"})
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.update_namespace_properties(test_namespace, updates={"exists": "false"})
+
+    update_report = catalog.update_namespace_properties(test_namespace, removals={"exists", "comment"})
+    assert update_report.removed == ["comment"]
+    assert update_report.missing == ["exists"]
+    assert catalog.namespace_exists(test_namespace)
+    assert catalog.load_namespace_properties(test_namespace) == {}
 
 
 def test_update_namespace_metadata_raises_error_when_namespace_does_not_exist(
@@ -1978,6 +1994,27 @@ def test_replace_files_in_nan_identity_partition(catalog: Catalog) -> None:
 
         assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected_ids, name
         assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == expected_nan_ids, name
+
+
+def test_delete_keeps_nan_rows_that_do_not_match_the_filter(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.delete_keeps_nan_rows_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema)
+    tbl.append(
+        pa.Table.from_pydict(
+            {"id": [1, 2], "value": [1.0, float("nan")]},
+            schema=schema_to_pyarrow(iceberg_schema),
+        )
+    )
+
+    # NaN < 5.0 is false, so the NaN row must survive and the file cannot be dropped as a whole
+    tbl.delete("value < 5.0")
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [2]
 
 
 def test_scan_nan_row_with_equal_finite_statistics(catalog: Catalog) -> None:
