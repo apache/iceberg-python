@@ -87,6 +87,8 @@ from pyiceberg.io import (
     S3_SIGNER_ENDPOINT_DEFAULT,
     S3_SIGNER_URI,
     S3_SSE_KMS_KEY_ID,
+    SIGNER_ENDPOINT,
+    SIGNER_URI,
     FileIO,
     InputFile,
     InputStream,
@@ -97,6 +99,7 @@ from pyiceberg.io import (
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
 
 logger = logging.getLogger(__name__)
@@ -122,15 +125,44 @@ class S3V4RestSigner(S3RequestSigner):
     """An S3 request signer that uses an external REST signing service to sign requests."""
 
     _session: requests.Session
+    _signer_url: str
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
 
-    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
-        signer_url = self.properties.get(S3_SIGNER_URI, self.properties[URI]).rstrip("/")  # type: ignore
-        signer_endpoint = self.properties.get(S3_SIGNER_ENDPOINT, S3_SIGNER_ENDPOINT_DEFAULT)
+        base_uri = self._signer_property(S3_SIGNER_URI, SIGNER_URI)
+        if base_uri is None:
+            base_uri = self.properties.get(URI)
+        if base_uri is None:
+            raise ValueError(f"S3 signer service URI is required. Set {SIGNER_URI} or {URI}.")
 
+        endpoint = self._signer_property(S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT)
+        if endpoint is None:
+            deprecation_message(
+                deprecated_in="0.13.0",
+                removed_in="0.14.0",
+                help_message=(
+                    f"The S3 signer endpoint is not set, so the signer uses the deprecated default {S3_SIGNER_ENDPOINT_DEFAULT}."
+                ),
+            )
+            endpoint = S3_SIGNER_ENDPOINT_DEFAULT
+
+        self._signer_url = _resolve_endpoint(base_uri, endpoint)
+
+    def _signer_property(self, deprecated_key: str, key: str) -> str | None:
+        """Return a signer property. The deprecated key takes precedence, as in the Java implementation."""
+        if deprecated_key in self.properties:
+            if key not in self.properties:
+                deprecation_message(
+                    deprecated_in="0.13.0",
+                    removed_in="0.14.0",
+                    help_message=f"The property {deprecated_key} is deprecated. Use {key} instead.",
+                )
+            return self.properties[deprecated_key]
+        return self.properties.get(key)
+
+    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
         signer_headers: dict[str, str] = {}
 
         auth_header: str | None = None
@@ -150,12 +182,13 @@ class S3V4RestSigner(S3RequestSigner):
             "region": request.context["client_region"],
             "uri": request.url,
             "headers": {key: [val] for key, val in request.headers.items()},
+            "provider": "s3",
         }
         # The signing service needs the DeleteObjects body to authorize the keys being deleted
         if operation_name == "DeleteObjects":
             signer_body["body"] = request.body.decode("utf-8")
 
-        response = self._session.post(f"{signer_url}/{signer_endpoint.strip()}", headers=signer_headers, json=signer_body)
+        response = self._session.post(self._signer_url, headers=signer_headers, json=signer_body)
         try:
             response.raise_for_status()
             response_json = response.json()
@@ -168,6 +201,14 @@ class S3V4RestSigner(S3RequestSigner):
             request.headers.add_header(key, ", ".join(value))
 
         request.url = response_json["uri"]
+
+
+def _resolve_endpoint(base_uri: str, endpoint: str) -> str:
+    """Resolve an endpoint that is either an absolute URI or a path relative to the base URI."""
+    endpoint = endpoint.strip()
+    if endpoint.startswith(("http://", "https://")):
+        return endpoint
+    return f"{base_uri.rstrip('/')}/{endpoint.lstrip('/')}"
 
 
 SIGNERS: dict[str, type[S3RequestSigner]] = {"S3V4RestSigner": S3V4RestSigner}
