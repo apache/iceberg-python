@@ -1021,16 +1021,13 @@ def test_decimal_scale_validation() -> None:
         DecimalType(5, 10)
 
 
-@pytest.mark.parametrize(
-    "field_type, expected_json",
-    [
+def test_nested_field_nanosecond_defaults() -> None:
+    """Nanosecond defaults load as nanoseconds since epoch and serialize back without losing precision."""
+    for field_type, expected_json in (
         (TimestampNanoType(), "2017-11-16T22:31:08.123456789"),
         (TimestamptzNanoType(), "2017-11-16T22:31:08.123456789+00:00"),
-    ],
-)
-def test_nested_field_nanosecond_defaults(field_type: PrimitiveType, expected_json: str) -> None:
-    """Nanosecond defaults load as nanoseconds since epoch and serialize back without losing precision."""
-    field = NestedField(1, "ts", field_type, initial_default=expected_json)
+    ):
+        field = NestedField(1, "ts", field_type, initial_default=expected_json)
 
-    assert field.initial_default == 1510871468123456789
-    assert field.model_dump()["initial-default"] == expected_json
+        assert field.initial_default == 1510871468123456789
+        assert field.model_dump()["initial-default"] == expected_json
