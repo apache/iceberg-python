@@ -44,6 +44,9 @@ from pyiceberg.catalog.rest import (
     IDEMPOTENCY_KEY_HEADER,
     OAUTH2_SERVER_URI,
     PAGE_SIZE,
+    REST_AUTH_BASIC_PASSWORD,
+    REST_AUTH_BASIC_USERNAME,
+    REST_AUTH_TYPE,
     REST_CLIENT_CONNECTION_TIMEOUT_MS,
     REST_CLIENT_MAX_RETRIES,
     REST_CLIENT_RETRY_BACKOFF_FACTOR,
@@ -61,6 +64,7 @@ from pyiceberg.catalog.rest import (
     ViewResponse,
     _RetryTimeoutHTTPAdapter,
 )
+from pyiceberg.catalog.rest.auth import BasicAuthManager, GoogleAuthManager, LegacyOAuth2AuthManager, NoopAuthManager
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     CommitFailedException,
@@ -3093,6 +3097,279 @@ def test_rest_catalog_oauth2_non_200_token_response(requests_mock: Mocker) -> No
 
     with pytest.raises(HTTPError):
         RestCatalog("rest", **catalog_properties)  # type: ignore
+
+
+def test_rest_catalog_with_nested_none_auth_type(rest_mock: Mocker) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog_properties = {
+        "uri": TEST_URI,
+        "auth": {"type": "none"},
+    }
+    catalog = RestCatalog("rest", **catalog_properties)  # type: ignore
+    assert isinstance(catalog._auth_manager, NoopAuthManager)
+    assert "Authorization" not in rest_mock.last_request.headers
+
+
+@pytest.mark.parametrize("auth_type", ["none", "NONE", " None "])
+def test_rest_catalog_with_rest_auth_type_none(rest_mock: Mocker, auth_type: str) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: auth_type,
+            "token": TEST_TOKEN,
+        },
+    )
+    assert isinstance(catalog._auth_manager, NoopAuthManager)
+    assert "Authorization" not in rest_mock.last_request.headers
+
+
+@pytest.mark.parametrize("auth_type", ["basic", "BASIC"])
+def test_rest_catalog_with_rest_auth_type_basic(rest_mock: Mocker, auth_type: str) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: auth_type,
+            REST_AUTH_BASIC_USERNAME: "one",
+            REST_AUTH_BASIC_PASSWORD: "two",
+        },
+    )
+    assert isinstance(catalog._auth_manager, BasicAuthManager)
+    encoded_user_pass = base64.b64encode(b"one:two").decode()
+    assert rest_mock.last_request.headers["Authorization"] == f"Basic {encoded_user_pass}"
+
+
+@pytest.mark.parametrize(
+    "extra_properties",
+    [
+        pytest.param({}, id="missing-both"),
+        pytest.param({REST_AUTH_BASIC_USERNAME: "one"}, id="missing-password"),
+        pytest.param({REST_AUTH_BASIC_PASSWORD: "two"}, id="missing-username"),
+        pytest.param({REST_AUTH_BASIC_USERNAME: "", REST_AUTH_BASIC_PASSWORD: "two"}, id="empty-username"),
+        pytest.param({REST_AUTH_BASIC_USERNAME: "one", REST_AUTH_BASIC_PASSWORD: ""}, id="empty-password"),
+    ],
+)
+def test_rest_catalog_with_rest_auth_type_basic_missing_credentials(extra_properties: dict[str, str]) -> None:
+    with pytest.raises(
+        ValueError,
+        match=f"Both '{REST_AUTH_BASIC_USERNAME}' and '{REST_AUTH_BASIC_PASSWORD}' must be specified",
+    ):
+        RestCatalog(
+            "rest",
+            **{
+                "uri": TEST_URI,
+                REST_AUTH_TYPE: "basic",
+                **extra_properties,
+            },
+        )
+
+
+def test_rest_catalog_with_rest_auth_type_oauth2_token(rest_mock: Mocker) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: "oauth2",
+            "token": TEST_TOKEN,
+        },
+    )
+    assert isinstance(catalog._auth_manager, LegacyOAuth2AuthManager)
+    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
+
+
+def test_rest_catalog_with_rest_auth_type_oauth2_credential(requests_mock: Mocker) -> None:
+    requests_mock.post(
+        TEST_OAUTH2_SERVER_URI,
+        json={"access_token": TEST_TOKEN, "token_type": "Bearer"},
+        status_code=200,
+    )
+    requests_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: "oauth2",
+            "credential": TEST_CREDENTIALS,
+            OAUTH2_SERVER_URI: TEST_OAUTH2_SERVER_URI,
+        },
+    )
+    assert isinstance(catalog._auth_manager, LegacyOAuth2AuthManager)
+    assert catalog._auth_manager.auth_header() == f"Bearer {TEST_TOKEN}"
+    config_requests = [req for req in requests_mock.request_history if req.url == f"{TEST_URI}v1/config"]
+    assert len(config_requests) == 1
+    assert config_requests[0].headers["Authorization"] == f"Bearer {TEST_TOKEN}"
+
+
+@mock.patch("google.auth.transport.requests.Request")
+@mock.patch("google.auth.default")
+def test_rest_catalog_with_rest_auth_type_google(
+    mock_google_auth_default: mock.MagicMock, mock_google_request: mock.MagicMock, rest_mock: Mocker
+) -> None:
+    mock_credentials = mock.MagicMock()
+    mock_credentials.valid = True
+    mock_credentials.token = "google_token"
+    mock_google_auth_default.return_value = (mock_credentials, "test_project")
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: "google",
+        },
+    )
+    assert isinstance(catalog._auth_manager, GoogleAuthManager)
+    assert rest_mock.last_request.headers["Authorization"] == "Bearer google_token"
+
+
+@pytest.mark.parametrize(
+    "extra_properties",
+    [
+        pytest.param({REST_AUTH_TYPE: "sigv4"}, id="lowercase"),
+        pytest.param({REST_AUTH_TYPE: "SIGV4"}, id="uppercase"),
+        pytest.param({REST_AUTH_TYPE: "sigv4", "rest.sigv4-enabled": ""}, id="empty-sigv4-enabled-fallback"),
+    ],
+)
+def test_rest_catalog_with_rest_auth_type_sigv4(rest_mock: Mocker, extra_properties: dict[str, str]) -> None:
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+            **extra_properties,
+        },
+    )
+    assert isinstance(catalog._auth_manager, NoopAuthManager)
+    prepared = catalog._session.prepare_request(Request("GET", f"{TEST_URI}v1/config"))
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    adapter.add_headers(prepared)
+
+    assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+    assert "Original-Authorization" not in prepared.headers
+
+
+def test_rest_catalog_sigv4_enabled_false_takes_precedence_over_rest_auth_type(rest_mock: Mocker) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "rest.sigv4-enabled": "false",
+            REST_AUTH_TYPE: "sigv4",
+        },
+    )
+    assert isinstance(catalog._auth_manager, NoopAuthManager)
+    assert catalog.uri not in catalog._session.adapters
+
+
+@pytest.mark.parametrize(
+    "java_properties",
+    [
+        pytest.param(
+            {
+                REST_AUTH_TYPE: "basic",
+                REST_AUTH_BASIC_USERNAME: "java_user",
+                REST_AUTH_BASIC_PASSWORD: "java_pass",
+            },
+            id="basic-overrides-java-basic",
+        ),
+        pytest.param(
+            {
+                REST_AUTH_TYPE: "sigv4",
+            },
+            id="basic-overrides-java-sigv4",
+        ),
+    ],
+)
+def test_rest_catalog_native_auth_takes_precedence_over_rest_auth_type(
+    rest_mock: Mocker, java_properties: dict[str, str]
+) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog_properties = {
+        "uri": TEST_URI,
+        "auth": {
+            "type": "basic",
+            "basic": {
+                "username": "py_user",
+                "password": "py_pass",
+            },
+        },
+        **java_properties,
+    }
+    catalog = RestCatalog("rest", **catalog_properties)  # type: ignore
+    assert isinstance(catalog._auth_manager, BasicAuthManager)
+    encoded_user_pass = base64.b64encode(b"py_user:py_pass").decode()
+    assert rest_mock.last_request.headers["Authorization"] == f"Basic {encoded_user_pass}"
+    assert catalog.uri not in catalog._session.adapters
+
+
+@pytest.mark.parametrize("auth_type", ["", "   "])
+def test_rest_catalog_empty_rest_auth_type_falls_back_to_legacy_oauth2(rest_mock: Mocker, auth_type: str) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {}, "overrides": {}},
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            REST_AUTH_TYPE: auth_type,
+            "token": TEST_TOKEN,
+        },
+    )
+    assert isinstance(catalog._auth_manager, LegacyOAuth2AuthManager)
+    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
+
+
+def test_rest_catalog_with_unsupported_rest_auth_type() -> None:
+    with pytest.raises(ValueError, match="Unsupported rest.auth.type: 'unsupported'"):
+        RestCatalog(
+            "rest",
+            **{
+                "uri": TEST_URI,
+                REST_AUTH_TYPE: "unsupported",
+            },
+        )
 
 
 EXAMPLE_ENV = {"PYICEBERG_CATALOG__PRODUCTION__URI": TEST_URI}

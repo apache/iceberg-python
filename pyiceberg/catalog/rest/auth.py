@@ -398,6 +398,7 @@ class AuthManagerFactory:
 
 
 AuthManagerFactory.register("noop", NoopAuthManager)
+AuthManagerFactory.register("none", NoopAuthManager)
 AuthManagerFactory.register("basic", BasicAuthManager)
 AuthManagerFactory.register("legacyoauth2", LegacyOAuth2AuthManager)
 AuthManagerFactory.register("oauth2", OAuth2AuthManager)

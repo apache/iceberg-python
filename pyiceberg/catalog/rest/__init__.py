@@ -313,6 +313,14 @@ OAUTH2_SERVER_URI = "oauth2-server-uri"
 SNAPSHOT_LOADING_MODE = "snapshot-loading-mode"
 AUTH = "auth"
 CUSTOM = "custom"
+REST_AUTH_TYPE = "rest.auth.type"
+REST_AUTH_TYPE_NONE = "none"
+REST_AUTH_TYPE_BASIC = "basic"
+REST_AUTH_TYPE_OAUTH2 = "oauth2"
+REST_AUTH_TYPE_SIGV4 = "sigv4"
+REST_AUTH_TYPE_GOOGLE = "google"
+REST_AUTH_BASIC_USERNAME = "rest.auth.basic.username"
+REST_AUTH_BASIC_PASSWORD = "rest.auth.basic.password"
 SCAN_PLANNING_MODE = "scan-planning-mode"
 SCAN_PLANNING_MODE_DEFAULT = ScanPlanningMode.CLIENT.value
 REST_SCAN_PLANNING_POLL_TIMEOUT_MS = "rest-scan-planning.poll-timeout-ms"
@@ -635,12 +643,15 @@ class RestCatalog(Catalog):
 
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
             session.auth = AuthManagerAdapter(self._auth_manager)
+        elif rest_auth_type := self._rest_auth_type():
+            self._auth_manager = self._create_rest_auth_manager(rest_auth_type, session)
+            session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
             session.auth = AuthManagerAdapter(self._auth_manager)
 
         # Configure SigV4 Request Signing
-        if property_as_bool(self.properties, SIGV4, False):
+        if self._sigv4_enabled():
             self._init_sigv4(session)
 
         return session
@@ -957,6 +968,36 @@ class RestCatalog(Catalog):
 
         return self._load_file_io({**existing_properties, **credential_config}, resolve_location)
 
+    def _rest_auth_type(self) -> str | None:
+        if (auth_type := self.properties.get(REST_AUTH_TYPE)) is not None and (normalized := str(auth_type).strip().lower()):
+            return normalized
+        return None
+
+    def _sigv4_enabled(self) -> bool:
+        if self.properties.get(SIGV4) not in (None, ""):
+            return property_as_bool(self.properties, SIGV4, False)
+        if self.properties.get(AUTH):
+            return False
+        return self._rest_auth_type() == REST_AUTH_TYPE_SIGV4
+
+    def _create_rest_auth_manager(self, rest_auth_type: str, session: Session) -> AuthManager:
+        if rest_auth_type in (REST_AUTH_TYPE_NONE, REST_AUTH_TYPE_SIGV4):
+            return AuthManagerFactory.create("noop", {})
+        if rest_auth_type == REST_AUTH_TYPE_BASIC:
+            username = self.properties.get(REST_AUTH_BASIC_USERNAME)
+            password = self.properties.get(REST_AUTH_BASIC_PASSWORD)
+            if not username or not password:
+                raise ValueError(
+                    f"Both '{REST_AUTH_BASIC_USERNAME}' and '{REST_AUTH_BASIC_PASSWORD}' must be specified "
+                    f"when '{REST_AUTH_TYPE}' is '{REST_AUTH_TYPE_BASIC}'"
+                )
+            return AuthManagerFactory.create(REST_AUTH_TYPE_BASIC, {"username": username, "password": password})
+        if rest_auth_type == REST_AUTH_TYPE_OAUTH2:
+            return self._create_legacy_oauth2_auth_manager(session)
+        if rest_auth_type == REST_AUTH_TYPE_GOOGLE:
+            return AuthManagerFactory.create(REST_AUTH_TYPE_GOOGLE, {})
+        raise ValueError(f"Unsupported {REST_AUTH_TYPE}: '{rest_auth_type}'")
+
     def _create_legacy_oauth2_auth_manager(self, session: Session) -> AuthManager:
         """Create the LegacyOAuth2AuthManager by fetching required properties.
 
@@ -1028,7 +1069,7 @@ class RestCatalog(Catalog):
         has_oauth_server_uri = OAUTH2_SERVER_URI in self.properties
         has_credential = CREDENTIAL in self.properties
         has_init_token = TOKEN in self.properties
-        has_sigv4_enabled = property_as_bool(self.properties, SIGV4, False)
+        has_sigv4_enabled = self._sigv4_enabled()
 
         if not has_oauth_server_uri and (has_init_token or has_credential) and not has_sigv4_enabled:
             deprecation_message(
