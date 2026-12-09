@@ -462,6 +462,14 @@ def test_fsspec_s3_encryption_additional_kwargs_partial() -> None:
         assert call_kwargs["s3_additional_kwargs"] == {"ServerSideEncryption": "AES256"}
 
 
+def test_fsspec_registers_legacy_adls_schemes(fsspec_fileio: FsspecFileIO) -> None:
+    """Test that the legacy wasb and wasbs schemes use the ADLS filesystem."""
+    for scheme in ("wasb", "wasbs"):
+        with mock.patch("pyiceberg.io.fsspec._adls", return_value=mock.sentinel.fs) as adls:
+            assert fsspec_fileio.get_fs(scheme, "account.blob.core.windows.net") is mock.sentinel.fs
+            adls.assert_called_once_with(fsspec_fileio.properties, "account.blob.core.windows.net")
+
+
 @pytest.mark.adls
 def test_fsspec_new_input_file_adls(adls_fsspec_fileio: FsspecFileIO) -> None:
     """Test creating a new input file from an fsspec file-io"""
