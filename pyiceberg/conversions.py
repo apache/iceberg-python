@@ -592,8 +592,11 @@ def _(_: BooleanType, val: bool) -> bool:
 
 @from_json.register(IntegerType)
 @from_json.register(LongType)
-def _(_: IntegerType | LongType, val: int) -> int:
+def _(primitive_type: IntegerType | LongType, val: int) -> int:
     """JSON int automatically converts to a Python int."""
+    # bool is a subclass of int
+    if isinstance(val, bool) or not isinstance(val, int) or not primitive_type.min <= val <= primitive_type.max:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 

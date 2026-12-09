@@ -585,6 +585,18 @@ def test_nested_field_initial_default_internal_value() -> None:
         NestedField(1, "f", DecimalType(9, 2), initial_default="1.2")
 
 
+def test_nested_field_integer_default_range() -> None:
+    for field_type, min_value, max_value in [(IntegerType(), -(2**31), 2**31 - 1), (LongType(), -(2**63), 2**63 - 1)]:
+        for value in [min_value, max_value]:
+            field = NestedField(1, "f", field_type, initial_default=value, write_default=value)
+            assert field.initial_default_value == value
+            assert NestedField.model_validate_json(field.model_dump_json()) == field
+        for key in ["initial-default", "write-default"]:
+            for invalid in [min_value - 1, max_value + 1, "1", True, 1.0]:
+                with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
+
+
 def test_serialization_nestedfield() -> None:
     expected = '{"id":1,"name":"required_field","type":"string","required":true,"doc":"this is a doc"}'
     actual = NestedField(1, "required_field", StringType(), True, "this is a doc").model_dump_json()
