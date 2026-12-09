@@ -2644,6 +2644,7 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _default_mode: str
     _configured_default: bool
     _inferred_field_ids: set[int]
+    _collection_depth: int = 0
 
     def __init__(self, schema: Schema, properties: dict[str, str]):
         from pyiceberg.table import TableProperties
@@ -2691,7 +2692,11 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         self, list_type: ListType, element_result: Callable[[], builtins.list[StatisticsCollector]]
     ) -> builtins.list[StatisticsCollector]:
         self._field_id = list_type.element_id
-        return element_result()
+        self._collection_depth += 1
+        try:
+            return element_result()
+        finally:
+            self._collection_depth -= 1
 
     def map(
         self,
@@ -2699,10 +2704,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         key_result: Callable[[], builtins.list[StatisticsCollector]],
         value_result: Callable[[], builtins.list[StatisticsCollector]],
     ) -> builtins.list[StatisticsCollector]:
-        self._field_id = map_type.key_id
-        k = key_result()
-        self._field_id = map_type.value_id
-        v = value_result()
+        self._collection_depth += 1
+        try:
+            self._field_id = map_type.key_id
+            k = key_result()
+            self._field_id = map_type.value_id
+            v = value_result()
+        finally:
+            self._collection_depth -= 1
         return k + v
 
     def primitive(self, primitive: PrimitiveType) -> builtins.list[StatisticsCollector]:
@@ -2726,6 +2735,10 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
             and metrics_mode.type == MetricModeTypes.TRUNCATE
         ):
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
+
+        if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
+            # Bounds for list and map elements cannot be used for filtering and Java drops them
+            metrics_mode = MetricsMode(MetricModeTypes.COUNTS)
 
         return [StatisticsCollector(field_id=self._field_id, iceberg_type=primitive, mode=metrics_mode, column_name=column_name)]
 

@@ -337,11 +337,11 @@ def test_bounds() -> None:
     )
     datafile = DataFile.from_args(**statistics.to_serialized_dict())
 
-    assert len(datafile.lower_bounds) == 7
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aaaaaaaaaaaaaaaa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 7
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "zzzzzzzzzzzzzzz{"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -423,11 +423,11 @@ def test_metrics_mode_full() -> None:
     assert len(datafile.null_value_counts) == 7
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 7
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aaaaaaaaaaaaaaaaaaaa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 7
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "zzzzzzzzzzzzzzzzzzzz"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -448,11 +448,11 @@ def test_metrics_mode_non_default_trunc() -> None:
     assert len(datafile.null_value_counts) == 7
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 7
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 7
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "z{"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -474,11 +474,11 @@ def test_column_metrics_mode() -> None:
     assert len(datafile.null_value_counts) == 6
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 6
+    assert set(datafile.lower_bounds) == {2, 9, 10}
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
     assert 1 not in datafile.lower_bounds
 
-    assert len(datafile.upper_bounds) == 6
+    assert set(datafile.upper_bounds) == {2, 9, 10}
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
     assert 1 not in datafile.upper_bounds
 
