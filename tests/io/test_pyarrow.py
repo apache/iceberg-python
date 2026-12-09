@@ -262,6 +262,29 @@ def test_pyarrow_output_file() -> None:
         assert len(output_file) == 3
 
 
+def test_pyarrow_local_output_file_is_fsynced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that a local output file is synced to disk when it is closed"""
+
+    with tempfile.TemporaryDirectory() as tmpdirname:
+        file_location = os.path.join(tmpdirname, "foo.txt")
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+
+        def record_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            real_fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", record_fsync)
+
+        output_file = PyArrowFileIO().new_output(location=file_location)
+        with output_file.create() as output_stream:
+            output_stream.write(b"foo")
+
+        assert len(fsync_calls) >= 1
+        with open(file_location, "rb") as f:
+            assert f.read() == b"foo"
+
+
 def test_pyarrow_invalid_scheme() -> None:
     """Test that a ValueError is raised if a location is provided with an invalid scheme"""
 

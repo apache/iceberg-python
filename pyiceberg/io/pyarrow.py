@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache, singledispatch
+from types import TracebackType
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -266,6 +267,68 @@ class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
         return super().open_output_stream(path, *args, **kwargs)
 
 
+def _fsync_file(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        # Directory file descriptors are not available on every platform, such as Windows.
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+class _SyncedOutputStream:
+    """Sync a local output stream and its directory to disk when the stream is closed."""
+
+    def __init__(self, stream: pyarrow.NativeFile, path: str) -> None:
+        self._stream = stream
+        self._path = path
+        self._synced = False
+
+    def write(self, data: bytes) -> int:
+        return self._stream.write(data)
+
+    def tell(self) -> int:
+        return self._stream.tell()
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+    def close(self) -> None:
+        try:
+            self._stream.close()
+        finally:
+            if not self._synced:
+                _fsync_file(self._path)
+                _fsync_directory(os.path.dirname(self._path))
+                self._synced = True
+
+    def __enter__(self) -> _SyncedOutputStream:
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
 class PyArrowFile(InputFile, OutputFile):
     """A combined InputFile and OutputFile implementation using pyarrow filesystem.
 
@@ -393,6 +456,8 @@ class PyArrowFile(InputFile, OutputFile):
             if e.errno == 13 or "AWS Error [code 15]" in str(e):
                 raise PermissionError(f"Cannot create file, access denied: {self.location}") from e
             raise  # pragma: no cover - If some other kind of OSError, raise the raw error
+        if isinstance(self._filesystem, PyArrowLocalFileSystem):
+            return _SyncedOutputStream(output_file, self._path)
         return output_file
 
     @override
