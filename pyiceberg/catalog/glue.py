@@ -222,8 +222,14 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
         return GLUE_PRIMITIVE_TYPES[primitive_type]
 
 
-def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
+def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = None) -> list["ColumnTypeDef"]:
     results: dict[str, ColumnTypeDef] = {}
+    # Keep comments set on the Glue columns, as Java's IcebergToGlueConverter does
+    glue_comments = {
+        column["Name"]: column["Comment"]
+        for column in (glue_table or {}).get("StorageDescriptor", {}).get("Columns", [])
+        if "Comment" in column
+    }
 
     def _append_to_results(field: NestedField, is_current: bool) -> None:
         if field.name in results:
@@ -243,6 +249,8 @@ def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
         )
         if field.doc:
             results[field.name]["Comment"] = field.doc
+        elif field.name in glue_comments:
+            results[field.name]["Comment"] = glue_comments[field.name]
 
     if current_schema := metadata.schema_by_id(metadata.current_schema_id):
         for field in current_schema.columns:
@@ -277,7 +285,7 @@ def _construct_table_input(
             prev_metadata_properties=prev_metadata_properties,
         ),
         "StorageDescriptor": {
-            "Columns": _to_columns(metadata),
+            "Columns": _to_columns(metadata, glue_table),
             "Location": metadata.location,
         },
     }
@@ -546,7 +554,9 @@ class GlueCatalog(MetastoreCatalog):
             # Write metadata and update the Glue table with the metadata pointer.
             # Skip the exist check before writing; S3 Tables doesn't support ListObjectsV2.
             self._write_metadata_no_exist_check(staged_table.metadata, staged_table.io, staged_table.metadata_location)
-            table_input = _construct_table_input(table_name, staged_table.metadata_location, properties, staged_table.metadata)
+            table_input = _construct_table_input(
+                table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
+            )
             version_id = glue_table.get("VersionId")
             if not version_id:
                 raise CommitFailedException(
@@ -630,7 +640,9 @@ class GlueCatalog(MetastoreCatalog):
         )
 
         self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
-        table_input = _construct_table_input(table_name, staged_table.metadata_location, properties, staged_table.metadata)
+        table_input = _construct_table_input(
+            table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
+        )
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
 
         return Table(

@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-.PHONY: help install install-uv check-license lint \
+.PHONY: help install install-uv check-license lint typecheck \
         test test-integration test-integration-setup test-integration-exec test-integration-cleanup test-integration-rebuild \
         test-s3 test-adls test-gcs test-coverage coverage-report test test-notebook\
         docs-serve docs-build notebook notebook-infra \
@@ -39,10 +39,11 @@ else
 endif
 
 ifeq ($(COVERAGE),1)
-  TEST_RUNNER = uv run $(PYTHON_ARG) python -m coverage run --parallel-mode --source=pyiceberg -m
+  TEST_CMD = python -m coverage run --parallel-mode --source=pyiceberg -m
 else
-  TEST_RUNNER = uv run $(PYTHON_ARG) python -m
+  TEST_CMD = python -m
 endif
+TEST_RUNNER = uv run $(PYTHON_ARG) $(TEST_CMD)
 
 ifeq ($(KEEP_COMPOSE),1)
   CLEANUP_COMMAND = echo "Keeping containers running for debugging (KEEP_COMPOSE=1)"
@@ -97,6 +98,9 @@ check-license: ## Check license headers
 lint: ## Run code linters via prek (pre-commit hooks)
 	uv run $(PYTHON_ARG) prek run -a
 
+typecheck: ## Run the ty type checker
+	uv run $(PYTHON_ARG) ty check --exit-zero-on-warning
+
 # ===============
 # Testing Section
 # ===============
@@ -108,14 +112,15 @@ test: ## Run all unit tests (excluding integration)
 
 test-integration: test-integration-setup test-integration-exec test-integration-cleanup ## Run integration tests
 
-test-integration-setup: install ## Start Docker services for integration tests
+test-integration-setup: ## Start Docker services for integration tests
+	uv sync $(PYTHON_ARG) --inexact --all-extras --no-extra hive-kerberos
 	docker compose -f dev/docker-compose-integration.yml kill
 	docker compose -f dev/docker-compose-integration.yml rm -f
 	docker compose -f dev/docker-compose-integration.yml up -d --build --wait
-	uv run $(PYTHON_ARG) python dev/provision.py
+	uv run $(PYTHON_ARG) --all-extras --no-extra hive-kerberos python dev/provision.py
 
 test-integration-exec: ## Run integration tests (excluding provision)
-	$(TEST_RUNNER) pytest tests/ -m integration $(PYTEST_ARGS)
+	uv run $(PYTHON_ARG) --all-extras --no-extra hive-kerberos $(TEST_CMD) pytest tests/ -m integration $(PYTEST_ARGS)
 
 test-integration-cleanup: ## Clean up integration test environment
 	@if [ "${KEEP_COMPOSE}" != "1" ]; then \
@@ -128,32 +133,32 @@ test-integration-rebuild: ## Rebuild integration Docker services from scratch
 	docker compose -f dev/docker-compose-integration.yml rm -f
 	docker compose -f dev/docker-compose-integration.yml build --no-cache
 
-test-s3: ## Run tests marked with @pytest.mark.s3
+test-s3: ## Run tests in tests/io/ marked with @pytest.mark.s3
 	sh ./dev/run-s3.sh
-	$(TEST_RUNNER) pytest tests/ -m s3 $(PYTEST_ARGS)
+	uv run $(PYTHON_ARG) --extra s3fs --extra pyarrow $(TEST_CMD) pytest tests/io/ -m s3 $(PYTEST_ARGS)
 
-test-adls: ## Run tests marked with @pytest.mark.adls
+test-adls: ## Run tests in tests/io/ marked with @pytest.mark.adls
 	sh ./dev/run-azurite.sh
-	$(TEST_RUNNER) pytest tests/ -m adls $(PYTEST_ARGS)
+	uv run $(PYTHON_ARG) --extra adlfs --extra pyarrow $(TEST_CMD) pytest tests/io/ -m adls $(PYTEST_ARGS)
 
-test-gcs: ## Run tests marked with @pytest.mark.gcs
+test-gcs: ## Run tests in tests/io/ marked with @pytest.mark.gcs
 	sh ./dev/run-gcs-server.sh
 	# gcsfs 2026.6.0 sends HNS/Zonal bucket detection to endpoint_url.
 	# fake-gcs-server does not support that API, so repeated detection retries
 	# make GCS sanity tests take close to an hour. Disable it here.
 	# Workaround documented by gcsfs:
 	# https://github.com/fsspec/gcsfs/blob/2026.6.0/docs/source/hns_buckets.rst#L99-L101
-	GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false $(TEST_RUNNER) pytest tests/ -m gcs $(PYTEST_ARGS)
+	GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false uv run $(PYTHON_ARG) --extra gcsfs --extra pyarrow $(TEST_CMD) pytest tests/io/ -m gcs $(PYTEST_ARGS)
 
 test-coverage: ## Run all tests with coverage and report
 	$(MAKE) COVERAGE=1 test test-integration test-s3 test-adls test-gcs
 	$(MAKE) coverage-report
 
 coverage-report: ## Combine and report coverage
-	uv run $(PYTHON_ARG) coverage combine
-	uv run $(PYTHON_ARG) coverage report -m --fail-under=$(COVERAGE_FAIL_UNDER)
-	uv run $(PYTHON_ARG) coverage html
-	uv run $(PYTHON_ARG) coverage xml
+	uv run $(PYTHON_ARG) --only-group coverage coverage combine
+	uv run $(PYTHON_ARG) --only-group coverage coverage report -m --fail-under=$(COVERAGE_FAIL_UNDER)
+	uv run $(PYTHON_ARG) --only-group coverage coverage html
+	uv run $(PYTHON_ARG) --only-group coverage coverage xml
 
 test-notebook: ## Run notebook tests (pyiceberg_example and spark_integration_example) via papermill
 	$(TEST_RUNNER) pytest tests/notebooks/test_pyiceberg_example.py tests/notebooks/test_spark_integration_example.py -m notebook $(PYTEST_ARGS)

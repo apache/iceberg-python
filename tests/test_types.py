@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=W0123,W0613
+import json
 import pickle
+from datetime import date, datetime
 
 import pydantic_core
 import pytest
@@ -182,6 +184,30 @@ def test_struct_field_by_name() -> None:
     assert type_var.field_by_name("lower_case_field", case_sensitive=True) == lower_field
     assert type_var.field_by_name("upper_case_field", case_sensitive=True) is None
     assert type_var.field_by_name("nonexistent_field", case_sensitive=True) is None
+
+
+def test_struct_field_by_name_case_insensitive_duplicates() -> None:
+    upper_field = NestedField(1, "ID", LongType(), required=False)
+    lower_field = NestedField(2, "id", LongType(), required=False)
+    safe_field = NestedField(3, "safe", LongType(), required=False)
+    type_var = StructType(upper_field, lower_field, safe_field)
+
+    assert type_var.field_by_name("ID", case_sensitive=True) == upper_field
+    assert type_var.field_by_name("id", case_sensitive=True) == lower_field
+    assert type_var.field_by_name("safe", case_sensitive=True) == safe_field
+
+    # As in Java's caseInsensitiveField, every case-insensitive lookup fails while the index cannot be built
+    for name in ("ID", "Id", "id", "safe", "nonexistent_field"):
+        with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
+            type_var.field_by_name(name, case_sensitive=False)
+
+    # The same holds for a struct nested in another struct
+    profile_field = NestedField(4, "profile", type_var, required=False)
+    assert StructType(profile_field).field_by_name("PROFILE", case_sensitive=False) == profile_field
+    profile_type = profile_field.field_type
+    assert isinstance(profile_type, StructType)
+    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
+        profile_type.field_by_name("Id", case_sensitive=False)
 
 
 def test_list_type() -> None:
@@ -546,6 +572,21 @@ def test_repr_nested_field_default_nones_should_not_appear() -> None:
     )
 
 
+def test_nested_field_initial_default_internal_value() -> None:
+    # initial_default keeps the Python value, readers and bound literals use days or microseconds for temporal types
+    for field_type, default, value, internal in [
+        (DateType(), "2020-01-01", date(2020, 1, 1), 18262),
+        (TimestampType(), "2020-01-01T00:00:01", datetime(2020, 1, 1, 0, 0, 1), 1577836801000000),
+        (IntegerType(), 5, 5, 5),
+    ]:
+        field = NestedField(1, "f", field_type, initial_default=default)
+        assert field.initial_default == value
+        assert field.initial_default_value == internal
+        assert NestedField.model_validate_json(field.model_dump_json()).initial_default_value == internal
+    with pytest.raises(ValueError, match=r"Could not convert 1\.2 into a decimal\(9, 2\)"):
+        NestedField(1, "f", DecimalType(9, 2), initial_default="1.2")
+
+
 def test_serialization_nestedfield() -> None:
     expected = '{"id":1,"name":"required_field","type":"string","required":true,"doc":"this is a doc"}'
     actual = NestedField(1, "required_field", StringType(), True, "this is a doc").model_dump_json()
@@ -783,13 +824,19 @@ def test_geometry_type_deserialization() -> None:
     """Test GeometryType JSON deserialization."""
     assert GeometryType.model_validate_json('"geometry"') == GeometryType()
     assert GeometryType.model_validate_json("\"geometry('EPSG:4326')\"") == GeometryType("EPSG:4326")
+    for value in ("geometry(OGC:CRS84)", " GEOMETRY ( OGC:CRS84 ) ", "Geometry", 'geometry("OGC:CRS84")'):
+        assert GeometryType.model_validate_json(json.dumps(value)) == GeometryType()
+        assert IcebergType.model_validate(value) == GeometryType()
+        assert NestedField.model_validate({"id": 1, "name": "geom", "type": value}).field_type == GeometryType()
+    for crs in ("EPSG:3857", "projjson:custom_crs", "srid:0", "custom"):
+        assert GeometryType.model_validate_json(json.dumps(f"geometry({crs})")) == GeometryType(crs)
 
 
 def test_geometry_type_deserialization_failure() -> None:
     """Test GeometryType deserialization with invalid input."""
-    with pytest.raises(ValidationError) as exc_info:
-        GeometryType.model_validate_json('"geometry(invalid)"')
-    assert "Could not parse geometry(invalid) into a GeometryType" in str(exc_info.value)
+    for value in ("geometry()", "geometry( )", "geometry(a,b)", "geometry('EPSG:4326\")", "geometry(a) trailing"):
+        with pytest.raises(ValidationError, match="Could not parse"):
+            GeometryType.model_validate_json(json.dumps(value))
 
 
 def test_geometry_type_singleton() -> None:
@@ -859,13 +906,36 @@ def test_geography_type_deserialization() -> None:
     assert GeographyType.model_validate_json('"geography"') == GeographyType()
     assert GeographyType.model_validate_json("\"geography('EPSG:4326')\"") == GeographyType("EPSG:4326")
     assert GeographyType.model_validate_json("\"geography('EPSG:4326', 'planar')\"") == GeographyType("EPSG:4326", "planar")
+    for value in (
+        "geography(OGC:CRS84, spherical)",
+        " GEOGRAPHY ( OGC:CRS84 , SPHERICAL ) ",
+        "Geography",
+        "geography(OGC:CRS84)",
+        'geography("OGC:CRS84", "spherical")',
+    ):
+        assert GeographyType.model_validate_json(json.dumps(value)) == GeographyType()
+        assert IcebergType.model_validate(value) == GeographyType()
+        assert NestedField.model_validate({"id": 1, "name": "geog", "type": value}).field_type == GeographyType()
+    for algorithm in ("spherical", "vincenty", "thomas", "andoyer", "karney"):
+        assert GeographyType.model_validate_json(json.dumps(f"geography(EPSG:4326, {algorithm})")) == GeographyType(
+            "EPSG:4326", algorithm
+        )
 
 
 def test_geography_type_deserialization_failure() -> None:
     """Test GeographyType deserialization with invalid input."""
-    with pytest.raises(ValidationError) as exc_info:
-        GeographyType.model_validate_json('"geography(invalid)"')
-    assert "Could not parse geography(invalid) into a GeographyType" in str(exc_info.value)
+    for value in (
+        "geography()",
+        "geography( )",
+        "geography(,spherical)",
+        "geography(OGC:CRS84,)",
+        "geography(a,b,c)",
+        "geography('OGC:CRS84\", spherical)",
+        "geography(OGC:CRS84, 'spherical\")",
+        "geography(a) trailing",
+    ):
+        with pytest.raises(ValidationError, match="Could not parse"):
+            GeographyType.model_validate_json(json.dumps(value))
 
 
 def test_geography_type_singleton() -> None:
