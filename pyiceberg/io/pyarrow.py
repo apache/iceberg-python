@@ -315,9 +315,11 @@ class _SyncedOutputStream:
             self._stream.close()
         finally:
             if not self._synced:
-                _fsync_file(self._path)
-                _fsync_directory(os.path.dirname(self._path))
-                self._synced = True
+                try:
+                    _fsync_file(self._path)
+                    _fsync_directory(os.path.dirname(self._path))
+                finally:
+                    self._synced = True
 
     def __enter__(self) -> _SyncedOutputStream:
         return self

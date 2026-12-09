@@ -105,6 +105,7 @@ from pyiceberg.io.pyarrow import (
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
+    _SyncedOutputStream,
     _task_to_record_batches,
     _to_requested_schema,
     bin_pack_arrow_table,
@@ -283,6 +284,28 @@ def test_pyarrow_local_output_file_is_fsynced(monkeypatch: pytest.MonkeyPatch) -
         assert len(fsync_calls) >= 1
         with open(file_location, "rb") as f:
             assert f.read() == b"foo"
+
+
+def test_pyarrow_local_output_file_syncs_when_close_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a local output file is still synced when closing the stream raises"""
+    file_location = str(tmp_path / "foo.txt")
+    synced_paths: list[str] = []
+
+    def record_fsync(path: str) -> None:
+        synced_paths.append(path)
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow._fsync_file", record_fsync)
+
+    class FailingStream:
+        def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    output_stream = _SyncedOutputStream(FailingStream(), file_location)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        output_stream.close()
+
+    assert synced_paths == [file_location]
 
 
 def test_pyarrow_invalid_scheme() -> None:
