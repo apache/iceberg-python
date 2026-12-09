@@ -32,7 +32,7 @@ Note:
 import codecs
 import uuid
 from collections.abc import Callable
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from functools import singledispatch
 from struct import Struct
@@ -682,6 +682,8 @@ def _(_: TimestamptzNanoType, val: str | int | datetime) -> int:
     Python datetime cannot hold nanoseconds, so the value stays an int.
     """
     if isinstance(val, str):
+        if datetime.fromisoformat(val).utcoffset() != timedelta(0):
+            raise ValueError(f"Cannot parse default as a {TimestamptzNanoType()} value: {val}, offset must be +00:00")
         return timestamptz_to_nanos(val)
     elif isinstance(val, datetime):
         return datetime_to_nanos(val)

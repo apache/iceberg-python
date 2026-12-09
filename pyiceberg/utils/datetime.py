@@ -236,15 +236,14 @@ def to_human_timestamp(timestamp_micros: int) -> str:
 def to_human_timestamp_ns(timestamp_nanos: int) -> str:
     """Convert a TimestampNanoType value to human string."""
     seconds, nanos = divmod(timestamp_nanos, 1_000_000_000)
-    timestamp = EPOCH_TIMESTAMP + timedelta(seconds=seconds)
-    return f"{timestamp.isoformat(timespec='seconds')}.{nanos:09d}"
+    timestamp = (EPOCH_TIMESTAMP + timedelta(seconds=seconds)).isoformat()
+    # Drop trailing zeros of the fraction, like Java's ISO_LOCAL_DATE_TIME
+    return f"{timestamp}.{nanos:09d}".rstrip("0") if nanos else timestamp
 
 
 def to_human_timestamptz_ns(timestamp_nanos: int) -> str:
     """Convert a TimestamptzNanoType value to human string."""
-    seconds, nanos = divmod(timestamp_nanos, 1_000_000_000)
-    timestamp = EPOCH_TIMESTAMPTZ + timedelta(seconds=seconds)
-    return f"{timestamp.replace(tzinfo=None).isoformat(timespec='seconds')}.{nanos:09d}+00:00"
+    return f"{to_human_timestamp_ns(timestamp_nanos)}+00:00"
 
 
 def micros_to_hours(micros: int) -> int:
