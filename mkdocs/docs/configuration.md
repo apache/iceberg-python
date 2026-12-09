@@ -170,8 +170,10 @@ For the FileIO there are several configuration options available:
 | s3.role-session-name        | session                    | An optional identifier for the assumed role session.                                                                                                                                                                                                                    |
 | s3.role-arn                 | arn:aws:...                | AWS Role ARN. If provided instead of access_key and secret_key, temporary credentials will be fetched by assuming this role.                                                                                                                                            |
 | s3.signer                   | bearer                     | Configure the signature version of the FileIO.                                                                                                                                                                                                                          |
-| s3.signer.uri               | <http://my.signer:8080/s3> | Configure the remote signing uri if it differs from the catalog uri. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`.                                                                        |
-| s3.signer.endpoint          | v1/main/s3-sign            | Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`. (default : v1/aws/s3/sign).                                                                          |
+| s3.signer.uri               | <http://my.signer:8080/s3> | Deprecated, use `signer.uri` instead. Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`.                                                                                                       |
+| s3.signer.endpoint          | v1/main/s3-sign            | Deprecated, use `signer.endpoint` instead. Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`.                                                                                                                                |
+| signer.uri                  | <http://my.signer:8080/s3> | Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<signer.uri>/<signer.endpoint>`.                                                                              |
+| signer.endpoint             | v1/main/s3-sign            | Configure the remote signing endpoint, as a path relative to `signer.uri` or as an absolute URI. Remote signing is only implemented for `FsspecFileIO`. (default: v1/aws/s3/sign, which is deprecated).                                                                 |
 | s3.region                   | us-west-2                  | Configure the default region used to initialize an `S3FileSystem`. `PyArrowFileIO` attempts to automatically tries to resolve the region if this isn't set (only supported for AWS S3 Buckets).                                                                         |
 | s3.resolve-region           | False                      | Only supported for `PyArrowFileIO`, when enabled, it will always try to resolve the location of the bucket (only supported for AWS S3 Buckets).                                                                                                                         |
 | s3.proxy-uri                | <http://my.proxy.com:8080> | Configure the proxy server to be used by the FileIO.                                                                                                                                                                                                                    |
@@ -186,6 +188,13 @@ For the FileIO there are several configuration options available:
 | s3.allow-delayed-open       | True                       | Whether file-open methods may return before the object is actually opened. When enabled, writes of objects smaller than the multipart part size (10 MiB) are sent as a single `PutObject` request instead of a multipart upload (3 requests). Errors such as a missing bucket are then reported on write or close instead of on open. Only supported by `PyArrowFileIO`, and requires pyarrow 21.0.0 or later. |
 
 <!-- markdown-link-check-enable-->
+
+Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
+
+```sh
+export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+```
 
 ### HDFS
 
@@ -282,16 +291,6 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 | ----------- | ------------------------ | --------------------------------------------------------- |
 | hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                   |
 | hf.token    | hf_xxx                   | The Hugging Face token to access HF Datasets repositories |
-
-<!-- markdown-link-check-enable-->
-
-### PyArrow
-
-<!-- markdown-link-check-disable -->
-
-| Key                             | Example | Description                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| pyarrow.use-large-types-on-read | True    | Use large PyArrow types i.e. [large_string](https://arrow.apache.org/docs/python/generated/pyarrow.large_string.html), [large_binary](https://arrow.apache.org/docs/python/generated/pyarrow.large_binary.html) and [large_list](https://arrow.apache.org/docs/python/generated/pyarrow.large_list.html) field types on table scans. The default value is True. |
 
 <!-- markdown-link-check-enable-->
 
@@ -417,6 +416,7 @@ catalog:
 | warehouse           | myWarehouse                      | Warehouse location or identifier to request from the catalog service. May be used to determine server-side overrides, such as the warehouse location. |
 | snapshot-loading-mode | refs                           | The snapshots to return in the body of the metadata. Setting the value to `all` would return the full set of snapshots currently valid for the table. Setting the value to `refs` would load all snapshots referenced by branches or tags. |
 | `header.X-Iceberg-Access-Delegation` | `vended-credentials` | Signal to the server that the client supports delegated access via a comma-separated list of access mechanisms. The server may choose to supply access via any or none of the requested mechanisms. When using `vended-credentials`, the server provides temporary credentials to the client. When using `remote-signing`, the server signs requests on behalf of the client. (default: `vended-credentials`) |
+| s3.remote-signing-enabled | false | Set to `false` to turn off S3 remote signing for this catalog, even when the server returns `s3.signer` in its config. Useful when the client already has its own S3 credentials. (default: `true`) |
 | view-endpoints-supported | false                           | For backwards compatibility with older REST servers. Set to `true` if the server supports view endpoints but doesn't send the `endpoints` field in the ConfigResponse. |
 | scan-planning-mode | client | When set to `server`, and the catalog advertises the plan-table-scan endpoint, `table.scan()` uses REST server-side scan planning. May be set by the client, returned by the catalog via `GET /v1/config` defaults/overrides, or returned per table in the `config` of the `loadTable` response. The `loadTable` value takes precedence over the catalog-level value, which lets a server request server-side planning only for specific tables. Async plans (`status=submitted`) are polled via `GET .../plan/{plan-id}` until terminal state (completed / failed / cancelled). |
 | rest-scan-planning.poll-timeout-ms | 300000 | Maximum time to wait for an async scan plan to complete before failing (default: 5 minutes). |

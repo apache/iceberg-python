@@ -30,6 +30,7 @@ from pyiceberg.catalog.rest.auth import (
     BasicAuthManager,
     EntraAuthManager,
     GoogleAuthManager,
+    LegacyOAuth2AuthManager,
     NoopAuthManager,
     OAuth2TokenProvider,
 )
@@ -103,6 +104,20 @@ def test_basic_auth_header(rest_mock: Mocker) -> None:
     assert len(history) == 1
     actual_headers = history[0].headers
     assert actual_headers["Authorization"] == expected_header
+
+
+def test_legacy_oauth2_auth_header(rest_mock: Mocker) -> None:
+    session = requests.Session()
+    session.auth = AuthManagerAdapter(LegacyOAuth2AuthManager(session=session))
+    session.get(TEST_URI)
+
+    session.auth = AuthManagerAdapter(LegacyOAuth2AuthManager(session=session, initial_token="some_token"))
+    session.get(TEST_URI)
+
+    history = rest_mock.request_history
+    assert len(history) == 2
+    assert "Authorization" not in history[0].headers
+    assert history[1].headers["Authorization"] == "Bearer some_token"
 
 
 @patch("google.auth.transport.requests.Request")
