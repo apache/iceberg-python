@@ -15,23 +15,29 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import asyncio
 import os
 import pickle
 import tempfile
 import threading
 import uuid
+import warnings
+from datetime import datetime
 from typing import Any
 from unittest import mock
 
 import pytest
+from botocore import UNSIGNED
 from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.config import Config
 from botocore.credentials import Credentials
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.spec import AbstractFileSystem
-from requests_mock import Mocker
+from google.oauth2.credentials import Credentials as GoogleCredentials
+from requests_mock import ANY, Mocker
 
+from pyiceberg.catalog.rest import _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import fsspec
@@ -760,6 +766,29 @@ def test_adls_account_name_not_overridden_when_in_properties() -> None:
         )
 
 
+def test_fsspec_gcs_token_with_expiry() -> None:
+    """Test that a GCS token with an expiry is passed to gcsfs as google-auth credentials."""
+    properties: Properties = {"gcs.oauth2.token": "token", "gcs.oauth2.token-expires-at": "1700000000000"}
+
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    token = mock_gcsfs.call_args.kwargs["token"]
+    assert isinstance(token, GoogleCredentials)
+    assert token.token == "token"
+    assert token.expiry == datetime(2023, 11, 14, 22, 13, 20)
+
+
+def test_fsspec_gcs_token_without_expiry() -> None:
+    """Test that a GCS token without an expiry is passed to gcsfs unchanged."""
+    properties: Properties = {"gcs.oauth2.token": "token"}
+
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    assert mock_gcsfs.call_args.kwargs["token"] == "token"
+
+
 @pytest.mark.gcs
 def test_fsspec_new_input_file_gcs(fsspec_fileio_gcs: FsspecFileIO) -> None:
     """Test creating a new input file from a fsspec file-io"""
@@ -959,6 +988,78 @@ def _test_fsspec_pickle_round_trip(fsspec_fileio: FsspecFileIO, location: str) -
 TEST_URI = "https://iceberg-test-signer"
 
 
+def _sign_with_session(session: Any, uri: str) -> AWSRequest:
+    request = AWSRequest(method="PUT", url=uri, headers={}, data=b"", params={})
+    request.context = {"client_region": "us-east-1"}
+    asyncio.run(
+        session.get_component("event_emitter").emit(
+            "before-sign.s3",
+            request=request,
+            signing_name="s3",
+            region_name="us-east-1",
+            signature_version=UNSIGNED,
+            request_signer=None,
+            operation_name="PutObject",
+        )
+    )
+    return request
+
+
+def test_s3_registers_the_signer_on_the_session(requests_mock: Mocker) -> None:
+    new_uri = "https://other-bucket/object"
+    requests_mock.post(
+        f"{TEST_URI}/v1/aws/s3/sign",
+        json={"uri": new_uri, "headers": {"Authorization": ["AWS4-HMAC-SHA256 Credential=abc"]}, "extensions": {}},
+        status_code=200,
+    )
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        fsspec._s3(
+            {
+                "s3.signer": "S3V4RestSigner",
+                "uri": TEST_URI,
+                "signer.endpoint": "v1/aws/s3/sign",
+                "s3.endpoint": "http://localhost:9000",
+            }
+        )
+
+    session = mock_s3fs.call_args.kwargs["session"]
+    request = _sign_with_session(session, "https://bucket/object")
+
+    assert request.url == new_uri
+    assert request.headers["Authorization"] == "AWS4-HMAC-SHA256 Credential=abc"
+
+
+def test_s3_registers_the_signer_per_session(requests_mock: Mocker) -> None:
+    signers = [
+        ("https://first-signer", "https://bucket/first"),
+        ("https://second-signer", "https://bucket/second"),
+    ]
+    for signer_uri, signed_uri in signers:
+        requests_mock.post(
+            f"{signer_uri}/v1/aws/s3/sign",
+            json={"uri": signed_uri, "headers": {"Authorization": ["AWS4-HMAC-SHA256 Credential=abc"]}, "extensions": {}},
+            status_code=200,
+        )
+
+    sessions = []
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        for signer_uri, _ in signers:
+            fsspec._s3(
+                {
+                    "s3.signer": "S3V4RestSigner",
+                    "uri": signer_uri,
+                    "signer.endpoint": "v1/aws/s3/sign",
+                    "s3.endpoint": "http://localhost:9000",
+                }
+            )
+            sessions.append(mock_s3fs.call_args.kwargs["session"])
+
+    assert sessions[0] is not sessions[1]
+    for session, (_, signed_uri) in zip(sessions, signers, strict=True):
+        assert _sign_with_session(session, "https://bucket/object").url == signed_uri
+
+
 def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
     new_uri = "https://other-bucket/metadata/snap-8048355899640248710-1-a5c8ea2d-aa1f-48e8-89f4-1fa69db8c742.avro"
     requests_mock.post(
@@ -1001,7 +1102,9 @@ def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "header.X-Custom-Header": "value"})
+    signer = S3V4RestSigner(
+        properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign", "header.X-Custom-Header": "value"}
+    )
     signer(request)
 
     assert request.url == new_uri
@@ -1028,6 +1131,44 @@ def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
         "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
         "X-Custom-Header": "value",
     }
+    assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
+    assert requests_mock.last_request.json()["provider"] == "s3"
+
+
+def test_s3v4_rest_signer_replaces_existing_headers(requests_mock: Mocker) -> None:
+    requests_mock.post(
+        f"{TEST_URI}/v1/aws/s3/sign",
+        json={
+            "uri": "https://bucket/metadata/file.avro",
+            "headers": {
+                "Authorization": ["AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=..."],
+                "x-amz-content-sha256": ["UNSIGNED-PAYLOAD"],
+                "User-Agent": ["Botocore/1.27.59"],
+            },
+            "extensions": {},
+        },
+        status_code=200,
+    )
+
+    request = AWSRequest(
+        method="PUT",
+        url="https://bucket/metadata/file.avro",
+        headers={
+            "User-Agent": "Botocore/1.27.59",
+            "X-Amz-Content-SHA256": "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+        },
+        data=b"",
+        params={},
+        auth_path="/metadata/file.avro",
+    )
+    request.context = {"client_region": "us-west-2"}
+
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
+    signer(request)
+
+    assert request.headers.get_all("x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
+    assert request.headers.get_all("User-Agent") == ["Botocore/1.27.59"]
+    assert len(request.headers.get_all("Authorization")) == 1
 
 
 @pytest.mark.s3
@@ -1050,7 +1191,12 @@ def test_s3v4_rest_signer_write_read_delete(request: pytest.FixtureRequest, requ
 
     requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json=sign)
     fileio = FsspecFileIO(
-        properties={"s3.endpoint": request.config.getoption("--s3.endpoint"), "s3.signer": "S3V4RestSigner", "uri": TEST_URI}
+        properties={
+            "s3.endpoint": request.config.getoption("--s3.endpoint"),
+            "s3.signer": "S3V4RestSigner",
+            "uri": TEST_URI,
+            "signer.endpoint": "v1/aws/s3/sign",
+        }
     )
     filename = str(uuid.uuid4())
     location = f"s3://warehouse/{filename}"
@@ -1109,7 +1255,7 @@ def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "s3.signer.endpoint": endpoint})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": endpoint})
     signer(request)
 
     assert request.url == new_uri
@@ -1135,6 +1281,66 @@ def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
         ),
         "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
     }
+
+
+def _head_request() -> AWSRequest:
+    request = AWSRequest(method="HEAD", url="https://bucket/object", headers={}, data=b"")
+    request.context = {"client_region": "us-west-2"}
+    return request
+
+
+def test_s3v4_rest_signer_resolves_the_signing_url(requests_mock: Mocker) -> None:
+    requests_mock.post(ANY, json={"uri": "https://bucket/object", "headers": {}})
+    deprecated = "Deprecated in 0.13.0, will be removed in 0.14.0."
+    cases: list[tuple[Properties, str, list[str]]] = [
+        # Only the deprecated properties.
+        (
+            {"uri": "https://catalog", "s3.signer.uri": "https://legacy-signer", "s3.signer.endpoint": "v1/legacy/sign"},
+            "https://legacy-signer/v1/legacy/sign",
+            [
+                f"{deprecated} The property s3.signer.uri is deprecated. Use signer.uri instead.",
+                f"{deprecated} The property s3.signer.endpoint is deprecated. Use signer.endpoint instead.",
+            ],
+        ),
+        # Only the new properties.
+        ({"uri": "https://catalog", "signer.uri": "https://signer", "signer.endpoint": "v1/sign"}, "https://signer/v1/sign", []),
+        # Both sets of properties. The deprecated properties take precedence, as in the Java implementation.
+        (
+            {
+                "uri": "https://catalog",
+                "signer.uri": "https://signer",
+                "signer.endpoint": "v1/sign",
+                "s3.signer.uri": "https://legacy-signer",
+                "s3.signer.endpoint": "v1/legacy/sign",
+            },
+            "https://legacy-signer/v1/legacy/sign",
+            [],
+        ),
+        # No signer properties. The signer uses the catalog URI and the deprecated default endpoint.
+        (
+            {"uri": "https://catalog"},
+            "https://catalog/v1/aws/s3/sign",
+            [f"{deprecated} The S3 signer endpoint is not set, so the signer uses the deprecated default v1/aws/s3/sign."],
+        ),
+        # An absolute endpoint does not use the base URI.
+        ({"uri": "https://catalog", "signer.endpoint": "https://signer/v1/sign"}, "https://signer/v1/sign", []),
+        # One slash joins the base URI and the endpoint path.
+        ({"uri": "https://catalog/", "signer.endpoint": "/v1/sign"}, "https://catalog/v1/sign", []),
+    ]
+
+    for properties, expected_url, expected_warnings in cases:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            signer = S3V4RestSigner(properties=properties)
+        assert [str(warning.message) for warning in caught] == expected_warnings
+
+        signer(_head_request())
+        assert requests_mock.last_request.url == expected_url
+
+
+def test_s3v4_rest_signer_requires_a_uri() -> None:
+    with pytest.raises(ValueError, match=r"^S3 signer service URI is required\. Set signer\.uri or uri\.$"):
+        S3V4RestSigner(properties={"signer.endpoint": "v1/aws/s3/sign"})
 
 
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
@@ -1165,14 +1371,14 @@ def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
     with pytest.raises(SignError) as exc_info:
         signer(request)
 
     assert (
         "Failed to sign request 401: {'method': 'HEAD', 'region': 'us-west-2', "
         "'uri': 'https://bucket/metadata/snap-8048355899640248710-1-a5c8ea2d-aa1f-48e8-89f4-1fa69db8c742.avro', "
-        "'headers': {'User-Agent': ['Botocore/1.27.59 Python/3.10.7 Darwin/21.5.0']}}" in str(exc_info.value)
+        "'headers': {'User-Agent': ['Botocore/1.27.59 Python/3.10.7 Darwin/21.5.0']}, 'provider': 's3'}" in str(exc_info.value)
     )
 
 
@@ -1217,7 +1423,7 @@ def test_s3v4_rest_signer_uses_auth_manager(requests_mock: Mocker) -> None:
 
     auth_manager = DummyAuthManager()
 
-    signer = S3V4RestSigner(properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI})
+    signer = S3V4RestSigner(properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
     signer(request)
 
     assert auth_manager.calls == 1

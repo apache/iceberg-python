@@ -23,7 +23,6 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from copy import copy
 from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
@@ -38,6 +37,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
+from pyiceberg.catalog.rest import _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -66,6 +66,7 @@ from pyiceberg.io import (
     GCS_SERVICE_HOST,
     GCS_SESSION_KWARGS,
     GCS_TOKEN,
+    GCS_TOKEN_EXPIRES_AT_MS,
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
@@ -86,6 +87,8 @@ from pyiceberg.io import (
     S3_SIGNER_ENDPOINT_DEFAULT,
     S3_SIGNER_URI,
     S3_SSE_KMS_KEY_ID,
+    SIGNER_ENDPOINT,
+    SIGNER_URI,
     FileIO,
     InputFile,
     InputStream,
@@ -95,6 +98,8 @@ from pyiceberg.io import (
 )
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
+from pyiceberg.utils.datetime import millis_to_datetime
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
 
 logger = logging.getLogger(__name__)
@@ -120,15 +125,44 @@ class S3V4RestSigner(S3RequestSigner):
     """An S3 request signer that uses an external REST signing service to sign requests."""
 
     _session: requests.Session
+    _signer_url: str
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
 
-    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
-        signer_url = self.properties.get(S3_SIGNER_URI, self.properties[URI]).rstrip("/")  # type: ignore
-        signer_endpoint = self.properties.get(S3_SIGNER_ENDPOINT, S3_SIGNER_ENDPOINT_DEFAULT)
+        base_uri = self._signer_property(S3_SIGNER_URI, SIGNER_URI)
+        if base_uri is None:
+            base_uri = self.properties.get(URI)
+        if base_uri is None:
+            raise ValueError(f"S3 signer service URI is required. Set {SIGNER_URI} or {URI}.")
 
+        endpoint = self._signer_property(S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT)
+        if endpoint is None:
+            deprecation_message(
+                deprecated_in="0.13.0",
+                removed_in="0.14.0",
+                help_message=(
+                    f"The S3 signer endpoint is not set, so the signer uses the deprecated default {S3_SIGNER_ENDPOINT_DEFAULT}."
+                ),
+            )
+            endpoint = S3_SIGNER_ENDPOINT_DEFAULT
+
+        self._signer_url = _resolve_endpoint(base_uri, endpoint)
+
+    def _signer_property(self, deprecated_key: str, key: str) -> str | None:
+        """Return a signer property. The deprecated key takes precedence, as in the Java implementation."""
+        if deprecated_key in self.properties:
+            if key not in self.properties:
+                deprecation_message(
+                    deprecated_in="0.13.0",
+                    removed_in="0.14.0",
+                    help_message=f"The property {deprecated_key} is deprecated. Use {key} instead.",
+                )
+            return self.properties[deprecated_key]
+        return self.properties.get(key)
+
+    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
         signer_headers: dict[str, str] = {}
 
         auth_header: str | None = None
@@ -141,18 +175,20 @@ class S3V4RestSigner(S3RequestSigner):
             signer_headers["Authorization"] = auth_header
 
         signer_headers.update(get_header_properties(self.properties))
+        signer_headers["User-Agent"] = _user_agent()
 
         signer_body = {
             "method": request.method,
             "region": request.context["client_region"],
             "uri": request.url,
             "headers": {key: [val] for key, val in request.headers.items()},
+            "provider": "s3",
         }
         # The signing service needs the DeleteObjects body to authorize the keys being deleted
         if operation_name == "DeleteObjects":
             signer_body["body"] = request.body.decode("utf-8")
 
-        response = self._session.post(f"{signer_url}/{signer_endpoint.strip()}", headers=signer_headers, json=signer_body)
+        response = self._session.post(self._signer_url, headers=signer_headers, json=signer_body)
         try:
             response.raise_for_status()
             response_json = response.json()
@@ -160,9 +196,19 @@ class S3V4RestSigner(S3RequestSigner):
             raise SignError(f"Failed to sign request {response.status_code}: {signer_body}") from e
 
         for key, value in response_json["headers"].items():
+            # Replace instead of append, so a header the request already has is not sent twice
+            del request.headers[key]
             request.headers.add_header(key, ", ".join(value))
 
         request.url = response_json["uri"]
+
+
+def _resolve_endpoint(base_uri: str, endpoint: str) -> str:
+    """Resolve an endpoint that is either an absolute URI or a path relative to the base URI."""
+    endpoint = endpoint.strip()
+    if endpoint.startswith(("http://", "https://")):
+        return endpoint
+    return f"{base_uri.rstrip('/')}/{endpoint.lstrip('/')}"
 
 
 SIGNERS: dict[str, type[S3RequestSigner]] = {"S3V4RestSigner": S3V4RestSigner}
@@ -228,29 +274,42 @@ def _s3(properties: Properties) -> AbstractFileSystem:
         "config_kwargs": config_kwargs,
     }
 
+    session_kwargs: dict[str, Any] = {}
     if profile_name := get_first_property_value(properties, S3_PROFILE_NAME, AWS_PROFILE_NAME):
         s3_fs_kwargs["profile"] = profile_name
+        session_kwargs["profile"] = profile_name
 
     if s3_additional_kwargs:
         s3_fs_kwargs["s3_additional_kwargs"] = s3_additional_kwargs
 
-    fs = S3FileSystem(**s3_fs_kwargs)
+    if register_events:
+        from aiobotocore.session import AioSession
 
-    for event_name, event_function in register_events.items():
-        fs.s3.meta.events.unregister(event_name, unique_id=1925)
-        fs.s3.meta.events.register_last(event_name, event_function, unique_id=1925)
+        # Register the signer on a session that only this filesystem uses. s3fs caches and shares
+        # the client between threads, and unregistering the signer on a shared client leaves a
+        # window in which a request is sent unsigned.
+        session = AioSession(**session_kwargs)
+        event_emitter = session.get_component("event_emitter")
+        for event_name, event_function in register_events.items():
+            event_emitter.register_last(event_name, event_function, unique_id=1925)
+        s3_fs_kwargs["session"] = session
 
-    return fs
+    return S3FileSystem(**s3_fs_kwargs)
 
 
 def _gs(properties: Properties) -> AbstractFileSystem:
     # https://gcsfs.readthedocs.io/en/latest/api.html#gcsfs.core.GCSFileSystem
     from gcsfs import GCSFileSystem
+    from google.oauth2.credentials import Credentials
+
+    token: str | Credentials | None = properties.get(GCS_TOKEN)
+    if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
+        token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
     return GCSFileSystem(
         project=properties.get(GCS_PROJECT_ID),
         access=properties.get(GCS_ACCESS, "full_control"),
-        token=properties.get(GCS_TOKEN),
+        token=token,
         consistency=properties.get(GCS_CONSISTENCY, "none"),
         cache_timeout=properties.get(GCS_CACHE_TIMEOUT),
         requester_pays=property_as_bool(properties, GCS_REQUESTER_PAYS, False),
@@ -446,10 +505,15 @@ class FsspecOutputFile(OutputFile):
 class FsspecFileIO(FileIO):
     """A FileIO implementation that uses fsspec."""
 
+    _transient_attrs = (*FileIO._transient_attrs, "_thread_locals")
+
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        self._thread_locals = threading.local()
         super().__init__(properties=properties)
+
+    def _init_transient(self) -> None:
+        super()._init_transient()
+        self._thread_locals = threading.local()
 
     @override
     def new_input(self, location: str) -> FsspecInputFile:
@@ -521,14 +585,3 @@ class FsspecFileIO(FileIO):
             return _adls(self.properties, hostname)
 
         return self._scheme_to_fs[scheme](self.properties)
-
-    def __getstate__(self) -> dict[str, Any]:
-        """Create a dictionary of the FsSpecFileIO fields used when pickling."""
-        fileio_copy = copy(self.__dict__)
-        del fileio_copy["_thread_locals"]
-        return fileio_copy
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        """Deserialize the state into a FsSpecFileIO instance."""
-        self.__dict__ = state
-        self._thread_locals = threading.local()

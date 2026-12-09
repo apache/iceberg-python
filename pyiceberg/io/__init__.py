@@ -28,17 +28,24 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from io import SEEK_SET
 from types import TracebackType
 from typing import (
+    ClassVar,
     Protocol,
     runtime_checkable,
 )
 from urllib.parse import urlparse
 
+from cachetools import TTLCache, cached
+
 from pyiceberg.typedef import EMPTY_DICT, Properties
+from pyiceberg.utils.properties import property_as_bool, property_as_int
+from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -76,13 +83,17 @@ S3_PROXY_URI = "s3.proxy-uri"
 S3_CONNECT_TIMEOUT = "s3.connect-timeout"
 S3_REQUEST_TIMEOUT = "s3.request-timeout"
 S3_SIGNER = "s3.signer"
+S3_REMOTE_SIGNING_ENABLED = "s3.remote-signing-enabled"
 S3_SIGNER_URI = "s3.signer.uri"
 S3_SIGNER_ENDPOINT = "s3.signer.endpoint"
 S3_SIGNER_ENDPOINT_DEFAULT = "v1/aws/s3/sign"
+SIGNER_URI = "signer.uri"
+SIGNER_ENDPOINT = "signer.endpoint"
 S3_ROLE_ARN = "s3.role-arn"
 S3_ROLE_SESSION_NAME = "s3.role-session-name"
 S3_FORCE_VIRTUAL_ADDRESSING = "s3.force-virtual-addressing"
 S3_RETRY_STRATEGY_IMPL = "s3.retry-strategy-impl"
+S3_ALLOW_DELAYED_OPEN = "s3.allow-delayed-open"
 S3_SERVER_SIDE_ENCRYPTION = "s3.server-side-encryption"
 S3_SSE_KMS_KEY_ID = "s3.sse-kms-key-id"
 HDFS_HOST = "hdfs.host"
@@ -117,6 +128,15 @@ GCS_DEFAULT_LOCATION = "gcs.default-bucket-location"
 GCS_VERSION_AWARE = "gcs.version-aware"
 HF_ENDPOINT = "hf.endpoint"
 HF_TOKEN = "hf.token"
+
+IO_MANIFEST_CACHE_ENABLED = "io.manifest.cache-enabled"
+IO_MANIFEST_CACHE_MAX_TOTAL_BYTES = "io.manifest.cache.max-total-bytes"
+IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH = "io.manifest.cache.max-content-length"
+IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS = "io.manifest.cache.expiration-interval-ms"
+
+IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT = 100 * 1024 * 1024
+IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT = 8 * 1024 * 1024
+IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT = 60_000
 
 
 @runtime_checkable
@@ -272,13 +292,49 @@ class OutputFile(ABC):
         """
 
 
-class FileIO(ABC):
+def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
+    """Return a function that reads files through a cache bounded by total size and entry age, or None when disabled."""
+    properties = io.properties
+    if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
+        return None
+
+    max_total_bytes: int = property_as_int(  # type: ignore[assignment]
+        properties, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT
+    )
+    max_content_length: int = property_as_int(  # type: ignore[assignment]
+        properties, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT
+    )
+    expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
+        properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
+    )
+    cache: TTLCache[str, bytes] = TTLCache(
+        maxsize=max_total_bytes,
+        ttl=expiration_interval_ms / 1000,
+        # Files over max_content_length count as larger than the cache, so cached() does not keep them
+        getsizeof=lambda data: len(data) if len(data) <= max_content_length else max_total_bytes + 1,
+    )
+
+    @cached(cache, lock=threading.Lock())
+    def read(location: str) -> bytes:
+        with io.new_input(location).open() as stream:
+            return stream.read()
+
+    return read
+
+
+class FileIO(_TransientStateMixin, ABC):
     """A base class for FileIO implementations."""
 
     properties: Properties
+    _transient_attrs: ClassVar[tuple[str, ...]] = ("_read_cached",)
 
     def __init__(self, properties: Properties = EMPTY_DICT):
         self.properties = properties
+        self._init_transient()
+
+    def _init_transient(self) -> None:
+        # Unpickled FileIOs start with an empty cache
+        self._read_cached = _cached_reader(self)
 
     @abstractmethod
     def new_input(self, location: str) -> InputFile:
@@ -379,14 +435,14 @@ def load_file_io(properties: Properties = EMPTY_DICT, location: str | None = Non
             raise ValueError(f"Could not initialize FileIO: {io_impl}")
 
     # Check the table location
-    if location:
-        if file_io := _infer_file_io_from_scheme(location, properties):
-            return file_io
+    if location and (file_io := _infer_file_io_from_scheme(location, properties)):
+        return file_io
 
     # Look at the schema of the warehouse
-    if warehouse_location := properties.get(WAREHOUSE):
-        if file_io := _infer_file_io_from_scheme(warehouse_location, properties):
-            return file_io
+    if (warehouse_location := properties.get(WAREHOUSE)) and (
+        file_io := _infer_file_io_from_scheme(warehouse_location, properties)
+    ):
+        return file_io
 
     try:
         # Default to PyArrow
