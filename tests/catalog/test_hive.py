@@ -17,6 +17,7 @@
 # pylint: disable=protected-access,redefined-outer-name
 import base64
 import copy
+import getpass
 import struct
 import sys
 import threading
@@ -1225,6 +1226,21 @@ def test_create_database_rejects_owner_type_without_owner() -> None:
         catalog.create_namespace("default", {"hive.metastore.database.owner-type": "USER"})
 
 
+def test_create_database_rejects_lowercase_owner_type() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+
+    with pytest.raises(ValueError, match="Invalid hive.metastore.database.owner-type: group"):
+        catalog.create_namespace(
+            "default",
+            {
+                "hive.metastore.database.owner": "javaberg",
+                "hive.metastore.database.owner-type": "group",
+            },
+        )
+
+
 def test_create_database_already_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1329,8 +1345,28 @@ def test_update_namespace_properties_removes_owner(hive_database: HiveDatabase) 
     assert summary.missing == []
 
     altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
-    assert altered_database.ownerName is None
-    assert altered_database.ownerType is None
+    assert altered_database.ownerName == getpass.getuser()
+    assert altered_database.ownerType == PrincipalType.USER
+
+
+def test_update_namespace_properties_rejects_setting_owner_alone(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="has to be performed together or not at all"):
+        catalog.update_namespace_properties("default", updates={"hive.metastore.database.owner": "alice"})
+
+
+def test_update_namespace_properties_rejects_setting_owner_type_alone(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="has to be performed together or not at all"):
+        catalog.update_namespace_properties("default", updates={"hive.metastore.database.owner-type": "USER"})
 
 
 def test_update_namespace_properties_rejects_removing_owner_alone(hive_database: HiveDatabase) -> None:

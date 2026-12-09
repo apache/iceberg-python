@@ -254,7 +254,7 @@ def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveD
             database.ownerName = value
         elif key == HIVE_METASTORE_DATABASE_OWNER_TYPE:
             try:
-                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value).upper()]
+                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value)]
             except KeyError as e:
                 raise ValueError(f"Invalid {HIVE_METASTORE_DATABASE_OWNER_TYPE}: {value}") from e
         else:
@@ -901,9 +901,9 @@ class HiveCatalog(MetastoreCatalog):
 
             removed: set[str] = set()
             updated: set[str] = set()
+            owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
 
             if removals:
-                owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
                 if removals & owner_keys and not owner_keys <= removals:
                     raise ValueError(
                         f"Removing {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
@@ -914,13 +914,16 @@ class HiveCatalog(MetastoreCatalog):
                         parameters.pop(key)
                         removed.add(key)
                 if HIVE_METASTORE_DATABASE_OWNER in removals:
-                    if database.ownerName is not None:
-                        database.ownerName = None
-                        removed.add(HIVE_METASTORE_DATABASE_OWNER)
-                    if database.ownerType is not None:
-                        database.ownerType = None
-                        removed.add(HIVE_METASTORE_DATABASE_OWNER_TYPE)
+                    # Java resets the owner to the current user, see HiveCatalog#convertToDatabase
+                    database.ownerName = getpass.getuser()
+                    database.ownerType = PrincipalType.USER
+                    removed.update(owner_keys)
             if updates:
+                if updates.keys() & owner_keys and not owner_keys <= updates.keys():
+                    raise ValueError(
+                        f"Setting {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key, value in updates.items():
                     parameters[key] = value
                     updated.add(key)
