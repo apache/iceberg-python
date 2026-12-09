@@ -72,7 +72,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundIsNaN, BoundIsNull, BoundTerm, Not, Or
+from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundTerm
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -1181,23 +1181,8 @@ def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema
     Could not use expression_to_pyarrow(Not(expr)) to achieve this complementary effect because
     ~ in pyarrow.compute.Expression does not handle null.
     """
-    collector = _NullNaNUnmentionedTermsCollector()
-    collector.collect(expr)
-
-    # Convert the set of terms to a sorted list so that layout of the expression to build is deterministic.
-    null_unmentioned_bound_terms: list[BoundTerm] = sorted(
-        collector.null_unmentioned_bound_terms, key=lambda term: term.ref().field.name
-    )
-    nan_unmentioned_bound_terms: list[BoundTerm] = sorted(
-        collector.nan_unmentioned_bound_terms, key=lambda term: term.ref().field.name
-    )
-
-    preserve_expr: BooleanExpression = Not(expr)
-    for term in null_unmentioned_bound_terms:
-        preserve_expr = Or(preserve_expr, BoundIsNull(term=term))
-    for term in nan_unmentioned_bound_terms:
-        preserve_expr = Or(preserve_expr, BoundIsNaN(term=term))
-    return expression_to_pyarrow(preserve_expr, schema)
+    pyarrow_expr = expression_to_pyarrow(expr, schema)
+    return (~pyarrow_expr.is_valid()) | (~pyarrow_expr)
 
 
 def _create_arrow_read_format(file_format: FileFormat, key_metadata: bytes | None, **kwargs: Any) -> ds.FileFormat:
