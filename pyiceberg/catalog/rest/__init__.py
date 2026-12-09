@@ -91,6 +91,8 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
     S3_SIGNER,
     FileIO,
@@ -202,6 +204,7 @@ class Endpoints:
     fetch_planning_result: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     cancel_planning: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     fetch_scan_tasks: str = "namespaces/{namespace}/tables/{table}/tasks"
+    remote_sign: str = "namespaces/{namespace}/tables/{table}/sign"
 
 
 API_PREFIX = "/v1/{prefix}"
@@ -242,6 +245,7 @@ class Capability:
         http_method=HttpMethod.DELETE, path=f"{API_PREFIX}/namespaces/{{namespace}}/tables/{{table}}/plan/{{plan-id}}"
     )
     V1_TABLE_SCAN_PLAN_TASKS = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.fetch_scan_tasks}")
+    V1_TABLE_REMOTE_SIGN = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.remote_sign}")
 
 
 # Default endpoints for backwards compatibility with legacy servers that don't return endpoints
@@ -384,12 +388,20 @@ _RETRY_ARGS = {
 }
 
 
+class RemoteSigningConfig(IcebergBaseModel):
+    """Static settings that the remote signer sends with every request to the signing endpoint."""
+
+    properties: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class TableResponse(IcebergBaseModel):
     metadata_location: str | None = Field(alias="metadata-location", default=None)
     metadata: TableMetadata
     config: NullableProperties = Field(default_factory=dict)
     storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
     labels: Labels = Field(default_factory=Labels)
+    remote_signing_config: RemoteSigningConfig | None = Field(alias="remote-signing-config", default=None)
 
 
 class LoadCredentialsResponse(IcebergBaseModel):
@@ -1145,7 +1157,11 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
@@ -1163,12 +1179,33 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
             catalog=self,
         )
+
+    def _remote_signing_properties(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Properties:
+        """Return the FileIO properties for the remote signer of a table."""
+        properties: Properties = {}
+        # Java always sets the signing endpoint of the table. PyIceberg sets it only when the server lists it,
+        # so that a server that serves only the deprecated default endpoint keeps working.
+        if Capability.V1_TABLE_REMOTE_SIGN in self._supported_endpoints:
+            # The signer resolves this path against the catalog URI, so it has no leading slash.
+            path = "v1/"
+            if prefix := self.properties.get(PREFIX):
+                path += prefix if prefix.endswith("/") else f"{prefix}/"
+            properties[REMOTE_SIGNING_ENDPOINT] = path + Endpoints.remote_sign.format(
+                **self._split_identifier_for_path(identifier_tuple)
+            )
+        if (config := table_response.remote_signing_config) and (config.properties or config.headers):
+            properties[REMOTE_SIGNING_CONFIG] = config.model_dump_json()
+        return properties
 
     def _response_to_view(self, identifier_tuple: tuple[str, ...], view_response: ViewResponse) -> View:
         return View(

@@ -37,7 +37,7 @@ from fsspec.spec import AbstractFileSystem
 from google.oauth2.credentials import Credentials as GoogleCredentials
 from requests_mock import ANY, Mocker
 
-from pyiceberg.catalog.rest import _user_agent
+from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import fsspec
@@ -1055,7 +1055,7 @@ def test_s3_registers_the_signer_on_the_session(requests_mock: Mocker) -> None:
             {
                 "s3.signer": "S3V4RestSigner",
                 "uri": TEST_URI,
-                "signer.endpoint": "v1/aws/s3/sign",
+                "rest.remote-signing.endpoint": "v1/aws/s3/sign",
                 "s3.endpoint": "http://localhost:9000",
             }
         )
@@ -1086,7 +1086,7 @@ def test_s3_registers_the_signer_per_session(requests_mock: Mocker) -> None:
                 {
                     "s3.signer": "S3V4RestSigner",
                     "uri": signer_uri,
-                    "signer.endpoint": "v1/aws/s3/sign",
+                    "rest.remote-signing.endpoint": "v1/aws/s3/sign",
                     "s3.endpoint": "http://localhost:9000",
                 }
             )
@@ -1140,7 +1140,12 @@ def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
     }
 
     signer = S3V4RestSigner(
-        properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign", "header.X-Custom-Header": "value"}
+        properties={
+            "token": "abc",
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "header.X-Custom-Header": "value",
+        }
     )
     signer(request)
 
@@ -1200,7 +1205,7 @@ def test_s3v4_rest_signer_replaces_existing_headers(requests_mock: Mocker) -> No
     )
     request.context = {"client_region": "us-west-2"}
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"})
     signer(request)
 
     assert request.headers.get_all("x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
@@ -1232,7 +1237,7 @@ def test_s3v4_rest_signer_write_read_delete(request: pytest.FixtureRequest, requ
             "s3.endpoint": request.config.getoption("--s3.endpoint"),
             "s3.signer": "S3V4RestSigner",
             "uri": TEST_URI,
-            "signer.endpoint": "v1/aws/s3/sign",
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
         }
     )
     filename = str(uuid.uuid4())
@@ -1292,7 +1297,7 @@ def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": endpoint})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": endpoint})
     signer(request)
 
     assert request.url == new_uri
@@ -1328,20 +1333,26 @@ def _head_request() -> AWSRequest:
 
 def test_s3v4_rest_signer_resolves_the_signing_url(requests_mock: Mocker) -> None:
     requests_mock.post(ANY, json={"uri": "https://bucket/object", "headers": {}})
-    deprecated = "Deprecated in 0.13.0, will be removed in 0.14.0."
+    deprecated = "Deprecated in 0.13.0, will be removed in 0.14.0. The property"
+    remove_uri = "is deprecated. Remove it, so that the signer uses the catalog URI."
+    remove_endpoint = "is deprecated. Remove it, so that the signer uses the signing endpoint of the table."
+    table_endpoint = "v1/namespaces/db/tables/t/sign"
     cases: list[tuple[Properties, str, list[str]]] = [
-        # Only the deprecated properties.
+        # The signing endpoint of the table, which the REST catalog sets.
+        ({"uri": "https://catalog", "rest.remote-signing.endpoint": table_endpoint}, f"https://catalog/{table_endpoint}", []),
+        # The deprecated signer.uri replaces the catalog URI, as in the Java implementation.
         (
-            {"uri": "https://catalog", "s3.signer.uri": "https://legacy-signer", "s3.signer.endpoint": "v1/legacy/sign"},
-            "https://legacy-signer/v1/legacy/sign",
-            [
-                f"{deprecated} The property s3.signer.uri is deprecated. Use signer.uri instead.",
-                f"{deprecated} The property s3.signer.endpoint is deprecated. Use signer.endpoint instead.",
-            ],
+            {"uri": "https://catalog", "signer.uri": "https://signer", "rest.remote-signing.endpoint": table_endpoint},
+            f"https://signer/{table_endpoint}",
+            [f"{deprecated} signer.uri {remove_uri}"],
         ),
-        # Only the new properties.
-        ({"uri": "https://catalog", "signer.uri": "https://signer", "signer.endpoint": "v1/sign"}, "https://signer/v1/sign", []),
-        # Both sets of properties. The deprecated properties take precedence, as in the Java implementation.
+        # The deprecated signer.endpoint replaces the signing endpoint of the table.
+        (
+            {"uri": "https://catalog", "signer.endpoint": "v1/sign", "rest.remote-signing.endpoint": table_endpoint},
+            "https://catalog/v1/sign",
+            [f"{deprecated} signer.endpoint {remove_endpoint}"],
+        ),
+        # The s3.signer.* properties take precedence over the signer.* properties.
         (
             {
                 "uri": "https://catalog",
@@ -1351,18 +1362,29 @@ def test_s3v4_rest_signer_resolves_the_signing_url(requests_mock: Mocker) -> Non
                 "s3.signer.endpoint": "v1/legacy/sign",
             },
             "https://legacy-signer/v1/legacy/sign",
-            [],
+            [f"{deprecated} s3.signer.uri {remove_uri}", f"{deprecated} s3.signer.endpoint {remove_endpoint}"],
         ),
-        # No signer properties. The signer uses the catalog URI and the deprecated default endpoint.
+        # No endpoint properties. The signer uses the deprecated default endpoint.
         (
             {"uri": "https://catalog"},
             "https://catalog/v1/aws/s3/sign",
-            [f"{deprecated} The S3 signer endpoint is not set, so the signer uses the deprecated default v1/aws/s3/sign."],
+            [
+                "Deprecated in 0.13.0, will be removed in 0.14.0. "
+                "The S3 signer endpoint is not set, so the signer uses the deprecated default v1/aws/s3/sign."
+            ],
         ),
         # An absolute endpoint does not use the base URI.
-        ({"uri": "https://catalog", "signer.endpoint": "https://signer/v1/sign"}, "https://signer/v1/sign", []),
+        (
+            {"uri": "https://catalog", "signer.endpoint": "https://signer/v1/sign"},
+            "https://signer/v1/sign",
+            [f"{deprecated} signer.endpoint {remove_endpoint}"],
+        ),
         # One slash joins the base URI and the endpoint path.
-        ({"uri": "https://catalog/", "signer.endpoint": "/v1/sign"}, "https://catalog/v1/sign", []),
+        (
+            {"uri": "https://catalog/", "rest.remote-signing.endpoint": f"/{table_endpoint}"},
+            f"https://catalog/{table_endpoint}",
+            [],
+        ),
     ]
 
     for properties, expected_url, expected_warnings in cases:
@@ -1376,8 +1398,27 @@ def test_s3v4_rest_signer_resolves_the_signing_url(requests_mock: Mocker) -> Non
 
 
 def test_s3v4_rest_signer_requires_a_uri() -> None:
-    with pytest.raises(ValueError, match=r"^S3 signer service URI is required\. Set signer\.uri or uri\.$"):
-        S3V4RestSigner(properties={"signer.endpoint": "v1/aws/s3/sign"})
+    with pytest.raises(ValueError, match=r"^S3 signer service URI is required\. Set uri\.$"):
+        S3V4RestSigner(properties={"rest.remote-signing.endpoint": "v1/aws/s3/sign"})
+
+
+def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker) -> None:
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    config = RemoteSigningConfig(properties={"key": "value"}, headers={"X-Custom-Header": ["a", "b"]})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "rest.remote-signing.config": config.model_dump_json(),
+            "header.X-Custom-Header": "from-catalog-properties",
+        }
+    )
+
+    signer(_head_request())
+
+    # The headers from the remote signing config take precedence over the header.* properties.
+    assert requests_mock.last_request.headers["X-Custom-Header"] == "a, b"
+    assert requests_mock.last_request.json()["properties"] == {"key": "value"}
 
 
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
@@ -1408,7 +1449,7 @@ def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"})
     with pytest.raises(SignError) as exc_info:
         signer(request)
 
@@ -1460,7 +1501,9 @@ def test_s3v4_rest_signer_uses_auth_manager(requests_mock: Mocker) -> None:
 
     auth_manager = DummyAuthManager()
 
-    signer = S3V4RestSigner(properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI, "signer.endpoint": "v1/aws/s3/sign"})
+    signer = S3V4RestSigner(
+        properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"}
+    )
     signer(request)
 
     assert auth_manager.calls == 1

@@ -37,7 +37,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import _user_agent
+from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -70,6 +70,8 @@ from pyiceberg.io import (
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_ACCESS_KEY_ID,
     S3_ANONYMOUS,
     S3_CONNECT_TIMEOUT,
@@ -126,18 +128,25 @@ class S3V4RestSigner(S3RequestSigner):
 
     _session: requests.Session
     _signer_url: str
+    _remote_signing_config: RemoteSigningConfig
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
 
-        base_uri = self._signer_property(S3_SIGNER_URI, SIGNER_URI)
+        base_uri = self._deprecated_signer_property(
+            (S3_SIGNER_URI, SIGNER_URI), "Remove it, so that the signer uses the catalog URI."
+        )
         if base_uri is None:
             base_uri = self.properties.get(URI)
         if base_uri is None:
-            raise ValueError(f"S3 signer service URI is required. Set {SIGNER_URI} or {URI}.")
+            raise ValueError(f"S3 signer service URI is required. Set {URI}.")
 
-        endpoint = self._signer_property(S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT)
+        endpoint = self._deprecated_signer_property(
+            (S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT), "Remove it, so that the signer uses the signing endpoint of the table."
+        )
+        if endpoint is None:
+            endpoint = self.properties.get(REMOTE_SIGNING_ENDPOINT)
         if endpoint is None:
             deprecation_message(
                 deprecated_in="0.13.0",
@@ -150,17 +159,20 @@ class S3V4RestSigner(S3RequestSigner):
 
         self._signer_url = _resolve_endpoint(base_uri, endpoint)
 
-    def _signer_property(self, deprecated_key: str, key: str) -> str | None:
-        """Return a signer property. The deprecated key takes precedence, as in the Java implementation."""
-        if deprecated_key in self.properties:
-            if key not in self.properties:
+        config = self.properties.get(REMOTE_SIGNING_CONFIG)
+        self._remote_signing_config = RemoteSigningConfig.model_validate_json(config) if config else RemoteSigningConfig()
+
+    def _deprecated_signer_property(self, keys: tuple[str, ...], help_message: str) -> str | None:
+        """Return the first deprecated signer property that is set."""
+        for key in keys:
+            if key in self.properties:
                 deprecation_message(
                     deprecated_in="0.13.0",
                     removed_in="0.14.0",
-                    help_message=f"The property {deprecated_key} is deprecated. Use {key} instead.",
+                    help_message=f"The property {key} is deprecated. {help_message}",
                 )
-            return self.properties[deprecated_key]
-        return self.properties.get(key)
+                return self.properties[key]
+        return None
 
     def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
         signer_headers: dict[str, str] = {}
@@ -176,6 +188,8 @@ class S3V4RestSigner(S3RequestSigner):
 
         signer_headers.update(get_header_properties(self.properties))
         signer_headers["User-Agent"] = _user_agent()
+        # The headers from the catalog take precedence, as in the Java implementation.
+        signer_headers.update({key: ", ".join(values) for key, values in self._remote_signing_config.headers.items()})
 
         signer_body = {
             "method": request.method,
@@ -184,6 +198,8 @@ class S3V4RestSigner(S3RequestSigner):
             "headers": {key: [val] for key, val in request.headers.items()},
             "provider": "s3",
         }
+        if self._remote_signing_config.properties:
+            signer_body["properties"] = self._remote_signing_config.properties
         # The signing service needs the DeleteObjects body to authorize the keys being deleted
         if operation_name == "DeleteObjects":
             signer_body["body"] = request.body.decode("utf-8")
