@@ -127,6 +127,14 @@ def test_inspect_files_of_snapshot_without_manifests(catalog: InMemoryCatalog, m
     assert getattr(tbl.inspect, method)() == tbl.inspect._get_files_schema().empty_table()
 
 
+@pytest.mark.parametrize("method", ["files", "data_files", "delete_files"])
+def test_inspect_files_snapshot_id_zero_raises_on_empty_table(catalog: InMemoryCatalog, method: str) -> None:
+    tbl = catalog.create_table("default.empty_snapshot_zero", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+        getattr(tbl.inspect, method)(snapshot_id=0)
+
+
 def test_inspect_all_files_keeps_history_when_current_snapshot_has_no_manifests(catalog: InMemoryCatalog) -> None:
     tbl = catalog.create_table("default.overwritten_with_empty", Schema(NestedField(1, "x", LongType(), required=False)))
     tbl.append(pa.table({"x": pa.array([1], pa.int64())}))
