@@ -308,6 +308,44 @@ def test_pyarrow_local_output_file_syncs_when_close_fails(monkeypatch: pytest.Mo
     assert synced_paths == [file_location]
 
 
+def test_pyarrow_local_output_file_keeps_close_error_when_sync_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a failing sync does not mask the error raised while closing the stream"""
+    file_location = str(tmp_path / "foo.txt")
+
+    def fail_fsync(path: str) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow._fsync_file", fail_fsync)
+
+    class FailingStream:
+        def close(self) -> None:
+            raise RuntimeError("close failed")
+
+    output_stream = _SyncedOutputStream(FailingStream(), file_location)  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        output_stream.close()
+
+
+def test_pyarrow_local_output_file_reports_sync_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Test that a failing sync is reported when the stream closes without an error"""
+    file_location = str(tmp_path / "foo.txt")
+
+    def fail_fsync(path: str) -> None:
+        raise OSError("sync failed")
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow._fsync_file", fail_fsync)
+
+    class WorkingStream:
+        def close(self) -> None:
+            pass
+
+    output_stream = _SyncedOutputStream(WorkingStream(), file_location)  # type: ignore[arg-type]
+
+    with pytest.raises(OSError, match="sync failed"):
+        output_stream.close()
+
+
 def test_pyarrow_invalid_scheme() -> None:
     """Test that a ValueError is raised if a location is provided with an invalid scheme"""
 

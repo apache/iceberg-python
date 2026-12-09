@@ -312,13 +312,18 @@ class _SyncedOutputStream:
         return self._stream.closed
 
     def close(self) -> None:
+        closed = False
         try:
             self._stream.close()
+            closed = True
         finally:
             if not self._synced:
                 try:
                     _fsync_file(self._path)
                     _fsync_directory(os.path.dirname(self._path))
+                except OSError:
+                    if closed:
+                        raise
                 finally:
                     self._synced = True
 
@@ -431,13 +436,14 @@ class PyArrowFile(InputFile, OutputFile):
 
     @override
     def create(self, overwrite: bool = False) -> OutputStream:
-        """Create a writable pyarrow.lib.NativeFile for this PyArrowFile's location.
+        """Create a writable output stream for this PyArrowFile's location.
 
         Args:
             overwrite (bool): Whether to overwrite the file if it already exists.
 
         Returns:
-            pyarrow.lib.NativeFile: A NativeFile instance for the file located at self.location.
+            OutputStream: A stream that syncs local files on close, otherwise a pyarrow.lib.NativeFile for the
+                file located at self.location.
 
         Raises:
             FileExistsError: If the file already exists at `self.location` and `overwrite` is False.
