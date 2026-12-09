@@ -676,9 +676,14 @@ def _(_: BinaryType, val: bytes | str) -> bytes:
 
 
 @from_json.register(DecimalType)
-def _(_: DecimalType, val: str) -> Decimal:
+def _(primitive_type: DecimalType, val: str) -> Decimal:
     """Convert JSON string into a Python Decimal."""
-    return Decimal(val)
+    decimal_val = Decimal(val)
+    # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
+    exponent = decimal_val.as_tuple().exponent
+    if not isinstance(exponent, int) or -exponent != primitive_type.scale:
+        raise ValueError(f"Cannot deserialize value, scale of value does not match type {primitive_type}: {val}")
+    return decimal_val
 
 
 @from_json.register(UUIDType)
