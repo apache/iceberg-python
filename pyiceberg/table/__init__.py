@@ -1006,7 +1006,14 @@ class Transaction:
         if branch in self.table_metadata.refs:
             matched_iceberg_record_batches_scan = matched_iceberg_record_batches_scan.use_ref(branch)
 
-        matched_iceberg_record_batches = matched_iceberg_record_batches_scan.to_arrow_batch_reader()
+        # use_ref sets snapshot_id, and DataScan.projection() then reads that snapshot's schema.
+        # A schema update does not create a snapshot, so the branch tip can still name the previous
+        # schema. Project the current schema so added columns are null and renames keep current names.
+        matched_iceberg_record_batches = _to_arrow_batch_reader_via_file_scan_tasks(
+            matched_iceberg_record_batches_scan,
+            self.table_metadata.schema(),
+            matched_iceberg_record_batches_scan.plan_files(),
+        )
 
         batches_to_overwrite = []
         overwrite_predicates = []
