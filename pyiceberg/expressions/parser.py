@@ -107,7 +107,7 @@ def validate_quoted_identifier(result: ParseResults) -> str:
 
 
 identifier = MatchFirst([unquoted_identifier, quoted_identifier]).set_results_name("identifier")
-column = DelimitedList(identifier, delim=".", combine=False).set_results_name("column")
+column = DelimitedList(identifier, delim=".", combine=False).set_results_name("column").set_name("a column name")
 
 like_regex = r"(?P<valid_wildcard>(?<!\\)%$)|(?P<invalid_wildcard>(?<!\\)%)"
 
@@ -117,16 +117,16 @@ def _(result: ParseResults) -> Reference:
     return Reference(".".join(result.column))
 
 
-boolean = one_of(["true", "false"], caseless=True)
-string = sgl_quoted_string.set_results_name("raw_quoted_string")
-decimal = common.real().set_results_name("decimal")
-integer = common.signed_integer().set_results_name("integer")
-literal = Group((string | decimal | integer | boolean).set_name("a literal value")).set_results_name("literal")
+boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
+string = sgl_quoted_string.set_name("a quoted string")
+decimal = common.real().set_name("a decimal number")
+integer = common.signed_integer().set_name("an integer")
+literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
 literal_set = Group(
     (DelimitedList(string) | DelimitedList(decimal) | DelimitedList(integer) | DelimitedList(boolean)).set_name(
         "a non-empty list of literals"
     )
-).set_results_name("literal_set")
+)
 
 
 @boolean.set_parse_action
@@ -139,17 +139,17 @@ def _(result: ParseResults) -> Literal[bool]:
 
 @string.set_parse_action
 def _(result: ParseResults) -> Literal[str]:
-    return StringLiteral(result.raw_quoted_string[1:-1].replace("''", "'"))
+    return StringLiteral(result[0][1:-1].replace("''", "'"))
 
 
 @decimal.set_parse_action
 def _(result: ParseResults) -> Literal[Decimal]:
-    return DecimalLiteral(Decimal(result.decimal))
+    return DecimalLiteral(Decimal(result[0]))
 
 
 @integer.set_parse_action
 def _(result: ParseResults) -> Literal[int]:
-    return LongLiteral(int(result.integer))
+    return LongLiteral(int(result[0]))
 
 
 @literal.set_parse_action
@@ -157,12 +157,9 @@ def _(result: ParseResults) -> Literal[L]:
     return result[0][0]
 
 
-@literal_set.set_parse_action
-def _(result: ParseResults) -> Literal[L]:
-    return result[0]
-
-
-comparison_op = one_of(["<", "<=", ">", ">=", "=", "==", "!=", "<>"], caseless=True).set_results_name("op")
+comparison_op = (
+    one_of(["<", "<=", ">", ">=", "=", "==", "!=", "<>"], caseless=True).set_results_name("op").set_name("a comparison operator")
+)
 left_ref = column + comparison_op + literal
 right_ref = literal + comparison_op + column
 comparison = left_ref | right_ref
@@ -177,34 +174,34 @@ def _(result: ParseResults) -> BooleanExpression:
 @left_ref.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
-        return LessThan(result.column, result.literal)
+        return LessThan(result.column, result[2])
     elif result.op == "<=":
-        return LessThanOrEqual(result.column, result.literal)
+        return LessThanOrEqual(result.column, result[2])
     elif result.op == ">":
-        return GreaterThan(result.column, result.literal)
+        return GreaterThan(result.column, result[2])
     elif result.op == ">=":
-        return GreaterThanOrEqual(result.column, result.literal)
+        return GreaterThanOrEqual(result.column, result[2])
     if result.op in ("=", "=="):
-        return EqualTo(result.column, result.literal)
+        return EqualTo(result.column, result[2])
     if result.op in ("!=", "<>"):
-        return NotEqualTo(result.column, result.literal)
+        return NotEqualTo(result.column, result[2])
     raise ValueError(f"Unsupported operation type: {result.op}")
 
 
 @right_ref.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
-        return GreaterThan(result.column, result.literal)
+        return GreaterThan(result.column, result[0])
     elif result.op == "<=":
-        return GreaterThanOrEqual(result.column, result.literal)
+        return GreaterThanOrEqual(result.column, result[0])
     elif result.op == ">":
-        return LessThan(result.column, result.literal)
+        return LessThan(result.column, result[0])
     elif result.op == ">=":
-        return LessThanOrEqual(result.column, result.literal)
+        return LessThanOrEqual(result.column, result[0])
     elif result.op in ("=", "=="):
-        return EqualTo(result.column, result.literal)
+        return EqualTo(result.column, result[0])
     elif result.op in ("!=", "<>"):
-        return NotEqualTo(result.column, result.literal)
+        return NotEqualTo(result.column, result[0])
     raise ValueError(f"Unsupported operation type: {result.op}")
 
 
@@ -238,19 +235,19 @@ def _(result: ParseResults) -> BooleanExpression:
     return NotNaN(result.column)
 
 
-is_in = column + IN + "(" + literal_set + ")"
-not_in = column + NOT + IN + "(" + literal_set + ")"
+is_in = column + IN + Suppress("(") + literal_set + Suppress(")")
+not_in = column + NOT + IN + Suppress("(") + literal_set + Suppress(")")
 in_check = is_in | not_in
 
 
 @is_in.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
-    return In(result.column, result.literal_set)
+    return In(result.column, result[2])
 
 
 @not_in.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
-    return NotIn(result.column, result.literal_set)
+    return NotIn(result.column, result[3])
 
 
 starts_with = column + LIKE + string
@@ -269,7 +266,7 @@ def _(result: ParseResults) -> BooleanExpression:
 
 
 def _evaluate_like_statement(result: ParseResults) -> BooleanExpression:
-    literal_like: StringLiteral = result.raw_quoted_string
+    literal_like: StringLiteral = result[-1]
 
     match = re.search(like_regex, literal_like.value)
 
