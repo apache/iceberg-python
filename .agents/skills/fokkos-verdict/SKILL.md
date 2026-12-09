@@ -30,7 +30,7 @@ Some facts about how he reviews:
 
 - 67% of his reviews are approvals, and half of those have no body. Only 0.6% are CHANGES_REQUESTED. When he blocks something, he usually writes "needs fixing before we merge" in a COMMENTED review.
 - About a third of his inline comments are ```suggestion blocks. The median inline comment is about 130 characters.
-- He thinks in terms of **spec → Java → existing PyIceberg code**, in that order.
+- He thinks in terms of **spec → Java → existing PyIceberg code**, in that order. Throughout this skill, "Java" means the Java reference implementation in the apache/iceberg repository, not any other Java project.
 
 ## Hard rules
 
