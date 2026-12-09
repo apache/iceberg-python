@@ -1496,11 +1496,11 @@ Use `use_ref` to scan a named branch or tag instead of the current snapshot of `
 # Scan the latest snapshot of the dev branch
 table.scan().use_ref("dev").to_arrow()
 
-# Tags work the same way
+# Scan the snapshot a tag points to
 table.scan().use_ref("v1.0.0").to_arrow()
 ```
 
-This is equivalent to looking up the ref's snapshot id and passing it to `table.scan(snapshot_id=...)`. Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
+Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
 
 #### Fast-forwarding a branch
 
