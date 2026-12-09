@@ -1153,10 +1153,6 @@ class Transaction:
         if branch is not None and branch not in self.table_metadata.refs:
             raise ValueError(f"Branch does not exist: {branch}")
 
-        snapshot = self.table_metadata.snapshot_by_name(branch)
-        if snapshot is None:
-            raise ValueError("Cannot delete files from a table without a snapshot")
-
         data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
 
         missing = set(file_paths) - data_files.keys()
