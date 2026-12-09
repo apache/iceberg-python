@@ -26,6 +26,7 @@ from pyiceberg.utils.datetime import (
     days_to_date,
     days_to_months,
     days_to_years,
+    is_utc_timestamptz,
     micros_to_days,
     micros_to_hours,
     micros_to_months,
@@ -181,6 +182,23 @@ def test_timestamptz_to_nanos_missing_zone_offset() -> None:
 def test_timestamptz_to_nanos_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp with zone: invalid (must be ISO-8601)")):
         timestamptz_to_nanos("invalid")
+
+
+@pytest.mark.parametrize(
+    "timestamp, is_utc",
+    [
+        ("2025-02-23T20:21:44.375612001Z", True),
+        ("2025-02-23T20:21:44.375612001z", True),
+        ("2025-02-23T20:21:44.375612001+00:00", True),
+        ("2025-02-23T20:21:44.375612001+00:00:00", True),
+        ("2025-02-23T20:21:44.375612001-00:00", True),
+        ("2025-02-23T16:21:44.375612001-04:00", False),
+        ("2025-02-23T20:21:44.375612001", False),
+        ("invalid", False),
+    ],
+)
+def test_is_utc_timestamptz(timestamp: str, is_utc: bool) -> None:
+    assert is_utc_timestamptz(timestamp) is is_utc
 
 
 @pytest.mark.parametrize(

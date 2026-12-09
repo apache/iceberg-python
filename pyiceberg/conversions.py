@@ -32,7 +32,7 @@ Note:
 import codecs
 import uuid
 from collections.abc import Callable
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time
 from decimal import Decimal
 from functools import singledispatch
 from struct import Struct
@@ -70,6 +70,7 @@ from pyiceberg.utils.datetime import (
     datetime_to_micros,
     datetime_to_nanos,
     days_to_date,
+    is_utc_timestamptz,
     micros_to_time,
     micros_to_timestamp,
     micros_to_timestamptz,
@@ -682,9 +683,10 @@ def _(_: TimestamptzNanoType, val: str | int | datetime) -> int:
     Python datetime cannot hold nanoseconds, so the value stays an int.
     """
     if isinstance(val, str):
-        if datetime.fromisoformat(val).utcoffset() != timedelta(0):
+        nanos = timestamptz_to_nanos(val)
+        if not is_utc_timestamptz(val):
             raise ValueError(f"Cannot parse default as a {TimestamptzNanoType()} value: {val}, offset must be +00:00")
-        return timestamptz_to_nanos(val)
+        return nanos
     elif isinstance(val, datetime):
         return datetime_to_nanos(val)
     else:

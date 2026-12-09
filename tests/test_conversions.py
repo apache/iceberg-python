@@ -671,6 +671,11 @@ def test_json_serialize_roundtrip(primitive_type: PrimitiveType, value: Any) -> 
             "2017-11-16T22:31:08.123456789+00:00",
             1510871468123456789,
         ),
+        (
+            TimestamptzNanoType(),
+            "2017-11-16T22:31:08.123456789z",
+            1510871468123456789,
+        ),
     ],
 )
 def test_json_single_deserialization_with_nano_precision(

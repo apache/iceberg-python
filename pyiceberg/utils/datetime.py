@@ -142,6 +142,12 @@ def _utc_offset(offset: str) -> str:
     return "+00:00" if offset in ("Z", "z") else offset
 
 
+def is_utc_timestamptz(timestamptz_str: str) -> bool:
+    """Check that an ISO-8601 timestamp with zone has a UTC offset, like Java's DateTimeUtil.isUTCTimestamptz."""
+    match = ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str)
+    return match is not None and match.group(5).lstrip("+-") in {"Z", "z", "00:00", "00:00:00"}
+
+
 def timestamptz_to_nanos(timestamptz_str: str) -> int:
     """Convert an ISO-8601 formatted timestamp with zone to nanoseconds from 1970-01-01T00:00:00.000000000+00:00."""
     if match := ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str):
