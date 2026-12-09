@@ -1713,6 +1713,38 @@ def test_readd_column_after_identity_partition_drop(catalog: Catalog) -> None:
     assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": "a", "category": "books"}]
 
 
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_evolve_table_after_partition_source_name_reused(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.evolve_table_after_partition_source_name_reused_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+        properties={"format-version": str(format_version)},
+    )
+    tbl.update_spec().remove_field("category").commit()
+    # The column is dropped and re-added by another engine, such as Spark with Iceberg 1.11
+    readded = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(3, "category", StringType(), required=False),
+        schema_id=1,
+    )
+    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=readded), SetCurrentSchemaUpdate()))
+    tbl.refresh()
+
+    tbl.update_schema().union_by_name(tbl.schema()).commit()
+    tbl.update_schema().add_column("data", StringType()).commit()
+    assert [(field.field_id, field.name) for field in tbl.schema().fields] == [(1, "id"), (3, "category"), (4, "data")]
+
+    # On v1 the removed field stays in the current spec as a void field, which update_spec checks too
+    tbl.update_spec().add_identity("id").commit()
+    assert tbl.spec().fields[-1].name == "id"
+
+
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_nan_identity_partition_{catalog.name}"
