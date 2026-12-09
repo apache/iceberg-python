@@ -507,10 +507,10 @@ class TimestampLiteral(Literal[int]):
         return micros_to_timestamp(self.root).isoformat()
 
     def increment(self) -> Literal[int]:
-        return TimestampLiteral(self.value + 1)
+        return type(self)(self.value + 1)
 
     def decrement(self) -> Literal[int]:
-        return TimestampLiteral(self.value - 1)
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -535,12 +535,6 @@ class TimestamptzLiteral(TimestampLiteral):
     @model_serializer
     def ser_model(self) -> str:
         return micros_to_timestamptz(self.root).isoformat()
-
-    def increment(self) -> Literal[int]:
-        return TimestamptzLiteral(self.value + 1)
-
-    def decrement(self) -> Literal[int]:
-        return TimestamptzLiteral(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
