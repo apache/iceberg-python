@@ -360,6 +360,12 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     else:
         credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
 
+    # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
+    # non-None value as truthy, so a string from the config has to be parsed first.
+    adls_anon: bool | None = None
+    if properties.get(ADLS_ANON) not in (None, ""):
+        adls_anon = property_as_bool(properties, ADLS_ANON, False)
+
     return AzureBlobFileSystem(
         connection_string=properties.get(ADLS_CONNECTION_STRING),
         credential=credential,
@@ -370,7 +376,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         client_id=properties.get(ADLS_CLIENT_ID),
         client_secret=properties.get(ADLS_CLIENT_SECRET),
         account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=properties.get(ADLS_ANON),
+        anon=adls_anon,
     )
 
 
