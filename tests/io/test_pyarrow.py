@@ -528,6 +528,7 @@ def test_pyarrow_s3_accepts_java_client_properties(http_client: str) -> None:
         "s3.region": "us-east-1",
         "s3.path-style-access": "true",
         "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
         f"http-client.{http_client}.connection-timeout-ms": "1500",
         f"http-client.{http_client}.socket-timeout-ms": "2500",
     }
@@ -543,18 +544,26 @@ def test_pyarrow_s3_accepts_java_client_properties(http_client: str) -> None:
         assert client_kwargs["request_timeout"] == 2.5
 
 
-def test_pyarrow_s3_prefers_apache_java_timeouts_over_urlconnection() -> None:
-    file_io = PyArrowFileIO(
-        properties={
-            "http-client.apache.connection-timeout-ms": "1500",
-            "http-client.urlconnection.connection-timeout-ms": "1600",
-            "http-client.apache.socket-timeout-ms": "2500",
-            "http-client.urlconnection.socket-timeout-ms": "2600",
-        }
-    )
+def test_pyarrow_s3_uses_timeouts_of_the_selected_http_client() -> None:
+    for http_client, connect_timeout, request_timeout in (
+        ("apache", "1.5", "2.5"),
+        ("urlconnection", "1.6", "2.6"),
+    ):
+        file_io = PyArrowFileIO(
+            properties={
+                "http-client.type": http_client,
+                "http-client.apache.connection-timeout-ms": "1500",
+                "http-client.urlconnection.connection-timeout-ms": "1600",
+                "http-client.apache.socket-timeout-ms": "2500",
+                "http-client.urlconnection.socket-timeout-ms": "2600",
+            }
+        )
 
-    assert file_io.properties["s3.connect-timeout"] == "1.5"
-    assert file_io.properties["s3.request-timeout"] == "2.5"
+        assert file_io.properties["s3.connect-timeout"] == connect_timeout
+        assert file_io.properties["s3.request-timeout"] == request_timeout
+
+    default_file_io = PyArrowFileIO(properties={"http-client.urlconnection.connection-timeout-ms": "1500"})
+    assert "s3.connect-timeout" not in default_file_io.properties
 
 
 def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:

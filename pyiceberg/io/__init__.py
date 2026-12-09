@@ -98,6 +98,7 @@ S3_SSE_TYPE = "s3.sse.type"
 S3_SSE_KEY = "s3.sse.key"
 S3_PATH_STYLE_ACCESS = "s3.path-style-access"
 S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
+HTTP_CLIENT_TYPE = "http-client.type"
 S3_APACHE_CONNECT_TIMEOUT_MS = "http-client.apache.connection-timeout-ms"
 S3_APACHE_SOCKET_TIMEOUT_MS = "http-client.apache.socket-timeout-ms"
 S3_URLCONNECTION_CONNECT_TIMEOUT_MS = "http-client.urlconnection.connection-timeout-ms"
@@ -151,13 +152,6 @@ IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT = 8 * 1024 * 1024
 IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT = 60_000
 
 
-def _first_property_as_float(properties: Properties, *names: str) -> float | None:
-    for name in names:
-        if (value := property_as_float(properties, name)) is not None:
-            return value
-    return None
-
-
 def _resolve_s3_properties(properties: Properties) -> Properties:
     resolved: Properties = dict(properties)
 
@@ -168,18 +162,16 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
     if S3_PROXY_URI not in resolved and (proxy_endpoint := resolved.get(S3_PROXY_ENDPOINT)) not in (None, ""):
         resolved[S3_PROXY_URI] = proxy_endpoint
 
-    if (
-        S3_CONNECT_TIMEOUT not in resolved
-        and (timeout_ms := _first_property_as_float(resolved, S3_APACHE_CONNECT_TIMEOUT_MS, S3_URLCONNECTION_CONNECT_TIMEOUT_MS))
-        is not None
-    ):
+    # Java only applies the timeouts of the configured HTTP client, see HttpClientProperties#applyHttpClientConfigurations
+    if resolved.get(HTTP_CLIENT_TYPE, "apache") == "urlconnection":
+        connect_timeout_key, socket_timeout_key = S3_URLCONNECTION_CONNECT_TIMEOUT_MS, S3_URLCONNECTION_SOCKET_TIMEOUT_MS
+    else:
+        connect_timeout_key, socket_timeout_key = S3_APACHE_CONNECT_TIMEOUT_MS, S3_APACHE_SOCKET_TIMEOUT_MS
+
+    if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, connect_timeout_key)) is not None:
         resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
 
-    if (
-        S3_REQUEST_TIMEOUT not in resolved
-        and (timeout_ms := _first_property_as_float(resolved, S3_APACHE_SOCKET_TIMEOUT_MS, S3_URLCONNECTION_SOCKET_TIMEOUT_MS))
-        is not None
-    ):
+    if S3_REQUEST_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, socket_timeout_key)) is not None:
         resolved[S3_REQUEST_TIMEOUT] = str(timeout_ms / 1000)
 
     if S3_SERVER_SIDE_ENCRYPTION not in resolved and (sse_type := resolved.get(S3_SSE_TYPE)) not in (None, ""):

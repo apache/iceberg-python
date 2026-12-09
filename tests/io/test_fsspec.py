@@ -375,6 +375,7 @@ def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
     session_properties: Properties = {
         "s3.path-style-access": "false",
         "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
         f"http-client.{http_client}.connection-timeout-ms": "1500",
         f"http-client.{http_client}.socket-timeout-ms": "2500",
         "s3.endpoint": "http://localhost:9000",

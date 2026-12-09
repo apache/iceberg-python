@@ -413,7 +413,7 @@ class PyArrowFileIO(FileIO):
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def __init__(self, properties: Properties = EMPTY_DICT):
-        if properties.get(S3_SSE_TYPE) not in (None, ""):
+        if str(properties.get(S3_SSE_TYPE) or "none").lower() != "none":
             logger.warning(
                 "%s is only supported by FsspecFileIO; PyArrowFileIO writes objects without server-side encryption.",
                 S3_SSE_TYPE,
