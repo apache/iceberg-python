@@ -492,7 +492,9 @@ def test_metrics_max_inferred_column_defaults_limits_stats() -> None:
 
     plan = compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "2"})
 
-    assert set(plan) == {1, 2}
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.NONE)
 
 
 def test_metrics_max_inferred_column_defaults_keeps_column_overrides() -> None:
@@ -510,7 +512,36 @@ def test_metrics_max_inferred_column_defaults_keeps_column_overrides() -> None:
         },
     )
 
-    assert set(plan) == {1, 3}
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.NONE)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_metrics_max_inferred_column_defaults_keeps_columns_without_metrics() -> None:
+    arrow_schema = pa.schema([pa.field(f"c{i}", pa.int32()) for i in range(3)])
+    table = pa.table({f"c{i}": pa.array([i], pa.int32()) for i in range(3)})
+    metadata_collector: list[Any] = []
+
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    schema = Schema(
+        NestedField(1, "c0", IntegerType(), required=False),
+        NestedField(2, "c1", IntegerType(), required=False),
+        NestedField(3, "c2", IntegerType(), required=False),
+    )
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "2"}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+
+    assert statistics.value_counts == {1: 1, 2: 1}
+    assert statistics.null_value_counts == {1: 0, 2: 0}
+    assert set(statistics.column_sizes) == {1, 2, 3}
+    assert set(statistics.column_aggregates) == {1, 2}
 
 
 def test_configured_metrics_default_is_not_limited() -> None:

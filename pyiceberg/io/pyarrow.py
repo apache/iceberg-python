@@ -2716,8 +2716,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         if col_mode:
             metrics_mode = match_metrics_mode(col_mode)
         elif not self._configured_default and self._field_id not in self._inferred_field_ids:
-            # Only the first max-inferred-column-defaults primitive fields get the default mode.
-            return []
+            # Columns past the limit keep their place in the plan without collecting metrics.
+            metrics_mode = MetricsMode(MetricModeTypes.NONE)
         else:
             metrics_mode = match_metrics_mode(self._default_mode)
 
