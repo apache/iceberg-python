@@ -268,7 +268,8 @@ class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
 
 
 def _fsync_file(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
+    # Windows only flushes handles opened for writing
+    fd = os.open(path, os.O_RDWR)
     try:
         os.fsync(fd)
     finally:
