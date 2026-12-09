@@ -16,6 +16,7 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 import json
+import re
 import uuid
 from copy import copy
 from pathlib import Path
@@ -877,6 +878,82 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     )
 
 
+def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "person", StructType(NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType()))),
+        NestedField(4, "points", ListType(5, StructType(NestedField(6, "x", DoubleType()), NestedField(7, "y", DoubleType())))),
+        NestedField(
+            8,
+            "attrs",
+            MapType(9, StringType(), 10, StructType(NestedField(11, "x", DoubleType()), NestedField(12, "y", DoubleType()))),
+        ),
+    )
+
+    # A list or map as the parent: the added field by the path as passed in and by its name in the schema, also when a
+    # deleted field had that name
+    for column, struct, x_id in (("points", "points.element", 6), ("attrs", "attrs.value", 11)):
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.add_column((column, "z"), DoubleType())
+        update.move_before((column, "z"), (column, "x"))
+        update.delete_column((column, "y"))
+        update.add_column((column, "y"), StringType())
+        update.move_before(f"{struct}.y", f"{struct}.z")
+        new_schema = update._apply()  # pylint: disable=W0212
+
+        assert new_schema.find_type(struct) == StructType(
+            NestedField(14, "y", StringType()), NestedField(13, "z", DoubleType()), NestedField(x_id, "x", DoubleType())
+        )
+
+    # The parent struct spelled in another case
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("Person", "email"), StringType())
+    update.move_before(("Person", "email"), ("Person", "name"))
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("person") == StructType(
+        NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
+    )
+
+    # A field added to a struct named "" is named ".z" in the schema, so "z" is still the top-level column
+    schema = Schema(NestedField(1, "", StructType(NestedField(2, "x", IntegerType()))), NestedField(3, "z", IntegerType()))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("", "z"), StringType())
+    update.move_first("z")
+
+    assert update._apply().as_struct() == StructType(  # pylint: disable=W0212
+        NestedField(3, "z", IntegerType()),
+        NestedField(1, "", StructType(NestedField(2, "x", IntegerType()), NestedField(4, "z", StringType()))),
+    )
+
+
+def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "points", ListType(2, StructType(NestedField(3, "x", DoubleType()), NestedField(4, "y", DoubleType())))),
+        NestedField(5, "struct", StructType(NestedField(6, "field1", StringType()))),
+    )
+
+    # The added field as the anchor, and two fields added under differently cased parents
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("points", "z"), DoubleType())
+    update.move_after(("points", "x"), ("points", "z"))
+    update.add_column(("struct", "field2"), IntegerType())
+    update.add_column(("STRUCT", "field3"), DoubleType())
+    update.move_before("STRUCT.FIELD3", "struct.FIELD2")
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("points.element") == StructType(
+        NestedField(4, "y", DoubleType()), NestedField(7, "z", DoubleType()), NestedField(3, "x", DoubleType())
+    )
+    assert new_schema.find_type("struct") == StructType(
+        NestedField(6, "field1", StringType()), NestedField(9, "field3", DoubleType()), NestedField(8, "field2", IntegerType())
+    )
+
+    # A field of another struct is still rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
+    with pytest.raises(ValueError, match="Cannot move field points.z to a different struct"):
+        update.move_before(("points", "z"), ("struct", "field1"))
+
+
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
     Table should be able to update existing property `doc`
@@ -1228,6 +1305,27 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
 
 
+def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    # The property already has this value, so nothing changes and nothing is recorded
+    unchanged = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728"}),))
+    assert unchanged == base_metadata
+
+    # A new key, or a new value for an existing key, is a real change
+    added = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"test_a": "test_a"}),))
+    assert added.properties == {"read.split.target.size": "134217728", "test_a": "test_a"}
+
+    changed = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "1"}),))
+    assert changed.properties == {"read.split.target.size": "1"}
+
+    # Mixed: one unchanged key and one new key still commits both
+    mixed = update_table_metadata(
+        base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728", "test_b": "test_b"}),)
+    )
+    assert mixed.properties == {"read.split.target.size": "134217728", "test_b": "test_b"}
+
+
 @pytest.mark.parametrize("table_fixture", ["table_v1", "table_v2"])
 @pytest.mark.parametrize("property_name", ["encryption.key-id", "encryption.data-key-length"])
 def test_apply_set_properties_update_rejects_encryption_before_v3(
@@ -1477,6 +1575,14 @@ def test_update_remove_snapshots(table_v2: Table) -> None:
     assert new_metadata.snapshot_log[0].snapshot_id == KEEP_SNAPSHOT
     assert len(new_metadata.refs) == 1
     assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
+
+
+def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:
+    new_metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[]),))
+
+    # Removing no snapshots is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata == table_v2.metadata
 
 
 def test_update_remove_snapshots_doesnt_exist(table_v2: Table) -> None:
@@ -2654,6 +2760,76 @@ def test_add_snapshot_update_keeps_next_row_id_unset_below_v3(table_v2: Table) -
 
     new_metadata = update_table_metadata(table_v2.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
     assert "next-row-id" not in json.loads(new_metadata.model_dump_json())
+
+
+@pytest.mark.parametrize("table", [lf("table_v1"), lf("table_v2")])
+def test_add_snapshot_update_rejects_v3_fields_before_v3(table: Table) -> None:
+    cases: list[tuple[int | None, int | None, str | None, list[str]]] = [
+        (0, None, None, ["first-row-id"]),
+        (None, 0, None, ["added-rows"]),
+        (None, None, "key-1", ["key-id"]),
+        (2, 10, "key-1", ["added-rows", "first-row-id", "key-id"]),
+    ]
+
+    for first_row_id, added_rows, key_id, expected_fields in cases:
+        new_snapshot = Snapshot(
+            snapshot_id=25,
+            parent_snapshot_id=table.metadata.current_snapshot_id,
+            sequence_number=table.metadata.next_sequence_number(),
+            timestamp_ms=1602638593590,
+            manifest_list="s3:/a/b/c.avro",
+            summary=Summary(Operation.APPEND),
+            schema_id=table.metadata.current_schema_id,
+            first_row_id=first_row_id,
+            added_rows=added_rows,
+            key_id=key_id,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape(f"Invalid snapshot fields for v{table.format_version}: {expected_fields}"),
+        ):
+            update_table_metadata(table.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+
+
+def test_add_snapshot_update_allows_v3_fields_on_v3(table_v3: Table) -> None:
+    new_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=200,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+
+    new_metadata = update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+    assert new_metadata.snapshots[-1].key_id == "key-1"
+    assert new_metadata.snapshots[-1].first_row_id == 2
+    assert new_metadata.snapshots[-1].added_rows == 10
+    assert new_metadata.next_row_id == 11
+
+
+def test_remove_snapshot_with_v3_fields_before_v3(table_v2: Table) -> None:
+    invalid_snapshot = Snapshot(
+        snapshot_id=999,
+        parent_snapshot_id=table_v2.metadata.current_snapshot_id,
+        sequence_number=table_v2.metadata.next_sequence_number(),
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=table_v2.metadata.current_schema_id,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+    base_metadata = table_v2.metadata.model_copy(update={"snapshots": [*table_v2.metadata.snapshots, invalid_snapshot]})
+
+    new_metadata = update_table_metadata(base_metadata, (RemoveSnapshotsUpdate(snapshot_ids=[999]),))
+    assert new_metadata.snapshot_by_id(999) is None
 
 
 def model_roundtrips(model: BaseModel) -> bool:

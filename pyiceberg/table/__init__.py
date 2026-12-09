@@ -2588,11 +2588,15 @@ class DataScan(TableScan):
 
         # Metadata columns are not in the table schema, so the server cannot resolve them
         schema_fields, _ = split_selected_fields(self.table_metadata.schema(), self.selected_fields, self.case_sensitive)
+        has_row_filter = self.row_filter != ALWAYS_TRUE
         request = PlanTableScanRequest(
             snapshot_id=self.snapshot_id,
             select=list(schema_fields) if schema_fields != ("*",) else None,
-            filter=self.row_filter if self.row_filter != ALWAYS_TRUE else None,
+            filter=self.row_filter if has_row_filter else None,
             case_sensitive=self.case_sensitive,
+            # A server may plan only enough files to hold the limit. A row filter can remove rows from those
+            # files, so send the limit only when the scan has no row filter.
+            min_rows_requested=self.limit if not has_row_filter else None,
         )
 
         result = self.catalog._plan_scan_result(self.table_identifier, request)

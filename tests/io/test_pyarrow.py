@@ -991,17 +991,88 @@ def test_expr_not_in_to_pyarrow(bound_reference: BoundReference) -> None:
 
 
 def test_expr_starts_with_to_pyarrow(bound_reference: BoundReference) -> None:
-    assert (
-        repr(expression_to_pyarrow(BoundStartsWith(bound_reference, literal("he"))))
-        == '<pyarrow.compute.Expression starts_with(foo, {pattern="he", ignore_case=false})>'
+    assert repr(expression_to_pyarrow(BoundStartsWith(bound_reference, literal("he")))) == (
+        "<pyarrow.compute.Expression starts_with(cast(foo, {to_type=large_string, allow_int_overflow=false, "
+        "allow_time_truncate=false, allow_time_overflow=false, allow_decimal_truncate=false, allow_float_truncate=false, "
+        'allow_invalid_utf8=false}), {pattern="he", ignore_case=false})>'
     )
 
 
 def test_expr_not_starts_with_to_pyarrow(bound_reference: BoundReference) -> None:
-    assert (
-        repr(expression_to_pyarrow(BoundNotStartsWith(bound_reference, literal("he"))))
-        == '<pyarrow.compute.Expression invert(starts_with(foo, {pattern="he", ignore_case=false}))>'
+    assert repr(expression_to_pyarrow(BoundNotStartsWith(bound_reference, literal("he")))) == (
+        "<pyarrow.compute.Expression invert(starts_with(cast(foo, {to_type=large_string, allow_int_overflow=false, "
+        "allow_time_truncate=false, allow_time_overflow=false, allow_decimal_truncate=false, allow_float_truncate=false, "
+        'allow_invalid_utf8=false}), {pattern="he", ignore_case=false}))>'
     )
+
+
+def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
+    schema = Schema(
+        NestedField(1, "fruit", StringType(), required=False),
+        NestedField(2, "payload", BinaryType(), required=False),
+    )
+    fruit = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    payload = BoundReference(schema.find_field(2), schema.accessor_for_field(2))
+    for string_type, binary_type in [
+        (pa.large_string(), pa.large_binary()),
+        (pa.string(), pa.binary()),
+        (pa.dictionary(pa.int8(), pa.string()), pa.dictionary(pa.int8(), pa.binary())),
+    ]:
+        arrow_table = pa.table(
+            {
+                "id": [1, 2, 3],
+                "fruit": pa.array(["apple", "banana", "apricot"], string_type),
+                # b"a\xff" is not valid UTF-8, so binary values must not be read as strings
+                "payload": pa.array([b"a\xff", b"bb", b"ab"], binary_type),
+            }
+        )
+        for bound_expr, expected in [
+            (BoundStartsWith(fruit, literal("ap")), [1, 3]),
+            (BoundNotStartsWith(fruit, literal("ap")), [2]),
+            (BoundStartsWith(payload, literal(b"a")), [1, 3]),
+            (BoundNotStartsWith(payload, literal(b"a")), [2]),
+        ]:
+            assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
+
+
+def test_row_filter_starts_with_on_dictionary_encoded_strings(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("fruit", pa.large_string()), ("addr", pa.struct([("city", pa.large_string())]))])
+    ids = pa.array([1, 2, 3, 4], pa.int64())
+    fruit = pa.array(["apple", "banana", "apricot", "cherry"], pa.large_string())
+    city = pa.array(["apex", "boston", "apia", "chicago"], pa.large_string())
+
+    # dictionary_columns reads the plain strings as dictionary arrays
+    plain = catalog.create_table("default.starts_with_plain", schema=schema)
+    plain.append(pa.Table.from_arrays([ids, fruit, pa.StructArray.from_arrays([city], names=["city"])], schema=schema))
+    for row_filter, expected in [("fruit LIKE 'ap%'", [1, 3]), ("fruit NOT LIKE 'ap%'", [2, 4])]:
+        result = plain.scan(row_filter=row_filter).to_arrow(dictionary_columns=("fruit",))
+        assert pa.types.is_dictionary(result.schema.field("fruit").type), row_filter
+        assert sorted(result["id"].to_pylist()) == expected, row_filter
+
+    # A file written from dictionary-encoded input, such as a pandas categorical, keeps the dictionary type
+    encoded = catalog.create_table("default.starts_with_encoded", schema=schema)
+    encoded.append(
+        pa.table(
+            {
+                "id": ids,
+                "fruit": fruit.dictionary_encode(),
+                "addr": pa.StructArray.from_arrays([city.dictionary_encode()], names=["city"]),
+            }
+        )
+    )
+    for row_filter, expected in [
+        ("fruit LIKE 'ap%'", [1, 3]),
+        ("fruit NOT LIKE 'ap%'", [2, 4]),
+        ("addr.city LIKE 'ap%'", [1, 3]),
+        ("addr.city NOT LIKE 'ap%'", [2, 4]),
+    ]:
+        assert sorted(encoded.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+    # Both deletes rewrite the file with the rows the complementary filter keeps
+    encoded.delete("fruit LIKE 'ap%'")
+    encoded.delete("addr.city NOT LIKE 'b%'")
+    assert encoded.scan().to_arrow()["id"].to_pylist() == [2]
 
 
 def test_uuid_expressions_to_pyarrow() -> None:
@@ -1093,6 +1164,89 @@ def test_row_filter_decimal_literal_wider_than_column(catalog: InMemoryCatalog) 
         ("amt IN (1.25, 1000.00)", [1]),
     ]:
         assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
+def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
+    """Filters compare in the table's types, not in the file's types after a type promotion."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+            NestedField(3, "amt", DecimalType(5, 2), required=False),
+        ),
+    )
+    table.append(
+        pa.table(
+            {
+                "id": pa.array([1, 2], pa.int64()),
+                "f": pa.array([0.1, 2.5], pa.float32()),
+                "amt": pa.array([Decimal("1.00"), Decimal("999.99")], pa.decimal128(5, 2)),
+            }
+        )
+    )
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+        update.update_column("amt", DecimalType(12, 2))
+    table = catalog.load_table("default.test_row_filter_after_type_promotion")
+
+    # Float32 0.1 is stored as 0.10000000149011612, which is greater than and not equal to the double 0.1
+    for row_filter, expected in [
+        ("f > 0.1", [1, 2]),
+        ("f != 0.1", [1, 2]),
+        ("f = 0.1", []),
+        ("f < 0.1", []),
+        ("f > 0.1 AND id = 2", [2]),
+        ("NOT (f > 0.1)", []),
+        ("f IN (0.1, 2.5)", [2]),
+        ("f NOT IN (2.5)", [1]),
+        ("amt < 1000.00", [1, 2]),
+        ("amt > 1.00", [2]),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:
+    """Filters keep the table's types after the promoted column is also renamed."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion_and_rename",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "f": pa.array([0.1, 2.5], pa.float32())}))
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+    with table.update_schema() as update:
+        update.rename_column("f", "g")
+    table = catalog.load_table("default.test_row_filter_after_type_promotion_and_rename")
+
+    for row_filter, expected in [
+        ("g > 0.1", [1, 2]),
+        ("g != 0.1", [1, 2]),
+        ("g = 0.1", []),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
+    """A uuid table filters a file written as fixed(16) without a mismatched comparison kernel."""
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+    from pyiceberg.types import FixedType, UUIDType
+
+    value = uuid.uuid4()
+    table_schema = Schema(NestedField(1, "id", UUIDType(), required=False))
+    file_schema = Schema(NestedField(1, "id", FixedType(16), required=False))
+
+    bound_filter = bind(table_schema, EqualTo("id", value), case_sensitive=True)
+    resolved_filter = resolve_missing_columns(bound_filter, file_schema)
+    arrow_table = pa.table({"id": pa.array([value.bytes], type=pa.binary(16))})
+
+    filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))
+    assert filtered["id"].to_pylist() == [value.bytes]
 
 
 @pytest.fixture
@@ -1732,6 +1886,55 @@ def test_identity_transform_column_projection_uuid(tmp_path: str, catalog: InMem
     ]:
         result = table.scan(row_filter=row_filter, selected_fields=("other_field",)).to_arrow()
         assert result["other_field"].to_pylist() == expected, row_filter
+
+
+def test_initial_default_temporal_filter_matches_projected_value(tmpdir: str) -> None:
+    """A filter on a temporal column with an initial-default keeps the rows that project that default."""
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "date_col", DateType(), required=False, initial_default=date(2020, 1, 1)),
+        NestedField(3, "time_col", TimeType(), required=False, initial_default=time(7, 15, 30)),
+        NestedField(4, "ts_col", TimestampType(), required=False, initial_default=datetime(2020, 1, 1, 12, 30)),
+        NestedField(5, "tstz_col", TimestamptzType(), required=False, initial_default=datetime(2020, 1, 1, 12, 30, tzinfo=UTC)),
+    )
+    partition_spec = PartitionSpec()
+    table_metadata = TableMetadataV3(
+        location=str(tmpdir), last_column_id=5, schemas=[table_schema], partition_specs=[partition_spec], next_row_id=0
+    )
+
+    # The file was written before the temporal columns were added, so it only has `id`
+    arrow_schema = pa.schema([pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})])
+    file_path = _write_table_to_file(f"{tmpdir}/old.parquet", arrow_schema, pa.table({"id": [1, 2, 3]}, schema=arrow_schema))
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=file_path,
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=os.path.getsize(file_path),
+        spec_id=partition_spec.spec_id,
+    )
+
+    def scan(row_filter: BooleanExpression) -> pa.Table:
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter).to_table([FileScanTask(data_file)])
+
+    assert scan(AlwaysTrue()).to_pydict() == {
+        "id": [1, 2, 3],
+        "date_col": [date(2020, 1, 1)] * 3,
+        "time_col": [time(7, 15, 30)] * 3,
+        "ts_col": [datetime(2020, 1, 1, 12, 30)] * 3,
+        "tstz_col": [datetime(2020, 1, 1, 12, 30, tzinfo=UTC)] * 3,
+    }
+
+    for row_filter, expected in [
+        (EqualTo("date_col", date(2020, 1, 1)), [1, 2, 3]),
+        (Not(EqualTo("date_col", date(2020, 1, 1))), []),
+        (GreaterThan("date_col", date(2019, 12, 31)), [1, 2, 3]),
+        (EqualTo("time_col", time(7, 15, 30)), [1, 2, 3]),
+        (EqualTo("ts_col", datetime(2020, 1, 1, 12, 30)), [1, 2, 3]),
+        (EqualTo("tstz_col", datetime(2020, 1, 1, 12, 30, tzinfo=UTC)), [1, 2, 3]),
+    ]:
+        assert scan(row_filter)["id"].to_pylist() == expected, row_filter
 
 
 def test_identity_transform_null_partition_value_takes_precedence_over_initial_default(tmpdir: str) -> None:
@@ -3162,6 +3365,12 @@ def test_stats_aggregator_orders_negative_zero_below_zero(vals: list[float], pri
         (DecimalType(precision=2, scale=2), "FIXED_LEN_BYTE_ARRAY"),
         # Allowed FIXED_LEN_BYTE_ARRAY -> INT64
         (DecimalType(precision=12, scale=2), "FIXED_LEN_BYTE_ARRAY"),
+        # Allowed INT64 -> INT32
+        (DecimalType(precision=9, scale=2), "INT64"),
+        # Allowed INT32 -> FIXED_LEN_BYTE_ARRAY
+        (DecimalType(precision=38, scale=2), "INT32"),
+        # Allowed INT64 -> FIXED_LEN_BYTE_ARRAY
+        (DecimalType(precision=38, scale=2), "INT64"),
     ],
 )
 def test_stats_aggregator_conditionally_allowed_types_pass(iceberg_type: PrimitiveType, physical_type_string: str) -> None:
@@ -3177,6 +3386,10 @@ def test_stats_aggregator_conditionally_allowed_types_pass(iceberg_type: Primiti
     [
         # Fail case: INT64 cannot be cast to INT32
         (IntegerType(), "INT64"),
+        # Fail case: only DECIMAL can be stored as FIXED_LEN_BYTE_ARRAY instead of INT64
+        (LongType(), "FIXED_LEN_BYTE_ARRAY"),
+        # Fail case: the statistics of a DECIMAL stored as BYTE_ARRAY are not decoded
+        (DecimalType(precision=38, scale=2), "BYTE_ARRAY"),
     ],
 )
 def test_stats_aggregator_physical_type_does_not_match_expected_raise_error(
@@ -3229,13 +3442,77 @@ def test_bin_pack_record_batches_microbatched(arrow_table_with_null: pa.Table) -
     bins = list(bin_pack_record_batches(iter(batches), target_file_size=bin_size))
     assert len(bins) > 1
     assert sum(b.num_rows for bin_ in bins for b in bin_) == arrow_table_with_null.num_rows * 5
-    # All but the last bin should have crossed the size threshold.
-    for bin_ in bins[:-1]:
-        assert sum(b.nbytes for b in bin_) >= bin_size
+    # Bins are kept at or below the target size.
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= bin_size
+
+
+def test_bin_pack_record_batches_splits_oversized_batch() -> None:
+    table = pa.table({"x": list(range(10_000))})
+    batch = table.to_batches()[0]
+    target = table.nbytes // 4
+    bins = list(bin_pack_record_batches(iter([batch]), target_file_size=target))
+    assert len(bins) == 4
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= target
+    assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(table)
+
+
+def test_bin_pack_record_batches_splits_batch_after_partial_buffer() -> None:
+    small = pa.table({"x": list(range(10))}).to_batches()[0]
+    table = pa.table({"x": list(range(10_000))})
+    bins = list(bin_pack_record_batches(iter([small, table.to_batches()[0]]), target_file_size=table.nbytes // 4))
+    assert len(bins) > 1
+    assert sum(b.num_rows for bin_ in bins for b in bin_) == table.num_rows + small.num_rows
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= table.nbytes // 4
+
+
+def test_bin_pack_record_batches_exact_target_flushes_without_reading_ahead() -> None:
+    table = pa.table({"x": list(range(100))})
+    single_row = pa.table({"x": [100]}).to_batches()[0]
+    consumed: list[int] = []
+
+    def tracking_iter() -> Iterator[pa.RecordBatch]:
+        for i, batch in enumerate([table.to_batches()[0], single_row]):
+            consumed.append(i)
+            yield batch
+
+    bins_iter = bin_pack_record_batches(tracking_iter(), target_file_size=table.nbytes)
+    first_bin = next(bins_iter)
+    assert sum(b.nbytes for b in first_bin) == table.nbytes
+    assert consumed == [0]
+    assert [sum(b.num_rows for b in bin_) for bin_ in bins_iter] == [1]
+
+
+def test_bin_pack_record_batches_dictionary_column() -> None:
+    # The dictionary alone is larger than the target: sizing slices by
+    # slice(...).nbytes would count it in every slice and emit one row per bin.
+    dictionary = pa.array([f"category-value-{i:06d}" for i in range(10_000)])
+    indices = pa.array([i % 10_000 for i in range(20_000)], type=pa.int32())
+    batch = pa.record_batch([pa.DictionaryArray.from_arrays(indices, dictionary)], names=["c"])
+    assert batch.slice(0, 0).nbytes > 64 * 1024
+
+    bins = list(bin_pack_record_batches(iter([batch]), target_file_size=64 * 1024))
+
+    assert 1 < len(bins) <= 10
+    assert sum(b.num_rows for bin_ in bins for b in bin_) == batch.num_rows
+    assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(pa.Table.from_batches([batch]))
 
 
 def test_bin_pack_record_batches_empty() -> None:
     assert list(bin_pack_record_batches(iter([]), target_file_size=1024)) == []
+
+
+def test_bin_pack_record_batches_skips_empty_batches() -> None:
+    empty = pa.table({"x": ["a"]}).to_batches()[0].slice(0, 0)
+    oversized_row = pa.table({"x": ["a" * 1024]}).to_batches()[0]
+
+    for batches in ([empty, oversized_row], [oversized_row, empty], [empty, empty, oversized_row]):
+        bins = list(bin_pack_record_batches(iter(batches), target_file_size=64))
+        assert [sum(b.num_rows for b in bin_) for bin_ in bins] == [1]
+
+    assert list(bin_pack_record_batches(iter([empty]), target_file_size=64)) == []
 
 
 def test_bin_pack_record_batches_is_lazy(arrow_table_with_null: pa.Table) -> None:
@@ -3616,6 +3893,33 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
 
         with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
             catalog.load_table(identifier).add_files([file_loc])
+
+
+def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Files written for decimal(9, 2) and decimal(18, 2) store the column as INT32 and INT64. Both stay valid for a
+    # wider decimal column, which PyIceberg itself writes as FIXED_LEN_BYTE_ARRAY.
+    catalog.create_namespace("default")
+    values = [Decimal("1.25"), Decimal("-3.50")]
+    for file_type, physical_type, table_type in (
+        (pa.decimal128(9, 2), "INT32", DecimalType(20, 2)),
+        (pa.decimal128(18, 2), "INT64", DecimalType(38, 2)),
+    ):
+        identifier = f"default.add_files_{physical_type.lower()}_decimal"
+        catalog.create_table(identifier, schema=Schema(NestedField(1, "amount", table_type, required=False)))
+        file_loc = f"{tmp_path}/{physical_type.lower()}_decimal.parquet"
+        pq.write_table(pa.table({"amount": pa.array(values, file_type)}), file_loc, store_decimal_as_integer=True)
+        assert pq.read_metadata(file_loc).row_group(0).column(0).physical_type == physical_type
+
+        catalog.load_table(identifier).add_files([file_loc])
+
+        table = catalog.load_table(identifier)
+        data_file = next(iter(table.scan().plan_files())).file
+        assert data_file.lower_bounds[1] == to_bytes(table_type, Decimal("-3.50"))
+        assert data_file.upper_bounds[1] == to_bytes(table_type, Decimal("1.25"))
+        assert list(table.scan(row_filter="amount > 1.25").plan_files()) == []
+        result = table.scan(row_filter="amount < 0").to_arrow()["amount"]
+        assert result.type == pa.decimal128(table_type.precision, table_type.scale)
+        assert result.to_pylist() == [Decimal("-3.50")]
 
 
 def test_partition_for_demo() -> None:

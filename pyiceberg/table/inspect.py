@@ -160,7 +160,7 @@ class InspectTable:
                     "committed_at": datetime.fromtimestamp(snapshot.timestamp_ms / 1000.0, tz=UTC),
                     "snapshot_id": snapshot.snapshot_id,
                     "parent_id": snapshot.parent_snapshot_id,
-                    "operation": str(operation),
+                    "operation": operation,
                     "manifest_list": snapshot.manifest_list,
                     "summary": additional_properties,
                 }
@@ -903,10 +903,13 @@ class InspectTable:
 
         Returns:
             pa.Table: Concatenated file metadata from all manifests in the snapshot.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
-        if not snapshot_id and not self.tbl.metadata.current_snapshot():
+        if snapshot_id is None and not self.tbl.metadata.current_snapshot():
             return _from_pylist([], self._get_files_schema())
 
         snapshot = self._get_snapshot(snapshot_id)

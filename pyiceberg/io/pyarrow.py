@@ -78,8 +78,8 @@ from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
     bind,
     extract_field_ids,
+    resolve_missing_columns,
     rewrite_not,
-    translate_column_names,
 )
 from pyiceberg.expressions.visitors import visit as boolean_expression_visit
 from pyiceberg.io import (
@@ -198,7 +198,6 @@ from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
-from pyiceberg.utils.transient import _TransientStateMixin
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
 
 if TYPE_CHECKING:
@@ -407,15 +406,12 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
-class PyArrowFileIO(_TransientStateMixin, FileIO):
+class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
-    _transient_attrs = ("fs_by_scheme",)
-
-    def __init__(self, properties: Properties = EMPTY_DICT):
-        self._init_transient()
-        super().__init__(properties=properties)
+    _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
 
     @staticmethod
@@ -973,17 +969,30 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         # Fallback to just the field name if schema is not available
         return term.ref().field.name
 
+    def _get_field(self, term: BoundTerm) -> pc.Expression:
+        """Get the field, cast to the table's type when the file holds a narrower promoted type."""
+        field_ref = pc.field(self._get_field_name(term))
+        table_type = term.ref().field.field_type
+        if self._schema is not None:
+            try:
+                file_type = self._schema.find_type(term.ref().field.field_id)
+            except ValueError:
+                return field_ref
+            if file_type != table_type:
+                return field_ref.cast(visit(table_type, _ConvertToArrowSchema()))
+        return field_ref
+
     def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return self._get_field(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
-        return ~pc.field(self._get_field_name(term)).isin(pyarrow_literals)
+        return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -1000,28 +1009,33 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.field(self._get_field_name(term)).is_valid()
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) == _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) != _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) >= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) >= _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) > _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) > _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) < _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) < _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.field(self._get_field_name(term)) <= _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._get_field(term) <= _convert_scalar(literal.value, term.ref().field.field_type)
+
+    def _starts_with_input(self, term: BoundTerm) -> pc.Expression:
+        # starts_with has no kernel for dictionary-encoded input (https://github.com/apache/arrow/issues/40430), unlike the
+        # comparison and is_in kernels, so read the field as the Arrow type of its Iceberg type (large_string or large_binary)
+        return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
 
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(pc.field(self._get_field_name(term)), literal.value)
+        return ~pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -1906,13 +1920,15 @@ def _task_to_record_batches(
 
         pyarrow_filter = None
         if bound_row_filter is not AlwaysTrue():
-            translated_row_filter = translate_column_names(
+            # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
+            # so float to double and decimal precision promotions compare in the table's type. Arrow compares the
+            # file's type with the wider literal.
+            file_row_filter = resolve_missing_columns(
                 bound_row_filter, file_schema, case_sensitive=case_sensitive, projected_field_values=projected_missing_fields
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            bound_file_filter = rewrite_not(bind(file_schema, translated_row_filter, case_sensitive=case_sensitive))
-            pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
+            pyarrow_filter = expression_to_pyarrow(rewrite_not(file_row_filter), file_schema)
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -2608,8 +2624,8 @@ class StatsAggregator:
                 physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE"
             ):
                 pass
-            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64
-            elif physical_type_string == "FIXED_LEN_BYTE_ARRAY" and expected_physical_type in ("INT32", "INT64"):
+            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
+            elif isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"):
                 pass
             else:
                 raise ValueError(
@@ -3274,8 +3290,20 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
     the caller cannot afford to materialise the full dataset.
 
     Each yielded list of batches is intended to be written as a single Parquet
-    data file. Because this is single-pass FIFO accumulation (no lookback), the
-    last bin may be smaller than ``target_file_size``.
+    data file. Bins are kept at or below ``target_file_size``: a batch that
+    would push the buffer past the target is sliced with
+    ``RecordBatch.slice`` (zero copy), so a single large batch is split across
+    bins instead of forcing one oversized file. The exception is a single row
+    larger than ``target_file_size``, which is kept whole in its own bin.
+    Because this is single-pass FIFO accumulation (no lookback), the last bin
+    may be smaller than ``target_file_size``.
+
+    Rows are sliced by the batch's average row size, as in
+    :func:`bin_pack_arrow_table`, and bins are accounted in those estimated
+    bytes. Sizing slices by ``RecordBatch.slice(...).nbytes`` instead would
+    count fixed per-batch buffers, such as a dictionary, in every slice, which
+    degenerates to one row per bin when the dictionary alone exceeds the
+    target.
 
     Note:
         ``target_file_size`` is measured in **uncompressed in-memory** Arrow
@@ -3287,14 +3315,32 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
         ``ParquetWriter`` with ``OutputStream.tell()`` (#2998).
     """
     buffer: list[pa.RecordBatch] = []
-    buffer_bytes = 0
+    buffer_bytes = 0.0
     for batch in batches:
-        buffer.append(batch)
-        buffer_bytes += batch.nbytes
-        if buffer_bytes >= target_file_size:
-            yield buffer
-            buffer = []
-            buffer_bytes = 0
+        batch_bytes = batch.nbytes
+        if batch.num_rows == 0:
+            continue
+        if batch_bytes == 0:
+            buffer.append(batch)
+            if buffer_bytes >= target_file_size:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
+            continue
+        offset = 0
+        while offset < batch.num_rows:
+            rows = min(batch.num_rows - offset, int(max(target_file_size - buffer_bytes, 0) * batch.num_rows / batch_bytes))
+            if rows == 0 and buffer:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
+                continue
+            # A single row larger than the target is kept whole in its own bin.
+            rows = max(rows, 1)
+            buffer.append(batch.slice(offset, rows))
+            buffer_bytes += batch_bytes * rows / batch.num_rows
+            offset += rows
+            if offset < batch.num_rows or buffer_bytes >= target_file_size:
+                yield buffer
+                buffer, buffer_bytes = [], 0.0
     if buffer:
         yield buffer
 

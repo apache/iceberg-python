@@ -170,8 +170,10 @@ For the FileIO there are several configuration options available:
 | s3.role-session-name        | session                    | An optional identifier for the assumed role session.                                                                                                                                                                                                                    |
 | s3.role-arn                 | arn:aws:...                | AWS Role ARN. If provided instead of access_key and secret_key, temporary credentials will be fetched by assuming this role.                                                                                                                                            |
 | s3.signer                   | bearer                     | Configure the signature version of the FileIO.                                                                                                                                                                                                                          |
-| s3.signer.uri               | <http://my.signer:8080/s3> | Configure the remote signing uri if it differs from the catalog uri. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`.                                                                        |
-| s3.signer.endpoint          | v1/main/s3-sign            | Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`. (default : v1/aws/s3/sign).                                                                          |
+| s3.signer.uri               | <http://my.signer:8080/s3> | Deprecated, use `signer.uri` instead. Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`.                                                                                                       |
+| s3.signer.endpoint          | v1/main/s3-sign            | Deprecated, use `signer.endpoint` instead. Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`.                                                                                                                                |
+| signer.uri                  | <http://my.signer:8080/s3> | Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<signer.uri>/<signer.endpoint>`.                                                                              |
+| signer.endpoint             | v1/main/s3-sign            | Configure the remote signing endpoint, as a path relative to `signer.uri` or as an absolute URI. Remote signing is only implemented for `FsspecFileIO`. (default: v1/aws/s3/sign, which is deprecated).                                                                 |
 | s3.region                   | us-west-2                  | Configure the default region used to initialize an `S3FileSystem`. `PyArrowFileIO` attempts to automatically tries to resolve the region if this isn't set (only supported for AWS S3 Buckets).                                                                         |
 | s3.resolve-region           | False                      | Only supported for `PyArrowFileIO`, when enabled, it will always try to resolve the location of the bucket (only supported for AWS S3 Buckets).                                                                                                                         |
 | s3.proxy-uri                | <http://my.proxy.com:8080> | Configure the proxy server to be used by the FileIO.                                                                                                                                                                                                                    |
@@ -289,16 +291,6 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 | ----------- | ------------------------ | --------------------------------------------------------- |
 | hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                   |
 | hf.token    | hf_xxx                   | The Hugging Face token to access HF Datasets repositories |
-
-<!-- markdown-link-check-enable-->
-
-### PyArrow
-
-<!-- markdown-link-check-disable -->
-
-| Key                             | Example | Description                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| pyarrow.use-large-types-on-read | True    | Use large PyArrow types i.e. [large_string](https://arrow.apache.org/docs/python/generated/pyarrow.large_string.html), [large_binary](https://arrow.apache.org/docs/python/generated/pyarrow.large_binary.html) and [large_list](https://arrow.apache.org/docs/python/generated/pyarrow.large_list.html) field types on table scans. The default value is True. |
 
 <!-- markdown-link-check-enable-->
 
