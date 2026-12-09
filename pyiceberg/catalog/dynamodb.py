@@ -91,6 +91,7 @@ DYNAMODB_NAMESPACE_GSI = "namespace-identifier"
 DYNAMODB_PAY_PER_REQUEST = "PAY_PER_REQUEST"
 
 DYNAMODB_TABLE_NAME = "table-name"
+DYNAMODB_TABLE_NAME_JAVA = "dynamodb.table-name"
 DYNAMODB_TABLE_NAME_DEFAULT = "iceberg"
 
 PROPERTY_KEY_PREFIX = "p."
@@ -140,7 +141,10 @@ class DynamoDbCatalog(MetastoreCatalog):
                 )
             self.dynamodb = session.client(DYNAMODB_CLIENT)
 
-        self.dynamodb_table_name = self.properties.get(DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_DEFAULT)
+        self.dynamodb_table_name = (
+            get_first_property_value(self.properties, DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_JAVA)
+            or DYNAMODB_TABLE_NAME_DEFAULT
+        )
         self._ensure_catalog_table_exists_or_create()
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
@@ -226,7 +230,10 @@ class DynamoDbCatalog(MetastoreCatalog):
         try:
             self._put_dynamo_item(
                 item=_get_create_table_item(
-                    database_name=database_name, table_name=table_name, properties=properties, metadata_location=metadata_location
+                    database_name=database_name,
+                    table_name=table_name,
+                    properties=metadata.properties,
+                    metadata_location=metadata_location,
                 ),
                 condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
             )
@@ -704,7 +711,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             DYNAMODB_COL_NAMESPACE,
             DYNAMODB_COL_CREATED_AT,
         ]:
-            if prop not in table_dict.keys():
+            if prop not in table_dict:
                 raise NoSuchPropertyException(f"Iceberg required property {prop} is missing: {dynamo_table_item}")
 
         table_type = table_dict[_add_property_prefix(TABLE_TYPE)]
