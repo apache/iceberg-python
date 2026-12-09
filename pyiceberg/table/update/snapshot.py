@@ -58,6 +58,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.metadata import INITIAL_ROW_ID
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -347,7 +348,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         first_row_id: int | None = None
 
         if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = self._transaction.table_metadata.next_row_id
+            first_row_id = self._transaction.table_metadata.next_row_id or INITIAL_ROW_ID
 
         with write_manifest_list(
             format_version=self._transaction.table_metadata.format_version,
