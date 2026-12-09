@@ -37,10 +37,18 @@ def _lakekeeper(method: str, path: str, json: dict[str, Any] | None = None) -> r
 
 
 def provision_lakekeeper() -> None:
-    """Bootstrap Lakekeeper and create a warehouse that only allows access through remote signing."""
+    """Bootstrap Lakekeeper and create a warehouse that only allows access through remote signing.
+
+    This is idempotent, so the script can be re-run against containers that are already up
+    (e.g. `python dev/provision.py` after `make test-integration-setup`). Lakekeeper rejects
+    bootstrapping a second time and creating a warehouse with a name that already exists,
+    so both steps are skipped when they have already been done.
+    """
+    # Bootstrapping can only be done once per Lakekeeper instance
     if not _lakekeeper("GET", "info").json()["bootstrapped"]:
         _lakekeeper("POST", "bootstrap", json={"accept-terms-of-use": True})
 
+    # Warehouse names are unique, so skip creation if a previous run already created it
     warehouses = _lakekeeper("GET", "warehouse").json()["warehouses"]
     if any(warehouse["name"] == LAKEKEEPER_WAREHOUSE for warehouse in warehouses):
         return
