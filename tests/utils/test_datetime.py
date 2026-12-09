@@ -154,6 +154,17 @@ def test_timestamp_to_nanos_invalid_timestamp() -> None:
         timestamp_to_nanos("invalid")
 
 
+def test_timestamp_to_nanos_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001", "2024-01-01T00:00:00,123"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp without zone: {timestamp} (must be ISO-8601)")):
+            timestamp_to_nanos(timestamp)
+
+
+def test_timestamp_to_nanos_rejects_zone_with_malformed_fraction() -> None:
+    with pytest.raises(ValueError, match=re.escape("Invalid timestamp without zone: 2024-01-01T00:00:001Z (must be ISO-8601)")):
+        timestamp_to_nanos("2024-01-01T00:00:001Z")
+
+
 @pytest.mark.parametrize(
     "timestamp, nanos",
     [
@@ -183,6 +194,12 @@ def test_timestamptz_to_nanos_invalid_timestamp() -> None:
         timestamptz_to_nanos("invalid")
 
 
+def test_timestamptz_to_nanos_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001Z", "2024-01-01T00:00:00,123Z"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp with zone: {timestamp} (must be ISO-8601)")):
+            timestamptz_to_nanos(timestamp)
+
+
 @pytest.mark.parametrize(
     "timestamp, micros",
     [
@@ -205,6 +222,12 @@ def test_timestamp_to_micros_unexpected_zone_offset() -> None:
 def test_timestamp_to_micros_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp without zone: invalid (must be ISO-8601)")):
         timestamp_to_micros("invalid")
+
+
+def test_timestamp_to_micros_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001", "2024-01-01T00:00:00,123"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp without zone: {timestamp} (must be ISO-8601)")):
+            timestamp_to_micros(timestamp)
 
 
 @pytest.mark.parametrize(
@@ -237,6 +260,12 @@ def test_timestamptz_to_micros_missing_zone_offset() -> None:
 def test_timestamptz_to_micros_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp with zone: invalid (must be ISO-8601)")):
         timestamptz_to_micros("invalid")
+
+
+def test_timestamptz_to_micros_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001Z", "2024-01-01T00:00:00,123Z"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp with zone: {timestamp} (must be ISO-8601)")):
+            timestamptz_to_micros(timestamp)
 
 
 @pytest.mark.parametrize("nanos, micros", [(1510871468000001001, 1510871468000001), (-1510871468000001001, -1510871468000002)])
