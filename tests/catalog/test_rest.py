@@ -3100,7 +3100,9 @@ def test_commit_table_does_not_mutate_session_headers(rest_mock: Mocker, example
     catalog.commit_table(table, (), ())
 
     assert catalog._session.headers.get("Authorization") == session_auth
-    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {table_token}"
+    # The catalog AuthManager still authenticates the commit. The table token
+    # must not replace it.
+    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
 
 
 def test_commit_table_error_mapping(rest_mock: Mocker) -> None:
