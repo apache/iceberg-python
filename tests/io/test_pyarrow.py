@@ -300,7 +300,7 @@ def test_pyarrow_local_output_file_syncs_when_close_fails(monkeypatch: pytest.Mo
         def close(self) -> None:
             raise RuntimeError("close failed")
 
-    output_stream = _SyncedOutputStream(FailingStream(), file_location)  # type: ignore[arg-type]
+    output_stream = _SyncedOutputStream(FailingStream(), file_location)
 
     with pytest.raises(RuntimeError, match="close failed"):
         output_stream.close()
@@ -321,7 +321,7 @@ def test_pyarrow_local_output_file_keeps_close_error_when_sync_fails(monkeypatch
         def close(self) -> None:
             raise RuntimeError("close failed")
 
-    output_stream = _SyncedOutputStream(FailingStream(), file_location)  # type: ignore[arg-type]
+    output_stream = _SyncedOutputStream(FailingStream(), file_location)
 
     with pytest.raises(RuntimeError, match="close failed"):
         output_stream.close()
@@ -340,7 +340,7 @@ def test_pyarrow_local_output_file_reports_sync_failure(monkeypatch: pytest.Monk
         def close(self) -> None:
             pass
 
-    output_stream = _SyncedOutputStream(WorkingStream(), file_location)  # type: ignore[arg-type]
+    output_stream = _SyncedOutputStream(WorkingStream(), file_location)
 
     with pytest.raises(OSError, match="sync failed"):
         output_stream.close()
