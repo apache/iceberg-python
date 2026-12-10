@@ -195,7 +195,13 @@ export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 ```
 
-Tencent COS is S3-compatible and uses the same options: set `s3.endpoint` to the COS endpoint, and use `cos://` or `cosn://` locations with `PyArrowFileIO`.
+Tencent COS is S3-compatible and uses the same options with `PyArrowFileIO`. Use `cos://` or `cosn://` locations and set:
+
+- `s3.endpoint` to the COS endpoint, for example `https://cos.ap-guangzhou.myqcloud.com`
+- `s3.force-virtual-addressing` to `true`, since COS buckets created after January 2024 only accept virtual-hosted-style access
+- `s3.region`, for example `ap-guangzhou`, since the automatic region lookup only works for AWS buckets
+
+If COS rejects the default integrity checksums, set the environment variables described above.
 
 ### HDFS
 
