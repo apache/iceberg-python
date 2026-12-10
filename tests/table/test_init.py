@@ -847,6 +847,14 @@ def test_add_column(table_v2: Table) -> None:
     assert apply_schema.highest_field_id == 4
 
 
+def test_add_column_to_deleted_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "a", IntegerType()))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("s")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: s"):
+        update.add_column(("s", "b"), IntegerType())
+
+
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.delete_column("z")
