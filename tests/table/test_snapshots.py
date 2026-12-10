@@ -17,6 +17,7 @@
 # pylint:disable=redefined-outer-name,eval-used
 import re
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -27,8 +28,9 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.io import FileIO
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -804,6 +806,40 @@ def test_overwrite_replaces_existing_file(overwrite_table: Table, arrow_table_si
 
     assert overwrite_table.scan().to_arrow()["foo"].to_pylist() == ["a"]
     assert _total_data_file_count(overwrite_table) == 1
+
+
+def test_overwrite_reads_each_parent_manifest_once(
+    catalog: Catalog, arrow_table_simple: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.overwrite_reads_once", arrow_table_simple.schema)
+    for _ in range(3):
+        table.append(arrow_table_simple)
+
+    table = catalog.load_table("default.overwrite_reads_once")
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    data_manifests = {
+        manifest.manifest_path for manifest in snapshot.manifests(table.io) if manifest.content == ManifestContent.DATA
+    }
+    assert len(data_manifests) == 3
+
+    file_to_delete = next(iter(table.scan().plan_files())).file
+    reads: Counter[str] = Counter()
+    original_fetch = ManifestFile.fetch_manifest_entry
+
+    def counting_fetch(self: ManifestFile, io: FileIO, discard_deleted: bool = True) -> list[ManifestEntry]:
+        reads[self.manifest_path] += 1
+        return original_fetch(self, io, discard_deleted=discard_deleted)
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", counting_fetch)
+
+    with table.transaction() as tx:
+        with tx.update_snapshot().overwrite() as overwrite:
+            overwrite.delete_data_file(file_to_delete)
+
+    assert set(reads) == data_manifests
+    assert set(reads.values()) == {1}
 
 
 def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: Catalog, overwrite_table: Table) -> None:
