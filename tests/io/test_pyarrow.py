@@ -4783,6 +4783,44 @@ def test_write_file_parquet_round_trip(tmp_path: Path, table_schema_simple: Sche
     assert result.column_names == ["foo", "bar", "baz"]
 
 
+def test_write_file_column_metrics_mode_with_sanitized_column_names(tmp_path: Path) -> None:
+    """write_file() applies write.metadata.metrics.column.<name> to columns that are renamed in the Parquet file."""
+    table_schema = Schema(
+        NestedField(1, "user-id", StringType(), required=False),
+        NestedField(2, "user.id", StringType(), required=False),
+        NestedField(3, "info", StructType(NestedField(4, "e-mail", StringType(), required=False)), required=False),
+    )
+    long_value = "x" * 40
+    arrow_data = pa.table(
+        {
+            "user-id": ["a"],
+            "user.id": [long_value],
+            "info": pa.array([{"e-mail": "b"}], type=pa.struct([("e-mail", pa.string())])),
+        }
+    )
+    table_metadata = TableMetadataV2(
+        location=f"file://{tmp_path}",
+        last_column_id=4,
+        format_version=2,
+        schemas=[table_schema],
+        partition_specs=[PartitionSpec()],
+        properties={
+            "write.metadata.metrics.column.user-id": "none",
+            "write.metadata.metrics.column.user.id": "full",
+            "write.metadata.metrics.column.info.e-mail": "none",
+        },
+    )
+    task = WriteTask(write_uuid=uuid.uuid4(), task_id=0, record_batches=arrow_data.to_batches(), schema=table_schema)
+
+    (data_file,) = write_file(io=PyArrowFileIO(), table_metadata=table_metadata, tasks=iter([task]))
+
+    assert 1 not in data_file.value_counts
+    assert 1 not in data_file.lower_bounds
+    assert 4 not in data_file.value_counts
+    assert data_file.lower_bounds[2] == long_value.encode()
+    assert data_file.upper_bounds[2] == long_value.encode()
+
+
 def test_write_file_encrypts_parquet_for_encrypted_table(tmp_path: Path, table_schema_simple: Schema) -> None:
     from pyarrow.parquet import encryption
 
