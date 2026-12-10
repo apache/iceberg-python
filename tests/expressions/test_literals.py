@@ -406,6 +406,15 @@ def test_string_to_timestamp_literal() -> None:
     avro_val = 1503091261919234
     assert avro_val == timestamp.value
 
+    # Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
+    timestamp_str = literal("2017-08-18T14:21")
+    timestamp = timestamp_str.to(TimestampType())
+    assert 1503066060000000 == timestamp.value
+
+    timestamp_str = literal("2017-08-18T14:21+00:00")
+    timestamp = timestamp_str.to(TimestamptzType())
+    assert 1503066060000000 == timestamp.value
+
 
 def test_timestamp_with_zone_without_zone_in_literal() -> None:
     timestamp_str = literal("2017-08-18T14:21:01.919234")

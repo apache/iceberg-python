@@ -138,6 +138,7 @@ def test_datetime_to_nanos(datetime_: datetime, nanos: int) -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612700),
         ("2025-02-23T20:21:44.37561278", 1740342104375612780),
         ("2025-02-23T20:21:44.375612001", 1740342104375612001),
+        ("2025-02-23T20:21", 1740342060000000000),
     ],
 )
 def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
@@ -208,6 +209,7 @@ def test_timestamptz_to_nanos_requires_decimal_point_for_fraction() -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612),
         ("2025-02-23T20:21:44.37561278", 1740342104375612),
         ("2025-02-23T20:21:44.375612001", 1740342104375612),
+        ("2025-02-23T20:21", 1740342060000000),
     ],
 )
 def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
