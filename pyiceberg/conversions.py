@@ -33,7 +33,7 @@ import codecs
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import singledispatch
 from struct import Struct
 from typing import (
@@ -683,9 +683,17 @@ def _(_: BinaryType, val: bytes | str) -> bytes:
 
 
 @from_json.register(DecimalType)
-def _(primitive_type: DecimalType, val: str) -> Decimal:
+def _(primitive_type: DecimalType, val: Any) -> Decimal:
     """Convert JSON string into a Python Decimal."""
-    decimal_val = Decimal(val)
+    if isinstance(val, Decimal):
+        decimal_val = val
+    elif isinstance(val, str):
+        try:
+            decimal_val = Decimal(val)
+        except InvalidOperation as e:
+            raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
     exponent = decimal_val.as_tuple().exponent
     if not isinstance(exponent, int) or -exponent != primitive_type.scale:
