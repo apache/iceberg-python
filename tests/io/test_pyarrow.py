@@ -7396,3 +7396,19 @@ def test_complementary_pyarrow_keeps_null_and_false_rows() -> None:
     assert math.isnan(result["x"][1])
     assert result["x"][2] == 1.0
     assert result["y"] == [1.0, None, None]
+
+def test_complementary_pyarrow_keeps_nan_rows() -> None:
+    import math
+
+    from pyiceberg.expressions.visitors import bind
+
+    schema = Schema(NestedField(1, "floats", DoubleType(), required=False))
+    table = pa.table({"floats": pa.array([1.0, float("nan"), 2.0, None], pa.float64())})
+
+    expr = bind(schema, parser.parse("floats != 2.0"), True)
+    result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()["floats"]
+
+    assert 1.0 not in result
+    assert 2.0 in result
+    assert None in result
+    assert any(math.isnan(v) for v in result if v is not None)
