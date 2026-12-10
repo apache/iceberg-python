@@ -2696,6 +2696,70 @@ def match_metrics_mode(mode: str) -> MetricsMode:
         raise ValueError(f"Unsupported metrics mode: {mode}")
 
 
+class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
+    """Collect the primitive field ids that get the default metrics mode.
+
+    Mirrors Java's MetricsConfig.limitFieldIds: struct fields add their primitive children
+    before descending into nested fields, and list and map add their primitive element, key,
+    or value ids before descending.
+    """
+
+    limit: int
+    field_ids: set[int]
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.field_ids = set()
+
+    def _should_continue(self) -> bool:
+        return len(self.field_ids) < self.limit
+
+    def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
+        struct_result()
+        return None
+
+    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+        for field in struct.fields:
+            if not self._should_continue():
+                break
+            if isinstance(field.field_type, PrimitiveType):
+                self.field_ids.add(field.field_id)
+        for field_result in field_results:
+            if not self._should_continue():
+                break
+            field_result()
+        return None
+
+    def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
+        field_result()
+        return None
+
+    def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
+            self.field_ids.add(list_type.element_id)
+        element_result()
+        return None
+
+    def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
+            self.field_ids.add(map_type.key_id)
+        if self._should_continue() and isinstance(map_type.value_type, PrimitiveType):
+            self.field_ids.add(map_type.value_id)
+        key_result()
+        value_result()
+        return None
+
+    def primitive(self, primitive: PrimitiveType) -> None:
+        return None
+
+
+def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
+    """Return the primitive field ids that get the default metrics mode, in schema order."""
+    limiter = _LimitMetricsFieldIds(limit)
+    pre_order_visit(schema, limiter)
+    return limiter.field_ids
+
+
 @dataclass(frozen=True)
 class StatisticsCollector:
     field_id: int
@@ -2709,15 +2773,35 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _schema: Schema
     _properties: dict[str, str]
     _default_mode: str
+    _configured_default: bool
+    _inferred_field_ids: set[int]
+    _collection_depth: int = 0
 
     def __init__(self, schema: Schema, properties: dict[str, str]):
         from pyiceberg.table import TableProperties
 
         self._schema = schema
         self._properties = properties
+        self._configured_default = TableProperties.DEFAULT_WRITE_METRICS_MODE in self._properties
         self._default_mode = self._properties.get(
             TableProperties.DEFAULT_WRITE_METRICS_MODE, TableProperties.DEFAULT_WRITE_METRICS_MODE_DEFAULT
         )
+        max_inferred = property_as_int(
+            properties,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+        )
+        if max_inferred is None:
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        elif max_inferred < 0:
+            logger.warning(
+                "Invalid value for %s (negative): %s, falling back to %s",
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+                max_inferred,
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+            )
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        self._inferred_field_ids = _limit_metrics_field_ids(schema, max_inferred)
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -2739,7 +2823,11 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         self, list_type: ListType, element_result: Callable[[], builtins.list[StatisticsCollector]]
     ) -> builtins.list[StatisticsCollector]:
         self._field_id = list_type.element_id
-        return element_result()
+        self._collection_depth += 1
+        try:
+            return element_result()
+        finally:
+            self._collection_depth -= 1
 
     def map(
         self,
@@ -2747,10 +2835,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         key_result: Callable[[], builtins.list[StatisticsCollector]],
         value_result: Callable[[], builtins.list[StatisticsCollector]],
     ) -> builtins.list[StatisticsCollector]:
-        self._field_id = map_type.key_id
-        k = key_result()
-        self._field_id = map_type.value_id
-        v = value_result()
+        self._collection_depth += 1
+        try:
+            self._field_id = map_type.key_id
+            k = key_result()
+            self._field_id = map_type.value_id
+            v = value_result()
+        finally:
+            self._collection_depth -= 1
         return k + v
 
     def primitive(self, primitive: PrimitiveType) -> builtins.list[StatisticsCollector]:
@@ -2760,11 +2852,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         if column_name is None:
             return []
 
-        metrics_mode = match_metrics_mode(self._default_mode)
-
         col_mode = self._properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{column_name}")
         if col_mode:
             metrics_mode = match_metrics_mode(col_mode)
+        elif not self._configured_default and self._field_id not in self._inferred_field_ids:
+            # Columns past the limit keep their place in the plan without collecting metrics.
+            metrics_mode = MetricsMode(MetricModeTypes.NONE)
+        else:
+            metrics_mode = match_metrics_mode(self._default_mode)
 
         if (
             not (isinstance(primitive, StringType) or isinstance(primitive, BinaryType))
@@ -2772,9 +2867,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         ):
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
-        is_nested = column_name.find(".") >= 0
-
-        if is_nested and metrics_mode.type in [MetricModeTypes.TRUNCATE, MetricModeTypes.FULL]:
+        if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
+            # Bounds for list and map elements cannot be used for filtering and Java drops them
             metrics_mode = MetricsMode(MetricModeTypes.COUNTS)
 
         return [StatisticsCollector(field_id=self._field_id, iceberg_type=primitive, mode=metrics_mode, column_name=column_name)]
