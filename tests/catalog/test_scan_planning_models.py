@@ -249,7 +249,7 @@ def test_basic_scan_task() -> None:
     data = {"data-file": data_file}
     task = RESTFileScanTask.model_validate(data)
     assert task.data_file.file_path == "s3://bucket/table/file.parquet"
-    assert task.delete_file_references is None
+    assert task.delete_file_references == []
     assert task.residual_filter is None
 
 
@@ -420,8 +420,24 @@ def test_completed_response_with_credentials() -> None:
     }
     result = TypeAdapter(PlanningResponse).validate_python(data)
     assert isinstance(result, PlanCompleted)
-    assert result.storage_credentials is not None
     assert len(result.storage_credentials) == 1
+
+
+def test_completed_response_with_null_fields() -> None:
+    # Like Java, an explicit null reads as an empty list
+    data = {
+        "status": "completed",
+        "delete-files": None,
+        "file-scan-tasks": [{"data-file": _rest_data_file(), "delete-file-references": None}],
+        "plan-tasks": None,
+        "storage-credentials": None,
+    }
+    result = TypeAdapter(PlanningResponse).validate_python(data)
+    assert isinstance(result, PlanCompleted)
+    assert result.delete_files == []
+    assert result.file_scan_tasks[0].delete_file_references == []
+    assert result.plan_tasks == []
+    assert result.storage_credentials == []
 
 
 def test_submitted_response() -> None:
@@ -846,6 +862,24 @@ def test_scan_uses_server_side_planning_from_load_table_config(
     tasks = list(scan.plan_files())
     assert [task.file.file_path for task in tasks] == ["s3://bucket/tbl/data/file1.parquet"]
     assert plan_mock.call_count == 1
+
+
+def test_scan_sends_limit_as_min_rows_requested_without_row_filter(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    _mock_load_table(requests_mock, example_table_metadata_v2, {})
+    plan_mock = requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "completed", "plan-id": "plan-123", "delete-files": [], "file-scan-tasks": [], "plan-tasks": []},
+        status_code=200,
+    )
+    table = rest_scan_catalog.load_table(("db", "tbl"))
+
+    list(table.scan(limit=2).plan_files())
+    assert plan_mock.last_request.json()["min-rows-requested"] == 2
+
+    list(table.scan(row_filter="x != 1", limit=2).plan_files())
+    assert "min-rows-requested" not in plan_mock.last_request.json()
 
 
 @pytest.mark.parametrize("paginated", [False, True])

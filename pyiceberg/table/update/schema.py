@@ -146,18 +146,26 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         return self
 
     def union_by_name(
-        # TODO: Move TableProperties.DEFAULT_FORMAT_VERSION to separate file and set that as format_version default.
         self,
         new_schema: Schema | pa.Schema,
-        format_version: TableVersion = 2,
+        format_version: TableVersion | None = None,
     ) -> UpdateSchema:
         """Merge new_schema into the existing schema by field name.
 
+        Args:
+            new_schema: The schema to merge, a PyIceberg or a PyArrow schema.
+            format_version: The format version used to convert a PyArrow schema. Defaults to the table's format version.
+
         Raises:
+            UnsupportedPyArrowTypeException: If a PyArrow field has an unsupported type.
             ValueError: When case_sensitive is False and a field lookup searches an existing struct
-                containing two fields with the same lower-case name.
+                containing two fields with the same lower-case name, or when a PyArrow null field is
+                converted with a format version below 3.
         """
         from pyiceberg.catalog import Catalog
+
+        if format_version is None:
+            format_version = self._transaction.table_metadata.format_version
 
         visit_with_partner(
             Catalog._convert_schema_if_needed(new_schema, format_version=format_version),
@@ -241,9 +249,11 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             # Table format version 1 and 2 cannot add required column because there is no initial value
             raise ValueError(f"Incompatible change: cannot add required column: {'.'.join(path)}")
 
-        # update tracking for moves
-        self._added_name_to_id[full_name] = new_id
-        self._id_to_parent[new_id] = parent_full_path
+        # update tracking for moves, by the path as passed in and by the name in the schema, which can differ
+        parent_name = self._schema.find_column_name(parent_id)
+        for added_name in (full_name, f"{parent_name}.{name}" if parent_name is not None else name):
+            self._added_name_to_id[added_name if self._case_sensitive else added_name.lower()] = new_id
+        self._id_to_parent[new_id] = parent_name or ""
 
         field = NestedField(
             field_id=new_id,
@@ -473,6 +483,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValidationError(f"Cannot change column type: {field.field_type} is not a primitive")
 
             if not self._allow_incompatible_changes and field.field_type != field_type:
+                # promote() is the one place for the allowed type changes. It also allows string <-> binary and
+                # fixed(16) -> uuid, which are not in the spec, see the comments there.
                 try:
                     promote(field.field_type, field_type)
                 except ResolveError as e:
@@ -506,11 +518,12 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         return self
 
     def _find_for_move(self, name: str) -> int | None:
-        field = self._schema._find_field_or_none(name, self._case_sensitive)
-        if field is not None:
-            return field.field_id
+        # A column added in this update shadows a deleted column with the same name
+        if (added_id := self._added_name_to_id.get(name if self._case_sensitive else name.lower())) is not None:
+            return added_id
 
-        return self._added_name_to_id.get(name)
+        field = self._schema._find_field_or_none(name, self._case_sensitive)
+        return field.field_id if field is not None else None
 
     def _move(self, move: _Move) -> None:
         if parent_name := self._id_to_parent.get(move.field_id):
@@ -635,6 +648,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # Check if it is different current schema ID
         if existing_schema_id != self._schema.schema_id:
+            new_schema.check_format_version_compatibility(self._transaction.table_metadata.format_version)
             requirements += (AssertCurrentSchemaId(current_schema_id=self._schema.schema_id),)
             if existing_schema_id is None:
                 updates += (

@@ -55,7 +55,9 @@ from pyiceberg.catalog.hive import (
     HIVE_KERBEROS_SERVICE_HOST,
     HIVE_KERBEROS_SERVICE_NAME,
     LOCK_CHECK_MAX_WAIT_TIME,
+    LOCK_CHECK_MAX_WAIT_TIME_MS,
     LOCK_CHECK_MIN_WAIT_TIME,
+    LOCK_CHECK_MIN_WAIT_TIME_MS,
     LOCK_CHECK_RETRIES,
     HiveCatalog,
     _construct_hive_storage_descriptor,
@@ -1342,6 +1344,36 @@ def test_hive_wait_for_lock() -> None:
     with pytest.raises(WaitingForLockException):
         catalog._wait_for_lock("db", "tbl", lockid, catalog._client)
     assert catalog._client.check_lock.call_count == 5
+
+
+def test_hive_lock_check_java_millisecond_properties() -> None:
+    catalog = HiveCatalog(
+        HIVE_CATALOG_NAME,
+        uri=HIVE_METASTORE_FAKE_URL,
+        **{
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
+        },
+    )
+
+    assert catalog._lock_check_min_wait_time == 0.1
+    assert catalog._lock_check_max_wait_time == 0.5
+
+
+def test_hive_lock_check_native_properties_take_precedence() -> None:
+    catalog = HiveCatalog(
+        HIVE_CATALOG_NAME,
+        uri=HIVE_METASTORE_FAKE_URL,
+        **{
+            LOCK_CHECK_MIN_WAIT_TIME: "1.5",
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME: "2.5",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
+        },
+    )
+
+    assert catalog._lock_check_min_wait_time == 1.5
+    assert catalog._lock_check_max_wait_time == 2.5
 
 
 def test_create_hive_client_success() -> None:
