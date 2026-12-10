@@ -678,8 +678,9 @@ def _(update: SetStatisticsUpdate, base_metadata: TableMetadata, context: _Table
 
 @_apply_table_update.register(RemoveStatisticsUpdate)
 def _(update: RemoveStatisticsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    # Removing an absent entry is a no-op, so the metadata is not changed
     if not any(stat.snapshot_id == update.snapshot_id for stat in base_metadata.statistics):
-        raise ValueError(f"Statistics with snapshot id {update.snapshot_id} does not exist")
+        return base_metadata
 
     statistics = filter_statistics_by_snapshot_id(base_metadata.statistics, update.snapshot_id)
     context.add_update(update)
