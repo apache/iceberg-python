@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyiceberg.exceptions import ResolveError, ValidationError
 from pyiceberg.expressions import literal  # type: ignore
+from pyiceberg.expressions.literals import AboveMax, BelowMin
 from pyiceberg.schema import (
     PartnerAccessor,
     Schema,
@@ -58,6 +59,18 @@ if TYPE_CHECKING:
     from pyiceberg.table import Transaction
 
 TABLE_ROOT_ID = -1
+
+
+def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
+    try:
+        # To make sure that the value is valid for the type
+        default_literal = literal(default_value).to(field_type)
+    except ValueError as e:
+        raise ValueError(f"Invalid default value: {e}") from e
+    # A value outside the type's range converts to a sentinel that holds the type's min or max
+    if isinstance(default_literal, (AboveMax, BelowMin)):
+        raise ValueError(f"Invalid default value: {default_value!r} is out of range for {field_type}")
+    return default_literal.value
 
 
 class _MoveOperation(Enum):
@@ -240,13 +253,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         new_type = assign_fresh_schema_ids(field_type, self.assign_new_column_id)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                initial_default = literal(default_value).to(new_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            initial_default = _to_default_value(default_value, new_type)
         else:
-            initial_default = default_value  # type: ignore
+            initial_default = default_value
 
         if (required and initial_default is None) and not self._allow_incompatible_changes:
             # Table format version 1 and 2 cannot add required column because there is no initial value
@@ -415,11 +424,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         field = self._schema.find_field(name, self._case_sensitive)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                default_value = literal(default_value).to(field.field_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            default_value = _to_default_value(default_value, field.field_type)
 
         if field.required and default_value == field.write_default:
             # if the change is a noop, allow it even if allowIncompatibleChanges is false

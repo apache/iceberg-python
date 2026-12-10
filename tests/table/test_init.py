@@ -113,6 +113,7 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -845,6 +846,31 @@ def test_add_column(table_v2: Table) -> None:
     )
     assert apply_schema.schema_id == 2
     assert apply_schema.highest_field_id == 4
+
+
+@pytest.mark.parametrize(
+    "field_type, value",
+    [
+        (IntegerType(), 2**31),
+        (IntegerType(), -(2**31) - 1),
+        (LongType(), 2**63),
+        (LongType(), -(2**63) - 1),
+        (FloatType(), 1e39),
+        (DateType(), 2**31),
+    ],
+)
+def test_default_value_out_of_range(table_v2: Table, field_type: IcebergType, value: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        UpdateSchema(transaction=table_v2.transaction()).add_column("d", field_type, default_value=value)
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=Schema(NestedField(1, "d", field_type)))
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        update.set_default_value("d", value)
+
+
+def test_default_value_bounds_are_valid(table_v2: Table) -> None:
+    new_schema = UpdateSchema(transaction=table_v2.transaction()).add_column("d", IntegerType(), default_value=2**31 - 1)._apply()
+    assert new_schema.find_field("d").initial_default == 2**31 - 1
 
 
 def test_add_column_to_deleted_struct(table_v2: Table) -> None:
