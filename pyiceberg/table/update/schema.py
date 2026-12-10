@@ -643,7 +643,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 updates += (SetCurrentSchemaUpdate(schema_id=existing_schema_id),)
 
             if name_mapping := self._name_mapping:
-                updated_name_mapping = update_mapping(name_mapping, self._updates, self._adds)
+                updated_name_mapping = update_mapping(name_mapping, self._updates, self._adds, self._deletes)
                 updates += (
                     SetPropertiesUpdate(updates={TableProperties.DEFAULT_NAME_MAPPING: updated_name_mapping.model_dump_json()}),
                 )

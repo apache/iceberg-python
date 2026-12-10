@@ -378,6 +378,22 @@ def test_update_mapping_refuses_reassigned_name_on_rename(table_name_mapping_nes
         update_mapping(table_name_mapping_nested, updates, {})
 
 
+def test_update_mapping_reuses_name_of_deleted_field() -> None:
+    mapping = NameMapping([MappedField(field_id=1, names=["foo"]), MappedField(field_id=2, names=["bar"])])
+    adds = {-1: [NestedField(3, "foo", StringType(), True)]}
+
+    assert update_mapping(mapping, {}, adds, {1}) == NameMapping(
+        [MappedField(field_id=2, names=["bar"]), MappedField(field_id=3, names=["foo"])]
+    )
+
+
+def test_update_mapping_renames_to_name_of_deleted_field() -> None:
+    mapping = NameMapping([MappedField(field_id=1, names=["foo"]), MappedField(field_id=2, names=["bar"])])
+    updates = {2: NestedField(2, "foo", StringType(), True)}
+
+    assert update_mapping(mapping, updates, {}, {1}) == NameMapping([MappedField(field_id=2, names=["bar", "foo"])])
+
+
 def test_mapping_using_by_visitor(table_schema_nested: Schema, table_name_mapping_nested: NameMapping) -> None:
     schema_without_ids = Schema(
         NestedField(field_id=0, name="foo", field_type=StringType(), required=False),

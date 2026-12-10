@@ -181,26 +181,47 @@ class _CreateMapping(SchemaVisitor[list[MappedField]]):
 class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
     _updates: dict[int, NestedField]
     _adds: dict[int, list[NestedField]]
+    _deletes: set[int]
 
-    def __init__(self, updates: dict[int, NestedField], adds: dict[int, list[NestedField]]):
+    def __init__(self, updates: dict[int, NestedField], adds: dict[int, list[NestedField]], deletes: set[int]):
         self._updates = updates
         self._adds = adds
+        self._deletes = deletes
 
-    @staticmethod
-    def _check_names_not_reassigned(fields: list[MappedField], assignments: dict[str, int], operation: str) -> None:
+    def _is_deleted(self, field: MappedField) -> bool:
+        return field.field_id is not None and field.field_id in self._deletes
+
+    def _check_names_not_reassigned(self, fields: list[MappedField], assignments: dict[str, int], operation: str) -> None:
         for field in fields:
+            if self._is_deleted(field):
+                continue
             for name in field.names:
                 if (assigned_id := assignments.get(name)) is not None and assigned_id != field.field_id:
                     raise ValueError(f"Cannot {operation} '{name}': the name mapping already assigns it to another field")
 
+    def _drop_reassigned_names(self, fields: list[MappedField], assignments: dict[str, int]) -> list[MappedField]:
+        result: list[MappedField] = []
+        for field in fields:
+            if not self._is_deleted(field):
+                result.append(field)
+                continue
+
+            names = [name for name in field.names if assignments.get(name) in (None, field.field_id)]
+            if names:
+                result.append(MappedField(field_id=field.field_id, names=names, fields=field.fields))
+
+        return result
+
     def _add_new_fields(self, mapped_fields: list[MappedField], parent_id: int) -> list[MappedField]:
         if fields_to_add := self._adds.get(parent_id):
+            assignments = {field.name: field.field_id for field in fields_to_add}
+            self._check_names_not_reassigned(mapped_fields, assignments, "add column")
+
             new_fields = [
                 MappedField(field_id=add.field_id, names=[add.name], fields=visit(add.field_type, _CreateMapping()))
                 for add in fields_to_add
             ]
-            self._check_names_not_reassigned(mapped_fields, {field.name: field.field_id for field in fields_to_add}, "add column")
-            return mapped_fields + new_fields
+            return self._drop_reassigned_names(mapped_fields, assignments) + new_fields
         else:
             return mapped_fields
 
@@ -214,7 +235,7 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
             if field.field_id is not None and (update := self._updates.get(field.field_id))
         }
         self._check_names_not_reassigned(field_results, reassignments, "rename column to")
-        return field_results
+        return self._drop_reassigned_names(field_results, reassignments)
 
     def field(self, field: MappedField, field_result: list[MappedField]) -> MappedField:
         if field.field_id is None:
@@ -230,8 +251,13 @@ def create_mapping_from_schema(schema: Schema) -> NameMapping:
     return NameMapping(visit(schema, _CreateMapping()))
 
 
-def update_mapping(mapping: NameMapping, updates: dict[int, NestedField], adds: dict[int, list[NestedField]]) -> NameMapping:
-    return NameMapping(visit_name_mapping(mapping, _UpdateMapping(updates, adds)))
+def update_mapping(
+    mapping: NameMapping,
+    updates: dict[int, NestedField],
+    adds: dict[int, list[NestedField]],
+    deletes: set[int] | None = None,
+) -> NameMapping:
+    return NameMapping(visit_name_mapping(mapping, _UpdateMapping(updates, adds, deletes or set())))
 
 
 class NameMappingAccessor(PartnerAccessor[MappedField]):
