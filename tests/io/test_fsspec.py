@@ -690,6 +690,22 @@ def test_fsspec_adls_accepts_java_shared_key_properties() -> None:
         assert client_kwargs["account_key"] == "test-key"
 
 
+def test_fsspec_adls_native_shared_key_properties_take_precedence() -> None:
+    session_properties: Properties = {
+        "adls.account-name": "native",
+        "adls.account-key": "native-secret",
+        "adls.auth.shared-key.account.name": "java",
+        "adls.auth.shared-key.account.key": "java-secret",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "native"
+        assert client_kwargs["account_key"] == "native-secret"
+
+
 def test_adls_account_name_extracted_from_uri_hostname() -> None:
     """Test that account_name is extracted from the ABFSS URI hostname when not in properties."""
     session_properties: Properties = {
