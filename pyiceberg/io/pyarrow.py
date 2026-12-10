@@ -124,6 +124,7 @@ from pyiceberg.io import (
     S3_ROLE_SESSION_NAME,
     S3_SECRET_ACCESS_KEY,
     S3_SESSION_TOKEN,
+    S3_SSE_TYPE,
     S3_SSL_CA_CERT,
     FileIO,
     InputFile,
@@ -131,6 +132,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.io.fileformat import DataFileStatistics as DataFileStatistics
 from pyiceberg.io.fileformat import FileFormatFactory, FileFormatModel, FileFormatWriter
@@ -409,6 +411,14 @@ class PyArrowFile(InputFile, OutputFile):
 class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
+
+    def __init__(self, properties: Properties = EMPTY_DICT):
+        if str(properties.get(S3_SSE_TYPE) or "none").lower() != "none":
+            logger.warning(
+                "%s is only supported by FsspecFileIO; PyArrowFileIO writes objects without server-side encryption.",
+                S3_SSE_TYPE,
+            )
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
         super()._init_transient()
