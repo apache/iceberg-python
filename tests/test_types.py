@@ -18,6 +18,7 @@
 import json
 import pickle
 from datetime import date, datetime
+from decimal import Decimal
 
 import pydantic_core
 import pytest
@@ -555,6 +556,18 @@ def test_repr_decimal() -> None:
     assert repr(DecimalType(25, 19)) == "DecimalType(precision=25, scale=19)"
 
 
+def test_nested_field_decimal_default_scale() -> None:
+    for value in ["1.23", "-1.23", "0.00"]:
+        field = NestedField(1, "f", DecimalType(9, 2), initial_default=value, write_default=Decimal(value))
+        field_json = field.model_dump_json()
+        assert json.loads(field_json)["initial-default"] == json.loads(field_json)["write-default"] == value
+        assert NestedField.model_validate_json(field_json).model_dump_json() == field_json
+    for key in ["initial-default", "write-default"]:
+        for invalid in ["1.2", "1.234", "-1.2", "0"]:
+            with pytest.raises(ValueError, match=rf"scale of value does not match type decimal\(9, 2\): {invalid}"):
+                NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": "decimal(9, 2)", key: invalid}))
+
+
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
     assert (
         repr(NestedField(1, "required_field", StringType(), required=False, initial_default=None, write_default=None))
@@ -581,7 +594,7 @@ def test_nested_field_initial_default_internal_value() -> None:
         assert field.initial_default == value
         assert field.initial_default_value == internal
         assert NestedField.model_validate_json(field.model_dump_json()).initial_default_value == internal
-    with pytest.raises(ValueError, match=r"Could not convert 1\.2 into a decimal\(9, 2\)"):
+    with pytest.raises(ValueError, match=r"scale of value does not match type decimal\(9, 2\): 1\.2"):
         NestedField(1, "f", DecimalType(9, 2), initial_default="1.2")
 
 

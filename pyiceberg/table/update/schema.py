@@ -240,6 +240,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
             parent_id = parent_field.field_id
 
+            if parent_id in self._deletes:
+                raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
+
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
         if existing_field is not None and existing_field.field_id not in self._deletes:
