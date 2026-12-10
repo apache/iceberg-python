@@ -1204,6 +1204,20 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
+    """The requirement check compares against the pending update, not the original column."""
+    update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
+    update.update_column("x", required=False).update_column("x", required=True)
+    assert update._apply().find_field("x").required
+
+
+def test_update_column_required_after_pending_optional_fails_without_allow_incompatible(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.update_column("x", required=False)
+    with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
+        update.update_column("x", required=True)
+
+
 def test_update_map_key_fails(table_v2: Table) -> None:
     """Test that updating map keys is not allowed."""
     # Add a map column
