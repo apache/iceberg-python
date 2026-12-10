@@ -1890,7 +1890,7 @@ def _task_to_record_batches(
         pyarrow_filter = None
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
-            # so float to double and decimal precision promotions compare in the table's type. Arrow compares the
+            # so integer to long, float to double and decimal precision promotions compare in the table's type. Arrow compares the
             # file's type with the wider literal.
             file_row_filter = resolve_missing_columns(
                 bound_row_filter, file_schema, case_sensitive=case_sensitive, projected_field_values=projected_missing_fields

@@ -1309,6 +1309,36 @@ def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) ->
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
 
 
+def test_row_filter_after_integer_promotion(catalog: InMemoryCatalog) -> None:
+    """A long literal outside the integer range does not match nulls in a file written before the promotion."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_integer_promotion",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "v": pa.array([1, None], pa.int32())}))
+    with table.update_schema() as update:
+        update.update_column("v", LongType())
+    table.append(pa.table({"id": pa.array([3, 4], pa.int64()), "v": pa.array([1, None], pa.int64())}))
+    table = catalog.load_table("default.test_row_filter_after_integer_promotion")
+
+    above_int = IntegerType.max + 1
+    below_int = IntegerType.min - 1
+    for row_filter, expected in [
+        (LessThan("v", above_int), [1, 3]),
+        (LessThanOrEqual("v", above_int), [1, 3]),
+        (NotEqualTo("v", above_int), [1, 3]),
+        (GreaterThan("v", below_int), [1, 3]),
+        (GreaterThan("v", above_int), []),
+        (EqualTo("v", above_int), []),
+        (LessThan("v", 2), [1, 3]),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
 def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
     """A uuid table filters a file written as fixed(16) without a mismatched comparison kernel."""
     from pyiceberg.expressions.visitors import bind, resolve_missing_columns
