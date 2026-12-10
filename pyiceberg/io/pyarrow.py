@@ -3315,6 +3315,9 @@ def _check_pyarrow_schema_compatible(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
         additional_names = set(provided_schema._name_to_id.keys()) - set(requested_schema._name_to_id.keys())
+        if not additional_names:
+            # The table has every file column, so keep the original error, such as a column the name mapping lacks
+            raise
         raise ValueError(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."

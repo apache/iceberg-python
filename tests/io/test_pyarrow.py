@@ -3638,7 +3638,7 @@ def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalo
     file_loc = f"{tmp_path}/incomplete.parquet"
     pq.write_table(pa.table({"id": [1], "name": ["a"]}), file_loc)
     metadata = incomplete.metadata
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Could not find field with name: name"):
         incomplete.add_files([file_loc])
     assert catalog.load_table("default.add_files_incomplete_name_mapping").metadata == metadata
 
