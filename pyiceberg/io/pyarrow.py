@@ -92,6 +92,8 @@ from pyiceberg.io import (
     ADLS_DFS_STORAGE_AUTHORITY,
     ADLS_DFS_STORAGE_SCHEME,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     AWS_ACCESS_KEY_ID,
     AWS_ASSUME_ROLE_ARN,
@@ -124,6 +126,7 @@ from pyiceberg.io import (
     S3_ROLE_SESSION_NAME,
     S3_SECRET_ACCESS_KEY,
     S3_SESSION_TOKEN,
+    S3_SSE_TYPE,
     S3_SSL_CA_CERT,
     FileIO,
     InputFile,
@@ -131,6 +134,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.io.fileformat import DataFileStatistics as DataFileStatistics
 from pyiceberg.io.fileformat import FileFormatFactory, FileFormatModel, FileFormatWriter
@@ -411,6 +415,14 @@ class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
 
+    def __init__(self, properties: Properties = EMPTY_DICT):
+        if str(properties.get(S3_SSE_TYPE) or "none").lower() != "none":
+            logger.warning(
+                "%s is only supported by FsspecFileIO; PyArrowFileIO writes objects without server-side encryption.",
+                S3_SSE_TYPE,
+            )
+        super().__init__(properties=_resolve_s3_properties(properties))
+
     def _init_transient(self) -> None:
         super()._init_transient()
         self.fs_by_scheme = lru_cache(self._initialize_fs)
@@ -598,14 +610,14 @@ class PyArrowFileIO(FileIO):
 
         client_kwargs: dict[str, str] = {}
 
-        account_name = self.properties.get(ADLS_ACCOUNT_NAME)
+        account_name = get_first_property_value(self.properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
         if account_name is None and netloc and "@" in netloc:
             account_name = netloc.rpartition("@")[2].split(".")[0] or None
 
         if account_name:
             client_kwargs["account_name"] = account_name
 
-        if account_key := self.properties.get(ADLS_ACCOUNT_KEY):
+        if account_key := get_first_property_value(self.properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY):
             client_kwargs["account_key"] = account_key
 
         if blob_storage_authority := self.properties.get(ADLS_BLOB_STORAGE_AUTHORITY):
@@ -937,6 +949,16 @@ def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.scalar:
     return pa.scalar(value=_to_arrow_value(value), type=_literal_arrow_type(iceberg_type, [value]))
 
 
+def _field_path(schema: Schema, field_id: int) -> tuple[str, ...]:
+    # Walk up the parents instead of splitting the full name, since a field name can contain a dot
+    path = [schema._lazy_id_to_field[field_id].name]
+    parent_id = schema._lazy_id_to_parent.get(field_id)
+    while parent_id is not None:
+        path.insert(0, schema._lazy_id_to_field[parent_id].name)
+        parent_id = schema._lazy_id_to_parent.get(parent_id)
+    return tuple(path)
+
+
 class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     """Convert Iceberg bound expressions to PyArrow expressions.
 
@@ -958,15 +980,9 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
         PyArrow requires nested field references as tuples, not dotted strings.
         """
-        if self._schema is not None:
-            # Use the schema to get the full dotted path for nested fields
-            full_name = self._schema.find_column_name(term.ref().field.field_id)
-            if full_name is not None:
-                # If the field name contains dots, it's a nested field
-                # Convert "parent.child" to ("parent", "child") for PyArrow
-                if "." in full_name:
-                    return tuple(full_name.split("."))
-                return full_name
+        if self._schema is not None and term.ref().field.field_id in self._schema._lazy_id_to_field:
+            path = _field_path(self._schema, term.ref().field.field_id)
+            return path if len(path) > 1 else path[0]
         # Fallback to just the field name if schema is not available
         return term.ref().field.name
 
@@ -2688,6 +2704,70 @@ def _promote_to_include_bounds(mode: MetricsMode) -> MetricsMode:
     return mode
 
 
+class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
+    """Collect the primitive field ids that get the default metrics mode.
+
+    Mirrors Java's MetricsConfig.limitFieldIds: struct fields add their primitive children
+    before descending into nested fields, and list and map add their primitive element, key,
+    or value ids before descending.
+    """
+
+    limit: int
+    field_ids: set[int]
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.field_ids = set()
+
+    def _should_continue(self) -> bool:
+        return len(self.field_ids) < self.limit
+
+    def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
+        struct_result()
+        return None
+
+    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+        for field in struct.fields:
+            if not self._should_continue():
+                break
+            if isinstance(field.field_type, PrimitiveType):
+                self.field_ids.add(field.field_id)
+        for field_result in field_results:
+            if not self._should_continue():
+                break
+            field_result()
+        return None
+
+    def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
+        field_result()
+        return None
+
+    def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
+            self.field_ids.add(list_type.element_id)
+        element_result()
+        return None
+
+    def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
+            self.field_ids.add(map_type.key_id)
+        if self._should_continue() and isinstance(map_type.value_type, PrimitiveType):
+            self.field_ids.add(map_type.value_id)
+        key_result()
+        value_result()
+        return None
+
+    def primitive(self, primitive: PrimitiveType) -> None:
+        return None
+
+
+def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
+    """Return the primitive field ids that get the default metrics mode, in schema order."""
+    limiter = _LimitMetricsFieldIds(limit)
+    pre_order_visit(schema, limiter)
+    return limiter.field_ids
+
+
 @dataclass(frozen=True)
 class StatisticsCollector:
     field_id: int
@@ -2703,6 +2783,9 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _default_mode: str
     _sort_field_ids: set[int]
     _partition_field_ids: set[int]
+    _configured_default: bool
+    _inferred_field_ids: set[int]
+    _collection_depth: int = 0
 
     def __init__(
         self,
@@ -2715,6 +2798,7 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
 
         self._schema = schema
         self._properties = properties
+        self._configured_default = TableProperties.DEFAULT_WRITE_METRICS_MODE in self._properties
         self._default_mode = self._properties.get(
             TableProperties.DEFAULT_WRITE_METRICS_MODE, TableProperties.DEFAULT_WRITE_METRICS_MODE_DEFAULT
         )
@@ -2730,6 +2814,22 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
             if partition_spec is not None
             else set()
         )
+        max_inferred = property_as_int(
+            properties,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+        )
+        if max_inferred is None:
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        elif max_inferred < 0:
+            logger.warning(
+                "Invalid value for %s (negative): %s, falling back to %s",
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+                max_inferred,
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+            )
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        self._inferred_field_ids = _limit_metrics_field_ids(schema, max_inferred)
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -2751,7 +2851,11 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         self, list_type: ListType, element_result: Callable[[], builtins.list[StatisticsCollector]]
     ) -> builtins.list[StatisticsCollector]:
         self._field_id = list_type.element_id
-        return element_result()
+        self._collection_depth += 1
+        try:
+            return element_result()
+        finally:
+            self._collection_depth -= 1
 
     def map(
         self,
@@ -2759,10 +2863,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         key_result: Callable[[], builtins.list[StatisticsCollector]],
         value_result: Callable[[], builtins.list[StatisticsCollector]],
     ) -> builtins.list[StatisticsCollector]:
-        self._field_id = map_type.key_id
-        k = key_result()
-        self._field_id = map_type.value_id
-        v = value_result()
+        self._collection_depth += 1
+        try:
+            self._field_id = map_type.key_id
+            k = key_result()
+            self._field_id = map_type.value_id
+            v = value_result()
+        finally:
+            self._collection_depth -= 1
         return k + v
 
     def primitive(self, primitive: PrimitiveType) -> builtins.list[StatisticsCollector]:
@@ -2772,11 +2880,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         if column_name is None:
             return []
 
-        metrics_mode = match_metrics_mode(self._default_mode)
-
         col_mode = self._properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{column_name}")
         if col_mode:
             metrics_mode = match_metrics_mode(col_mode)
+        elif not self._configured_default and self._field_id not in self._inferred_field_ids:
+            # Columns past the limit keep their place in the plan without collecting metrics.
+            metrics_mode = MetricsMode(MetricModeTypes.NONE)
+        else:
+            metrics_mode = match_metrics_mode(self._default_mode)
 
         if not col_mode and self._field_id in self._sort_field_ids:
             # Sort columns collect bounds by default; an explicit column mode, resolved
@@ -2794,9 +2905,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         ):
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
-        is_nested = column_name.find(".") >= 0
-
-        if is_nested and metrics_mode.type in [MetricModeTypes.TRUNCATE, MetricModeTypes.FULL]:
+        if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
+            # Bounds for list and map elements cannot be used for filtering and Java drops them
             metrics_mode = MetricsMode(MetricModeTypes.COUNTS)
 
         return [StatisticsCollector(field_id=self._field_id, iceberg_type=primitive, mode=metrics_mode, column_name=column_name)]
@@ -3708,10 +3818,7 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
-        full_field_name = schema.find_column_name(partition.source_id)
-        if full_field_name is None:
-            raise ValueError(f"Could not find column name for field ID: {partition.source_id}")
-        field_array = _get_field_from_arrow_table(arrow_table, full_field_name)
+        field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(field_array)
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
@@ -3765,16 +3872,12 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     return pc.field(partition_field_name) == value
 
 
-def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: str) -> pa.Array:
-    """Get a field from an Arrow table, supporting both literal field names and nested field paths.
-
-    This function handles two cases:
-    1. Literal field names that may contain dots (e.g., "some.id")
-    2. Nested field paths using dot notation (e.g., "bar.baz" for nested access)
+def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: tuple[str, ...]) -> pa.Array:
+    """Get a field from an Arrow table, supporting both top-level fields and nested field paths.
 
     Args:
         arrow_table: The Arrow table containing the field
-        field_path: Field name or dot-separated path
+        field_path: The names from the top-level field down to the field (e.g., ("bar", "baz") for nested access)
 
     Returns:
         The field as a PyArrow Array
@@ -3782,13 +3885,9 @@ def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: str) -> pa.Ar
     Raises:
         KeyError: If the field path cannot be resolved
     """
-    # Try exact column name match (handles field names containing literal dots)
-    if field_path in arrow_table.column_names:
-        return arrow_table[field_path]
-
-    # If not found as exact name, treat as nested field path
-    path_parts = field_path.split(".")
-    # Get the struct column from the table (e.g., "bar" from "bar.baz")
-    field_array = arrow_table[path_parts[0]]
+    # Get the top-level column from the table (e.g., "bar" from ("bar", "baz"))
+    field_array = arrow_table[field_path[0]]
+    if len(field_path) == 1:
+        return field_array
     # Navigate into the struct using the remaining path parts
-    return pc.struct_field(field_array, path_parts[1:])
+    return pc.struct_field(field_array, list(field_path[1:]))

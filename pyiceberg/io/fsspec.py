@@ -50,6 +50,8 @@ from pyiceberg.io import (
     ADLS_CONNECTION_STRING,
     ADLS_CREDENTIAL,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     ADLS_TOKEN,
     AWS_ACCESS_KEY_ID,
@@ -97,6 +99,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
@@ -343,7 +346,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     from azure.core.credentials import AccessToken
     from azure.core.credentials_async import AsyncTokenCredential
 
-    account_name = properties.get(ADLS_ACCOUNT_NAME)
+    account_name = get_first_property_value(properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
     sas_token = properties.get(ADLS_SAS_TOKEN)
 
     for key, per_account_sas_token in {
@@ -386,7 +389,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         connection_string=properties.get(ADLS_CONNECTION_STRING),
         credential=credential,
         account_name=account_name,
-        account_key=properties.get(ADLS_ACCOUNT_KEY),
+        account_key=get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
         sas_token=sas_token,
         tenant_id=properties.get(ADLS_TENANT_ID),
         client_id=properties.get(ADLS_CLIENT_ID),
@@ -533,7 +536,7 @@ class FsspecFileIO(FileIO):
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        super().__init__(properties=properties)
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
         super()._init_transient()

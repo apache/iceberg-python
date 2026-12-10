@@ -28,7 +28,7 @@ from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
@@ -113,6 +113,7 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -847,6 +848,39 @@ def test_add_column(table_v2: Table) -> None:
     assert apply_schema.highest_field_id == 4
 
 
+@pytest.mark.parametrize(
+    "field_type, value",
+    [
+        (IntegerType(), 2**31),
+        (IntegerType(), -(2**31) - 1),
+        (LongType(), 2**63),
+        (LongType(), -(2**63) - 1),
+        (FloatType(), 1e39),
+        (DateType(), 2**31),
+    ],
+)
+def test_default_value_out_of_range(table_v2: Table, field_type: IcebergType, value: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        UpdateSchema(transaction=table_v2.transaction()).add_column("d", field_type, default_value=value)
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=Schema(NestedField(1, "d", field_type)))
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        update.set_default_value("d", value)
+
+
+def test_default_value_bounds_are_valid(table_v2: Table) -> None:
+    new_schema = UpdateSchema(transaction=table_v2.transaction()).add_column("d", IntegerType(), default_value=2**31 - 1)._apply()
+    assert new_schema.find_field("d").initial_default == 2**31 - 1
+
+
+def test_add_column_to_deleted_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "a", IntegerType()))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("s")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: s"):
+        update.add_column(("s", "b"), IntegerType())
+
+
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.delete_column("z")
@@ -1170,6 +1204,20 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
+    """The requirement check compares against the pending update, not the original column."""
+    update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
+    update.update_column("x", required=False).update_column("x", required=True)
+    assert update._apply().find_field("x").required
+
+
+def test_update_column_required_after_pending_optional_fails_without_allow_incompatible(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.update_column("x", required=False)
+    with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
+        update.update_column("x", required=True)
+
+
 def test_update_map_key_fails(table_v2: Table) -> None:
     """Test that updating map keys is not allowed."""
     # Add a map column
@@ -1385,14 +1433,26 @@ def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> N
 
     new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
 
-    assert new_metadata_no_removal.properties == base_metadata.properties
-    assert new_metadata_no_removal.last_updated_ms > base_metadata.last_updated_ms
+    # Removing only unset keys is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata_no_removal == base_metadata
 
     new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
 
     assert base_metadata.properties == {"read.split.target.size": "134217728"}
     assert new_metadata.properties == {}
     assert new_metadata.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_apply_remove_properties_update_removes_empty_string_value(table_v2: Table) -> None:
+    base_metadata = update_table_metadata(table_v2.metadata, (SetPropertiesUpdate(updates={"empty": ""}),))
+    assert base_metadata.properties["empty"] == ""
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["empty"]),))
+
+    # A property set to an empty string is still a set property, so removing it is a real change
+    assert "empty" not in new_metadata.properties
+    assert new_metadata != base_metadata
 
 
 def test_apply_add_schema_update(table_v2: Table) -> None:
@@ -2432,14 +2492,18 @@ def test_remove_statistics_update(table_v2_with_statistics: Table) -> None:
 
     assert len(remove_metadata.statistics) == 1
 
-    with pytest.raises(
-        ValueError,
-        match="Statistics with snapshot id 123456789 does not exist",
-    ):
-        update_table_metadata(
-            table_v2_with_statistics.metadata,
-            (RemoveStatisticsUpdate(snapshot_id=123456789),),
-        )
+
+def test_remove_statistics_update_without_file_is_noop(table_v2_with_statistics: Table) -> None:
+    # Removing statistics that do not exist leaves the metadata unchanged, also when repeated
+    new_metadata = update_table_metadata(
+        table_v2_with_statistics.metadata,
+        (
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+        ),
+    )
+
+    assert new_metadata == table_v2_with_statistics.metadata
 
 
 def test_set_partition_statistics_update(table_v2_with_statistics: Table) -> None:
@@ -2943,6 +3007,54 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
             overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_files_removes_data_files(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files", schema=schema)
+    table.append(pa.table({"x": [1, 2]}, schema=schema_to_pyarrow(schema)))
+    table.append(pa.table({"x": [3]}, schema=schema_to_pyarrow(schema)))
+    table = catalog.load_table("default.delete_files")
+
+    files = table.inspect.files().to_pylist()
+    assert len(files) == 2
+    file_to_delete = next(data_file["file_path"] for data_file in files if data_file["record_count"] == 1)
+
+    table.delete_files([file_to_delete], snapshot_properties={"source": "test"})
+
+    table = catalog.load_table("default.delete_files")
+    assert table.scan().to_arrow().to_pylist() == [{"x": 1}, {"x": 2}]
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.summary is not None
+    assert snapshot.summary.additional_properties["source"] == "test"
+    assert snapshot.summary.operation == Operation.DELETE
+
+
+def test_delete_files_rejects_missing_and_duplicate_paths(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files_errors", schema=schema)
+    table.append(pa.table({"x": [1]}, schema=schema_to_pyarrow(schema)))
+    file_path = next(data_file["file_path"] for data_file in table.inspect.files().to_pylist())
+
+    with pytest.raises(ValueError, match="File paths must be unique"):
+        table.delete_files([file_path, file_path])
+
+    with pytest.raises(ValidationException, match="Missing required files to delete"):
+        table.delete_files(["file:///missing.parquet"])
+
+    with pytest.raises(ValueError, match="Branch does not exist: missing"):
+        table.delete_files([file_path], branch="missing")
 
 
 def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalog) -> None:

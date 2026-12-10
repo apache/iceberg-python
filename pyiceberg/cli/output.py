@@ -89,8 +89,8 @@ class ConsoleOutput(Output):
 
     def _console(self, *, stderr: bool = False, soft_wrap: bool = False) -> Console:
         # Keys, names, paths and other values rendered here come from catalogs
-        # and metadata. Markup stays off so square brackets remain literal text.
-        return Console(markup=False, stderr=stderr, soft_wrap=soft_wrap)
+        # and metadata. Markup and emoji codes stay off so bracket and colon text remains literal.
+        return Console(markup=False, emoji=False, stderr=stderr, soft_wrap=soft_wrap)
 
     def exception(self, ex: Exception) -> None:
         if self.verbose:

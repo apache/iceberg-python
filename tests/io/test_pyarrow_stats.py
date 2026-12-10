@@ -59,6 +59,7 @@ from pyiceberg.io.pyarrow import (
 from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, pre_order_visit
+from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataUtil,
@@ -341,11 +342,11 @@ def test_bounds() -> None:
     )
     datafile = DataFile.from_args(**statistics.to_serialized_dict())
 
-    assert len(datafile.lower_bounds) == 2
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aaaaaaaaaaaaaaaa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 2
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "zzzzzzzzzzzzzzz{"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -656,11 +657,11 @@ def test_metrics_mode_full() -> None:
     assert len(datafile.null_value_counts) == 7
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 2
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aaaaaaaaaaaaaaaaaaaa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 2
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "zzzzzzzzzzzzzzzzzzzz"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -681,11 +682,11 @@ def test_metrics_mode_non_default_trunc() -> None:
     assert len(datafile.null_value_counts) == 7
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 2
+    assert set(datafile.lower_bounds) == {1, 2, 9, 10}
     assert datafile.lower_bounds[1].decode() == "aa"
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
 
-    assert len(datafile.upper_bounds) == 2
+    assert set(datafile.upper_bounds) == {1, 2, 9, 10}
     assert datafile.upper_bounds[1].decode() == "z{"
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
 
@@ -707,13 +708,132 @@ def test_column_metrics_mode() -> None:
     assert len(datafile.null_value_counts) == 6
     assert len(datafile.nan_value_counts) == 0
 
-    assert len(datafile.lower_bounds) == 1
+    assert set(datafile.lower_bounds) == {2, 9, 10}
     assert datafile.lower_bounds[2] == STRUCT_FLOAT.pack(1.69)
     assert 1 not in datafile.lower_bounds
 
-    assert len(datafile.upper_bounds) == 1
+    assert set(datafile.upper_bounds) == {2, 9, 10}
     assert datafile.upper_bounds[2] == STRUCT_FLOAT.pack(100)
     assert 1 not in datafile.upper_bounds
+
+
+def test_metrics_max_inferred_column_defaults_limits_stats() -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType(), required=False),
+        NestedField(2, "b", IntegerType(), required=False),
+        NestedField(3, "c", IntegerType(), required=False),
+    )
+
+    plan = compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "2"})
+
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_metrics_max_inferred_column_defaults_keeps_column_overrides() -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType(), required=False),
+        NestedField(2, "b", IntegerType(), required=False),
+        NestedField(3, "c", IntegerType(), required=False),
+    )
+
+    plan = compute_statistics_plan(
+        schema,
+        {
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "1",
+            f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.c": "full",
+        },
+    )
+
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.NONE)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_metrics_max_inferred_column_defaults_keeps_columns_without_metrics() -> None:
+    arrow_schema = pa.schema([pa.field(f"c{i}", pa.int32()) for i in range(3)])
+    table = pa.table({f"c{i}": pa.array([i], pa.int32()) for i in range(3)})
+    metadata_collector: list[Any] = []
+
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    schema = Schema(
+        NestedField(1, "c0", IntegerType(), required=False),
+        NestedField(2, "c1", IntegerType(), required=False),
+        NestedField(3, "c2", IntegerType(), required=False),
+    )
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "2"}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+
+    assert statistics.value_counts == {1: 1, 2: 1}
+    assert statistics.null_value_counts == {1: 0, 2: 0}
+    assert set(statistics.column_sizes) == {1, 2, 3}
+    assert set(statistics.column_aggregates) == {1, 2}
+
+
+def test_configured_metrics_default_is_not_limited() -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType(), required=False),
+        NestedField(2, "b", IntegerType(), required=False),
+        NestedField(3, "c", IntegerType(), required=False),
+    )
+
+    plan = compute_statistics_plan(
+        schema,
+        {
+            TableProperties.DEFAULT_WRITE_METRICS_MODE: "counts",
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "1",
+        },
+    )
+
+    assert plan[1].mode == MetricsMode(MetricModeTypes.COUNTS)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.COUNTS)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.COUNTS)
+
+
+def test_negative_metrics_max_inferred_column_defaults_falls_back() -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType(), required=False),
+        NestedField(2, "b", IntegerType(), required=False),
+        NestedField(3, "c", IntegerType(), required=False),
+    )
+
+    plan = compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "-1"})
+
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_top_level_column_with_dot_collects_bounds() -> None:
+    arrow_schema = pa.schema([pa.field("a.b", pa.string())])
+    table = pa.table({"a.b": pa.array(["apple", "banana"])})
+    metadata_collector: list[Any] = []
+
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    schema = Schema(NestedField(1, "a.b", StringType(), required=False))
+    stats_columns = compute_statistics_plan(schema, {})
+
+    assert stats_columns[1].mode == MetricsMode(MetricModeTypes.TRUNCATE, 16)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=stats_columns,
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+
+    assert statistics.column_aggregates[1].current_min == "apple"
+    assert statistics.column_aggregates[1].current_max == "banana"
 
 
 def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:

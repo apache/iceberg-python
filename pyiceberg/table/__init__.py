@@ -192,6 +192,8 @@ class TableProperties:
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
     METRICS_MODE_COLUMN_CONF_PREFIX = "write.metadata.metrics.column"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS = "write.metadata.metrics.max-inferred-column-defaults"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT = 100
 
     WRITE_PARTITION_SUMMARY_LIMIT = "write.summary.partition-limit"
     WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT = 0
@@ -1057,8 +1059,8 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_referenced_data_files(self, file_paths: list[str], branch: str | None = MAIN_BRANCH) -> list[str]:
-        """Return file_paths already referenced by data files in the current snapshot."""
+    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
+        """Return the live data files in a branch whose paths are in `file_paths`."""
         snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
@@ -1077,7 +1079,7 @@ class Transaction:
                 [(io, manifest, path_filter, lambda _: True) for manifest in data_manifests],
             )
         )
-        return [entry.data_file.file_path for entry in entries]
+        return [entry.data_file for entry in entries]
 
     def add_files(
         self,
@@ -1102,7 +1104,7 @@ class Transaction:
             raise ValueError("File paths must be unique")
 
         if check_duplicate_files:
-            referenced_files = self._find_referenced_data_files(file_paths, branch)
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
@@ -1114,7 +1116,7 @@ class Transaction:
             if check_duplicate_files:
 
                 def validate_duplicate_files() -> None:
-                    referenced_files = self._find_referenced_data_files(file_paths, branch)
+                    referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
                     if referenced_files:
                         raise ValidationException(
                             f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}"
@@ -1126,6 +1128,41 @@ class Transaction:
             )
             for data_file in data_files:
                 append_files.append_data_file(data_file)
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Remove data files from the table transaction.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        if not file_paths:
+            return
+
+        if len(file_paths) != len(set(file_paths)):
+            raise ValueError("File paths must be unique")
+
+        if branch is not None and branch not in self.table_metadata.refs:
+            raise ValueError(f"Branch does not exist: {branch}")
+
+        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
+
+        missing = set(file_paths) - data_files.keys()
+        if missing:
+            raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
+
+        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(set(data_files.values())):
+            pass
 
     def update_spec(self) -> UpdateSpec:
         """Create a new UpdateSpec to update the partitioning of the table.
@@ -1979,6 +2016,26 @@ class Table:
                 check_duplicate_files=check_duplicate_files,
                 branch=branch,
             )
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Shorthand API for removing data files from the table.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        with self.transaction() as tx:
+            tx.delete_files(file_paths=file_paths, snapshot_properties=snapshot_properties, branch=branch)
 
     def update_spec(self, case_sensitive: bool = True) -> UpdateSpec:
         return UpdateSpec(Transaction(self, autocommit=True), case_sensitive=case_sensitive)

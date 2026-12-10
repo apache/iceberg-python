@@ -522,6 +522,83 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_pyarrow_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is False
+        assert client_kwargs["proxy_options"] == "http://proxy:8080"
+        assert client_kwargs["connect_timeout"] == 1.5
+        assert client_kwargs["request_timeout"] == 2.5
+
+
+def test_pyarrow_s3_uses_timeouts_of_the_selected_http_client() -> None:
+    for http_client, connect_timeout, request_timeout in (
+        ("apache", "1.5", "2.5"),
+        ("urlconnection", "1.6", "2.6"),
+    ):
+        file_io = PyArrowFileIO(
+            properties={
+                "http-client.type": http_client,
+                "http-client.apache.connection-timeout-ms": "1500",
+                "http-client.urlconnection.connection-timeout-ms": "1600",
+                "http-client.apache.socket-timeout-ms": "2500",
+                "http-client.urlconnection.socket-timeout-ms": "2600",
+            }
+        )
+
+        assert file_io.properties["s3.connect-timeout"] == connect_timeout
+        assert file_io.properties["s3.request-timeout"] == request_timeout
+
+    default_file_io = PyArrowFileIO(properties={"http-client.urlconnection.connection-timeout-ms": "1500"})
+    assert "s3.connect-timeout" not in default_file_io.properties
+
+
+def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "s3.force-virtual-addressing": "true",
+        "http-client.proxy-endpoint": "http://java-proxy:8080",
+        "s3.proxy-uri": "http://native-proxy:8080",
+        "http-client.apache.connection-timeout-ms": "1500",
+        "http-client.urlconnection.connection-timeout-ms": "1600",
+        "s3.connect-timeout": "2",
+        "http-client.apache.socket-timeout-ms": "2500",
+        "http-client.urlconnection.socket-timeout-ms": "2600",
+        "s3.request-timeout": "3",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is True
+        assert client_kwargs["proxy_options"] == "http://native-proxy:8080"
+        assert client_kwargs["connect_timeout"] == 2.0
+        assert client_kwargs["request_timeout"] == 3.0
+
+
+def test_pyarrow_s3_warns_on_java_sse_type(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        PyArrowFileIO(properties={"s3.sse.type": "kms"})
+
+    assert "s3.sse.type is only supported by FsspecFileIO" in caplog.text
+
+
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",
@@ -1033,6 +1110,24 @@ def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
             (BoundNotStartsWith(payload, literal(b"a")), [2]),
         ]:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
+
+
+def test_expression_to_pyarrow_field_names_with_dots() -> None:
+    schema = Schema(
+        NestedField(1, "user.id", StringType(), required=False),
+        NestedField(2, "addr", StructType(NestedField(3, "zip.code", StringType(), required=False)), required=False),
+    )
+    user_id = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    zip_code = BoundReference(schema.find_field(3), schema.accessor_for_field(3))
+    arrow_table = pa.table(
+        {
+            "id": [1, 2],
+            "user.id": ["a", "b"],
+            "addr": pa.array([{"zip.code": "x"}, {"zip.code": "y"}], type=pa.struct([("zip.code", pa.string())])),
+        }
+    )
+    for bound_expr in [BoundEqualTo(user_id, literal("b")), BoundEqualTo(zip_code, literal("y"))]:
+        assert arrow_table.filter(expression_to_pyarrow(bound_expr, schema))["id"].to_pylist() == [2], bound_expr
 
 
 def test_row_filter_starts_with_on_dictionary_encoded_strings(catalog: InMemoryCatalog) -> None:
@@ -4113,6 +4208,28 @@ def test_determine_partitions_with_column_named_like_partition_helper() -> None:
     }
 
 
+def test_determine_partitions_with_dots_in_nested_field_names() -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(
+            id=2,
+            name="a.b",
+            field_type=StructType(NestedField(id=3, name="zip.code", field_type=StringType(), required=False)),
+            required=False,
+        ),
+    )
+    spec = PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="zip"))
+    arrow_table = pa.Table.from_pydict(
+        {"id": [1, 2, 3], "a.b": [{"zip.code": "x"}, {"zip.code": "y"}, {"zip.code": "x"}]},
+        schema=schema.as_arrow(),
+    )
+
+    partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+    ids_by_partition = {p.partition_key.partition[0]: sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions}
+    assert ids_by_partition == {"x": [1, 3], "y": [2]}
+
+
 @pytest.mark.parametrize("transform", [IdentityTransform(), BucketTransform(4), TruncateTransform(1)])
 def test_determine_partitions_with_view_types(transform: Transform[Any, Any]) -> None:
     schema = Schema(
@@ -5043,6 +5160,37 @@ def test_adls_account_name_property_wins_over_location() -> None:
         PyArrowFileIO({ADLS_ACCOUNT_NAME: "configured"}).fs_by_scheme("abfss", "mycontainer@myaccount.dfs.core.windows.net")
 
     assert mock_azure_fs.call_args.kwargs["account_name"] == "configured"
+
+
+@skip_if_pyarrow_too_old
+def test_adls_java_shared_key_properties() -> None:
+    """Java configs name the shared key with adls.auth.shared-key.*."""
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.auth.shared-key.account.name": "configured",
+                "adls.auth.shared-key.account.key": "secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "configured"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "secret"
+
+
+@skip_if_pyarrow_too_old
+def test_adls_native_shared_key_properties_take_precedence() -> None:
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.account-name": "native",
+                "adls.account-key": "native-secret",
+                "adls.auth.shared-key.account.name": "java",
+                "adls.auth.shared-key.account.key": "java-secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "native"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "native-secret"
 
 
 @skip_if_pyarrow_too_old
