@@ -1640,14 +1640,17 @@ class RestCatalog(Catalog):
         table_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
         table_request = CommitTableRequest(identifier=table_identifier, requirements=requirements, updates=updates)
 
-        headers = self._session.headers
+        headers = self._mutation_headers()
+        # A table token is request-local only. Session.auth still wins, so this
+        # does not replace basic, google, or custom AuthManagers. A table-scoped
+        # session, matching Java's OAuth2Manager.tableSession, is a follow-up.
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
-            headers={**headers, **self._mutation_headers()},
+            headers=headers,
         )
         try:
             response.raise_for_status()
