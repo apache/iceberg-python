@@ -1752,6 +1752,44 @@ def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
         assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_delete_not_equal_keeps_null_rows_in_files_dropped_by_metadata(catalog: Catalog, partitioned: bool) -> None:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "x", IntegerType(), required=False),
+        NestedField(2, "v", StringType(), required=False),
+    )
+    arrow_schema = schema_to_pyarrow(iceberg_schema)
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="v"))
+    files = [
+        # 'a' is within the bounds, so this file is rewritten
+        {"x": [1, 2, 3], "v": ["a", "b", None]},
+        # Only nulls, which is the null partition when partitioned
+        {"x": [4, 5], "v": [None, None]},
+        # 'a' is outside the bounds, but the file has a null
+        {"x": [6, 7], "v": ["c", None]},
+    ]
+    for i, row_filter in enumerate(["v != 'a'", "NOT (v == 'a')"]):
+        tbl = catalog.create_table(
+            identifier=f"default.delete_not_equal_null_{i}_{catalog.name}",
+            schema=iceberg_schema,
+            partition_spec=spec if partitioned else UNPARTITIONED_PARTITION_SPEC,
+        )
+        for data in files:
+            tbl.append(pa.Table.from_pydict(data, schema=arrow_schema))
+        # A null v does not match the filter, so the null rows must survive the delete
+        assert sorted(tbl.scan(row_filter=row_filter).to_arrow()["x"].to_pylist()) == [2, 6], row_filter
+
+        tbl.delete(row_filter)
+        assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == [1, 3, 4, 5, 7], row_filter
+
+        tbl.overwrite(arrow_schema.empty_table())
+        for data in files:
+            tbl.append(pa.Table.from_pydict(data, schema=arrow_schema))
+        tbl.overwrite(arrow_schema.empty_table(), overwrite_filter=row_filter)
+        assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == [1, 3, 4, 5, 7], row_filter
+
+
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.overwrite_history", schema=pa.schema([("x", pa.int64())]))
@@ -2106,6 +2144,44 @@ def test_delete_keeps_nan_rows_that_do_not_match_the_filter(catalog: Catalog) ->
     tbl.delete("value < 5.0")
 
     assert tbl.scan().to_arrow()["id"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_delete_not_nan_keeps_null_rows_in_files_dropped_by_metadata(catalog: Catalog, partitioned: bool) -> None:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    arrow_schema = schema_to_pyarrow(iceberg_schema)
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+    files = [
+        # The NaN means this file is rewritten
+        {"id": [1, 2, 3], "value": [1.0, float("nan"), None]},
+        # Only nulls, which is the null partition when partitioned
+        {"id": [4, 5], "value": [None, None]},
+        # No NaN, but the file has a null
+        {"id": [6, 7], "value": [2.0, None]},
+    ]
+    for i, row_filter in enumerate(["value is not nan", "NOT (value is nan)"]):
+        tbl = catalog.create_table(
+            identifier=f"default.delete_not_nan_null_{i}_{catalog.name}",
+            schema=iceberg_schema,
+            partition_spec=spec if partitioned else UNPARTITIONED_PARTITION_SPEC,
+        )
+        for data in files:
+            tbl.append(pa.Table.from_pydict(data, schema=arrow_schema))
+        # A null value does not match the filter, so the null rows must survive the delete
+        assert sorted(tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == [1, 6], row_filter
+
+        tbl.delete(row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [2, 3, 4, 5, 7], row_filter
+
+        tbl.overwrite(arrow_schema.empty_table())
+        for data in files:
+            tbl.append(pa.Table.from_pydict(data, schema=arrow_schema))
+        tbl.overwrite(arrow_schema.empty_table(), overwrite_filter=row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [2, 3, 4, 5, 7], row_filter
 
 
 def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:

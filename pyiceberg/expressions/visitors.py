@@ -1632,10 +1632,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_nan(self, term: BoundTerm) -> bool:
         field_id = term.ref().field.field_id
 
-        if (nan_count := self.nan_counts.get(field_id)) is not None and nan_count == 0:
-            return ROWS_MUST_MATCH
+        # if the column has any null values, the expression does not match
+        if self._can_contain_nulls(field_id):
+            return ROWS_MIGHT_NOT_MATCH
 
-        if self._contains_nulls_only(field_id):
+        if (nan_count := self.nan_counts.get(field_id)) is not None and nan_count == 0:
             return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
@@ -1746,11 +1747,15 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when X < Min or Max < X because it is not in the range
         field_id = term.ref().field.field_id
 
-        # If metrics prove the column contains only nulls or only NaNs, no row can have
+        # if the column has any null values, the expression does not match
+        if self._can_contain_nulls(field_id):
+            return ROWS_MIGHT_NOT_MATCH
+
+        # If metrics prove the column contains only NaNs, no row can have
         # a value equal to the literal, so every row satisfies NotEqualTo. Partial
-        # null/NaN counts are not enough: a remaining non-null/non-NaN value may still
+        # NaN counts are not enough: a remaining non-NaN value may still
         # equal the literal, so fall through to the bounds checks.
-        if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
+        if self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
         field = self._get_field(field_id)
