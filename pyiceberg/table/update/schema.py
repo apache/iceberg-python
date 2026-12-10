@@ -217,6 +217,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if len(parent) > 0:
             parent_field = self._schema.find_field(parent_full_path, self._case_sensitive)
             parent_type = parent_field.field_type
+            deleted_parent_ids = {parent_field.field_id}
             if isinstance(parent_type, MapType):
                 parent_field = parent_type.value_field
             elif isinstance(parent_type, ListType):
@@ -226,8 +227,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValueError(f"Cannot add column '{name}' to non-struct type: {parent_full_path}")
 
             parent_id = parent_field.field_id
+            deleted_parent_ids.add(parent_id)
 
-            if parent_id in self._deletes:
+            if not deleted_parent_ids.isdisjoint(self._deletes):
                 raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
 
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
