@@ -42,6 +42,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
+from pyiceberg.expressions import NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
@@ -1750,6 +1751,17 @@ def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
         tbl.overwrite(pa_table, overwrite_filter="x > 0")
         tbl.overwrite(pa_table.slice(0, 0), overwrite_filter=row_filter)
         assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
+
+
+def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([pa.field("x", pa.int32())]))])
+    tbl = catalog.create_table(identifier=f"default.delete_nested_struct_field_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1, 2], "s": [{"x": 1}, {"x": 7}]}, schema=arrow_schema))
+
+    tbl.delete(NotEqualTo("s.x", 1))
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
 
 
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
