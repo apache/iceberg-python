@@ -873,6 +873,38 @@ def test_default_value_bounds_are_valid(table_v2: Table) -> None:
     assert new_schema.find_field("d").initial_default == 2**31 - 1
 
 
+def test_add_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.b"):
+        update.add_column(("a", "b", "c"), IntegerType())
+
+
+def test_add_column_under_deleted_ancestor_with_list(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(NestedField(2, "l", ListType(3, StructType(NestedField(4, "x", IntegerType())), element_required=False))),
+        )
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l\.element"):
+        update.add_column(("a", "l", "element", "y"), IntegerType())
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l"):
+        update.add_column(("a", "l", "y"), IntegerType())
+
+
+def test_add_column_under_surviving_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.add_column(("a", "b", "c"), IntegerType())
+    assert update._apply().find_field("a.b.c").field_type == IntegerType()
+
+
 def test_add_column_to_deleted_struct(table_v2: Table) -> None:
     schema = Schema(NestedField(1, "s", StructType(NestedField(2, "a", IntegerType()))))
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
