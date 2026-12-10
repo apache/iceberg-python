@@ -367,6 +367,34 @@ for buf in tbl.scan().to_arrow_batch_reader():
     print(f"Buffer contains {len(buf)} rows")
 ```
 
+### Write API modes: `Table` and `Transaction`
+
+Every write operation is available through two APIs.
+
+The **`Table` API** exposes each operation directly on the table object: `tbl.append(...)`, `tbl.overwrite(...)`, `tbl.delete(...)`, `tbl.dynamic_partition_overwrite(...)` and `tbl.upsert(...)`. Each call opens a transaction, applies the operation, and commits atomically. This is the simplest mode and the right default when you only need a single write.
+
+The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together. On failure, none of the operations occur and readers never observe an intermediate state.
+
+```python
+with tbl.transaction() as txn:
+    txn.delete(delete_filter="city == 'Paris'")
+    txn.append(df_new_cities)
+    # both changes commit together when the block exits
+```
+
+A transaction can also combine data and metadata changes, for example evolving the schema and writing in the same commit:
+
+```python
+from pyiceberg.types import LongType
+
+with tbl.transaction() as txn:
+    with txn.update_schema() as update_schema:
+        update_schema.add_column("population", LongType())
+    txn.append(df_with_population)
+```
+
+If any statement inside the block raises, the whole transaction is discarded and the table is left untouched. The examples in the rest of this section use the `Table` API for brevity; each one has an equivalent method on the transaction object.
+
 ### Streaming writes from a `RecordBatchReader`
 
 `tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and microbatches it into Parquet files of approximately `write.target-file-size-bytes` (default 512 MiB), keeping memory usage bounded by the target size. All files are committed in a single snapshot.
@@ -387,6 +415,8 @@ df = pa.Table.from_pylist(
 
 tbl.append(df)
 ```
+
+### Delete
 
 You can delete some of the data from the table by calling `tbl.delete()` with a desired `delete_filter`. This will use the Iceberg metadata to only open up the Parquet files that contain relevant information.
 
@@ -420,7 +450,7 @@ import polars as pl
 tbl.append(pl.DataFrame({"city": ["Groningen"], "lat": [53.21917], "long": [6.56667]}))
 ```
 
-Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one. A streamed batch is never split, so a dataframe that exports one large batch is written as one file.
+Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one.
 
 The stream's schema must match the table's, including nullability. Polars exports every column as optional, so a Polars dataframe cannot be written to a table with required fields.
 
@@ -1511,6 +1541,20 @@ Remove an existing branch:
 table.manage_snapshots().remove_branch("dev").commit()
 ```
 
+#### Scanning a branch or tag
+
+Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
+
+```python
+# Scan the latest snapshot of the dev branch
+table.scan().use_ref("dev").to_arrow()
+
+# Scan the snapshot a tag points to
+table.scan().use_ref("v1.0.0").to_arrow()
+```
+
+Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
+
 #### Fast-forwarding a branch
 
 Fast-forward the `main` branch to the `audit-branch` branch:
@@ -1600,8 +1644,7 @@ table.append(new_rows, branch="audit")
 
 # 2. AUDIT — scan the audit branch and run whatever validation your data-quality contract requires.
 #    Nothing on `main` has changed yet, so readers of `main` still see the pre-write state.
-audit_snapshot_id = table.refs()["audit"].snapshot_id
-audit_data = table.scan(snapshot_id=audit_snapshot_id).to_arrow()
+audit_data = table.scan().use_ref("audit").to_arrow()
 
 assert audit_data.num_rows > 0, "audit branch is empty"
 assert pc.all(pc.greater(audit_data["amount"], 0)).as_py(), \

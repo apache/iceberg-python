@@ -39,7 +39,7 @@ from typing_extensions import override
 from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
-from pyiceberg.catalog import BOTOCORE_SESSION, TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
+from pyiceberg.catalog import TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
@@ -53,6 +53,24 @@ from pyiceberg.catalog.rest.scan_planning import (
     PlanTableScanRequest,
     ScanTasks,
     StorageCredential,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    EMPTY_BODY_SHA256 as EMPTY_BODY_SHA256,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    SIGV4_MAX_RETRIES as SIGV4_MAX_RETRIES,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    SIGV4_MAX_RETRIES_DEFAULT as SIGV4_MAX_RETRIES_DEFAULT,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    SIGV4_REGION as SIGV4_REGION,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    SIGV4_SERVICE as SIGV4_SERVICE,
+)
+from pyiceberg.catalog.rest.sigv4 import (
+    _init_sigv4,
 )
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
@@ -73,11 +91,8 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
-    AWS_ACCESS_KEY_ID,
-    AWS_PROFILE_NAME,
-    AWS_REGION,
-    AWS_SECRET_ACCESS_KEY,
-    AWS_SESSION_TOKEN,
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
     S3_SIGNER,
     FileIO,
@@ -106,7 +121,6 @@ from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, Nu
 from pyiceberg.types import transform_dict_value_to_str
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
-    get_first_property_value,
     get_header_properties,
     property_as_bool,
     property_as_float,
@@ -190,6 +204,7 @@ class Endpoints:
     fetch_planning_result: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     cancel_planning: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     fetch_scan_tasks: str = "namespaces/{namespace}/tables/{table}/tasks"
+    remote_sign: str = "namespaces/{namespace}/tables/{table}/sign"
 
 
 API_PREFIX = "/v1/{prefix}"
@@ -230,6 +245,7 @@ class Capability:
         http_method=HttpMethod.DELETE, path=f"{API_PREFIX}/namespaces/{{namespace}}/tables/{{table}}/plan/{{plan-id}}"
     )
     V1_TABLE_SCAN_PLAN_TASKS = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.fetch_scan_tasks}")
+    V1_TABLE_REMOTE_SIGN = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.remote_sign}")
 
 
 # Default endpoints for backwards compatibility with legacy servers that don't return endpoints
@@ -294,10 +310,6 @@ CLIENT = "client"
 CA_BUNDLE = "cabundle"
 SSL = "ssl"
 SIGV4 = "rest.sigv4-enabled"
-SIGV4_REGION = "rest.signing-region"
-SIGV4_SERVICE = "rest.signing-name"
-SIGV4_MAX_RETRIES = "rest.sigv4.max-retries"
-SIGV4_MAX_RETRIES_DEFAULT = 10
 REST_CLIENT_CONNECTION_TIMEOUT_MS = "rest.client.connection-timeout-ms"
 REST_CLIENT_SOCKET_TIMEOUT_MS = "rest.client.socket-timeout-ms"
 REST_CLIENT_MAX_RETRIES = "rest.client.max-retries"
@@ -307,7 +319,6 @@ REST_CLIENT_RETRY_BACKOFF_FACTOR = "rest.client.retry-backoff-factor"
 _CONNECTION_RETRY_STATUS_FORCELIST = (429, 500, 502, 503, 504)
 _CONNECTION_RETRY_ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
-EMPTY_BODY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 OAUTH2_SERVER_URI = "oauth2-server-uri"
 SNAPSHOT_LOADING_MODE = "snapshot-loading-mode"
 AUTH = "auth"
@@ -377,12 +388,20 @@ _RETRY_ARGS = {
 }
 
 
+class RemoteSigningConfig(IcebergBaseModel):
+    """Static settings that the remote signer sends with every request to the signing endpoint."""
+
+    properties: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class TableResponse(IcebergBaseModel):
     metadata_location: str | None = Field(alias="metadata-location", default=None)
     metadata: TableMetadata
     config: NullableProperties = Field(default_factory=dict)
     storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
     labels: Labels = Field(default_factory=Labels)
+    remote_signing_config: RemoteSigningConfig | None = Field(alias="remote-signing-config", default=None)
 
 
 class LoadCredentialsResponse(IcebergBaseModel):
@@ -640,7 +659,7 @@ class RestCatalog(Catalog):
 
         # Configure SigV4 Request Signing
         if property_as_bool(self.properties, SIGV4, False):
-            self._init_sigv4(session)
+            _init_sigv4(session, self.uri, self.properties)
 
         return session
 
@@ -1128,62 +1147,6 @@ class RestCatalog(Catalog):
         identifier_tuple = self._identifier_to_validated_tuple(identifier)
         return {"namespace": identifier_tuple[:-1], "name": identifier_tuple[-1]}
 
-    def _init_sigv4(self, session: Session) -> None:
-        from urllib import parse
-
-        import boto3
-        from botocore.auth import SigV4Auth
-        from botocore.awsrequest import AWSRequest
-
-        class SigV4Adapter(HTTPAdapter):
-            def __init__(self, **properties: str):
-                self._properties = properties
-                max_retries = property_as_int(self._properties, SIGV4_MAX_RETRIES, SIGV4_MAX_RETRIES_DEFAULT)
-                super().__init__(max_retries=max_retries)
-                self._boto_session = boto3.Session(
-                    profile_name=get_first_property_value(self._properties, AWS_PROFILE_NAME),
-                    region_name=get_first_property_value(self._properties, AWS_REGION),
-                    botocore_session=self._properties.get(BOTOCORE_SESSION),
-                    aws_access_key_id=get_first_property_value(self._properties, AWS_ACCESS_KEY_ID),
-                    aws_secret_access_key=get_first_property_value(self._properties, AWS_SECRET_ACCESS_KEY),
-                    aws_session_token=get_first_property_value(self._properties, AWS_SESSION_TOKEN),
-                )
-
-            def add_headers(self, request: PreparedRequest, **kwargs: Any) -> None:  # pylint: disable=W0613
-                credentials = self._boto_session.get_credentials().get_frozen_credentials()
-                region = self._properties.get(SIGV4_REGION, self._boto_session.region_name)
-                service = self._properties.get(SIGV4_SERVICE, "execute-api")
-
-                url = str(request.url).split("?")[0]
-                query = str(parse.urlsplit(request.url).query)
-                params = dict(parse.parse_qsl(query, keep_blank_values=True))
-
-                # remove the connection header as it will be updated after signing
-                if "connection" in request.headers:
-                    del request.headers["connection"]
-                # For empty bodies, explicitly set the content hash header to the SHA256 of an empty string
-                if not request.body:
-                    request.headers["x-amz-content-sha256"] = EMPTY_BODY_SHA256
-
-                aws_request = AWSRequest(
-                    method=request.method, url=url, params=params, data=request.body, headers=dict(request.headers)
-                )
-
-                SigV4Auth(credentials, service, region).add_auth(aws_request)
-                original_header = request.headers
-                signed_headers = aws_request.headers
-                relocated_headers = {}
-
-                # relocate headers if there is a conflict with signed headers
-                for header, value in original_header.items():
-                    if header in signed_headers and signed_headers[header] != value:
-                        relocated_headers[f"Original-{header}"] = value
-
-                request.headers.update(relocated_headers)
-                request.headers.update(signed_headers)
-
-        session.mount(self.uri, SigV4Adapter(**self.properties))
-
     def _response_to_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Table:
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_config = self._resolve_storage_credentials(
@@ -1194,7 +1157,11 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
@@ -1212,12 +1179,33 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
             catalog=self,
         )
+
+    def _remote_signing_properties(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Properties:
+        """Return the FileIO properties for the remote signer of a table."""
+        properties: Properties = {}
+        # Java always sets the signing endpoint of the table. PyIceberg sets it only when the server lists it,
+        # so that a server that serves only the deprecated default endpoint keeps working.
+        if Capability.V1_TABLE_REMOTE_SIGN in self._supported_endpoints:
+            # The signer resolves this path against the catalog URI, so it has no leading slash.
+            path = "v1/"
+            if prefix := self.properties.get(PREFIX):
+                path += prefix if prefix.endswith("/") else f"{prefix}/"
+            properties[REMOTE_SIGNING_ENDPOINT] = path + Endpoints.remote_sign.format(
+                **self._split_identifier_for_path(identifier_tuple)
+            )
+        if (config := table_response.remote_signing_config) and (config.properties or config.headers):
+            properties[REMOTE_SIGNING_CONFIG] = config.model_dump_json()
+        return properties
 
     def _response_to_view(self, identifier_tuple: tuple[str, ...], view_response: ViewResponse) -> View:
         return View(

@@ -100,7 +100,7 @@ encryption = ["cryptography>=42.0.0"]
 
 [dependency-groups]
 dev = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-checkdocs==2.14.0",
     "setuptools>=83.0.0",
     "prek>=0.2.1",
@@ -253,6 +253,8 @@ filterwarnings = [
   # Ignore Ray subprocess cleanup warnings
   "ignore:unclosed file:ResourceWarning",
   "ignore:subprocess.*is still running:ResourceWarning",
+  # anyio pytest plugin imports CallSpec2, renamed in pytest 9.2
+  "ignore:_pytest.python.CallSpec2 has been renamed:pytest.PytestRemovedIn10Warning",
   # Ignore google-crc32c C extension missing warning (common on Python 3.14+)
   "ignore:As the c extension couldn't be imported:RuntimeWarning:google_crc32c",
   # Ignore Spark pandas conversion warning under pandas 3.0

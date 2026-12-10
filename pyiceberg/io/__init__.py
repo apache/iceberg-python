@@ -28,19 +28,24 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import threading
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from io import SEEK_SET
 from types import TracebackType
 from typing import (
+    ClassVar,
     Protocol,
     runtime_checkable,
 )
 from urllib.parse import urlparse
 
-from pyiceberg.io.content_cache import ContentCache
+from cachetools import TTLCache, cached
+
 from pyiceberg.typedef import EMPTY_DICT, Properties
 from pyiceberg.utils.properties import property_as_bool, property_as_int
+from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +87,11 @@ S3_REMOTE_SIGNING_ENABLED = "s3.remote-signing-enabled"
 S3_SIGNER_URI = "s3.signer.uri"
 S3_SIGNER_ENDPOINT = "s3.signer.endpoint"
 S3_SIGNER_ENDPOINT_DEFAULT = "v1/aws/s3/sign"
+SIGNER_URI = "signer.uri"
+SIGNER_ENDPOINT = "signer.endpoint"
+# The REST catalog sets these properties on the FileIO of a table, for the remote signer.
+REMOTE_SIGNING_ENDPOINT = "rest.remote-signing.endpoint"
+REMOTE_SIGNING_CONFIG = "rest.remote-signing.config"
 S3_ROLE_ARN = "s3.role-arn"
 S3_ROLE_SESSION_NAME = "s3.role-session-name"
 S3_FORCE_VIRTUAL_ADDRESSING = "s3.force-virtual-addressing"
@@ -285,7 +295,9 @@ class OutputFile(ABC):
         """
 
 
-def _content_cache_from_properties(properties: Properties) -> ContentCache | None:
+def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
+    """Return a function that reads files through a cache bounded by total size and entry age, or None when disabled."""
+    properties = io.properties
     if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
         return None
 
@@ -298,26 +310,34 @@ def _content_cache_from_properties(properties: Properties) -> ContentCache | Non
     expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
         properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
     )
-    return ContentCache(
-        max_total_bytes=max_total_bytes,
-        max_content_length=max_content_length,
-        expiration_interval_ms=expiration_interval_ms,
+    cache: TTLCache[str, bytes] = TTLCache(
+        maxsize=max_total_bytes,
+        ttl=expiration_interval_ms / 1000,
+        # Files over max_content_length count as larger than the cache, so cached() does not keep them
+        getsizeof=lambda data: len(data) if len(data) <= max_content_length else max_total_bytes + 1,
     )
 
+    @cached(cache, lock=threading.Lock())
+    def read(location: str) -> bytes:
+        with io.new_input(location).open() as stream:
+            return stream.read()
 
-class FileIO(ABC):
+    return read
+
+
+class FileIO(_TransientStateMixin, ABC):
     """A base class for FileIO implementations."""
 
     properties: Properties
+    _transient_attrs: ClassVar[tuple[str, ...]] = ("_read_cached",)
 
     def __init__(self, properties: Properties = EMPTY_DICT):
         self.properties = properties
-        self._content_cache = _content_cache_from_properties(properties)
+        self._init_transient()
 
-    @property
-    def content_cache(self) -> ContentCache | None:
-        """Return the cache for immutable metadata file contents, when enabled."""
-        return self._content_cache
+    def _init_transient(self) -> None:
+        # Unpickled FileIOs start with an empty cache
+        self._read_cached = _cached_reader(self)
 
     @abstractmethod
     def new_input(self, location: str) -> InputFile:

@@ -37,7 +37,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import _user_agent
+from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -70,6 +70,8 @@ from pyiceberg.io import (
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_ACCESS_KEY_ID,
     S3_ANONYMOUS,
     S3_CONNECT_TIMEOUT,
@@ -87,6 +89,8 @@ from pyiceberg.io import (
     S3_SIGNER_ENDPOINT_DEFAULT,
     S3_SIGNER_URI,
     S3_SSE_KMS_KEY_ID,
+    SIGNER_ENDPOINT,
+    SIGNER_URI,
     FileIO,
     InputFile,
     InputStream,
@@ -97,8 +101,8 @@ from pyiceberg.io import (
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
-from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -123,15 +127,54 @@ class S3V4RestSigner(S3RequestSigner):
     """An S3 request signer that uses an external REST signing service to sign requests."""
 
     _session: requests.Session
+    _signer_url: str
+    _remote_signing_config: RemoteSigningConfig
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
 
-    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
-        signer_url = self.properties.get(S3_SIGNER_URI, self.properties[URI]).rstrip("/")  # type: ignore
-        signer_endpoint = self.properties.get(S3_SIGNER_ENDPOINT, S3_SIGNER_ENDPOINT_DEFAULT)
+        base_uri = self._deprecated_signer_property(
+            (S3_SIGNER_URI, SIGNER_URI), "Remove it, so that the signer uses the catalog URI."
+        )
+        if base_uri is None:
+            base_uri = self.properties.get(URI)
+        if base_uri is None:
+            raise ValueError(f"S3 signer service URI is required. Set {URI}.")
 
+        endpoint = self._deprecated_signer_property(
+            (S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT), "Remove it, so that the signer uses the signing endpoint of the table."
+        )
+        if endpoint is None:
+            endpoint = self.properties.get(REMOTE_SIGNING_ENDPOINT)
+        if endpoint is None:
+            deprecation_message(
+                deprecated_in="0.13.0",
+                removed_in="0.14.0",
+                help_message=(
+                    f"The S3 signer endpoint is not set, so the signer uses the deprecated default {S3_SIGNER_ENDPOINT_DEFAULT}."
+                ),
+            )
+            endpoint = S3_SIGNER_ENDPOINT_DEFAULT
+
+        self._signer_url = _resolve_endpoint(base_uri, endpoint)
+
+        config = self.properties.get(REMOTE_SIGNING_CONFIG)
+        self._remote_signing_config = RemoteSigningConfig.model_validate_json(config) if config else RemoteSigningConfig()
+
+    def _deprecated_signer_property(self, keys: tuple[str, ...], help_message: str) -> str | None:
+        """Return the first deprecated signer property that is set."""
+        for key in keys:
+            if key in self.properties:
+                deprecation_message(
+                    deprecated_in="0.13.0",
+                    removed_in="0.14.0",
+                    help_message=f"The property {key} is deprecated. {help_message}",
+                )
+                return self.properties[key]
+        return None
+
+    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
         signer_headers: dict[str, str] = {}
 
         auth_header: str | None = None
@@ -145,18 +188,23 @@ class S3V4RestSigner(S3RequestSigner):
 
         signer_headers.update(get_header_properties(self.properties))
         signer_headers["User-Agent"] = _user_agent()
+        # The headers from the catalog take precedence, as in the Java implementation.
+        signer_headers.update({key: ", ".join(values) for key, values in self._remote_signing_config.headers.items()})
 
         signer_body = {
             "method": request.method,
             "region": request.context["client_region"],
             "uri": request.url,
             "headers": {key: [val] for key, val in request.headers.items()},
+            "provider": "s3",
         }
+        if self._remote_signing_config.properties:
+            signer_body["properties"] = self._remote_signing_config.properties
         # The signing service needs the DeleteObjects body to authorize the keys being deleted
         if operation_name == "DeleteObjects":
             signer_body["body"] = request.body.decode("utf-8")
 
-        response = self._session.post(f"{signer_url}/{signer_endpoint.strip()}", headers=signer_headers, json=signer_body)
+        response = self._session.post(self._signer_url, headers=signer_headers, json=signer_body)
         try:
             response.raise_for_status()
             response_json = response.json()
@@ -169,6 +217,14 @@ class S3V4RestSigner(S3RequestSigner):
             request.headers.add_header(key, ", ".join(value))
 
         request.url = response_json["uri"]
+
+
+def _resolve_endpoint(base_uri: str, endpoint: str) -> str:
+    """Resolve an endpoint that is either an absolute URI or a path relative to the base URI."""
+    endpoint = endpoint.strip()
+    if endpoint.startswith(("http://", "https://")):
+        return endpoint
+    return f"{base_uri.rstrip('/')}/{endpoint.lstrip('/')}"
 
 
 SIGNERS: dict[str, type[S3RequestSigner]] = {"S3V4RestSigner": S3V4RestSigner}
@@ -320,6 +376,12 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     else:
         credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
 
+    # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
+    # non-None value as truthy, so a string from the config has to be parsed first.
+    adls_anon: bool | None = None
+    if properties.get(ADLS_ANON) not in (None, ""):
+        adls_anon = property_as_bool(properties, ADLS_ANON, False)
+
     return AzureBlobFileSystem(
         connection_string=properties.get(ADLS_CONNECTION_STRING),
         credential=credential,
@@ -330,7 +392,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         client_id=properties.get(ADLS_CLIENT_ID),
         client_secret=properties.get(ADLS_CLIENT_SECRET),
         account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=properties.get(ADLS_ANON),
+        anon=adls_anon,
     )
 
 
@@ -351,6 +413,8 @@ SCHEME_TO_FS: dict[str, Callable[..., AbstractFileSystem]] = {
     "s3n": _s3,
     "abfs": _adls,
     "abfss": _adls,
+    "wasb": _adls,
+    "wasbs": _adls,
     "gs": _gs,
     "gcs": _gs,
     "hf": _hf,
@@ -462,17 +526,17 @@ class FsspecOutputFile(OutputFile):
         return FsspecInputFile(location=self.location, fs=self._fs)
 
 
-class FsspecFileIO(_TransientStateMixin, FileIO):
+class FsspecFileIO(FileIO):
     """A FileIO implementation that uses fsspec."""
 
-    _transient_attrs = ("_thread_locals",)
+    _transient_attrs = (*FileIO._transient_attrs, "_thread_locals")
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        self._init_transient()
         super().__init__(properties=properties)
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self._thread_locals = threading.local()
 
     @override

@@ -124,10 +124,29 @@ jobs:
     runs-on: ubuntu-slim
     steps:
     - name: Verify Python CI jobs succeeded
+      shell: python
       env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
+        NEEDS: ${{ toJSON(needs) }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        read -ra results <<< "$RESULTS"
-        for result in "${results[@]}"; do
-          test "$result" = "success"
-        done
+        import json
+        import os
+        import sys
+
+        needs = json.loads(os.environ["NEEDS"])
+        if not needs:
+            print("::error::No required jobs found")
+            sys.exit(1)
+
+        failed = []
+        for job, info in needs.items():
+            result = info["result"]
+            print(f"{job}: {result}")
+            if result != "success":
+                failed.append(f"{job} ({result})")
+
+        if failed:
+            failed_jobs = ", ".join(failed)
+            run_url = os.environ["RUN_URL"]
+            print(f"::error::Required jobs did not succeed: {failed_jobs}. See {run_url}")
+            sys.exit(1)

@@ -61,6 +61,7 @@ from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, L, LiteralValue, Record, StructProtocol
 from pyiceberg.types import (
+    DecimalType,
     DoubleType,
     FloatType,
     IcebergType,
@@ -577,9 +578,6 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         if field.lower_bound is None:
             return ROWS_CANNOT_MATCH
 
-        if len(literals) > IN_PREDICATE_LIMIT:
-            return ROWS_MIGHT_MATCH
-
         lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
 
         if all(lower > val for val in literals):
@@ -924,7 +922,9 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
             # https://iceberg.apache.org/spec/#column-projection
             # Evaluate column projection first if it exists, otherwise default to the initial-default-value
             field_value = (
-                self.projected_field_values[field_id] if field.field_id in self.projected_field_values else field.initial_default
+                self.projected_field_values[field_id]
+                if field.field_id in self.projected_field_values
+                else field.initial_default_value
             )
             return (
                 AlwaysTrue()
@@ -932,20 +932,64 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 else AlwaysFalse()
             )
 
+        return self._visit_present_column(predicate, file_column_name)
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        return self._as_unbound(predicate, file_column_name)
+
+    def _as_unbound(self, predicate: BoundPredicate, column_name: str) -> BooleanExpression:
         if isinstance(predicate, BoundUnaryPredicate):
-            return predicate.as_unbound(file_column_name)
+            return predicate.as_unbound(column_name)
         elif isinstance(predicate, BoundLiteralPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literal)
+            return predicate.as_unbound(column_name, predicate.literal)
         elif isinstance(predicate, BoundSetPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literals)
+            return predicate.as_unbound(column_name, predicate.literals)
         else:
             raise ValueError(f"Unsupported predicate: {predicate}")
+
+
+class _MissingColumnResolver(_ColumnNameTranslator):
+    """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
+
+    A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
+    float to double and decimal precision promotions. Every other predicate is bound to the file's type, as before.
+    """
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        field = predicate.term.ref().field
+        file_type = self.file_schema.find_type(field.field_id)
+        if _widens_literal(file_type, field.field_type):
+            return predicate
+        return bind(self.file_schema, self._as_unbound(predicate, file_column_name), case_sensitive=self.case_sensitive)
 
 
 def translate_column_names(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
     return visit(expr, _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
+
+
+def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
+    """Whether a predicate must stay bound to the table type so its literal is not narrowed to the file's type."""
+    if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
+        return True
+    return (
+        isinstance(file_type, DecimalType)
+        and isinstance(table_type, DecimalType)
+        and file_type.scale == table_type.scale
+        and file_type.precision < table_type.precision
+    )
+
+
+def resolve_missing_columns(
+    expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
+) -> BooleanExpression:
+    """Replace predicates on columns missing from the file with constants.
+
+    A predicate on a column whose file type would narrow a promoted literal stays bound to the schema it was bound
+    to. Every other predicate is bound to the file's type.
+    """
+    return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
 
 class _ExpressionFieldIDs(BooleanExpressionVisitor[set[int]]):
@@ -1391,10 +1435,6 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_CANNOT_MATCH
 
-        if len(literals) > IN_PREDICATE_LIMIT:
-            # skip evaluating the predicate if the number of values is too big
-            return ROWS_MIGHT_MATCH
-
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
@@ -1795,6 +1835,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         upper_bytes = self.upper_bounds.get(field_id)
         if upper_bytes is not None:
             upper = _from_byte_buffer(field.field_type, upper_bytes)
+
+            if self._is_nan(upper):
+                # NaN indicates unreliable bounds.
+                # See the StrictMetricsEvaluator docs for more.
+                return ROWS_MIGHT_NOT_MATCH
 
             literals = {val for val in literals if upper >= val}
 

@@ -864,6 +864,24 @@ def test_scan_uses_server_side_planning_from_load_table_config(
     assert plan_mock.call_count == 1
 
 
+def test_scan_sends_limit_as_min_rows_requested_without_row_filter(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    _mock_load_table(requests_mock, example_table_metadata_v2, {})
+    plan_mock = requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "completed", "plan-id": "plan-123", "delete-files": [], "file-scan-tasks": [], "plan-tasks": []},
+        status_code=200,
+    )
+    table = rest_scan_catalog.load_table(("db", "tbl"))
+
+    list(table.scan(limit=2).plan_files())
+    assert plan_mock.last_request.json()["min-rows-requested"] == 2
+
+    list(table.scan(row_filter="x != 1", limit=2).plan_files())
+    assert "min-rows-requested" not in plan_mock.last_request.json()
+
+
 @pytest.mark.parametrize("paginated", [False, True])
 def test_count_applies_scan_filter_when_rest_residual_is_missing(
     rest_scan_catalog: RestCatalog,

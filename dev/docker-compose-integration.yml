@@ -102,7 +102,7 @@ services:
       - -c
       - "aws s3 rb s3://warehouse --force 2>/dev/null; aws s3 mb s3://warehouse"
   kms:
-    image: motoserver/moto:5.0.3
+    image: motoserver/moto:5.2.6
     container_name: pyiceberg-kms
     networks:
       iceberg_net:
