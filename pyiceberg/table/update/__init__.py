@@ -382,9 +382,16 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
         return base_metadata
 
     properties = dict(base_metadata.properties)
+    removed = False
     for key in update.removals:
         # Ignore keys that aren't set, since a concurrent commit may have removed them
-        properties.pop(key, None)
+        removed |= properties.pop(key, None) is not None
+
+    if not removed:
+        # Nothing was removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
 
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
