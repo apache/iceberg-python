@@ -43,6 +43,7 @@ from pyiceberg.table.name_mapping import (
 from pyiceberg.table.update import (
     AddSchemaUpdate,
     AssertCurrentSchemaId,
+    RemovePropertiesUpdate,
     SetCurrentSchemaUpdate,
     SetPropertiesUpdate,
     TableRequirement,
@@ -665,6 +666,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                     SetPropertiesUpdate(updates={TableProperties.DEFAULT_NAME_MAPPING: updated_name_mapping.model_dump_json()}),
                 )
 
+            updates += _column_property_updates(self._transaction.table_metadata.properties, self._schema, new_schema)
+
         return updates, requirements
 
     def _apply(self) -> Schema:
@@ -711,6 +714,38 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
     def assign_new_column_id(self) -> int:
         return next(self._last_column_id)
+
+
+def _column_property_updates(properties: dict[str, str], old_schema: Schema, new_schema: Schema) -> tuple[TableUpdate, ...]:
+    """Rename or remove the properties keyed by column name, so that they follow their columns to the new schema."""
+    from pyiceberg.table import TableProperties
+
+    renamed: dict[str, str] = {}
+    removals: list[str] = []
+    for key, value in properties.items():
+        prefix = next((prefix for prefix in TableProperties.COLUMN_PROPERTY_PREFIXES if key.startswith(f"{prefix}.")), None)
+        if prefix is None:
+            continue
+
+        field = old_schema._find_field_or_none(key[len(prefix) + 1 :], case_sensitive=True)
+        if field is None:
+            continue
+
+        old_name = old_schema.find_column_name(field.field_id)
+        new_name = new_schema.find_column_name(field.field_id)
+        if new_name != old_name:
+            removals.append(key)
+            if new_name is not None:
+                # The full-name key, which the writer applies, wins over a short name such as points.x for points.element.x
+                renamed[f"{prefix}.{new_name}"] = properties.get(f"{prefix}.{old_name}", value)
+
+    updates: tuple[TableUpdate, ...] = ()
+    if renamed:
+        updates += (SetPropertiesUpdate(updates=renamed),)
+    # Keep the keys that another renamed column takes over, e.g. when two columns swap names
+    if removals := [key for key in removals if key not in renamed]:
+        updates += (RemovePropertiesUpdate(removals=removals),)
+    return updates
 
 
 class _ApplyChanges(SchemaVisitor[IcebergType | None]):
