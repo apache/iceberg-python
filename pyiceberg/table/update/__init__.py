@@ -548,6 +548,9 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
     if snapshot is None:
         raise ValueError(f"Cannot set {update.ref_name} to unknown snapshot {snapshot_ref.snapshot_id}")
 
+    if update.ref_name == MAIN_BRANCH and snapshot_ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+        raise ValueError(f"Cannot set {MAIN_BRANCH} to a tag, it must be a branch")
+
     metadata_updates: dict[str, Any] = {}
     if context.is_added_snapshot(snapshot_ref.snapshot_id):
         metadata_updates["last_updated_ms"] = snapshot.timestamp_ms
