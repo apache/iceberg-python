@@ -559,7 +559,9 @@ def test_configured_metrics_default_is_not_limited() -> None:
         },
     )
 
-    assert set(plan) == {1, 2, 3}
+    assert plan[1].mode == MetricsMode(MetricModeTypes.COUNTS)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.COUNTS)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.COUNTS)
 
 
 def test_negative_metrics_max_inferred_column_defaults_falls_back() -> None:
@@ -571,7 +573,33 @@ def test_negative_metrics_max_inferred_column_defaults_falls_back() -> None:
 
     plan = compute_statistics_plan(schema, {TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS: "-1"})
 
-    assert set(plan) == {1, 2, 3}
+    assert plan[1].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_top_level_column_with_dot_collects_bounds() -> None:
+    arrow_schema = pa.schema([pa.field("a.b", pa.string())])
+    table = pa.table({"a.b": pa.array(["apple", "banana"])})
+    metadata_collector: list[Any] = []
+
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    schema = Schema(NestedField(1, "a.b", StringType(), required=False))
+    stats_columns = compute_statistics_plan(schema, {})
+
+    assert stats_columns[1].mode == MetricsMode(MetricModeTypes.TRUNCATE, 16)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=stats_columns,
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+
+    assert statistics.column_aggregates[1].current_min == "apple"
+    assert statistics.column_aggregates[1].current_max == "banana"
 
 
 def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
