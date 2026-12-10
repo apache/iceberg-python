@@ -17,6 +17,7 @@
 # pylint:disable=eval-used
 
 import datetime
+import math
 import uuid
 from decimal import Decimal
 from typing import (
@@ -45,6 +46,7 @@ from pyiceberg.expressions.literals import (
     StringLiteral,
     TimeLiteral,
     TimestampLiteral,
+    TimestamptzLiteral,
     literal,
 )
 from pyiceberg.types import (
@@ -204,6 +206,11 @@ def test_long_to_float_outside_bound() -> None:
     assert below_min_lit == FloatBelowMin()
 
 
+def test_double_to_float_infinity() -> None:
+    assert literal(math.inf).to(FloatType()) == FloatLiteral(math.inf)
+    assert literal(-math.inf).to(FloatType()) == FloatLiteral(-math.inf)
+
+
 def test_long_to_double_conversion() -> None:
     lit = literal(34).to(LongType())
     dbl_lit = lit.to(DoubleType())
@@ -277,6 +284,45 @@ def test_double_to_decimal_conversion(decimal_type: DecimalType, decimal_value: 
     assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
 
 
+@pytest.mark.parametrize("literal_class", [FloatLiteral, DoubleLiteral])
+@pytest.mark.parametrize(
+    "value, decimal_value",
+    [(2.675, "2.68"), (1.005, "1.01"), (-2.675, "-2.68"), (0.125, "0.13"), (2.674, "2.67")],
+)
+def test_float_and_double_to_decimal_round_half_up_on_shortest_repr(
+    literal_class: type[FloatLiteral] | type[DoubleLiteral], value: float, decimal_value: str
+) -> None:
+    lit = literal_class(value)
+
+    assert lit.to(DecimalType(10, 2)).value.as_tuple() == Decimal(decimal_value).as_tuple()
+
+
+def test_float_to_decimal_conversion_with_infinity() -> None:
+    lit = FloatLiteral(float("inf"))
+
+    with pytest.raises(ValueError) as e:
+        _ = lit.to(DecimalType(9, 2))
+    assert "Could not convert inf into a decimal(9, 2), value is not finite" in str(e.value)
+
+
+def test_double_to_decimal_conversion_with_infinity() -> None:
+    lit = DoubleLiteral(float("inf"))
+
+    with pytest.raises(ValueError) as e:
+        _ = lit.to(DecimalType(9, 2))
+    assert "Could not convert inf into a decimal(9, 2), value is not finite" in str(e.value)
+
+
+def test_float_to_decimal_conversion_beyond_default_context_precision() -> None:
+    # The default decimal context keeps 28 digits, fewer than a decimal(38, s) value can have
+    for value, decimal_type, expected in [
+        (2.0**87, DecimalType(38, 2), "154742504910672530000000000.00"),
+        (0.5, DecimalType(38, 30), "0.500000000000000000000000000000"),
+    ]:
+        for lit in (FloatLiteral(value), DoubleLiteral(value)):
+            assert lit.to(decimal_type).value.as_tuple() == Decimal(expected).as_tuple(), (lit, decimal_type)
+
+
 def test_decimal_to_decimal_conversion() -> None:
     lit = literal(Decimal("34.11").quantize(Decimal(".01")))
 
@@ -309,9 +355,8 @@ def test_string_literal() -> None:
     pi_string_lit = StringLiteral("3.141")
     pi_double_lit = literal(3.141).to(DoubleType())
 
-    assert literal("3.141").to(IntegerType()) == literal(3)
-    assert literal("3.141").to(LongType()) == literal(3)
-
+    assert literal("3").to(IntegerType()) == literal(3)
+    assert literal("3").to(LongType()) == literal(3)
     assert sqrt2 != pi
     assert pi != pi_double_lit
     assert pi == pi_string_lit
@@ -369,6 +414,33 @@ def test_timestamp_with_zone_without_zone_in_literal() -> None:
     assert "Missing zone offset: 2017-08-18T14:21:01.919234 (must be ISO-8601)" in str(e.value)
 
 
+def test_timestamptz_literal() -> None:
+    micros = 1503066061919234
+    utc = datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)
+    for tstz in [
+        literal("2017-08-18T14:21:01.919234+00:00").to(TimestamptzType()),
+        literal("2017-08-18T07:21:01.919234-07:00").to(TimestamptzType()),
+        literal(micros).to(TimestamptzType()),
+        TimestampLiteral(micros).to(TimestamptzType()),
+        literal(utc),
+    ]:
+        assert isinstance(tstz, TimestamptzLiteral)
+        assert tstz.value == micros
+        assert tstz.model_dump_json() == '"2017-08-18T14:21:01.919234+00:00"'
+
+    tstz = TimestamptzLiteral(micros)
+    assert tstz.to(TimestamptzType()) is tstz
+    assert type(tstz.to(TimestampType())) is TimestampLiteral
+    assert tstz.to(TimestampType()).value == micros
+    assert tstz.to(DateType()) == literal(datetime.date(2017, 8, 18))
+    assert isinstance(tstz.increment(), TimestamptzLiteral)
+    assert tstz.increment().value == micros + 1
+    assert isinstance(tstz.decrement(), TimestamptzLiteral)
+    assert tstz.decrement().value == micros - 1
+
+    assert type(literal(utc.replace(tzinfo=None))) is TimestampLiteral
+
+
 def test_invalid_timestamp_in_literal() -> None:
     timestamp_str = literal("abc")
     with pytest.raises(ValueError) as e:
@@ -395,7 +467,7 @@ def test_string_to_uuid_literal() -> None:
     uuid_str = literal(str(expected))
     uuid_lit = uuid_str.to(UUIDType())
 
-    assert expected.bytes == uuid_lit.value
+    assert expected == uuid_lit.value
 
 
 def test_string_to_decimal_literal() -> None:
@@ -552,8 +624,8 @@ def test_binary_to_uuid() -> None:
     lit = literal(test_uuid.bytes)
     uuid_lit = lit.to(UUIDType())
     assert uuid_lit is not None
-    assert lit.value == uuid_lit.value
-    assert uuid_lit.value == test_uuid.bytes
+    assert lit.value == test_uuid.bytes
+    assert uuid_lit.value == test_uuid
 
 
 def test_incompatible_binary_to_uuid() -> None:
@@ -582,8 +654,8 @@ def test_fixed_to_uuid() -> None:
     lit = literal(test_uuid.bytes).to(FixedType(16))
     uuid_lit = lit.to(UUIDType())
     assert uuid_lit is not None
-    assert lit.value == uuid_lit.value
-    assert uuid_lit.value == test_uuid.bytes
+    assert lit.value == test_uuid.bytes
+    assert uuid_lit.value == test_uuid
 
 
 def test_incompatible_fixed_to_uuid() -> None:
@@ -930,6 +1002,26 @@ def test_fractional_decimal_to_integral_type_raises() -> None:
                 _ = DecimalLiteral(Decimal(value)).to(target_type)
 
 
+def test_fractional_string_to_integral_type_raises() -> None:
+    # Rounding would change the predicate, e.g. x < "2.6" would become x < 2 and drop x = 2
+    for target_type in [IntegerType(), LongType()]:
+        for value in ["2.5", "2.6", "-2.5", "0.1"]:
+            with pytest.raises(ValueError, match=f"Could not convert {value} into a {target_type}"):
+                _ = literal(value).to(target_type)
+
+
+def test_fractional_string_near_integral_type_bounds_raises() -> None:
+    # Rejected even when rounding would cross the bound, mirroring DecimalLiteral
+    for target_type, bound in [
+        (IntegerType(), IntegerType.max),
+        (IntegerType(), IntegerType.min),
+        (LongType(), LongType.max),
+        (LongType(), LongType.min),
+    ]:
+        with pytest.raises(ValueError, match=f"Could not convert {bound}.9 into a {target_type}"):
+            _ = literal(f"{bound}.9").to(target_type)
+
+
 def test_integral_decimal_to_integral_type() -> None:
     # A decimal literal without a fractional part, such as 2.0, still converts exactly
     for target_type in [IntegerType(), LongType()]:
@@ -1000,11 +1092,29 @@ def test_decimal_literal_decrement() -> None:
     assert dec.decrement().value.as_tuple() == Decimal("10.122").as_tuple()
 
 
+def test_decimal_literal_increment_negative_scale() -> None:
+    dec = DecimalLiteral(Decimal("1E+2"))
+    # Twice to check that we don't mutate the value
+    assert dec.increment() == DecimalLiteral(Decimal("2E+2"))
+    assert dec.increment() == DecimalLiteral(Decimal("2E+2"))
+    # To check that the scale is still the same (a non-negative exponent means a negative scale)
+    assert dec.increment().value.as_tuple() == Decimal("2E+2").as_tuple()
+
+
+def test_decimal_literal_decrement_negative_scale() -> None:
+    dec = DecimalLiteral(Decimal("1E+2"))
+    # Twice to check that we don't mutate the value
+    assert dec.decrement() == DecimalLiteral(Decimal("0E+2"))
+    assert dec.decrement() == DecimalLiteral(Decimal("0E+2"))
+    # To check that the scale is still the same, also when stepping below zero
+    assert dec.decrement().decrement() == DecimalLiteral(Decimal("-1E+2"))
+
+
 def test_uuid_literal_initialization() -> None:
     test_uuid = uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7")
     uuid_literal = literal(test_uuid)
     assert isinstance(uuid_literal, Literal)
-    assert test_uuid.bytes == uuid_literal.value
+    assert test_uuid == uuid_literal.value
 
 
 def test_uuid_to_fixed() -> None:
@@ -1045,8 +1155,11 @@ def test_to_json() -> None:
     assert literal(bytes([0x01, 0x02, 0x03])).model_dump_json() == '"010203"'
     assert literal(Decimal("19.25")).model_dump_json() == '"19.25"'
     assert literal(datetime.date.fromisoformat("2022-03-28")).model_dump_json() == '"2022-03-28"'
+    assert literal(datetime.time.fromisoformat("10:15:30.123456")).model_dump_json() == '"10:15:30.123456"'
+    assert literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000")).model_dump_json() == '"1970-11-22T00:00:00"'
     assert (
-        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json() == '"1970-11-22T00:00:00"'
+        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json()
+        == '"1970-11-22T00:00:00+00:00"'
     )
 
 

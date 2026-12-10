@@ -28,11 +28,14 @@ from datetime import (
 
 EPOCH_DATE = date.fromisoformat("1970-01-01")
 EPOCH_TIMESTAMP = datetime.fromisoformat("1970-01-01T00:00:00.000000")
-ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(.\d{1,9})?")
-ISO_TIMESTAMP_NANO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(.\d{1,6})?(\d{1,3})?")
+ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?")
+ISO_TIMESTAMP_NANO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:(\.\d{1,6})(\d{1,3})?)?")
 EPOCH_TIMESTAMPTZ = datetime.fromisoformat("1970-01-01T00:00:00.000000+00:00")
-ISO_TIMESTAMPTZ = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(.\d{1,9})?[-+]\d{2}:\d{2}(:\d{2})?")
-ISO_TIMESTAMPTZ_NANO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(.\d{1,6})?(\d{1,3})?([-+]\d{2}:\d{2}(:\d{2})?)")
+# Seconds are optional and the zone can be an offset or the UTC designator, as in Java's ISO_DATE_TIME
+ISO_TIMESTAMPTZ = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])")
+ISO_TIMESTAMPTZ_NANO = re.compile(
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?:(:\d{2})(?:(\.\d{1,6})(\d{1,3})?)?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])"
+)
 
 
 def micros_to_days(timestamp: int) -> int:
@@ -134,16 +137,22 @@ def timestamp_to_nanos(timestamp_str: str) -> int:
     raise ValueError(f"Invalid timestamp without zone: {timestamp_str} (must be ISO-8601)")
 
 
+def _utc_offset(offset: str) -> str:
+    # datetime.fromisoformat does not accept a lowercase "z" designator
+    return "+00:00" if offset in ("Z", "z") else offset
+
+
 def timestamptz_to_nanos(timestamptz_str: str) -> int:
     """Convert an ISO-8601 formatted timestamp with zone to nanoseconds from 1970-01-01T00:00:00.000000000+00:00."""
     if match := ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str):
         # Python datetime does not have native nanoseconds support
         # Hence we need to extract nanoseconds timestamp manually
-        # group(3) holds the sub-microsecond digits (fraction positions 7-9), so
+        # group(4) holds the sub-microsecond digits (fraction positions 7-9), so
         # right-pad to 3 digits before reading them as nanoseconds (e.g. "7" -> 700).
-        ns_str = (match.group(3) or "0").ljust(3, "0")
-        ms_str = match.group(2) if match.group(2) else ""
-        timestamptz_str_without_ns_str = match.group(1) + ms_str + match.group(4)
+        ns_str = (match.group(4) or "0").ljust(3, "0")
+        seconds_str = match.group(2) or ""
+        ms_str = match.group(3) or ""
+        timestamptz_str_without_ns_str = match.group(1) + seconds_str + ms_str + _utc_offset(match.group(5))
         return datetime_to_nanos(datetime.fromisoformat(timestamptz_str_without_ns_str)) + int(ns_str)
     if ISO_TIMESTAMP_NANO.fullmatch(timestamptz_str):
         # When we can match a timestamp without a zone, we can give a more specific error
@@ -229,22 +238,39 @@ def micros_to_hours(micros: int) -> int:
     return micros // 3_600_000_000
 
 
+def _civil_from_days(days: int) -> tuple[int, int]:
+    """Return the year and month of the number of days from 1970-01-01.
+
+    The conversion uses integer arithmetic, so values outside the range of ``datetime.date``, such
+    as the day after 9999-12-31, are converted as well. Based on
+    https://howardhinnant.github.io/date_algorithms.html#civil_from_days.
+    """
+    z = days + 719468
+    era = z // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    month = mp + 3 if mp < 10 else mp - 9
+    year = yoe + era * 400 + (1 if month <= 2 else 0)
+    return year, month
+
+
 def days_to_months(days: int) -> int:
-    d = days_to_date(days)
-    return (d.year - EPOCH_DATE.year) * 12 + (d.month - EPOCH_DATE.month)
+    year, month = _civil_from_days(days)
+    return (year - EPOCH_DATE.year) * 12 + (month - EPOCH_DATE.month)
 
 
 def micros_to_months(micros: int) -> int:
-    dt = micros_to_timestamp(micros)
-    return (dt.year - EPOCH_TIMESTAMP.year) * 12 + (dt.month - EPOCH_TIMESTAMP.month)
+    return days_to_months(micros // 86_400_000_000)
 
 
 def days_to_years(days: int) -> int:
-    return days_to_date(days).year - EPOCH_DATE.year
+    return _civil_from_days(days)[0] - EPOCH_DATE.year
 
 
 def micros_to_years(micros: int) -> int:
-    return micros_to_timestamp(micros).year - EPOCH_TIMESTAMP.year
+    return days_to_years(micros // 86_400_000_000)
 
 
 def nanos_to_timestamp(nanos: int) -> datetime:
@@ -254,12 +280,11 @@ def nanos_to_timestamp(nanos: int) -> datetime:
 
 
 def nanos_to_years(nanos: int) -> int:
-    return nanos_to_timestamp(nanos).year - EPOCH_TIMESTAMP.year
+    return days_to_years(nanos // 86_400_000_000_000)
 
 
 def nanos_to_months(nanos: int) -> int:
-    dt = nanos_to_timestamp(nanos)
-    return (dt.year - EPOCH_TIMESTAMP.year) * 12 + (dt.month - EPOCH_TIMESTAMP.month)
+    return days_to_months(nanos // 86_400_000_000_000)
 
 
 def nanos_to_days(nanos: int) -> int:

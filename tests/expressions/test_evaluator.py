@@ -17,11 +17,14 @@
 # pylint:disable=redefined-outer-name
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 from threading import Event
 from typing import Any
 
+import pyarrow as pa
 import pytest
 
+from pyiceberg.catalog import Catalog
 from pyiceberg.conversions import to_bytes
 from pyiceberg.expressions import (
     And,
@@ -45,6 +48,7 @@ from pyiceberg.expressions import (
     StartsWith,
 )
 from pyiceberg.expressions.visitors import (
+    IN_PREDICATE_LIMIT,
     ROWS_CANNOT_MATCH,
     ROWS_MIGHT_MATCH,
     ROWS_MIGHT_NOT_MATCH,
@@ -56,6 +60,7 @@ from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    DateType,
     DoubleType,
     FloatType,
     IcebergType,
@@ -64,6 +69,7 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    TimestampType,
 )
 
 INT_MIN_VALUE = 30
@@ -674,6 +680,47 @@ def test_integer_in(schema_data_file: Schema, data_file: DataFile) -> None:
     assert should_read, "Should read: large in expression"
 
 
+def test_integer_in_above_limit(schema_data_file: Schema, data_file: DataFile) -> None:
+    below_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT - 1, INT_MIN_VALUE))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", below_lower)).eval(data_file)
+    assert not should_read, "Should not read: id below lower bound (max 29 < 30)"
+
+    above_upper = set(range(INT_MAX_VALUE + 1, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 2))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", above_upper)).eval(data_file)
+    assert not should_read, "Should not read: id above upper bound (min 80 > 79)"
+
+    equal_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE + 1))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", equal_lower)).eval(data_file)
+    assert should_read, "Should read: id equal to lower bound (max 30 == 30)"
+
+    equal_upper = set(range(INT_MAX_VALUE, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 1))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", equal_upper)).eval(data_file)
+    assert should_read, "Should read: id equal to upper bound (min 79 == 79)"
+
+    straddle = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MAX_VALUE + 2))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", straddle)).eval(data_file)
+    assert should_read, "Should read: id range overlaps bounds"
+
+    outside_both = {*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE), INT_MAX_VALUE + 1}
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", outside_both)).eval(data_file)
+    assert not should_read, "Should not read: no id between lower and upper bounds"
+
+    should_read = _InclusiveMetricsEvaluator(
+        schema_data_file, In("all_nulls", {str(i) for i in range(IN_PREDICATE_LIMIT + 1)})
+    ).eval(data_file)
+    assert not should_read, "Should skip: in on all nulls column"
+
+
+def test_integer_in_at_limit(schema_data_file: Schema, data_file: DataFile) -> None:
+    below_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", below_lower)).eval(data_file)
+    assert not should_read, "Should not read: id below lower bound (max 29 < 30)"
+
+    outside_both = {*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT + 1, INT_MIN_VALUE), INT_MAX_VALUE + 1}
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", outside_both)).eval(data_file)
+    assert not should_read, "Should not read: no id between lower and upper bounds"
+
+
 def test_integer_not_in(schema_data_file: Schema, data_file: DataFile) -> None:
     should_read = _InclusiveMetricsEvaluator(schema_data_file, NotIn("id", {INT_MIN_VALUE - 25, INT_MIN_VALUE - 24})).eval(
         data_file
@@ -907,6 +954,34 @@ def test_inclusive_metrics_evaluator_in(schema_data_file_nan: Schema, data_file_
 
     should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", (22, 25))).eval(data_file_nan)
     assert should_read, "Should match: overlap with upper bounds"
+
+
+def test_inclusive_metrics_evaluator_in_above_limit(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
+    below_seven = {float(i) for i in range(-IN_PREDICATE_LIMIT, 1)}
+    above_twenty_two = {float(i) for i in range(30, 30 + IN_PREDICATE_LIMIT + 1)}
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("all_nan", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all nan column doesn't contain number"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("max_nan", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all values are smaller than lower bound"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("max_nan", above_twenty_two)).eval(data_file_nan)
+    assert should_read, "Should match: upper bound is nan"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("min_max_nan", below_seven)).eval(data_file_nan)
+    assert should_read, "Should match: no visibility"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("all_nan_null_bounds", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all nan column doesn't contain number"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all values are smaller than lower bound"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", above_twenty_two)).eval(
+        data_file_nan
+    )
+    assert not should_read, "Should not match: all values are larger than upper bound"
 
 
 def test_inclusive_metrics_evaluator_not_in(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
@@ -1356,6 +1431,31 @@ def test_strict_not_equal_and_not_in_with_mixed_nans_and_matching_bounds(field_t
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5.0, 6.0})).eval(data_file)
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-NaN value is 5.0"
+
+
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+def test_strict_not_in_with_nan_upper_bound(field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "x", field_type, required=False))
+    # Column contains {1.0, NaN}: min is 1.0, max is NaN (NaN sorts greatest).
+    # The non-NaN row 1.0 is in the literal set, so the file cannot be proven
+    # to fully match NotIn, even though the NaN count is known.
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 1},
+        lower_bounds={1: to_bytes(field_type, 1.0)},
+        upper_bounds={1: to_bytes(field_type, float("nan"))},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, NotIn("x", {1.0, 2.0})).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, (
+        "NaN upper bound makes the bounds unusable: the non-NaN row 1.0 is in the literal set"
+    )
 
 
 @pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
@@ -1831,6 +1931,33 @@ def test_strict_integer_not_in(strict_data_file_schema: Schema, strict_data_file
     assert not should_read, "Should not match: no_nulls field does not have bounds"
 
 
+def test_plan_and_inspect_after_date_to_timestamp_promotion(catalog: Catalog) -> None:
+    # PyIceberg cannot write v3 metadata yet (#1551), so the promotion is simulated on v2 metadata. The bound
+    # decoder does not depend on the format version, and the data files keep their 4-byte day counts either way.
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.date_promotion", Schema(NestedField(1, "d", DateType(), required=False)))
+    tbl.append(pa.table({"d": pa.array([date(2020, 1, 1), date(2021, 6, 15)], pa.date32())}))
+    tbl.append(pa.table({"d": pa.array([date(2023, 3, 1), date(2024, 2, 29)], pa.date32())}))
+    paths = {row["readable_metrics"]["d"]["lower_bound"]: row["file_path"] for row in tbl.inspect.files().to_pylist()}
+    file_a, file_b = paths[date(2020, 1, 1)], paths[date(2023, 3, 1)]
+
+    # date -> timestamp is a v3 promotion that promote() does not implement, so the incompatible change is allowed
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.update_column("d", field_type=TimestampType())
+
+    for row_filter, expected_files in [
+        # file A's latest date is 2021-06-15, file B's earliest date is 2023-03-01
+        (GreaterThan("d", "2022-01-01T00:00:00"), [file_b]),
+        (LessThan("d", "2021-01-01T00:00:00"), [file_a]),
+    ]:
+        planned = tbl.scan(row_filter=row_filter).plan_files()
+        assert [task.file.file_path for task in planned] == expected_files
+
+    bounds = {row["file_path"]: row["readable_metrics"]["d"] for row in tbl.inspect.files().to_pylist()}
+    assert (bounds[file_a]["lower_bound"], bounds[file_a]["upper_bound"]) == (datetime(2020, 1, 1), datetime(2021, 6, 15))
+    assert (bounds[file_b]["lower_bound"], bounds[file_b]["upper_bound"]) == (datetime(2023, 3, 1), datetime(2024, 2, 29))
+
+
 @pytest.mark.parametrize(
     "file_type, evolved_type, lower_bound, upper_bound, op, lit, expected",
     [
@@ -1840,6 +1967,9 @@ def test_strict_integer_not_in(strict_data_file_schema: Schema, strict_data_file
         # Float -> Double
         (FloatType(), DoubleType(), 30.0, 79.0, GreaterThan, 100.0, ROWS_CANNOT_MATCH),
         (FloatType(), DoubleType(), 30.0, 79.0, LessThan, 50.0, ROWS_MIGHT_MATCH),
+        # Date -> Timestamp, including a day count before the epoch
+        (DateType(), TimestampType(), 30, 79, GreaterThan, "2022-01-01T00:00:00", ROWS_CANNOT_MATCH),
+        (DateType(), TimestampType(), -10, 79, LessThan, "1969-12-31T00:00:00", ROWS_MIGHT_MATCH),
     ],
 )
 def test_inclusive_metrics_eval_bounds_after_promotion(
@@ -1880,6 +2010,8 @@ def test_inclusive_metrics_eval_bounds_after_promotion(
         (FloatType(), DoubleType(), 30.0, 79.0, GreaterThan, 100.0, ROWS_MIGHT_NOT_MATCH),
         (FloatType(), DoubleType(), 30.0, 79.0, LessThan, 100.0, ROWS_MUST_MATCH),
         (FloatType(), DoubleType(), 30.0, 79.0, LessThan, 20.0, ROWS_MIGHT_NOT_MATCH),
+        # Date -> Timestamp
+        (DateType(), TimestampType(), 30, 79, GreaterThan, "1970-01-15T00:00:00", ROWS_MUST_MATCH),
     ],
 )
 def test_strict_metrics_eval_bounds_after_promotion(

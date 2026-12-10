@@ -33,14 +33,17 @@ You can pass the path to the Catalog using `--uri` and `--credential`. For REST 
 Usage: pyiceberg [OPTIONS] COMMAND [ARGS]...
 
 Options:
+  --version                       Show the version and exit.
   --catalog TEXT
   --verbose BOOLEAN
   --output [text|json]
+  --log-level [debug|info|warning|error|critical]
+                                  Set the logging level
   --ugi TEXT
   --uri TEXT
   --credential TEXT
   --warehouse TEXT
-  --help                Show this message and exit.
+  --help                          Show this message and exit.
 
 Commands:
   create      Operation to create a namespace.
@@ -56,7 +59,7 @@ Commands:
   schema      Get the schema of the table.
   spec        Return the partition spec of the table.
   uuid        Return the UUID of the table.
-  version     Print pyiceberg version.
+  version     Print the installed pyiceberg package version.
 ```
 
 This example assumes that you have a default catalog set. If you want to load another catalog, for example, the rest example above. Then you need to set `--catalog rest`.
