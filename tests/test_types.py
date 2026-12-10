@@ -271,7 +271,7 @@ def test_nested_field() -> None:
     assert str(field_var) == str(eval(repr(field_var)))
     assert field_var == pickle.loads(pickle.dumps(field_var))
 
-    with pytest.raises(pydantic_core.ValidationError, match=".*validation errors for NestedField.*"):
+    with pytest.raises(pydantic_core.ValidationError, match="Cannot deserialize value, value is not a valid string"):
         _ = (NestedField(1, "field", StringType(), required=True, write_default=(1, "a", True)),)  # type: ignore
 
 
@@ -608,6 +608,20 @@ def test_serialization_nestedfield_no_doc() -> None:
     expected = '{"id":1,"name":"required_field","type":"string","required":true}'
     actual = NestedField(1, "required_field", StringType(), True).model_dump_json()
     assert expected == actual
+
+
+def test_nested_field_boolean_and_string_default_type() -> None:
+    cases: list[tuple[BooleanType | StringType, bool | str, list[str | int | float]]] = [
+        (BooleanType(), True, ["true", 1]),
+        (StringType(), "iceberg", [5, True, 1.0]),
+    ]
+    for field_type, valid, invalids in cases:
+        field = NestedField(1, "f", field_type, initial_default=valid, write_default=valid)  # type: ignore[type-var]
+        assert NestedField.model_validate_json(field.model_dump_json()) == field
+        for key in ["initial-default", "write-default"]:
+            for invalid in invalids:
+                with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
 def test_str_nestedfield() -> None:
