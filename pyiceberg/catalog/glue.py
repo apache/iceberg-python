@@ -292,6 +292,13 @@ def _construct_table_input(
 
     if "Description" in properties:
         table_input["Description"] = properties["Description"]
+    elif (
+        glue_table is not None
+        and "Description" in glue_table
+        and not (prev_metadata_properties and "Description" in prev_metadata_properties)
+    ):
+        # Keep a description set outside PyIceberg unless the table properties removed it.
+        table_input["Description"] = glue_table["Description"]
 
     return table_input
 
