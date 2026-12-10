@@ -163,10 +163,13 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
         resolved[S3_PROXY_URI] = proxy_endpoint
 
     # Java only applies the timeouts of the configured HTTP client, see HttpClientProperties#applyHttpClientConfigurations
-    if resolved.get(HTTP_CLIENT_TYPE, "apache") == "urlconnection":
+    http_client_type = resolved.get(HTTP_CLIENT_TYPE) or "apache"
+    if http_client_type == "urlconnection":
         connect_timeout_key, socket_timeout_key = S3_URLCONNECTION_CONNECT_TIMEOUT_MS, S3_URLCONNECTION_SOCKET_TIMEOUT_MS
-    else:
+    elif http_client_type == "apache":
         connect_timeout_key, socket_timeout_key = S3_APACHE_CONNECT_TIMEOUT_MS, S3_APACHE_SOCKET_TIMEOUT_MS
+    else:
+        raise ValueError(f"Unrecognized {HTTP_CLIENT_TYPE}: {http_client_type}")
 
     if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, connect_timeout_key)) is not None:
         resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
