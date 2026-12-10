@@ -3336,6 +3336,18 @@ class ParquetFormatModel(FileFormatModel):
 FileFormatFactory.register(ParquetFormatModel())
 
 
+def _metrics_properties_for_file_schema(properties: Properties, table_schema: Schema, file_schema: Schema) -> Properties:
+    from pyiceberg.table import TableProperties
+
+    file_properties = dict(properties)
+    for field_id in file_schema.field_ids:
+        table_column_name = table_schema.find_column_name(field_id)
+        if col_mode := properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{table_column_name}"):
+            file_column_name = file_schema.find_column_name(field_id)
+            file_properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{file_column_name}"] = col_mode
+    return file_properties
+
+
 def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteTask]) -> Iterator[DataFile]:
     from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
 
@@ -3352,8 +3364,10 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         table_schema = table_metadata.schema()
         if (sanitized_schema := sanitize_column_names(table_schema)) != table_schema:
             file_schema = sanitized_schema
+            file_properties = _metrics_properties_for_file_schema(table_metadata.properties, table_schema, file_schema)
         else:
             file_schema = table_schema
+            file_properties = table_metadata.properties
 
         downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         batches = [
@@ -3374,7 +3388,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
         fo = io.new_output(file_path)
         key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(fo, file_schema, table_metadata.properties, key_metadata=key_metadata)
+        writer = format_model.create_writer(fo, file_schema, file_properties, key_metadata=key_metadata)
         with writer:
             writer.write(arrow_table)
         statistics = writer.result()
