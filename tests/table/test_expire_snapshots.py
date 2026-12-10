@@ -204,6 +204,7 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
             (local_snapshot_time + timedelta(minutes=1), {EXPIRE_SNAPSHOT}),
         ):
             expire = table_v2.maintenance.expire_snapshots().older_than(cutoff)
+            expire._commit()
             assert expire._snapshot_ids_to_expire == expected
     finally:
         monkeypatch.undo()
