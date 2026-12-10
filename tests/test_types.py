@@ -17,8 +17,10 @@
 # pylint: disable=W0123,W0613
 import json
 import pickle
+import re
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 import pydantic_core
 import pytest
@@ -566,6 +568,22 @@ def test_nested_field_decimal_default_scale() -> None:
         for invalid in ["1.2", "1.234", "-1.2", "0"]:
             with pytest.raises(ValueError, match=rf"scale of value does not match type decimal\(9, 2\): {invalid}"):
                 NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": "decimal(9, 2)", key: invalid}))
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize("invalid", ["abc", "", "1.2.3", 1, 1.5, True, ["1.00"]])
+def test_nested_field_decimal_default_invalid_json_value(key: str, invalid: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid decimal(9, 2): {invalid!r}")):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": "decimal(9, 2)", key: invalid}))
+
+
+def test_nested_field_decimal_default_json_number() -> None:
+    # A JSON number is rejected even when its scale matches the type
+    with pytest.raises(ValueError, match=re.escape("Cannot deserialize value, value is not a valid decimal(9, 0): 1")):
+        NestedField.model_validate_json('{"id": 1, "name": "f", "type": "decimal(9, 0)", "write-default": 1}')
+
+    field = NestedField.model_validate_json('{"id": 1, "name": "f", "type": "decimal(9, 2)", "write-default": "1.00"}')
+    assert field.write_default == Decimal("1.00")
 
 
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
