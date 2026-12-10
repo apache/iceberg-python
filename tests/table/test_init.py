@@ -32,6 +32,7 @@ from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
+    BooleanExpression,
     EqualTo,
     In,
     IsNaN,
@@ -3012,6 +3013,37 @@ def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalo
     table.delete("k = 1")
 
     assert table.scan().to_arrow()["k"].to_pylist() == [3]
+
+
+def test_delete_drops_files_whose_partition_decides_the_filter(catalog: Catalog) -> None:
+    """Drop a file from metadata when its partition decides what its column bounds cannot prove."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "tenant_id", StringType(), required=False), NestedField(2, "kind", StringType(), required=False)
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="tenant_id"))
+    table = catalog.create_table("default.delete_partition_residual", schema=schema, partition_spec=spec)
+
+    # The default truncate(16) metrics keep the same prefix of each tenant as the bounds, so they prove no equality.
+    tenant_a, tenant_b, tenant_c = (f"00000000-0000-4000-8000-00000000000{tenant}" for tenant in "abc")
+    rows = [(tenant_a, "x"), (tenant_b, "x"), (tenant_c, "x"), (tenant_c, "y"), (None, "x")]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant, "kind": kind} for tenant, kind in rows], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[tuple[str | None, str]]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        remaining = table.scan().to_arrow().sort_by([("tenant_id", "ascending"), ("kind", "ascending")]).to_pylist()
+        return snapshot.summary.operation, [(row["tenant_id"], row["kind"]) for row in remaining]
+
+    # The partition decides the whole filter
+    assert delete(EqualTo("tenant_id", tenant_a)) == (Operation.DELETE, rows[1:])
+    # The partition decides its part of the filter, and the bounds of kind prove the rest
+    assert delete(And(EqualTo("tenant_id", tenant_b), EqualTo("kind", "x"))) == (Operation.DELETE, rows[2:])
+    # The bounds of kind cannot prove the rest, so the file is rewritten
+    assert delete(And(EqualTo("tenant_id", tenant_c), EqualTo("kind", "x"))) == (Operation.OVERWRITE, rows[3:])
 
 
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
