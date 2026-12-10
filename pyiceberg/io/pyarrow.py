@@ -948,6 +948,16 @@ def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.scalar:
     return pa.scalar(value=_to_arrow_value(value), type=_literal_arrow_type(iceberg_type, [value]))
 
 
+def _field_path(schema: Schema, field_id: int) -> tuple[str, ...]:
+    # Walk up the parents instead of splitting the full name, since a field name can contain a dot
+    path = [schema._lazy_id_to_field[field_id].name]
+    parent_id = schema._lazy_id_to_parent.get(field_id)
+    while parent_id is not None:
+        path.insert(0, schema._lazy_id_to_field[parent_id].name)
+        parent_id = schema._lazy_id_to_parent.get(parent_id)
+    return tuple(path)
+
+
 class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     """Convert Iceberg bound expressions to PyArrow expressions.
 
@@ -969,15 +979,9 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
         PyArrow requires nested field references as tuples, not dotted strings.
         """
-        if self._schema is not None:
-            # Use the schema to get the full dotted path for nested fields
-            full_name = self._schema.find_column_name(term.ref().field.field_id)
-            if full_name is not None:
-                # If the field name contains dots, it's a nested field
-                # Convert "parent.child" to ("parent", "child") for PyArrow
-                if "." in full_name:
-                    return tuple(full_name.split("."))
-                return full_name
+        if self._schema is not None and term.ref().field.field_id in self._schema._lazy_id_to_field:
+            path = _field_path(self._schema, term.ref().field.field_id)
+            return path if len(path) > 1 else path[0]
         # Fallback to just the field name if schema is not available
         return term.ref().field.name
 
@@ -3659,10 +3663,7 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
-        full_field_name = schema.find_column_name(partition.source_id)
-        if full_field_name is None:
-            raise ValueError(f"Could not find column name for field ID: {partition.source_id}")
-        field_array = _get_field_from_arrow_table(arrow_table, full_field_name)
+        field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(field_array)
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
@@ -3716,16 +3717,12 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     return pc.field(partition_field_name) == value
 
 
-def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: str) -> pa.Array:
-    """Get a field from an Arrow table, supporting both literal field names and nested field paths.
-
-    This function handles two cases:
-    1. Literal field names that may contain dots (e.g., "some.id")
-    2. Nested field paths using dot notation (e.g., "bar.baz" for nested access)
+def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: tuple[str, ...]) -> pa.Array:
+    """Get a field from an Arrow table, supporting both top-level fields and nested field paths.
 
     Args:
         arrow_table: The Arrow table containing the field
-        field_path: Field name or dot-separated path
+        field_path: The names from the top-level field down to the field (e.g., ("bar", "baz") for nested access)
 
     Returns:
         The field as a PyArrow Array
@@ -3733,13 +3730,9 @@ def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: str) -> pa.Ar
     Raises:
         KeyError: If the field path cannot be resolved
     """
-    # Try exact column name match (handles field names containing literal dots)
-    if field_path in arrow_table.column_names:
-        return arrow_table[field_path]
-
-    # If not found as exact name, treat as nested field path
-    path_parts = field_path.split(".")
-    # Get the struct column from the table (e.g., "bar" from "bar.baz")
-    field_array = arrow_table[path_parts[0]]
+    # Get the top-level column from the table (e.g., "bar" from ("bar", "baz"))
+    field_array = arrow_table[field_path[0]]
+    if len(field_path) == 1:
+        return field_array
     # Navigate into the struct using the remaining path parts
-    return pc.struct_field(field_array, path_parts[1:])
+    return pc.struct_field(field_array, list(field_path[1:]))
