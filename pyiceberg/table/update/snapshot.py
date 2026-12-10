@@ -804,6 +804,13 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
         manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
         if snapshot := self._transaction.table_metadata.snapshot_by_name(name=self._target_branch):
             for manifest_file in snapshot.manifests(io=self._io):
+                if not (
+                    manifest_file.has_added_files()
+                    or manifest_file.has_existing_files()
+                    or manifest_file.added_snapshot_id == self._snapshot_id
+                ):
+                    continue
+
                 # Manifest does not contain rows that match the files to delete partitions
                 if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                     existing_files.append(manifest_file)
@@ -860,6 +867,8 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
             manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
 
             def _get_entries(manifest: ManifestFile) -> list[ManifestEntry]:
+                if not (manifest.has_added_files() or manifest.has_existing_files()):
+                    return []
                 if not manifest_evaluators[manifest.partition_spec_id](manifest):
                     return []
 
