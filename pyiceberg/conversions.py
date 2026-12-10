@@ -585,8 +585,10 @@ def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
 
 
 @from_json.register(BooleanType)
-def _(_: BooleanType, val: bool) -> bool:
+def _(primitive_type: BooleanType, val: Any) -> bool:
     """JSON bool automatically converts into a Python bool."""
+    if not isinstance(val, bool):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
@@ -649,8 +651,10 @@ def _(_: FloatType | DoubleType, val: float) -> float:
 
 
 @from_json.register(StringType)
-def _(_: StringType, val: str) -> str:
+def _(primitive_type: StringType, val: Any) -> str:
     """JSON string serializes into a Python string."""
+    if not isinstance(val, str):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
