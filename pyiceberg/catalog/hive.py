@@ -800,11 +800,15 @@ class HiveCatalog(MetastoreCatalog):
             AlreadyExistsError: If a namespace with the given name already exists.
         """
         database_name = self.identifier_to_database(namespace)
-        hive_database = HiveDatabase(name=database_name, parameters=properties)
+        hive_database = _annotate_namespace(HiveDatabase(name=database_name, parameters=properties), properties)
+        if hive_database.ownerName is None:
+            # Java defaults the owner to the current user, see HiveCatalog#convertToDatabase
+            hive_database.ownerName = getpass.getuser()
+            hive_database.ownerType = PrincipalType.USER
 
         try:
             with self._client as open_client:
-                open_client.create_database(_annotate_namespace(hive_database, properties))
+                open_client.create_database(hive_database)
         except AlreadyExistsException as e:
             raise NamespaceAlreadyExistsError(f"Database {database_name} already exists") from e
 
