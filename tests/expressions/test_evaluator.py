@@ -1338,10 +1338,19 @@ def test_strict_metrics_evaluator_nested_struct_field() -> None:
         null_value_counts={3: 0},
         nan_value_counts=None,
         lower_bounds={3: to_bytes(IntegerType(), 1)},
-        upper_bounds={3: to_bytes(IntegerType(), 7)},
+        upper_bounds={3: to_bytes(IntegerType(), 1)},
     )
 
-    for predicate in [GreaterThan("s.x", 0), LessThan("s.x", 8), NotEqualTo("s.x", 0), NotIn("s.x", {0, 8})]:
+    for predicate in [
+        GreaterThan("s.x", 0),
+        GreaterThanOrEqual("s.x", 1),
+        LessThan("s.x", 2),
+        LessThanOrEqual("s.x", 1),
+        EqualTo("s.x", 1),
+        NotEqualTo("s.x", 0),
+        In("s.x", {1, 2}),
+        NotIn("s.x", {0, 2}),
+    ]:
         assert _StrictMetricsEvaluator(schema, predicate).eval(data_file) == ROWS_MUST_MATCH
 
 
