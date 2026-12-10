@@ -428,6 +428,21 @@ def test_statistics_plan_sort_promotion_yields_to_column_mode(
         assert plan[3].mode == match_metrics_mode(column_mode)
 
 
+def test_statistics_plan_sort_column_keeps_configured_truncate(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    # An explicit column mode wins over the sort promotion, which would otherwise give truncate(16)
+    plan = compute_statistics_plan(
+        schema,
+        {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": "truncate(4)"},
+        sort_order=sort_order,
+        partition_spec=partition_spec,
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 4)
+
+
 def test_statistics_plan_promotes_partition_columns(
     schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
 ) -> None:
@@ -455,6 +470,27 @@ def test_statistics_plan_partition_promotion_overrides_column_mode(
         partition_spec=partition_spec,
     )
     assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_statistics_plan_sort_and_partition_column_is_full() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=2))
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "category"),
+        spec_id=0,
+        schema=schema,
+    )
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    # The column is both a sort column and the source of an order-preserving partition field;
+    # the partition promotion is applied last and forces full metrics
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
 
 
 def test_statistics_plan_promotes_truncate_partition_column() -> None:

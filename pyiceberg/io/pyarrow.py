@@ -3496,6 +3496,8 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     schema = table_metadata.schema()
     file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
 
+    # Uses the table metadata's current spec and sort order, so a file written under an
+    # older spec is evaluated against the current one
     stats_columns = compute_statistics_plan(
         schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
     )
