@@ -460,7 +460,7 @@ class PyArrowFileIO(FileIO):
         if scheme in {"oss"}:
             return self._initialize_oss_fs()
 
-        elif scheme in {"s3", "s3a", "s3n"}:
+        elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
             return self._initialize_s3_fs(netloc)
 
         elif scheme in {"hdfs", "viewfs"}:

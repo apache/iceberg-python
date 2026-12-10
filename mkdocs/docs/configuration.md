@@ -147,6 +147,7 @@ Iceberg works with the concept of a FileIO which is a pluggable module for readi
 - **hdfs**: `PyArrowFileIO`
 - **abfs**, **abfss**: `FsspecFileIO`
 - **oss**: `PyArrowFileIO`
+- **cos**, **cosn**: `PyArrowFileIO`
 - **hf**: `FsspecFileIO`
 
 You can also set the FileIO explicitly:
@@ -207,6 +208,14 @@ Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) 
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 ```
+
+Tencent COS is S3-compatible and uses the same options with `PyArrowFileIO`. Use `cos://` or `cosn://` locations and set:
+
+- `s3.endpoint` to the COS endpoint, for example `https://cos.ap-guangzhou.myqcloud.com`
+- `s3.force-virtual-addressing` to `true`, since COS buckets created after January 2024 only accept virtual-hosted-style access
+- `s3.region`, for example `ap-guangzhou`, since the automatic region lookup only works for AWS buckets
+
+If COS rejects the default integrity checksums, set the environment variables described above.
 
 ### HDFS
 

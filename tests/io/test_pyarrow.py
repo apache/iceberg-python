@@ -5301,6 +5301,17 @@ def test_pyarrow_io_multi_fs() -> None:
         assert isinstance(pyarrow_file_io.new_input("file:///path/to/file")._filesystem, LocalFileSystem)
 
 
+def test_pyarrow_io_tencent_cos_schemes() -> None:
+    pyarrow_file_io = PyArrowFileIO({"s3.region": "ap-guangzhou"})
+
+    with patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.return_value = None
+
+        # Tencent COS is S3-compatible, so both of its schemes resolve to the S3 filesystem
+        for scheme in ["cos", "cosn"]:
+            assert isinstance(pyarrow_file_io.new_input(f"{scheme}://bucket/path/to/file")._filesystem, S3FileSystem)
+
+
 class SomeRetryStrategy(AwsDefaultS3RetryStrategy):
     def __init__(self) -> None:
         super().__init__()
