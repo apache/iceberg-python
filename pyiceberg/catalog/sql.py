@@ -577,25 +577,28 @@ class SqlCatalog(MetastoreCatalog):
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
         prefix = f"{namespace}."
 
-        # The LIKE filter keeps the lookup index-friendly, but LIKE is
-        # case-insensitive on some backends (SQLite) and follows the column
-        # collation on others (MySQL _ci), so it cannot decide the match on
-        # its own. The exact, case-sensitive prefix check therefore happens
-        # in Python on the returned rows, like list_namespaces already does.
-        # This also avoids the SQL substr function, which SQL Server does
-        # not support.
+        # LIKE keeps the lookup index-friendly, but is case-insensitive on some backends (SQLite, MySQL _ci collations),
+        # so the exact prefix check happens in Python. Avoid func.substr, it is not supported by SQL Server.
         with Session(self.engine) as session:
-            tables_stmt = select(IcebergTables.table_namespace).where(
-                IcebergTables.catalog_name == self.name,
-                (IcebergTables.table_namespace == namespace)
-                | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
+            tables_stmt = (
+                select(IcebergTables.table_namespace)
+                .where(
+                    IcebergTables.catalog_name == self.name,
+                    (IcebergTables.table_namespace == namespace)
+                    | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
+                )
+                .distinct()
             )
             if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(tables_stmt)):
                 return True
-            properties_stmt = select(IcebergNamespaceProperties.namespace).where(
-                IcebergNamespaceProperties.catalog_name == self.name,
-                (IcebergNamespaceProperties.namespace == namespace)
-                | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
+            properties_stmt = (
+                select(IcebergNamespaceProperties.namespace)
+                .where(
+                    IcebergNamespaceProperties.catalog_name == self.name,
+                    (IcebergNamespaceProperties.namespace == namespace)
+                    | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
+                )
+                .distinct()
             )
             if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(properties_stmt)):
                 return True
