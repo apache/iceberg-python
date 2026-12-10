@@ -104,6 +104,38 @@ def test_inspect_entries_and_files_with_data_file_without_metrics(catalog: InMem
     assert files[0]["column_sizes"] is None
 
 
+def test_inspect_snapshots_operation_is_null_without_summary(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    tbl = catalog.create_table("default.snapshot_without_summary", schema)
+    tbl.append(pa.table({"x": [1]}, schema=pa.schema([pa.field("x", pa.int64())])))
+    assert tbl.inspect.snapshots().column("operation").to_pylist() == ["append"]
+
+    # The summary is optional in v1, so a snapshot without one has no operation
+    snapshot = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [snapshot]})
+
+    snapshots = tbl.inspect.snapshots()
+    assert snapshots.column("operation").to_pylist() == [None]
+    assert snapshots.column("summary").to_pylist() == [None]
+
+
+@pytest.mark.parametrize("method", ["files", "data_files", "delete_files", "all_files", "all_data_files", "all_delete_files"])
+def test_inspect_files_of_snapshot_without_manifests(catalog: InMemoryCatalog, method: str) -> None:
+    tbl = catalog.create_table("default.no_manifests", Schema(NestedField(1, "x", LongType(), required=False)))
+    tbl.append(pa.table({"x": pa.array([], pa.int64())}))
+
+    assert getattr(tbl.inspect, method)() == tbl.inspect._get_files_schema().empty_table()
+
+
+def test_inspect_all_files_keeps_history_when_current_snapshot_has_no_manifests(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.overwritten_with_empty", Schema(NestedField(1, "x", LongType(), required=False)))
+    tbl.append(pa.table({"x": pa.array([1], pa.int64())}))
+    tbl.overwrite(pa.table({"x": pa.array([], pa.int64())}))
+
+    assert tbl.inspect.files().num_rows == 0
+    assert tbl.inspect.all_files().num_rows == 1
+
+
 @pytest.mark.parametrize("newest_first", [False, True])
 def test_partitions_last_updated_uses_latest_snapshot_regardless_of_order(newest_first: bool) -> None:
     # Manifest entries are visited in manifest order, which is not chronological, so the
@@ -291,3 +323,12 @@ def test_inspect_after_promoting_then_dropping_partition_column(catalog: InMemor
     assert tbl.inspect.manifests().to_pydict()["partition_summaries"][0] == [
         {"contains_null": False, "contains_nan": False, "lower_bound": "10", "upper_bound": "20"}
     ]
+
+
+@pytest.mark.parametrize("method", ["files", "data_files", "delete_files"])
+def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog: InMemoryCatalog, method: str) -> None:
+    tbl = catalog.create_table("default.no_snapshots", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    assert getattr(tbl.inspect, method)().num_rows == 0
+    with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+        getattr(tbl.inspect, method)(snapshot_id=0)

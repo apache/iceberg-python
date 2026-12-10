@@ -129,7 +129,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
     import ray
     from duckdb import DuckDBPyConnection
-    from pyiceberg_core.datafusion import IcebergDataFusionTable
 
     from pyiceberg.catalog import Catalog
     from pyiceberg.catalog.rest.scan_planning import RESTContentFile, RESTDeleteFile, RESTFileScanTask
@@ -2067,52 +2066,6 @@ class Table:
 
         return pl.scan_iceberg(self, **kwargs)
 
-    def __datafusion_table_provider__(self, session: Any | None = None) -> IcebergDataFusionTable:
-        """Return the DataFusion table provider PyCapsule interface.
-
-        To support DataFusion features such as push down filtering, this function will return a PyCapsule
-        interface that conforms to the FFI Table Provider required by DataFusion. From an end user perspective
-        you should not need to call this function directly. Instead you can use ``register_table`` in
-        the DataFusion SessionContext.
-
-        Returns:
-            A PyCapsule DataFusion TableProvider interface.
-
-        Example:
-            ```python
-            from datafusion import SessionContext
-            from pyiceberg.catalog import load_catalog
-            import pyarrow as pa
-            catalog = load_catalog("catalog", type="in-memory")
-            catalog.create_namespace_if_not_exists("default")
-            data = pa.table({"x": [1, 2, 3], "y": [4, 5, 6]})
-            iceberg_table = catalog.create_table("default.test", schema=data.schema)
-            iceberg_table.append(data)
-            ctx = SessionContext()
-            ctx.register_table("test", iceberg_table)
-            ctx.table("test").show()
-            ```
-            Results in
-            ```
-            DataFrame()
-            +---+---+
-            | x | y |
-            +---+---+
-            | 1 | 4 |
-            | 2 | 5 |
-            | 3 | 6 |
-            +---+---+
-            ```
-        """
-        from pyiceberg_core.datafusion import IcebergDataFusionTable
-
-        provider = IcebergDataFusionTable(
-            identifier=self.name(),
-            metadata_location=self.metadata_location,
-            file_io_properties=self.io.properties,
-        ).__datafusion_table_provider__
-        return provider(session)
-
 
 class StaticTable(Table):
     """Load a table directly from a metadata file (i.e., without using a catalog)."""
@@ -2635,11 +2588,15 @@ class DataScan(TableScan):
 
         # Metadata columns are not in the table schema, so the server cannot resolve them
         schema_fields, _ = split_selected_fields(self.table_metadata.schema(), self.selected_fields, self.case_sensitive)
+        has_row_filter = self.row_filter != ALWAYS_TRUE
         request = PlanTableScanRequest(
             snapshot_id=self.snapshot_id,
             select=list(schema_fields) if schema_fields != ("*",) else None,
-            filter=self.row_filter if self.row_filter != ALWAYS_TRUE else None,
+            filter=self.row_filter if has_row_filter else None,
             case_sensitive=self.case_sensitive,
+            # A server may plan only enough files to hold the limit. A row filter can remove rows from those
+            # files, so send the limit only when the scan has no row filter.
+            min_rows_requested=self.limit if not has_row_filter else None,
         )
 
         result = self.catalog._plan_scan_result(self.table_identifier, request)

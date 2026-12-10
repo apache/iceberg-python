@@ -562,6 +562,25 @@ def test_create_and_load_table_on_v0_schema(warehouse: Path) -> None:
     assert "iceberg_type" not in get_columns(catalog.engine)
 
 
+def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
+    catalog = SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
+    catalog.create_namespace("ns", {"comment": "this is a test description"})
+    assert catalog.load_namespace_properties("ns") == {"comment": "this is a test description"}
+
+    # Java's JdbcCatalog.removeProperties deletes the rows and relies on the exists marker
+    with catalog.engine.connect() as conn:
+        conn.execute(
+            text(
+                "DELETE FROM iceberg_namespace_properties "
+                "WHERE catalog_name = 'test' AND namespace = 'ns' AND property_key = 'comment'"
+            )
+        )
+        conn.commit()
+
+    assert catalog.namespace_exists("ns")
+    assert catalog.load_namespace_properties("ns") == {}
+
+
 def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:
     """Concurrent create_namespace requests should raise NamespaceAlreadyExistsError."""
     uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-create-namespace"

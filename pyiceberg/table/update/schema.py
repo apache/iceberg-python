@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyiceberg.exceptions import ResolveError, ValidationError
 from pyiceberg.expressions import literal  # type: ignore
+from pyiceberg.expressions.literals import AboveMax, BelowMin
 from pyiceberg.schema import (
     PartnerAccessor,
     Schema,
@@ -58,6 +59,18 @@ if TYPE_CHECKING:
     from pyiceberg.table import Transaction
 
 TABLE_ROOT_ID = -1
+
+
+def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
+    try:
+        # To make sure that the value is valid for the type
+        default_literal = literal(default_value).to(field_type)
+    except ValueError as e:
+        raise ValueError(f"Invalid default value: {e}") from e
+    # A value outside the type's range converts to a sentinel that holds the type's min or max
+    if isinstance(default_literal, (AboveMax, BelowMin)):
+        raise ValueError(f"Invalid default value: {default_value!r} is out of range for {field_type}")
+    return default_literal.value
 
 
 class _MoveOperation(Enum):
@@ -146,18 +159,26 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         return self
 
     def union_by_name(
-        # TODO: Move TableProperties.DEFAULT_FORMAT_VERSION to separate file and set that as format_version default.
         self,
         new_schema: Schema | pa.Schema,
-        format_version: TableVersion = 2,
+        format_version: TableVersion | None = None,
     ) -> UpdateSchema:
         """Merge new_schema into the existing schema by field name.
 
+        Args:
+            new_schema: The schema to merge, a PyIceberg or a PyArrow schema.
+            format_version: The format version used to convert a PyArrow schema. Defaults to the table's format version.
+
         Raises:
+            UnsupportedPyArrowTypeException: If a PyArrow field has an unsupported type.
             ValueError: When case_sensitive is False and a field lookup searches an existing struct
-                containing two fields with the same lower-case name.
+                containing two fields with the same lower-case name, or when a PyArrow null field is
+                converted with a format version below 3.
         """
         from pyiceberg.catalog import Catalog
+
+        if format_version is None:
+            format_version = self._transaction.table_metadata.format_version
 
         visit_with_partner(
             Catalog._convert_schema_if_needed(new_schema, format_version=format_version),
@@ -219,6 +240,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
             parent_id = parent_field.field_id
 
+            if parent_id in self._deletes:
+                raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
+
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
         if existing_field is not None and existing_field.field_id not in self._deletes:
@@ -229,21 +253,19 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         new_type = assign_fresh_schema_ids(field_type, self.assign_new_column_id)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                initial_default = literal(default_value).to(new_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            initial_default = _to_default_value(default_value, new_type)
         else:
-            initial_default = default_value  # type: ignore
+            initial_default = default_value
 
         if (required and initial_default is None) and not self._allow_incompatible_changes:
             # Table format version 1 and 2 cannot add required column because there is no initial value
             raise ValueError(f"Incompatible change: cannot add required column: {'.'.join(path)}")
 
-        # update tracking for moves
-        self._added_name_to_id[full_name if self._case_sensitive else full_name.lower()] = new_id
-        self._id_to_parent[new_id] = parent_full_path
+        # update tracking for moves, by the path as passed in and by the name in the schema, which can differ
+        parent_name = self._schema.find_column_name(parent_id)
+        for added_name in (full_name, f"{parent_name}.{name}" if parent_name is not None else name):
+            self._added_name_to_id[added_name if self._case_sensitive else added_name.lower()] = new_id
+        self._id_to_parent[new_id] = parent_name or ""
 
         field = NestedField(
             field_id=new_id,
@@ -402,11 +424,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         field = self._schema.find_field(name, self._case_sensitive)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                default_value = literal(default_value).to(field.field_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            default_value = _to_default_value(default_value, field.field_type)
 
         if field.required and default_value == field.write_default:
             # if the change is a noop, allow it even if allowIncompatibleChanges is false
