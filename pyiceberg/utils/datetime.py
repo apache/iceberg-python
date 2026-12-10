@@ -144,6 +144,12 @@ def _utc_offset(offset: str) -> str:
     return "+00:00" if offset in ("Z", "z") else offset
 
 
+def is_utc_timestamptz(timestamptz_str: str) -> bool:
+    """Check that an ISO-8601 timestamp with zone has a UTC offset, like Java's DateTimeUtil.isUTCTimestamptz."""
+    match = ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str)
+    return match is not None and match.group(5).lstrip("+-") in {"Z", "z", "00:00", "00:00:00"}
+
+
 def timestamptz_to_nanos(timestamptz_str: str) -> int:
     """Convert an ISO-8601 formatted timestamp with zone to nanoseconds from 1970-01-01T00:00:00.000000000+00:00."""
     if match := ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str):
@@ -233,6 +239,19 @@ def to_human_timestamptz(timestamp_micros: int) -> str:
 def to_human_timestamp(timestamp_micros: int) -> str:
     """Convert a TimestampType value to human string."""
     return (EPOCH_TIMESTAMP + timedelta(microseconds=timestamp_micros)).isoformat()
+
+
+def to_human_timestamp_ns(timestamp_nanos: int) -> str:
+    """Convert a TimestampNanoType value to human string."""
+    seconds, nanos = divmod(timestamp_nanos, 1_000_000_000)
+    timestamp = (EPOCH_TIMESTAMP + timedelta(seconds=seconds)).isoformat()
+    # Drop trailing zeros of the fraction, like Java's ISO_LOCAL_DATE_TIME
+    return f"{timestamp}.{nanos:09d}".rstrip("0") if nanos else timestamp
+
+
+def to_human_timestamptz_ns(timestamp_nanos: int) -> str:
+    """Convert a TimestamptzNanoType value to human string."""
+    return f"{to_human_timestamp_ns(timestamp_nanos)}+00:00"
 
 
 def micros_to_hours(micros: int) -> int:
