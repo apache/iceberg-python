@@ -877,7 +877,7 @@ catalog:
 <!-- prettier-ignore-start -->
 
 !!! note "Table and namespace descriptions"
-    Use the `comment` property to set the Glue description of a table or a namespace (Glue database), as in the Hive catalog. The `Description` property still works. On create, `comment` wins when both are set. Loading namespace properties returns the description under both keys. On a namespace update, the key that changed wins, changing both keys to different values raises an error, and removing either key clears the description.
+    Use the `comment` property to set the Glue description of a table or a namespace (Glue database), as in the Hive catalog. The legacy `Description` property is still accepted when writing, and loading namespace properties returns the description under `comment`.
     ```python
     catalog.create_namespace("sales", properties={"comment": "Sales data"})
     table = catalog.create_table("sales.orders", schema=schema, properties={"comment": "One row per order"})

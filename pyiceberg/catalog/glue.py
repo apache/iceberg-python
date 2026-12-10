@@ -132,7 +132,7 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
 
-# Table and namespace property used as the Glue description, as in Java's GlueCatalog. "Description" is still read.
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
 GLUE_DESCRIPTION = "comment"
 GLUE_DESCRIPTION_LEGACY = "Description"
 
@@ -298,19 +298,14 @@ def _description_from_properties(properties: Properties) -> str | None:
     return properties.get(GLUE_DESCRIPTION_LEGACY)
 
 
-def _description_from_updates(updates: Properties, current: str | None) -> str | None:
-    if GLUE_DESCRIPTION not in updates or GLUE_DESCRIPTION_LEGACY not in updates:
-        return _description_from_properties(updates)
-    comment, legacy = updates[GLUE_DESCRIPTION], updates[GLUE_DESCRIPTION_LEGACY]
-    # Both keys sent, e.g. loaded properties sent back after an edit: the key that changed wins,
-    # and changing both to different values is an error.
-    if comment == legacy or legacy == current:
-        return comment
-    if comment == current:
-        return legacy
-    raise ValueError(
-        f"Updates set {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values: {comment!r} and {legacy!r}"
-    )
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
+        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
+            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -1013,7 +1008,6 @@ class GlueCatalog(MetastoreCatalog):
         # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
             properties[GLUE_DESCRIPTION] = database["Description"]
-            properties[GLUE_DESCRIPTION_LEGACY] = database["Description"]
 
         return properties
 
@@ -1031,34 +1025,13 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
-
-        # "comment" and "Description" both name the Glue description: updating either sets it, removing either clears it.
-        description_keys = {GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY}
-        # Adjust removals so the summary matches what the next load returns
-        removals = set(removals or set())
-        if description_keys & updates.keys():
-            # e.g. removals={"comment"} with updates={"Description": "x"}: "comment" still loads as "x"
-            removals -= description_keys - updates.keys()
-        elif description_keys & removals:
-            # Removing either key clears the description, so both keys are removed
-            removals |= description_keys & current_properties.keys()
-
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )
-
-        if description_keys & updates.keys():
-            description = _description_from_updates(updates, _description_from_properties(current_properties))
-        elif description_keys & removals:
-            description = None
-        else:
-            description = _description_from_properties(current_properties)
-        for key in description_keys:
-            updated_properties.pop(key, None)
-        if description is not None:
-            updated_properties[GLUE_DESCRIPTION] = description
 
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
         self.glue.update_database(Name=database_name, DatabaseInput=_construct_database_input(database_name, updated_properties))

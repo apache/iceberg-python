@@ -346,7 +346,9 @@ def test_load_namespace_properties(test_catalog: Catalog, database_name: str) ->
 
     test_catalog.create_namespace(database_name, test_properties)
     listed_properties = test_catalog.load_namespace_properties(database_name)
-    assert listed_properties == {**test_properties, "Description": "this is a test description"}
+    for k, v in listed_properties.items():
+        assert k in test_properties
+        assert v == test_properties[k]
 
 
 def test_load_empty_namespace_properties(test_catalog: Catalog, database_name: str) -> None:

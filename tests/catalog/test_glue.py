@@ -592,7 +592,7 @@ def _assert_namespace_description(glue: boto3.client, catalog: GlueCatalog, data
     assert "Description" not in database["Parameters"]
     properties = catalog.load_namespace_properties(database_name)
     assert properties.get("comment") == expected
-    assert properties.get("Description") == expected
+    assert "Description" not in properties
 
 
 @mock_aws
@@ -621,7 +621,7 @@ def test_load_namespace_properties_with_legacy_comment_parameter(_glue: boto3.cl
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
 
     assert test_catalog.load_namespace_properties("only_parameter") == {"comment": "parameter"}
-    assert test_catalog.load_namespace_properties("both") == {"comment": "description", "Description": "description"}
+    assert test_catalog.load_namespace_properties("both") == {"comment": "description"}
 
     # Any update moves the description out of the parameters
     test_catalog.update_namespace_properties("only_parameter", updates={"key": "value"})
@@ -637,10 +637,7 @@ def test_load_namespace_properties_with_legacy_comment_parameter(_glue: boto3.cl
         ({"key": "value"}, set(), "current"),
         ({"comment": "new"}, set(), "new"),
         ({"Description": "new"}, set(), "new"),
-        # Both keys set: the one that changed wins
         ({"comment": "new", "Description": "new"}, set(), "new"),
-        ({"comment": "new", "Description": "current"}, set(), "new"),
-        ({"comment": "current", "Description": "new"}, set(), "new"),
         ({}, {"comment"}, None),
         ({}, {"Description"}, None),
     ],
@@ -660,14 +657,7 @@ def test_update_namespace_description(
 
 
 @mock_aws
-@pytest.mark.parametrize(
-    "edit, expected",
-    [
-        ({"key": "value"}, "current"),
-        ({"comment": "new"}, "new"),
-        ({"Description": "new"}, "new"),
-    ],
-)
+@pytest.mark.parametrize("edit, expected", [({"key": "value"}, "current"), ({"comment": "new"}, "new")])
 def test_update_namespace_description_after_load(
     _glue: boto3.client, moto_endpoint_url: str, database_name: str, edit: Properties, expected: str
 ) -> None:
@@ -680,14 +670,26 @@ def test_update_namespace_description_after_load(
 
 
 @mock_aws
+def test_update_namespace_description_after_load_with_legacy_key(
+    _glue: boto3.client, moto_endpoint_url: str, database_name: str
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(database_name, {"comment": "current"})
+    # The loaded "comment" conflicts with the edited "Description" instead of silently overriding it
+    properties = {**test_catalog.load_namespace_properties(database_name), "Description": "new"}
+    with pytest.raises(ValueError, match="Cannot set both comment and Description to different values"):
+        test_catalog.update_namespace_properties(database_name, updates=properties)
+    _assert_namespace_description(_glue, test_catalog, database_name, "current")
+
+
+@mock_aws
 @pytest.mark.parametrize(
     "properties, removals, updates, removed, updated, missing, expected",
     [
-        # Removing one key removes both
-        ({"comment": "current"}, {"comment"}, {}, {"comment", "Description"}, set(), set(), None),
-        ({"comment": "current"}, {"Description"}, {}, {"comment", "Description"}, set(), set(), None),
-        # The update sets the description, so its alias isn't removed
-        ({"comment": "current"}, {"comment"}, {"Description": "x"}, set(), {"Description"}, set(), "x"),
+        ({"comment": "current"}, {"comment"}, {}, {"comment"}, set(), set(), None),
+        # "Description" is reported as "comment"
+        ({"comment": "current"}, {"Description"}, {}, {"comment"}, set(), set(), None),
+        ({"comment": "current"}, set(), {"Description": "x"}, set(), {"comment"}, set(), "x"),
         ({}, {"comment"}, {}, set(), set(), {"comment"}, None),
     ],
 )
@@ -713,11 +715,21 @@ def test_update_namespace_description_summary(
 
 
 @mock_aws
-def test_update_namespace_description_overlap(_glue: boto3.client, moto_endpoint_url: str, database_name: str) -> None:
+@pytest.mark.parametrize(
+    "removals, updates",
+    [
+        ({"comment"}, {"comment": "x"}),
+        ({"Description"}, {"comment": "x"}),
+        ({"comment"}, {"Description": "x"}),
+    ],
+)
+def test_update_namespace_description_overlap(
+    _glue: boto3.client, moto_endpoint_url: str, database_name: str, removals: set[str], updates: Properties
+) -> None:
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(database_name, {"comment": "current"})
     with pytest.raises(ValueError, match="Updates and deletes have an overlap"):
-        test_catalog.update_namespace_properties(database_name, removals={"comment"}, updates={"comment": "x"})
+        test_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
     _assert_namespace_description(_glue, test_catalog, database_name, "current")
 
 
@@ -725,7 +737,7 @@ def test_update_namespace_description_overlap(_glue: boto3.client, moto_endpoint
 def test_update_namespace_description_conflict(_glue: boto3.client, moto_endpoint_url: str, database_name: str) -> None:
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(database_name, {"comment": "current"})
-    with pytest.raises(ValueError, match="different values"):
+    with pytest.raises(ValueError, match="Cannot set both comment and Description to different values"):
         test_catalog.update_namespace_properties(database_name, updates={"comment": "one", "Description": "two"})
     _assert_namespace_description(_glue, test_catalog, database_name, "current")
 
@@ -798,7 +810,9 @@ def test_load_namespace_properties(_bucket_initialize: None, moto_endpoint_url: 
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(database_name, test_properties)
     listed_properties = test_catalog.load_namespace_properties(database_name)
-    assert listed_properties == {**test_properties, "Description": "this is a test description"}
+    for k, v in listed_properties.items():
+        assert k in test_properties
+        assert v == test_properties[k]
 
 
 @mock_aws
@@ -871,10 +885,7 @@ def test_update_namespace_properties_overlap_update_removal(
     with pytest.raises(ValueError):
         test_catalog.update_namespace_properties(database_name, removals, updates)
     # should not modify the properties
-    assert test_catalog.load_namespace_properties(database_name) == {
-        **test_properties,
-        "Description": "this is a test description",
-    }
+    assert test_catalog.load_namespace_properties(database_name) == test_properties
 
 
 @mock_aws
