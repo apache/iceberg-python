@@ -3855,6 +3855,8 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.
         raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
+    # Uses the table metadata's current spec and sort order, so a file written under an
+    # older spec is evaluated against the current one
     stats_columns = compute_statistics_plan(
         schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
     )
