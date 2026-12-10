@@ -1284,6 +1284,42 @@ def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
 
 
+def test_row_filter_after_integer_promotion_with_nulls(catalog: InMemoryCatalog) -> None:
+    """Promoted integer filters preserve NULL handling across old and new files."""
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_after_integer_promotion_with_nulls"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int32()), "v": pa.array([1, None], pa.int32())}))
+    with table.update_schema() as update:
+        update.update_column("v", LongType())
+    table.append(pa.table({"id": pa.array([3, 4], pa.int32()), "v": pa.array([1, None], pa.int64())}))
+    table = catalog.load_table(identifier)
+
+    for row_filter, expected in [
+        (LessThan("v", 2), [1, 3]),
+        (LessThan("v", 2**31), [1, 3]),
+        (LessThanOrEqual("v", 2**31), [1, 3]),
+        (LessThan("v", 2**40), [1, 3]),
+        (GreaterThan("v", -(2**31) - 1), [1, 3]),
+        (GreaterThanOrEqual("v", -(2**31) - 1), [1, 3]),
+        (GreaterThan("v", -(2**40)), [1, 3]),
+        (GreaterThan("v", 2**31), []),
+        (LessThan("v", -(2**31) - 1), []),
+        (EqualTo("v", 2**31), []),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    table.delete(LessThan("v", 2**40))
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["id"].to_pylist()) == [2, 4]
+
+
 def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:
     """Filters keep the table's types after the promoted column is also renamed."""
     catalog.create_namespace("default")
