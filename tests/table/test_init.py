@@ -2432,14 +2432,18 @@ def test_remove_statistics_update(table_v2_with_statistics: Table) -> None:
 
     assert len(remove_metadata.statistics) == 1
 
-    with pytest.raises(
-        ValueError,
-        match="Statistics with snapshot id 123456789 does not exist",
-    ):
-        update_table_metadata(
-            table_v2_with_statistics.metadata,
-            (RemoveStatisticsUpdate(snapshot_id=123456789),),
-        )
+
+def test_remove_statistics_update_without_file_is_noop(table_v2_with_statistics: Table) -> None:
+    # Removing statistics that do not exist leaves the metadata unchanged, also when repeated
+    new_metadata = update_table_metadata(
+        table_v2_with_statistics.metadata,
+        (
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+        ),
+    )
+
+    assert new_metadata == table_v2_with_statistics.metadata
 
 
 def test_set_partition_statistics_update(table_v2_with_statistics: Table) -> None:
