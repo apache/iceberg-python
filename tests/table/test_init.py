@@ -48,6 +48,7 @@ from pyiceberg.table import (
     StaticTable,
     Table,
     TableIdentifier,
+    TableProperties,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -2872,6 +2873,57 @@ def test_scan_encrypted_table(table_v3_encrypted: Table) -> None:
     assert list(table_v3_encrypted.scan().plan_files()) == []
     assert list(table_v3_encrypted.incremental_append_scan().plan_files()) == []
     assert table_v3_encrypted.scan().to_arrow().num_rows == 0
+
+
+def test_writes_to_encrypted_table_are_rejected(table_v3_encrypted: Table, tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy(update={"location": f"file://{tmp_path}"})
+    df = pa.table({"x": [1, 2, 3]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]))
+
+    for write in [
+        lambda: table_v3_encrypted.append(df),
+        lambda: table_v3_encrypted.overwrite(df),
+        lambda: table_v3_encrypted.delete(AlwaysTrue()),
+        lambda: table_v3_encrypted.transaction().remove_properties(TableProperties.ENCRYPTION_KEY_ID).append(df),
+    ]:
+        with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
+            write()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_dynamic_partition_overwrite_to_encrypted_table_writes_nothing(table_v3_encrypted: Table, tmp_path: Path) -> None:
+    import pyarrow as pa
+
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"), spec_id=0)
+    table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy(
+        update={"location": f"file://{tmp_path}", "partition_specs": [spec]}
+    )
+    df = pa.table({"x": [1, 2, 3]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=False)]))
+
+    with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
+        table_v3_encrypted.dynamic_partition_overwrite(df)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_is_rejected_when_table_is_encrypted_before_a_retry(table_v3: Table) -> None:
+    producer = table_v3.transaction().update_snapshot().fast_append()
+
+    # A retry refreshes the table metadata, then reruns _commit
+    table_v3.metadata = table_v3.metadata.model_copy(
+        update={"properties": {**table_v3.metadata.properties, TableProperties.ENCRYPTION_KEY_ID: "master-1"}}
+    )
+
+    with pytest.raises(NotImplementedError, match="Writing to encrypted tables is not yet supported"):
+        producer._commit()
+
+
+def test_metadata_only_updates_to_encrypted_table_are_allowed(table_v3_encrypted: Table) -> None:
+    transaction = table_v3_encrypted.transaction().set_properties(owner="me")
+
+    assert transaction.table_metadata.properties["owner"] == "me"
 
 
 def test_inspect_encrypted_table(table_v3_encrypted: Table) -> None:
