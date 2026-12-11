@@ -1035,8 +1035,11 @@ class Transaction:
             # keys. Those rows are written back unchanged after the overwrite.
             unchanged_rows = None
             if len(join_cols) > 1:
-                removed_rows = scan_matching(overwrite_filter).to_arrow()
-                unchanged_rows = upsert_util.exclude_keys(removed_rows, rows_to_update, join_cols)
+                kept = [
+                    upsert_util.exclude_keys(pa.Table.from_batches([batch]), rows_to_update, join_cols)
+                    for batch in scan_matching(overwrite_filter).to_arrow_batch_reader()
+                ]
+                unchanged_rows = pa.concat_tables(kept) if kept else None
 
             self.overwrite(
                 rows_to_update,
