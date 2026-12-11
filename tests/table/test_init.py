@@ -1814,6 +1814,34 @@ def test_update_metadata_set_snapshot_ref(table_v2: Table) -> None:
     )
 
 
+def test_update_metadata_set_snapshot_ref_rejects_main_tag(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="main", type="tag", snapshot_id=3051729675574597004)
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, (update,))
+
+
+def test_manage_snapshots_create_tag_main_when_main_is_absent(table_v2: Table) -> None:
+    # Dropping the current snapshot removes main but keeps the other snapshots and refs
+    table_v2.metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[3055729675574597004]),))
+    assert "main" not in table_v2.metadata.refs
+
+    updates = table_v2.manage_snapshots().create_tag(3051729675574597004, "main")._updates
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_set_snapshot_ref_allows_other_tags(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="v1", type="tag", snapshot_id=3051729675574597004)
+
+    new_metadata = update_table_metadata(table_v2.metadata, (update,))
+
+    assert new_metadata.refs["v1"] == SnapshotRef(snapshot_id=3051729675574597004, snapshot_ref_type="tag")
+    assert new_metadata.current_snapshot_id == table_v2.metadata.current_snapshot_id
+    assert new_metadata.snapshot_log == table_v2.metadata.snapshot_log
+
+
 def test_update_remove_snapshots(table_v2: Table) -> None:
     REMOVE_SNAPSHOT = 3051729675574597004
     KEEP_SNAPSHOT = 3055729675574597004
