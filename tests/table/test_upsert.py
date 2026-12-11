@@ -24,14 +24,14 @@ from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, UpsertResult
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.upsert_util import create_match_filter, get_rows_to_update
+from pyiceberg.table.upsert_util import create_match_filter, exclude_keys, get_rows_to_update
 from pyiceberg.transforms import DayTransform
 from pyiceberg.types import IntegerType, NestedField, StringType, StructType, TimestampType
 from tests.catalog.test_base import InMemoryCatalog
@@ -955,3 +955,110 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_create_match_filter_composite_key_is_flat() -> None:
+    source = pa.table({"k1": pa.array([1, 2], type=pa.int32()), "k2": ["a", "b"]})
+
+    assert create_match_filter(source, ["k1", "k2"]) == And(In("k1", [1, 2]), In("k2", ["a", "b"]))
+
+
+def test_exclude_keys_keeps_only_unmatched_composite_keys() -> None:
+    table = pa.table({"k1": [1, 1, 2, 2], "k2": ["a", "b", "a", "b"], "v": [1, 2, 3, 4]})
+    keys = pa.table({"k1": [1, 2], "k2": ["b", "a"]})
+
+    assert exclude_keys(table, keys, ["k1", "k2"]).to_pylist() == [
+        {"k1": 1, "k2": "a", "v": 1},
+        {"k1": 2, "k2": "b", "v": 4},
+    ]
+
+
+def _create_composite_key_table(catalog: Catalog, identifier: str) -> tuple[Table, pa.Schema]:
+    _drop_table(catalog, identifier)
+    schema = Schema(
+        NestedField(1, "k1", IntegerType(), required=True),
+        NestedField(2, "k2", StringType(), required=True),
+        NestedField(3, "v", IntegerType(), required=True),
+        identifier_field_ids=[1, 2],
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field("k1", pa.int32(), nullable=False),
+            pa.field("k2", pa.string(), nullable=False),
+            pa.field("v", pa.int32(), nullable=False),
+        ]
+    )
+    return catalog.create_table(identifier, schema=schema), arrow_schema
+
+
+def test_upsert_composite_key_preserves_rows_outside_source_keys(catalog: Catalog) -> None:
+    tbl, arrow_schema = _create_composite_key_table(
+        catalog, "default.test_upsert_composite_key_preserves_rows_outside_source_keys"
+    )
+    tbl.append(
+        pa.Table.from_pylist(
+            [
+                {"k1": 1, "k2": "a", "v": 1},
+                {"k1": 1, "k2": "b", "v": 2},
+                {"k1": 2, "k2": "a", "v": 3},
+                {"k1": 2, "k2": "b", "v": 4},
+            ],
+            schema=arrow_schema,
+        )
+    )
+    source = pa.Table.from_pylist(
+        [
+            {"k1": 1, "k2": "b", "v": 20},
+            {"k1": 2, "k2": "a", "v": 30},
+            {"k1": 2, "k2": "c", "v": 5},
+        ],
+        schema=arrow_schema,
+    )
+
+    result = tbl.upsert(source)
+
+    assert (result.rows_updated, result.rows_inserted) == (2, 1)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: (row["k1"], row["k2"])) == [
+        {"k1": 1, "k2": "a", "v": 1},
+        {"k1": 1, "k2": "b", "v": 20},
+        {"k1": 2, "k2": "a", "v": 30},
+        {"k1": 2, "k2": "b", "v": 4},
+        {"k1": 2, "k2": "c", "v": 5},
+    ]
+
+
+def test_upsert_composite_key_large_batch(catalog: Catalog) -> None:
+    tbl, arrow_schema = _create_composite_key_table(catalog, "default.test_upsert_composite_key_large_batch")
+    tbl.append(pa.Table.from_pylist([{"k1": i, "k2": f"k{i}", "v": i} for i in range(5000)], schema=arrow_schema))
+    source = pa.Table.from_pylist([{"k1": i, "k2": f"k{i}", "v": i + 10} for i in range(2500, 7500)], schema=arrow_schema)
+
+    result = tbl.upsert(source)
+
+    assert (result.rows_updated, result.rows_inserted) == (2500, 2500)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["k1"]) == [
+        {"k1": i, "k2": f"k{i}", "v": i if i < 2500 else i + 10} for i in range(7500)
+    ]
+
+
+def test_upsert_composite_key_matches_across_files(catalog: Catalog) -> None:
+    tbl, arrow_schema = _create_composite_key_table(catalog, "default.test_upsert_composite_key_matches_across_files")
+    tbl.append(pa.Table.from_pylist([{"k1": 1, "k2": "b", "v": 1}], schema=arrow_schema))
+    tbl.append(
+        pa.Table.from_pylist(
+            [{"k1": 1, "k2": "a", "v": 2}, {"k1": 2, "k2": "b", "v": 3}],
+            schema=arrow_schema,
+        )
+    )
+    source = pa.Table.from_pylist(
+        [{"k1": 1, "k2": "a", "v": 20}, {"k1": 2, "k2": "b", "v": 3}],
+        schema=arrow_schema,
+    )
+
+    result = tbl.upsert(source)
+
+    assert (result.rows_updated, result.rows_inserted) == (1, 0)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: (row["k1"], row["k2"])) == [
+        {"k1": 1, "k2": "a", "v": 20},
+        {"k1": 1, "k2": "b", "v": 1},
+        {"k1": 2, "k2": "b", "v": 3},
+    ]
