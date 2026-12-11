@@ -40,6 +40,7 @@ from pyparsing import (
     ParserElement,
     ParseResults,
     QuotedString,
+    Regex,
     Suppress,
     Word,
     alphanums,
@@ -76,6 +77,7 @@ from pyiceberg.expressions import (
 from pyiceberg.expressions.literals import (
     BooleanLiteral,
     DecimalLiteral,
+    DoubleLiteral,
     Literal,
     LongLiteral,
     StringLiteral,
@@ -119,11 +121,13 @@ def _(result: ParseResults) -> Reference:
 
 boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
 string = sgl_quoted_string.set_name("a quoted string")
+# A number with an exponent is an approximate numeric literal (a double), as in ANSI SQL
+double = Regex(r"[+-]?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+").set_name("a double")
 decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
-literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
+literal = Group((string | double | decimal | integer | boolean).set_name("a literal value"))
 literal_set = Group(
-    (DelimitedList(string) | DelimitedList(decimal) | DelimitedList(integer) | DelimitedList(boolean)).set_name(
+    (DelimitedList(string) | DelimitedList(double | decimal | integer) | DelimitedList(boolean)).set_name(
         "a non-empty list of literals"
     )
 )
@@ -140,6 +144,11 @@ def _(result: ParseResults) -> Literal[bool]:
 @string.set_parse_action
 def _(result: ParseResults) -> Literal[str]:
     return StringLiteral(result[0][1:-1].replace("''", "'"))
+
+
+@double.set_parse_action
+def _(result: ParseResults) -> Literal[float]:
+    return DoubleLiteral(float(result[0]))
 
 
 @decimal.set_parse_action
