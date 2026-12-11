@@ -28,7 +28,7 @@ from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -246,6 +246,25 @@ def test_snapshot_summary_collector(table_schema_simple: Schema) -> None:
         "added-files-size": "1234",
         "added-records": "100",
     }
+
+
+def test_snapshot_summary_collector_dv_content_size(table_schema_simple: Schema) -> None:
+    ssc = SnapshotSummaryCollector()
+    dv = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PUFFIN,
+        record_count=5,
+        file_size_in_bytes=1000,
+        content_offset=4,
+        content_size_in_bytes=20,
+        partition=Record(),
+    )
+    ssc.add_file(dv, schema=table_schema_simple)
+    ssc.remove_file(dv, schema=table_schema_simple)
+
+    summary = ssc.build()
+    assert summary["added-files-size"] == "20"
+    assert summary["removed-files-size"] == "20"
 
 
 @pytest.mark.integration
