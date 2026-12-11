@@ -310,9 +310,12 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         id_to_parent = self._schema._lazy_id_to_parent
         for added_parent_id in self._adds:
             parent_id: int | None = added_parent_id
-            while parent_id is not None:
+            # Duplicate field ids can make the parents form a cycle, so stop at an id seen before
+            seen: set[int] = set()
+            while parent_id is not None and parent_id not in seen:
                 if parent_id == field.field_id:
                     raise ValueError(f"Cannot delete a column that has additions: {full_name}")
+                seen.add(parent_id)
                 parent_id = id_to_parent.get(parent_id)
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")

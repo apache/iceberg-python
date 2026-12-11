@@ -17,6 +17,7 @@
 # pylint:disable=redefined-outer-name
 import json
 import re
+import threading
 import uuid
 from copy import copy
 from pathlib import Path
@@ -955,6 +956,22 @@ def test_delete_struct_with_addition_to_nested_struct(table_v2: Table) -> None:
     update.add_column(("a", "b", "c"), IntegerType())
     with pytest.raises(ValueError, match="Cannot delete a column that has additions: a"):
         update.delete_column("a")
+
+
+def test_delete_column_ends_on_parent_cycle_from_duplicate_ids(table_v2: Table) -> None:
+    # The duplicate id 1 makes fields 1 and 2 each other's parent
+    schema = Schema(
+        NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(1, "c", IntegerType()))))),
+        NestedField(3, "d", IntegerType()),
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "x"), IntegerType())
+    # Run in a thread, so that a regression fails the test instead of hanging it
+    thread = threading.Thread(target=update.delete_column, args=("d",), daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert 3 in update._deletes
 
 
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
