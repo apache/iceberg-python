@@ -151,6 +151,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
+    _IndexByName,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -461,7 +462,7 @@ class PyArrowFileIO(FileIO):
         if scheme in {"oss"}:
             return self._initialize_oss_fs()
 
-        elif scheme in {"s3", "s3a", "s3n"}:
+        elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
             return self._initialize_s3_fs(netloc)
 
         elif scheme in {"hdfs", "viewfs"}:
@@ -3385,6 +3386,18 @@ class ParquetFormatModel(FileFormatModel):
 FileFormatFactory.register(ParquetFormatModel())
 
 
+def _metrics_properties_for_file_schema(properties: Properties, table_schema: Schema, file_schema: Schema) -> Properties:
+    from pyiceberg.table import TableProperties
+
+    file_properties = dict(properties)
+    for field_id in file_schema.field_ids:
+        table_column_name = table_schema.find_column_name(field_id)
+        if col_mode := properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{table_column_name}"):
+            file_column_name = file_schema.find_column_name(field_id)
+            file_properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{file_column_name}"] = col_mode
+    return file_properties
+
+
 def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteTask]) -> Iterator[DataFile]:
     from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
 
@@ -3401,8 +3414,10 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         table_schema = table_metadata.schema()
         if (sanitized_schema := sanitize_column_names(table_schema)) != table_schema:
             file_schema = sanitized_schema
+            file_properties = _metrics_properties_for_file_schema(table_metadata.properties, table_schema, file_schema)
         else:
             file_schema = table_schema
+            file_properties = table_metadata.properties
 
         downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         batches = [
@@ -3426,7 +3441,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         writer = format_model.create_writer(
             fo,
             file_schema,
-            table_metadata.properties,
+            file_properties,
             key_metadata=key_metadata,
             sort_order=table_metadata.sort_order(),
             partition_spec=table_metadata.spec(),
@@ -3556,11 +3571,14 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
+    name_mapping: NameMapping | None = None,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+    If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
+    `requested_schema`.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3568,7 +3586,8 @@ def _check_pyarrow_schema_compatible(
     Raises:
         ValueError: If the schemas are not compatible.
     """
-    name_mapping = requested_schema.name_mapping
+    if name_mapping is None:
+        name_mapping = requested_schema.name_mapping
 
     try:
         provided_schema = pyarrow_to_schema(
@@ -3582,6 +3601,9 @@ def _check_pyarrow_schema_compatible(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
         additional_names = set(provided_schema._name_to_id.keys()) - set(requested_schema._name_to_id.keys())
+        if not additional_names:
+            # The table has every file column, so keep the original error, such as a column the name mapping lacks
+            raise
         raise ValueError(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."
@@ -3604,7 +3626,17 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
+    file_schema = _check_pyarrow_schema_compatible(
+        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+    )
+    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
+    names_by_id: dict[int, list[str]] = {}
+    for name, field_id in visit(file_schema, _IndexByName()).items():
+        names_by_id.setdefault(field_id, []).append(name)
+    for field_id, names in sorted(names_by_id.items()):
+        if len(names) > 1:
+            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
 
     # Uses the table metadata's current spec and sort order, so a file written under an
     # older spec is evaluated against the current one

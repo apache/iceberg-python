@@ -881,6 +881,24 @@ def test_add_column_to_deleted_struct(table_v2: Table) -> None:
         update.add_column(("s", "b"), IntegerType())
 
 
+def test_add_column_to_deleted_list_of_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("l")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: l"):
+        update.add_column(("l", "b"), IntegerType())
+
+
+def test_add_column_to_deleted_map_with_struct_value(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("m")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: m"):
+        update.add_column(("m", "b"), IntegerType())
+
+
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.delete_column("z")
@@ -986,6 +1004,97 @@ def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) ->
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
     with pytest.raises(ValueError, match="Cannot move field points.z to a different struct"):
         update.move_before(("points", "z"), ("struct", "field1"))
+
+
+def test_update_schema_moves_column_properties(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "email", StringType(), required=False),
+        NestedField(2, "n", LongType(), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "lat", DoubleType(), required=False)), required=False),
+    )
+    properties = {"write.metadata.metrics.column.email": "none", "write.metadata.metrics.column.location.lat": "none"}
+    table = catalog.create_table("default.column_properties", schema=schema, properties=properties)
+
+    with table.update_schema() as update:
+        update.rename_column("email", "contact_email")
+        update.rename_column("location", "loc")
+    assert table.properties == {
+        "write.metadata.metrics.column.contact_email": "none",
+        "write.metadata.metrics.column.loc.lat": "none",
+    }
+
+    # The metrics mode still applies to the renamed columns, so only n has a value count
+    table.append(pa.table({"contact_email": ["bob@example.com"], "n": pa.array([1], pa.int64()), "loc": [{"lat": 1.0}]}))
+    assert [task.file.value_counts for task in table.scan().plan_files()] == [{2: 1}]
+
+    # Dropping a column removes its properties, also when a new column takes its name
+    with table.update_schema() as update:
+        update.delete_column("contact_email")
+        update.add_column("contact_email", StringType())
+        update.delete_column("loc")
+    assert catalog.load_table("default.column_properties").properties == {}
+
+
+def test_update_schema_column_properties_in_transaction(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(*(NestedField(field_id, name, LongType(), required=False) for field_id, name in enumerate("abc", start=1)))
+    table = catalog.create_table("default.column_properties", schema=schema)
+    prefixes = [
+        "write.metadata.metrics.column",
+        "write.parquet.bloom-filter-enabled.column",
+        "write.parquet.bloom-filter-fpp.column",
+        "write.parquet.bloom-filter-ndv.column",
+        "write.parquet.stats-enabled.column",
+        "write.parquet.compression-codec.column",
+        "write.parquet.compression-level.column",
+        "write.parquet.dict-encoding-enabled.column",
+    ]
+
+    with table.transaction() as txn:
+        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "B", "c", "missing"]})
+        with txn.update_schema() as update:
+            update.delete_column("a")
+            update.rename_column("b", "a")
+            update.rename_column("c", "missing")
+
+    # The properties of b and c move to their new names, the ones of the dropped a are removed, and B matches no column
+    assert catalog.load_table("default.column_properties").properties == {
+        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("B", "B"), ("missing", "c")]
+    }
+
+
+def test_update_schema_prefers_full_name_column_property(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    lat = NestedField(3, "lat", LongType(), required=False)
+    schema = Schema(NestedField(1, "points", ListType(2, StructType(lat), element_required=False), required=False))
+    full_name = {"write.metadata.metrics.column.points.element.lat": "none"}
+    short_name = {"write.metadata.metrics.column.points.lat": "full"}
+
+    orders = {"default.full_first": {**full_name, **short_name}, "default.short_first": {**short_name, **full_name}}
+    for identifier, column_properties in orders.items():
+        properties = {"write.metadata.metrics.default": "none", **column_properties}
+        table = catalog.create_table(identifier, schema=schema, properties=properties)
+        with table.update_schema() as update:
+            update.rename_column("points", "pts")
+        assert table.properties == {
+            "write.metadata.metrics.default": "none",
+            "write.metadata.metrics.column.pts.element.lat": "none",
+        }
+
+        # The writer applies the full-name key, so lat still has no metrics
+        table.append(pa.table({"pts": [[{"lat": 1}]]}))
+        assert [task.file.value_counts for task in table.scan().plan_files()] == [{}]
+
+    # A short-name key alone moves to the full name, as in Java
+    table = catalog.create_table("default.short_only", schema=schema, properties=short_name)
+    with table.update_schema() as update:
+        update.rename_column("points", "pts")
+    assert table.properties == {"write.metadata.metrics.column.pts.element.lat": "full"}
 
 
 def test_update_column(table_v1: Table, table_v2: Table) -> None:

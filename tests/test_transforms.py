@@ -466,6 +466,21 @@ def test_truncate_integer(type_var: PrimitiveType, input_var: int, expected: int
 
 
 @pytest.mark.parametrize(
+    "type_var,input_var,expected",
+    [
+        (IntegerType(), -(2**31), 2147483296),
+        (IntegerType(), -(2**31) + 100, 2147483296),
+        (IntegerType(), -(2**31) + 1000, -2147483000),
+        (LongType(), -(2**63), 9223372036854775616),
+        (LongType(), -(2**63) + 100, 9223372036854775616),
+        (LongType(), -(2**63) + 1000, -9223372036854775000),
+    ],
+)
+def test_truncate_integer_overflow(type_var: PrimitiveType, input_var: int, expected: int) -> None:
+    assert TruncateTransform(1000).transform(type_var)(input_var) == expected  # type: ignore
+
+
+@pytest.mark.parametrize(
     "input_var,expected",
     [
         (Decimal("12.34"), Decimal("12.30")),
@@ -1042,6 +1057,27 @@ def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) ->
             Decimal("19.24"),
             Decimal("18.14999999999999857891452847979962825775146484374"),
         },
+    )
+
+
+def test_projection_truncate_int_overflow_equal(bound_reference_int: BoundReference) -> None:
+    value = literal(-(2**31)).to(IntegerType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_int, literal=value)) == EqualTo(
+        term="name", literal=2147483296
+    )
+
+
+def test_projection_truncate_int_overflow_in(bound_reference_int: BoundReference) -> None:
+    literals = {literal(-(2**31)).to(IntegerType()), literal(5).to(IntegerType())}
+    assert TruncateTransform(1000).project("name", BoundIn(term=bound_reference_int, literals=literals)) == In(
+        term="name", literals={2147483296, 0}
+    )
+
+
+def test_projection_truncate_long_overflow_equal(bound_reference_long: BoundReference) -> None:
+    value = literal(-(2**63)).to(LongType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_long, literal=value)) == EqualTo(
+        term="name", literal=9223372036854775616
     )
 
 

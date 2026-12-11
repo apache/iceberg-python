@@ -340,6 +340,12 @@ def test_gibberish_table_location_file_io() -> None:
     assert isinstance(load_file_io({}, "gibberish"), PyArrowFileIO)
 
 
+@pytest.mark.parametrize("scheme", ["cos", "cosn"])
+def test_infer_file_io_from_scheme_tencent_cos(scheme: str) -> None:
+    # Tencent COS is S3-compatible, so the S3 backend handles its schemes without a separate dependency
+    assert isinstance(_infer_file_io_from_scheme(f"{scheme}://bucket/path/", {}), PyArrowFileIO)
+
+
 def test_infer_file_io_from_schema_unknown() -> None:
     # When we have an unknown scheme, we would like to know
     with pytest.warns(UserWarning) as w:
