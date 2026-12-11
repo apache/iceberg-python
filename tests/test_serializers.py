@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import gzip
 import json
 import os
 import uuid
@@ -23,9 +24,9 @@ from typing import Any
 import pytest
 from pytest_mock import MockFixture
 
-from pyiceberg.serializers import ToOutputFile
+from pyiceberg.serializers import NOOP_COMPRESSOR, Compressor, FromInputFile, GzipCompressor, ToOutputFile
 from pyiceberg.table import StaticTable
-from pyiceberg.table.metadata import TableMetadataV1
+from pyiceberg.table.metadata import TableMetadataV1, TableMetadataV2
 from pyiceberg.table.update import AssertRefSnapshotId, TableRequirement
 from pyiceberg.typedef import IcebergBaseModel
 
@@ -60,3 +61,30 @@ def test_null_serializer_field() -> None:
     dumped_json = request.model_dump_json()
     expected_json = """{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":null}"""
     assert expected_json in dumped_json
+
+
+@pytest.mark.parametrize(
+    "location,expected_gzip",
+    [
+        ("s3://bucket/metadata/00000-abc.gz.metadata.json", True),
+        ("s3://bucket/metadata/00000-abc.metadata.json.gz", True),
+        ("s3://bucket/metadata/00000-abc.metadata.json", False),
+    ],
+)
+def test_get_compressor_gzip_names(location: str, expected_gzip: bool) -> None:
+    # Java also reads the legacy ".metadata.json.gz" name (TableMetadataParser.Codec.fromFileName)
+    compressor = Compressor.get_compressor(location)
+    assert isinstance(compressor, GzipCompressor) if expected_gzip else compressor is NOOP_COMPRESSOR
+
+
+def test_read_legacy_gz_metadata_name(
+    tmp_path_factory: pytest.TempPathFactory, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    metadata = TableMetadataV2(**example_table_metadata_v2)
+    metadata_location = str(tmp_path_factory.mktemp("metadata") / f"{uuid.uuid4()}.metadata.json.gz")
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(metadata.model_dump_json().encode("utf-8"))
+
+    assert FromInputFile.table_metadata(PyArrowFileIO().new_input(location=metadata_location)) == metadata
