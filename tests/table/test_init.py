@@ -820,6 +820,31 @@ def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path)
         assert static_table.metadata == table_v2.metadata
 
 
+@pytest.mark.parametrize(
+    "version_hint_content,metadata_file",
+    [
+        ("3\n", "v3.metadata.json"),
+        ("3\r\n", "v3.metadata.json"),
+        ("3\nignored second line\n", "v3.metadata.json"),
+        ("v3.metadata.json\n", "v3.metadata.json"),
+        ("some-uuid\n", "some-uuid.metadata.json"),
+    ],
+)
+def test_static_table_version_hint_trailing_newline(
+    table_v2: Table, tmp_path: Path, version_hint_content: str, metadata_file: str
+) -> None:
+    table_root = f"file://{tmp_path}"
+    file_io = load_file_io(location=table_root)
+    metadata_location = f"{table_root}/metadata/{metadata_file}"
+    ToOutputFile.table_metadata(table_v2.metadata, file_io.new_output(metadata_location), overwrite=True)
+    with file_io.new_output(f"{table_root}/metadata/version-hint.text").create(overwrite=True) as f:
+        f.write(version_hint_content.encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(table_root)
+    assert static_table.metadata_location == metadata_location
+    assert static_table.metadata == table_v2.metadata
+
+
 def test_static_table_io_does_not_exist(metadata_location: str) -> None:
     with pytest.raises(ValueError):
         StaticTable.from_metadata(metadata_location, {PY_IO_IMPL: "pyiceberg.does.not.exist.FileIO"})

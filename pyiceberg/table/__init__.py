@@ -2161,8 +2161,10 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
+        content = lines[0].strip() if lines else ""
         if content.endswith(".metadata.json"):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
