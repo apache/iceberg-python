@@ -1219,6 +1219,20 @@ def test_create_database_with_java_owner() -> None:
     assert called_database.parameters == {"property": "true"}
 
 
+def test_create_database_with_java_owner_without_owner_type() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace("default", {"hive.metastore.database.owner": "javaberg"})
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == "javaberg"
+    assert called_database.ownerType is None
+    assert called_database.parameters == {}
+
+
 def test_create_database_defaults_owner_to_current_user() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
