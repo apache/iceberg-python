@@ -324,8 +324,11 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
         elif self.hive2_compatible and isinstance(primitive, TimestamptzType):
             # Hive2 doesn't support timestamp with local time zone
             return "timestamp"
+        elif (hive_type := HIVE_PRIMITIVE_TYPES.get(type(primitive))) is None:
+            # Java's HiveSchemaUtil also rejects the types Hive cannot represent
+            raise TypeError(f"Unsupported type for Hive: {primitive}")
         else:
-            return HIVE_PRIMITIVE_TYPES[type(primitive)]
+            return hive_type
 
 
 class HiveCatalog(MetastoreCatalog):
