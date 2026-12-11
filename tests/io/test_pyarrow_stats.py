@@ -57,6 +57,7 @@ from pyiceberg.io.pyarrow import (
     schema_to_pyarrow,
 )
 from pyiceberg.manifest import DataFile, FileFormat
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, pre_order_visit
 from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import (
@@ -65,13 +66,17 @@ from pyiceberg.table.metadata import (
     TableMetadataV1,
     TableMetadataV2,
 )
+from pyiceberg.table.sorting import SortField, SortOrder
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BooleanType,
     FloatType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
+    TimestampType,
 )
 from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, time_to_micros
 
@@ -367,6 +372,235 @@ def test_metrics_mode_parsing() -> None:
     with pytest.raises(ValueError) as exc_info:
         match_metrics_mode("trUncatE(0)")
     assert "Truncation length must be larger than 0" in str(exc_info.value)
+
+
+@pytest.fixture(scope="module")
+def schema_with_sort_and_partition() -> tuple[Schema, SortOrder, PartitionSpec]:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+        NestedField(3, "name", StringType(), False),
+        NestedField(4, "ts", TimestampType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=3))
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "category"),
+        PartitionField(4, 1001, DayTransform(), "ts_day"),
+        PartitionField(1, 1002, BucketTransform(16), "id_bucket"),
+        spec_id=0,
+        schema=schema,
+    )
+    return schema, sort_order, partition_spec
+
+
+def test_statistics_plan_promotes_sort_column(schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec]) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    for default_mode in ["none", "counts"]:
+        plan = compute_statistics_plan(
+            schema, {"write.metadata.metrics.default": default_mode}, sort_order=sort_order, partition_spec=partition_spec
+        )
+        assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 16)
+
+    # A configured mode that already includes bounds is kept as is
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "truncate(32)"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 32)
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "full"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_statistics_plan_sort_promotion_yields_to_column_mode(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    for column_mode in ["none", "counts"]:
+        plan = compute_statistics_plan(
+            schema,
+            {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": column_mode},
+            sort_order=sort_order,
+            partition_spec=partition_spec,
+        )
+        assert plan[3].mode == match_metrics_mode(column_mode)
+
+
+def test_statistics_plan_sort_column_keeps_configured_truncate(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    # An explicit column mode wins over the sort promotion, which would otherwise give truncate(16)
+    plan = compute_statistics_plan(
+        schema,
+        {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": "truncate(4)"},
+        sort_order=sort_order,
+        partition_spec=partition_spec,
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 4)
+
+
+def test_statistics_plan_promotes_partition_columns(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    # Identity and day transforms preserve order, so their source columns are forced to full
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[4].mode == MetricsMode(MetricModeTypes.FULL)
+    # Bucket does not preserve order, so its source column is not promoted
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_partition_promotion_overrides_column_mode(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    plan = compute_statistics_plan(
+        schema,
+        {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.category": "none"},
+        sort_order=sort_order,
+        partition_spec=partition_spec,
+    )
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_statistics_plan_sort_and_partition_column_is_full() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=2))
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "category"),
+        spec_id=0,
+        schema=schema,
+    )
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    # The column is both a sort column and the source of an order-preserving partition field;
+    # the partition promotion is applied last and forces full metrics
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_promotes_truncate_partition_column() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, TruncateTransform(10), "category_trunc"),
+        spec_id=0,
+        schema=schema,
+    )
+
+    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"}, partition_spec=partition_spec)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_without_sort_order_and_spec_unchanged(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, _, _ = schema_with_sort_and_partition
+
+    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"})
+    for field_id in [1, 2, 3, 4]:
+        assert plan[field_id].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_bucket_sort_field_not_promoted() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "name", StringType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=1, transform=BucketTransform(16)))
+
+    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_promoted_columns_collect_bounds() -> None:
+    table_metadata = TableMetadataUtil.parse_obj(
+        {
+            "format-version": 2,
+            "location": "s3://bucket/test/location",
+            "last-column-id": 3,
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [
+                        {"id": 1, "name": "id", "required": False, "type": "long"},
+                        {"id": 2, "name": "category", "required": False, "type": "string"},
+                        {"id": 3, "name": "name", "required": False, "type": "string"},
+                    ],
+                },
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [
+                {
+                    "spec-id": 0,
+                    "fields": [
+                        {"source-id": 2, "field-id": 1000, "name": "category", "transform": "identity"},
+                        {"source-id": 1, "field-id": 1001, "name": "id_bucket", "transform": "bucket[16]"},
+                    ],
+                },
+            ],
+            "default-sort-order-id": 1,
+            "sort-orders": [
+                {
+                    "order-id": 1,
+                    "fields": [{"source-id": 3, "transform": "identity", "direction": "asc", "null-order": "nulls-last"}],
+                },
+            ],
+            "properties": {"write.metadata.metrics.default": "none"},
+        }
+    )
+    schema = table_metadata.schema()
+
+    table = pa.Table.from_pydict(
+        {
+            "id": [1, 2, 3],
+            "category": ["bbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccc"],
+            "name": ["zzzzzzzzzzzzzzzzzzzz", "aaaaaaaaaaaaaaaaaaaa", "mmmmmmmmmmmmmmmmmmmm"],
+        },
+        schema=schema_to_pyarrow(schema),
+    )
+    metadata_collector: list[Any] = []
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(
+            schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
+        ),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    # The identity partition column collects full bounds, the sort column truncated bounds,
+    # and the bucket partition column collects no bounds at all
+    assert datafile.lower_bounds[2].decode() == "aaaaaaaaaaaaaaaaaaaa"
+    assert datafile.upper_bounds[2].decode() == "cccccccccccccccccccc"
+    assert datafile.lower_bounds[3].decode() == "aaaaaaaaaaaaaaaa"
+    assert datafile.upper_bounds[3].decode() == "zzzzzzzzzzzzzzz{"
+    assert 1 not in datafile.lower_bounds
+    assert 1 not in datafile.upper_bounds
 
 
 def test_metrics_mode_none() -> None:
