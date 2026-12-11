@@ -89,8 +89,9 @@ Iceberg tables support table properties to configure table behavior.
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
 | `write.avro.compression-codec`           | `{gzip,zstd,snappy}`               | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
-| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Nested fields collect at most counts |
+| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
 | `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
+| `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
 | `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. The default of 0 disables them          |
 | `write.metadata.previous-versions-max`   | Integer                            | 100                        | The max number of previous version metadata files to keep before deleting after commit.                                                              |
 | `write.metadata.delete-after-commit.enabled` | Boolean                        | False                      | Whether to automatically delete old *tracked* metadata files after each table commit. It will retain a number of the most recent metadata files, which can be set using property `write.metadata.previous-versions-max`. |
@@ -146,6 +147,7 @@ Iceberg works with the concept of a FileIO which is a pluggable module for readi
 - **hdfs**: `PyArrowFileIO`
 - **abfs**, **abfss**: `FsspecFileIO`
 - **oss**: `PyArrowFileIO`
+- **cos**, **cosn**: `PyArrowFileIO`
 - **hf**: `FsspecFileIO`
 
 You can also set the FileIO explicitly:
@@ -206,6 +208,14 @@ Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) 
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 ```
+
+Tencent COS is S3-compatible and uses the same options with `PyArrowFileIO`. Use `cos://` or `cosn://` locations and set:
+
+- `s3.endpoint` to the COS endpoint, for example `https://cos.ap-guangzhou.myqcloud.com`
+- `s3.force-virtual-addressing` to `true`, since COS buckets created after January 2024 only accept virtual-hosted-style access
+- `s3.region`, for example `ap-guangzhou`, since the automatic region lookup only works for AWS buckets
+
+If COS rejects the default integrity checksums, set the environment variables described above.
 
 ### HDFS
 
@@ -876,6 +886,20 @@ catalog:
 
 !!! warning "Removed Properties"
     The properties `profile_name`, `region_name`, `aws_access_key_id`, `aws_secret_access_key`, and `aws_session_token` were deprecated and removed in 0.8.0
+
+<!-- prettier-ignore-end -->
+
+<!-- prettier-ignore-start -->
+
+!!! note "Table and namespace descriptions"
+    Use the `comment` property to set the Glue description of a table or a namespace (Glue database), as in the Hive catalog. The legacy `Description` property is still accepted when writing, and loading namespace properties returns the description under `comment`.
+    ```python
+    catalog.create_namespace("sales", properties={"comment": "Sales data"})
+    table = catalog.create_table("sales.orders", schema=schema, properties={"comment": "One row per order"})
+    catalog.update_namespace_properties("sales", updates={"comment": "Sales and refunds"})
+    with table.transaction() as tx:
+        tx.set_properties(comment="One row per order line")
+    ```
 
 <!-- prettier-ignore-end -->
 
