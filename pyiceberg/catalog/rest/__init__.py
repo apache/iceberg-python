@@ -901,7 +901,7 @@ class RestCatalog(Catalog):
         if isinstance(response, PlanCancelled):
             raise RuntimeError("Received status: cancelled")
 
-        # The fetchPlanningResult response has no plan-id, so keep the one from the submit response.
+        # The _fetch_planning_result response has no plan-id, so keep the one from the submit response.
         plan_id = response.plan_id
         if isinstance(response, PlanSubmitted):
             if not plan_id:
@@ -913,11 +913,10 @@ class RestCatalog(Catalog):
 
         try:
             tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
-        except Exception:
-            # Release the plan tasks that the server still holds for this plan.
+        finally:
+            # Release the plan on the server after the tasks are fetched or the fetch fails, as Java does.
             if plan_id:
                 self._cancel_planning(identifier, plan_id)
-            raise
         return PlannedScanResult(
             tasks=tasks,
             storage_credentials=response.storage_credentials,

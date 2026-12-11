@@ -512,6 +512,8 @@ def test_plan_scan_with_pagination(rest_scan_catalog: RestCatalog, requests_mock
         status_code=200,
     )
 
+    requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123", status_code=204)
+
     row_filter = EqualTo("x", 1)
     request = PlanTableScanRequest(filter=row_filter)
 
@@ -522,6 +524,12 @@ def test_plan_scan_with_pagination(rest_scan_catalog: RestCatalog, requests_mock
     assert tasks[1].file.file_path == "s3://bucket/tbl/data/file2.parquet"
     assert tasks[0].residual == AlwaysTrue()
     assert tasks[1].residual == row_filter
+    # The client cancels the plan once, after it fetches the last plan task.
+    assert [(r.method, r.path) for r in requests_mock.request_history if r.path != "/v1/config"] == [
+        ("POST", "/v1/namespaces/db/tables/tbl/plan"),
+        ("POST", "/v1/namespaces/db/tables/tbl/tasks"),
+        ("DELETE", "/v1/namespaces/db/tables/tbl/plan/plan-123"),
+    ]
 
 
 def test_plan_scan_with_delete_files(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
@@ -796,7 +804,7 @@ def test_plan_scan_cancels_plan_when_fetching_plan_tasks_fails(rest_scan_catalog
         json={"status": "submitted", "plan-id": "plan-123"},
         status_code=200,
     )
-    # The completed fetchPlanningResult response has no plan-id.
+    # The completed _fetch_planning_result response has no plan-id.
     requests_mock.get(
         f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123",
         json={
