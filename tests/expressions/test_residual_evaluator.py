@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from pyiceberg.expressions import (
@@ -37,6 +40,7 @@ from pyiceberg.expressions import (
     NotStartsWith,
     Or,
     StartsWith,
+    UnboundPredicate,
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.expressions.visitors import ResidualVisitor, residual_evaluator_of
@@ -98,6 +102,42 @@ def test_residual_visitor_preserves_public_eval_api() -> None:
 
     assert visitor.eval(Record(1)) == AlwaysTrue()
     assert visitor.eval(Record(0)) == AlwaysFalse()
+
+
+def test_residual_evaluator_reuses_in_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    schema = Schema(NestedField(1, "key", IntegerType()))
+    spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "key_part"))
+    bind = In.bind
+    bound_fields: list[str] = []
+
+    def track_bind(predicate: In, schema: Schema, case_sensitive: bool = True) -> BooleanExpression:
+        bound_fields.append(schema.fields[0].name)
+        return bind(predicate, schema, case_sensitive)
+
+    monkeypatch.setattr(In, "bind", track_bind)
+    predicate = In("key", range(4_000))
+    evaluator = residual_evaluator_of(spec=spec, expr=predicate, case_sensitive=True, schema=schema)
+
+    assert evaluator.residual_for(Record(10)) == AlwaysTrue()
+    assert evaluator.residual_for(Record(4_000)) == AlwaysFalse()
+    assert evaluator.residual_for(Record(None)) is predicate
+    assert bound_fields == ["key", "key_part", "key_part"]
+
+
+def test_residual_visitor_isolates_concurrent_partitions() -> None:
+    barrier = Barrier(2, timeout=5)
+
+    class ConcurrentResidualVisitor(ResidualVisitor):
+        def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
+            barrier.wait()
+            return super().visit_unbound_predicate(predicate)
+
+    schema = Schema(NestedField(1, "key", IntegerType()))
+    spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "key_part"))
+    visitor = ConcurrentResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=EqualTo("key", 1))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(visitor.eval, [Record(1), Record(2)])) == [AlwaysTrue(), AlwaysFalse()]
 
 
 def test_residual_visitor_subclass_can_customize_evaluation() -> None:

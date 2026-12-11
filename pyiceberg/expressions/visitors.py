@@ -17,7 +17,8 @@
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
-from functools import singledispatch
+from copy import copy
+from functools import cached_property, singledispatch
 from typing import (
     Any,
     Generic,
@@ -1868,6 +1869,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         return (nan_count := self.nan_counts.get(field_id)) is not None and nan_count > 0
 
 
+_ResidualProjections = tuple[tuple[BooleanExpression | None, BooleanExpression | None], ...]
+
+
 class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
     """Find residuals for an expression using partition values.
 
@@ -1895,10 +1899,22 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         self.case_sensitive = case_sensitive
         self.expr = expr
         self.partition_schema = Schema(*spec.partition_type(schema).fields)
+        self._bindings: dict[int, BooleanExpression] = {}
+        self._projections: dict[int, _ResidualProjections] = {}
+
+    @cached_property
+    def _prepared(self) -> tuple[dict[int, BooleanExpression], dict[int, _ResidualProjections]]:
+        # Prepare on the first evaluation so binding errors still surface from eval().
+        preparation = _PrepareResiduals(self)
+        if not self.spec.is_unpartitioned():
+            visit(self.expr, preparation)
+        return preparation.bindings, preparation.projections
 
     def eval(self, partition_data: Record) -> BooleanExpression:
-        self.struct = partition_data
-        return visit(self.expr, visitor=self)
+        visitor = copy(self)
+        visitor._bindings, visitor._projections = self._prepared
+        visitor.struct = partition_data
+        return visit(self.expr, visitor=visitor)
 
     def visit_true(self) -> BooleanExpression:
         return AlwaysTrue()
@@ -2011,36 +2027,45 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         also be eliminated if the inclusive projection evaluates to false.
 
         """
-        parts = self.spec.fields_by_source_id(predicate.term.ref().field.field_id)
-        if parts == []:
-            return predicate
-
-        for part in parts:
-            if isinstance(self._eval_projection(part.transform.strict_project(part.name, predicate)), AlwaysTrue):
+        projections = self._projections.get(id(predicate))
+        if projections is None:
+            projections = self._bind_projections(predicate)
+        for strict, inclusive in projections:
+            if isinstance(self._eval_projection(strict), AlwaysTrue):
                 return AlwaysTrue()
 
-            if isinstance(self._eval_projection(part.transform.project(part.name, predicate)), AlwaysFalse):
+            if isinstance(self._eval_projection(inclusive), AlwaysFalse):
                 return AlwaysFalse()
 
         return predicate
 
-    def _eval_projection(self, projection: UnboundPredicate | None) -> BooleanExpression | None:
-        if projection is None:
-            return None
+    def _bind_projections(self, predicate: BoundPredicate) -> _ResidualProjections:
+        parts = self.spec.fields_by_source_id(predicate.term.ref().field.field_id)
+        return tuple(
+            (
+                self._bind_projection(part.transform.strict_project(part.name, predicate)),
+                self._bind_projection(part.transform.project(part.name, predicate)),
+            )
+            for part in parts
+        )
 
-        bound = projection.bind(self.partition_schema, case_sensitive=self.case_sensitive)
-        if not isinstance(bound, BoundPredicate):
-            # if the result is not a predicate, then it must be a constant like alwaysTrue or alwaysFalse
-            return bound
+    def _bind_projection(self, projection: UnboundPredicate | None) -> BooleanExpression | None:
+        return projection.bind(self.partition_schema, case_sensitive=self.case_sensitive) if projection is not None else None
+
+    def _eval_projection(self, projection: BooleanExpression | None) -> BooleanExpression | None:
+        if not isinstance(projection, BoundPredicate):
+            return projection
 
         # A NULL partition value only decides null checks; leave other predicates to the reader's NULL semantics
-        if bound.as_unbound not in (IsNull, NotNull) and bound.term.eval(self.struct) is None:
+        if projection.as_unbound not in (IsNull, NotNull) and projection.term.eval(self.struct) is None:
             return None
 
-        return super().visit_bound_predicate(bound)
+        return super().visit_bound_predicate(projection)
 
     def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
-        bound = predicate.bind(self.schema, case_sensitive=self.case_sensitive)
+        bound = self._bindings.get(id(predicate))
+        if bound is None:
+            bound = predicate.bind(self.schema, case_sensitive=self.case_sensitive)
 
         if isinstance(bound, BoundPredicate):
             bound_residual = self.visit_bound_predicate(predicate=bound)
@@ -2053,6 +2078,31 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
 
         # if binding didn't result in a Predicate, return the expression
         return bound
+
+
+class _PrepareResiduals(BindVisitor):
+    def __init__(self, residual: ResidualVisitor) -> None:
+        super().__init__(residual.schema, residual.case_sensitive)
+        self.residual = residual
+        self.bindings: dict[int, BooleanExpression] = {}
+        self.projections: dict[int, _ResidualProjections] = {}
+
+    def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
+        # Identity keys avoid hashing all literals in set predicates. The original
+        # expression and the bindings keep the predicates alive during evaluation.
+        key = id(predicate)
+        if key not in self.bindings:
+            bound = super().visit_unbound_predicate(predicate)
+            self.bindings[key] = bound
+            if isinstance(bound, BoundPredicate):
+                self.visit_bound_predicate(bound)
+        return predicate
+
+    def visit_bound_predicate(self, predicate: BoundPredicate) -> BooleanExpression:
+        key = id(predicate)
+        if key not in self.projections:
+            self.projections[key] = self.residual._bind_projections(predicate)
+        return predicate
 
 
 class ResidualEvaluator(ResidualVisitor):
