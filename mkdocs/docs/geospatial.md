@@ -1,6 +1,6 @@
 # Geospatial Types
 
-PyIceberg can read `geometry` and `geography` columns in existing Iceberg format version 3 tables.
+PyIceberg can read `geometry` and `geography` columns from Iceberg tables.
 
 ## Overview
 
@@ -13,14 +13,14 @@ Both types store values as WKB (Well-Known Binary) bytes.
 
 ## Requirements
 
-- An existing Iceberg format version 3 table containing geospatial columns. Create and populate the table with an engine that supports geospatial writes, such as Spark with geospatial support enabled.
-- For the scan example, install PyArrow and GeoArrow support with `pip install "pyiceberg[pyarrow,geoarrow]"`.
+- An existing Iceberg table in format version 3 or later that contains geospatial columns. Create and populate the table with an engine that supports geospatial writes, such as Spark with geospatial support enabled.
+- The scan example requires PyArrow and GeoArrow support. Install them with `pip install "pyiceberg[pyarrow,geoarrow]"`.
 
 ## Usage
 
 ### Reading an Existing Table
 
-This example assumes the [default catalog](configuration.md#catalogs) contains an Iceberg v3 table named `db.spatial_table` with `location` and `boundary` columns.
+This example assumes the [default catalog](configuration.md#catalogs) contains an Iceberg table named `db.spatial_table` with `location` and `boundary` columns.
 
 ```python
 from pyiceberg.catalog import load_catalog
@@ -31,7 +31,7 @@ spatial_data = table.scan(selected_fields=("location", "boundary")).to_arrow()
 print(spatial_data.schema)
 ```
 
-With the GeoArrow extra installed, the returned PyArrow table represents the geospatial columns as `geoarrow.wkb` extension types.
+With the GeoArrow extra installed, the returned PyArrow table represents the geospatial columns as `geoarrow.wkb` extension types. Without `geoarrow-types`, converting the table schema to Arrow gives `large_binary` for geospatial columns. Scanning geospatial Parquet columns in that configuration can raise `ResolveError`.
 
 ### Declaring Columns
 
