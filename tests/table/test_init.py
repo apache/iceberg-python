@@ -3264,6 +3264,104 @@ def test_table_to_polars_forwards_kwargs(table_v2: Table, monkeypatch: pytest.Mo
     )
 
 
+@pytest.mark.parametrize("upgrade_to_v2", [False, True])
+def test_dynamic_partition_overwrite_with_void_partition_field(catalog: Catalog, upgrade_to_v2: bool) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "region", StringType(), required=False),
+        NestedField(3, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="region"),
+    )
+    table = catalog.create_table(
+        f"default.dynamic_overwrite_void_{upgrade_to_v2}",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"category": ["A", "A", "B"], "region": ["us", "eu", "eu"], "value": [1, 2, 3]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    with table.update_spec() as update:
+        update.remove_field("region")
+    if upgrade_to_v2:
+        with table.transaction() as tx:
+            tx.upgrade_table_version(2)
+
+    table.dynamic_partition_overwrite(pa.table({"category": ["A"], "region": ["us"], "value": [100]}, schema=schema.as_arrow()))
+
+    rows = sorted(zip(*table.scan().to_arrow().to_pydict().values(), strict=True))
+    assert rows == [("A", "us", 100), ("B", "eu", 3)]
+
+
+def test_dynamic_partition_overwrite_with_leading_void_partition_field(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "region", StringType(), required=False),
+        NestedField(3, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="region"),
+    )
+    table = catalog.create_table(
+        "default.dynamic_overwrite_leading_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"category": ["A", "B"], "region": ["us", "eu"], "value": [1, 2]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    with table.update_spec() as update:
+        update.remove_field("category")
+
+    table.dynamic_partition_overwrite(pa.table({"category": ["C"], "region": ["eu"], "value": [200]}, schema=schema.as_arrow()))
+
+    rows = sorted(zip(*table.scan().to_arrow().to_pydict().values(), strict=True))
+    assert rows == [("A", "us", 1), ("C", "eu", 200)]
+
+
+def test_dynamic_partition_overwrite_all_void_partition_fields_raises(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+    )
+    table = catalog.create_table(
+        "default.dynamic_overwrite_all_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    with table.update_spec() as update:
+        update.remove_field("category")
+
+    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table."):
+        table.dynamic_partition_overwrite(pa.table({"category": ["A"], "value": [1]}, schema=schema.as_arrow()))
+
+
 def test_dynamic_partition_overwrite_after_update_spec_in_transaction(catalog: Catalog) -> None:
     """Partition the new files with the spec staged in the transaction, not the committed one."""
     import pyarrow as pa
@@ -3317,3 +3415,48 @@ def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Ca
     result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
     assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
     assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
+
+
+def test_dynamic_partition_overwrite_after_remove_field_with_void_field_in_transaction(catalog: Catalog) -> None:
+    """Ensure staged spec removal alongside an existing void field uses the transaction's spec."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "p", StringType(), required=False),
+        NestedField(2, "q", StringType(), required=False),
+        NestedField(3, "r", StringType(), required=False),
+        NestedField(4, "id", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="p"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="q"),
+        PartitionField(source_id=3, field_id=1002, transform=IdentityTransform(), name="r"),
+    )
+    table = catalog.create_table(
+        "default.overwrite_staged_remove_with_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"p": ["A", "B", "C"], "q": ["X", "Y", "Z"], "r": ["U", None, "V"], "id": [1, 2, 3]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    table.update_spec().remove_field("q").commit()
+    table.transaction().upgrade_table_version(2).commit_transaction()
+
+    with table.transaction() as tx:
+        tx.update_spec().remove_field("p").commit()
+        tx.dynamic_partition_overwrite(
+            pa.table(
+                {"p": ["N"], "q": ["Q"], "r": ["U"], "id": [100]},
+                schema=schema.as_arrow(),
+            )
+        )
+
+    ids = sorted(row["id"] for row in table.scan().to_arrow().to_pylist())
+    assert ids == [2, 3, 100]
