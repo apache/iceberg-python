@@ -1690,6 +1690,21 @@ with table.manage_snapshots() as ms:
 
 PyIceberg provides table maintenance operations through the `table.maintenance` API. This provides a clean interface for performing maintenance tasks like snapshot expiration.
 
+### Compute Partition Statistics
+
+Compute the partition statistics of a snapshot, write them to a Parquet file in the metadata directory, and register the file in the table metadata. The current snapshot is used by default:
+
+```python
+partition_statistics_file = table.maintenance.compute_partition_statistics()
+
+# Or for a specific snapshot
+partition_statistics_file = table.maintenance.compute_partition_statistics(snapshot_id=12345)
+```
+
+If the snapshot already has a partition statistics file, that file is returned and nothing is written. Otherwise the statistics are computed from the manifests of the snapshot, without reusing the file of an earlier snapshot, and `total_record_count` is left empty.
+
+Format version 3 tables, UUID partition fields and tables whose `write.format.default` is not Parquet are not supported yet. Historical partition fields that share a name under different field IDs raise `ValueError`.
+
 ### Snapshot Expiration
 
 Expire old snapshots to clean up table metadata and reduce storage costs:

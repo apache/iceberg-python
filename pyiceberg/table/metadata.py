@@ -39,6 +39,7 @@ from pyiceberg.table.sorting import (
     assign_fresh_sort_order_ids,
 )
 from pyiceberg.table.statistics import PartitionStatisticsFile, StatisticsFile
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import (
     EMPTY_DICT,
     IcebergBaseModel,
@@ -325,13 +326,20 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
         # Collect all the fields
         struct_fields = {field.field_id: field for spec in selected_specs for field in spec.fields}
+        # A v1 table removes a partition field by making it void, so its type comes from the last transform that is not void
+        transforms = {
+            field.field_id: field.transform
+            for spec in selected_specs
+            for field in spec.fields
+            if not isinstance(field.transform, VoidTransform)
+        }
 
         nested_fields = []
         # Sort them by field_id in order to get a deterministic output
         for field_id in sorted(struct_fields):
             field = struct_fields[field_id]
             source_type = self._resolve_field_type(field.source_id)
-            result_type = field.transform.result_type(source_type)
+            result_type = transforms.get(field_id, field.transform).result_type(source_type)
             nested_fields.append(NestedField(field_id=field.field_id, name=field.name, type=result_type, required=False))
 
         return StructType(*nested_fields)

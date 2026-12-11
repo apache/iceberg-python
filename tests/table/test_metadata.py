@@ -1108,6 +1108,22 @@ def test_specs_struct_resolves_dropped_partition_source_from_historical_schemas(
     )
 
 
+def test_specs_struct_keeps_type_of_removed_v1_partition_field(example_table_metadata_v1: dict[str, Any]) -> None:
+    # A v1 table removes a partition field by replacing its transform with void, under the same field ID
+    table_metadata = TableMetadataV1(
+        **{
+            **example_table_metadata_v1,
+            "partition-specs": [
+                {"spec-id": 0, "fields": [{"name": "x_bucket", "transform": "bucket[8]", "source-id": 1, "field-id": 1000}]},
+                {"spec-id": 1, "fields": [{"name": "x_bucket", "transform": "void", "source-id": 1, "field-id": 1000}]},
+            ],
+            "default-spec-id": 1,
+        }
+    )
+
+    assert table_metadata.specs_struct() == StructType(NestedField(1000, "x_bucket", IntegerType(), required=False))
+
+
 def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas() -> None:
     table_metadata = TableMetadataV2(
         location="s3://bucket/test/location",
