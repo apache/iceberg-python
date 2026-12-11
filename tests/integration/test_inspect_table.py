@@ -786,11 +786,18 @@ def test_inspect_metadata_log_entries(
     except NoSuchTableError:
         pass
 
-    tbl = _create_table(session_catalog, identifier, properties={"format-version": format_version})
+    tbl = _create_table(session_catalog, identifier, properties={"format-version": format_version, "key1": "value1"})
+    initial_properties = dict(tbl.metadata.properties)
 
-    # Write some data
+    # Write some data and update properties
     tbl.append(arrow_table_with_null)
+    with tbl.transaction() as tx:
+        tx.set_properties({"key2": "value2"})
+    updated_properties = dict(tbl.metadata.properties)
     tbl.append(arrow_table_with_null)
+    with tbl.transaction() as tx:
+        tx.remove_properties("key1")
+    final_properties = dict(tbl.metadata.properties)
     tbl.append(arrow_table_with_null)
 
     df = tbl.inspect.metadata_log_entries()
@@ -798,18 +805,37 @@ def test_inspect_metadata_log_entries(
     lhs = df.to_pandas()
     rhs = spark_df.toPandas()
 
+    assert "properties" in df.column_names
+    assert [dict(props) for props in df["properties"].to_pylist()] == [
+        initial_properties,
+        initial_properties,
+        updated_properties,
+        updated_properties,
+        final_properties,
+        final_properties,
+    ]
+
+    shared_columns = [column for column in df.column_names if column in spark_df.columns]
+    comparable_columns = [column for column in shared_columns if column != "properties"]
+
     # Timestamp in the last row of `metadata_log_entries` table is based on when the table was read
     # Therefore, the timestamp of the last row for pyiceberg dataframe and spark dataframe will be different
-    left_before_last, left_last = lhs[:-1], lhs[-1:]
-    right_before_last, right_last = rhs[:-1], rhs[-1:]
+    left_before_last, left_last = lhs[comparable_columns][:-1], lhs[shared_columns][-1:]
+    right_before_last, right_last = rhs[comparable_columns][:-1], rhs[shared_columns][-1:]
 
     # compare all rows except for the last row
     assert_frame_equal(left_before_last, right_before_last, check_dtype=False)
+    if "properties" in spark_df.columns:
+        assert [dict(props) if props is not None else None for props in lhs["properties"].to_list()] == rhs[
+            "properties"
+        ].to_list()
     # compare the last row, except for the timestamp
-    for column in df.column_names:
+    for column in shared_columns:
         for left, right in zip(left_last[column], right_last[column], strict=True):
             if column == "timestamp":
                 continue
+            if column == "properties" and left is not None:
+                left = dict(left)
             assert left == right, f"Difference in column {column}: {left} != {right}"
 
 
