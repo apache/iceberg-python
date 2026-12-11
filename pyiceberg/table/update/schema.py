@@ -246,6 +246,10 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             if not deleted_parent_ids.isdisjoint(self._deletes):
                 raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
 
+            for depth in range(1, len(parent)):
+                if self._schema.find_field(".".join(parent[:depth]), self._case_sensitive).field_id in self._deletes:
+                    raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
+
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
         if existing_field is not None and existing_field.field_id not in self._deletes:
