@@ -825,6 +825,7 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
 
         existing_manifests: list[ManifestFile] = []
         deleted_entries: list[ManifestEntry] = []
+        manifests_to_rewrite: list[tuple[ManifestFile, list[ManifestEntry]]] = []
 
         for manifest_file, entries in executor.map(_fetch_entries, previous_snapshot.manifests(self._io)):
             if entries is None:
@@ -857,7 +858,12 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
             if len(entries_to_write) == 0:
                 continue
 
-            # We have to rewrite the manifest file without the deleted data files
+            manifests_to_rewrite.append((manifest_file, entries_to_write))
+
+        self._validate_required_deletes(deleted_entries)
+
+        # We have to rewrite the manifest files without the deleted data files
+        for manifest_file, entries_to_write in manifests_to_rewrite:
             with self.new_manifest_writer(self.spec(manifest_file.partition_spec_id)) as writer:
                 for entry in entries_to_write:
                     writer.add_entry(
@@ -870,8 +876,6 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
                         )
                     )
             existing_manifests.append(writer.to_manifest_file())
-
-        self._validate_required_deletes(deleted_entries)
 
         return existing_manifests, deleted_entries
 
