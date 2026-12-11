@@ -3487,7 +3487,11 @@ def _cast_to_transform_input_type(array: pa.Array, source_type: IcebergType, tra
         )
     if isinstance(source_type, (IntegerType, LongType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType)):
         target = schema_to_pyarrow(source_type)
-        return array if array.type == target else array.cast(target)
+        if array.type == target:
+            return array
+        # the writer drops sub-microsecond digits when it downcasts ns to us, so partition on the same values
+        downcast_ns = pa.types.is_timestamp(target) and target.unit == "us" and array.type.unit == "ns"
+        return array.cast(target, safe=not downcast_ns)
     return array
 
 
