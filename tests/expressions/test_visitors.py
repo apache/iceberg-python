@@ -1889,6 +1889,82 @@ def test_translate_column_names_missing_column_match_explicit_null() -> None:
     assert translated_expr == AlwaysTrue()
 
 
+@pytest.mark.parametrize(
+    "unbound_expr,expected",
+    [
+        # A file that stores the null gives the same results, as the PyArrow filter drops unknown comparisons
+        (IsNull("missing_col"), AlwaysTrue()),
+        (NotNull("missing_col"), AlwaysFalse()),
+        (EqualTo("missing_col", "a"), AlwaysFalse()),
+        (NotEqualTo("missing_col", "a"), AlwaysFalse()),
+        (LessThan("missing_col", "a"), AlwaysFalse()),
+        (In("missing_col", {"a", "b"}), AlwaysFalse()),
+        (StartsWith("missing_col", "a"), AlwaysFalse()),
+        (NotStartsWith("missing_col", "a"), AlwaysFalse()),
+        (IsNaN("missing_double"), AlwaysFalse()),
+        (Not(EqualTo("missing_col", "a")), AlwaysFalse()),
+        (Not(IsNull("missing_col")), AlwaysFalse()),
+        (Not(NotNaN("missing_double")), AlwaysFalse()),
+        # A NotIn with one value is a NotEqualTo
+        (NotIn("missing_col", {"a"}), AlwaysFalse()),
+        # NotNaN is true for null per the spec
+        (NotNaN("missing_double"), AlwaysTrue()),
+        (Not(IsNaN("missing_double")), AlwaysTrue()),
+        # The PyArrow filter keeps nulls for NotIn
+        (NotIn("missing_col", {"a", "b"}), AlwaysTrue()),
+    ],
+)
+def test_translate_column_names_missing_column_null_only_decides_null_checks(
+    unbound_expr: BooleanExpression, expected: BooleanExpression
+) -> None:
+    """Test translate_column_names when a missing column without a default is compared with a value."""
+    original_schema = Schema(
+        NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="missing_col", field_type=StringType(), required=False),
+        NestedField(field_id=3, name="missing_double", field_type=DoubleType(), required=False),
+        schema_id=1,
+    )
+    file_schema = Schema(
+        NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False),
+        schema_id=1,
+    )
+
+    bound_expr = visit(unbound_expr, visitor=BindVisitor(schema=original_schema, case_sensitive=True))
+    assert translate_column_names(bound_expr, file_schema, case_sensitive=True) == expected
+    # A null projected value, such as a null identity partition value, is treated the same way
+    assert translate_column_names(bound_expr, file_schema, projected_field_values={2: None, 3: None}) == expected
+
+
+@pytest.mark.parametrize(
+    "unbound_expr,expected",
+    [
+        (NotEqualTo("missing_col", "a"), AlwaysFalse()),
+        (NotEqualTo("missing_col", "b"), AlwaysTrue()),
+        (NotStartsWith("missing_col", "a"), AlwaysFalse()),
+        (NotStartsWith("missing_col", "b"), AlwaysTrue()),
+        (NotIn("missing_col", {"a", "b"}), AlwaysFalse()),
+        (NotIn("missing_col", {"b", "c"}), AlwaysTrue()),
+        (IsNull("missing_col"), AlwaysFalse()),
+    ],
+)
+def test_translate_column_names_missing_column_with_initial_default_negated_predicates(
+    unbound_expr: BooleanExpression, expected: BooleanExpression
+) -> None:
+    """Test translate_column_names keeps evaluating negated predicates against the initial_default."""
+    original_schema = Schema(
+        NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="missing_col", field_type=StringType(), required=False, initial_default="a"),
+        schema_id=1,
+    )
+    file_schema = Schema(
+        NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False),
+        schema_id=1,
+    )
+
+    bound_expr = visit(unbound_expr, visitor=BindVisitor(schema=original_schema, case_sensitive=True))
+    assert translate_column_names(bound_expr, file_schema, case_sensitive=True) == expected
+
+
 def test_translate_column_names_missing_column_with_temporal_initial_default() -> None:
     """Test translate_column_names compares temporal initial_default values in the form the bound literal uses."""
     file_schema = Schema(NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False), schema_id=1)
