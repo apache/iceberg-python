@@ -855,6 +855,9 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         builtins.__import__ = mock_import
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
+        planar_schema = Schema(NestedField(1, "location", GeographyType("OGC:CRS84", "planar")))
+        with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
+            planar_schema.as_arrow()
     finally:
         builtins.__import__ = original_import
         sys.modules.update(saved_modules)
