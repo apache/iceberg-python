@@ -320,6 +320,20 @@ def test_update_mapping_no_updates_or_adds(table_name_mapping_nested: NameMappin
     assert update_mapping(table_name_mapping_nested, {}, {}) == table_name_mapping_nested
 
 
+def test_update_mapping_does_not_modify_input(table_name_mapping_nested: NameMapping) -> None:
+    original = table_name_mapping_nested.model_copy(deep=True)
+
+    updated = update_mapping(
+        table_name_mapping_nested,
+        {1: NestedField(1, "foo_update", StringType(), True)},
+        {-1: [NestedField(18, "add_18", StringType(), True)]},
+    )
+
+    assert table_name_mapping_nested == original
+    assert updated != original
+    assert updated.root[0].names == ["foo", "foo_update"]
+
+
 def test_update_mapping(table_name_mapping_nested: NameMapping) -> None:
     updates = {1: NestedField(1, "foo_update", StringType(), True)}
     adds = {

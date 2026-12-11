@@ -237,7 +237,7 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
     def field(self, field: MappedField, field_result: list[MappedField]) -> MappedField:
         if field.field_id is None:
             return field
-        field_names = field.names
+        field_names = list(field.names)
         if (update := self._updates.get(field.field_id)) is not None and update.name not in field_names:
             field_names.append(update.name)
 
