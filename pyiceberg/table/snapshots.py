@@ -27,7 +27,7 @@ from pydantic import Field, PrivateAttr, model_serializer
 
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.io import FileIO
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestFile, _manifests
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestFile, _manifests
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 
@@ -96,6 +96,15 @@ class IsolationLevel(StrEnum):
     SNAPSHOT = "snapshot"
 
 
+def _content_size_in_bytes(data_file: DataFile) -> int:
+    """Return the size of the DV blob for deletion vectors, otherwise the file size."""
+    if data_file.content == DataFileContent.POSITION_DELETES and data_file.file_format == FileFormat.PUFFIN:
+        if data_file.content_size_in_bytes is None:
+            raise ValueError(f"Deletion vector is missing content_size_in_bytes: {data_file.file_path}")
+        return data_file.content_size_in_bytes
+    return data_file.file_size_in_bytes
+
+
 class UpdateMetrics:
     added_file_size: int
     removed_file_size: int
@@ -133,7 +142,7 @@ class UpdateMetrics:
         self.removed_eq_deletes = 0
 
     def add_file(self, data_file: DataFile) -> None:
-        self.added_file_size += data_file.file_size_in_bytes
+        self.added_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.added_data_files += 1
@@ -150,7 +159,7 @@ class UpdateMetrics:
             raise ValueError(f"Unknown data file content: {data_file.content}")
 
     def remove_file(self, data_file: DataFile) -> None:
-        self.removed_file_size += data_file.file_size_in_bytes
+        self.removed_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.removed_data_files += 1
