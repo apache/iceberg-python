@@ -27,7 +27,7 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromByteStream
 from pyiceberg.table.metadata import (
@@ -39,7 +39,7 @@ from pyiceberg.table.metadata import (
     new_table_metadata,
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import UTF8
 from pyiceberg.types import (
@@ -904,6 +904,40 @@ def test_new_table_metadata_with_v3_schema() -> None:
     assert actual.schemas == [expected_schema]
     assert actual.partition_specs == [expected_spec]
     assert actual.sort_orders == [expected_sort_order]
+
+
+def test_new_table_metadata_keeps_column_defaults() -> None:
+    schema = Schema(
+        NestedField(field_id=10, name="foo", field_type=StringType(), required=False, initial_default="a", write_default="b"),
+        NestedField(
+            field_id=20,
+            name="bar",
+            field_type=StructType(
+                NestedField(field_id=21, name="baz", field_type=IntegerType(), required=True, initial_default=1, write_default=2)
+            ),
+            required=False,
+        ),
+    )
+
+    actual = new_table_metadata(
+        schema=schema,
+        partition_spec=UNPARTITIONED_PARTITION_SPEC,
+        sort_order=UNSORTED_SORT_ORDER,
+        location="s3://bucket/table",
+        properties={"format-version": "3"},
+    )
+
+    assert actual.schema() == Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False, initial_default="a", write_default="b"),
+        NestedField(
+            field_id=2,
+            name="bar",
+            field_type=StructType(
+                NestedField(field_id=3, name="baz", field_type=IntegerType(), required=True, initial_default=1, write_default=2)
+            ),
+            required=False,
+        ),
+    )
 
 
 @pytest.mark.parametrize(
