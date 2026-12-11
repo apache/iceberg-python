@@ -1259,6 +1259,47 @@ def test_manifest_cache_efficiency_with_many_overlapping_lists() -> None:
                     assert ref is references[0], f"All references to manifest {i} should be the same object instance"
 
 
+def test_manifest_cache_keeps_the_first_row_id_of_each_manifest_list(tmp_path: Path) -> None:
+    io = PyArrowFileIO()
+
+    # One manifest, listed before an upgrade to v3, after it, and on another branch
+    list_paths: list[str] = []
+    for format_version, first_row_id in [(2, None), (3, 0), (3, 100)]:
+        list_path = str(tmp_path / f"manifest-list-{len(list_paths)}.avro")
+        with AvroOutputFile[ManifestFile](
+            output_file=io.new_output(list_path),
+            file_schema=MANIFEST_LIST_FILE_SCHEMAS[format_version],
+            record_schema=MANIFEST_LIST_FILE_SCHEMAS[3],
+            schema_name="manifest_file",
+            metadata={"format-version": str(format_version)},
+        ) as writer:
+            writer.write_block(
+                [
+                    ManifestFile.from_args(
+                        _table_format_version=3,
+                        manifest_path="s3://bucket/manifest.avro",
+                        manifest_length=1024,
+                        partition_spec_id=0,
+                        content=ManifestContent.DATA,
+                        sequence_number=1,
+                        min_sequence_number=1,
+                        added_snapshot_id=25,
+                        added_files_count=1,
+                        existing_files_count=0,
+                        deleted_files_count=0,
+                        added_rows_count=10,
+                        existing_rows_count=0,
+                        deleted_rows_count=0,
+                        first_row_id=first_row_id,
+                    )
+                ]
+            )
+        list_paths.append(list_path)
+
+    assert [_manifests(io, list_path)[0].first_row_id for list_path in list_paths] == [None, 0, 100]
+    assert _manifests(io, list_paths[1])[0] is _manifests(io, list_paths[1])[0]
+
+
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_manifest_writer_tell(format_version: TableVersion) -> None:
     io = load_file_io()

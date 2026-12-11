@@ -990,16 +990,19 @@ class ManifestFile(Record):
 
 
 class _ManifestCache:
-    """Process-wide ManifestFile cache keyed by manifest_path.
+    """Process-wide ManifestFile cache keyed by manifest_path and first_row_id.
 
     Consecutive snapshots often reference the same manifests after append
     operations, so reusing ManifestFile instances avoids retaining duplicate
-    objects.
+    objects. The first_row_id is part of the key because a v3 manifest list
+    assigns one to every data manifest without one: a manifest added before
+    an upgrade to v3 is listed with a null first_row_id before the upgrade,
+    and branches can assign it different values after.
     """
 
     DEFAULT_SIZE = 128
 
-    _cache: LRUCache[str, ManifestFile] | None
+    _cache: LRUCache[tuple[str, int | None], ManifestFile] | None
 
     def __init__(self) -> None:
         self.maxsize = self._load_configured_size()
@@ -1027,11 +1030,11 @@ class _ManifestCache:
             return manifest_file
 
         with self._lock:
-            manifest_path = manifest_file.manifest_path
-            if manifest_path in self._cache:
-                return self._cache[manifest_path]
+            key = (manifest_file.manifest_path, manifest_file.first_row_id)
+            if key in self._cache:
+                return self._cache[key]
 
-            self._cache[manifest_path] = manifest_file
+            self._cache[key] = manifest_file
             return manifest_file
 
     def __len__(self) -> int:
@@ -1054,7 +1057,7 @@ def clear_manifest_cache() -> None:
 def _manifests(io: FileIO, manifest_list: str, key_metadata: StandardKeyMetadata | None = None) -> tuple[ManifestFile, ...]:
     """Read manifests from a manifest list, reusing cached ManifestFile objects.
 
-    Caches individual ManifestFile objects by manifest_path. This is memory-efficient
+    Caches individual ManifestFile objects by manifest_path and first_row_id. This is memory-efficient
     because consecutive manifest lists typically share most of their manifests:
 
         ManifestList1: [ManifestFile1]
