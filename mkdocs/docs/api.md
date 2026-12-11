@@ -150,10 +150,11 @@ catalog.create_table(
     schema=schema,
     partition_spec=partition_spec,
     sort_order=sort_order,
+    properties={"comment": "Bid prices per symbol"},
 )
 ```
 
-When the table is created, all IDs in the schema are re-assigned to ensure uniqueness.
+When the table is created, all IDs in the schema are re-assigned to ensure uniqueness. The `comment` property sets the table's description, which engines such as Spark and Trino read as the table comment, and the same property describes a namespace.
 
 To create a table using a pyarrow schema:
 
