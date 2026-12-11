@@ -134,6 +134,31 @@ def test_create_table_with_database_location(
 
 
 @mock_aws
+def test_remove_unset_properties_writes_no_new_metadata(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    catalog_name = "glue"
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog(catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url})
+    test_catalog.create_namespace(namespace=database_name, properties={"location": f"s3://{BUCKET_NAME}/{database_name}.db"})
+    table = test_catalog.create_table(identifier, table_schema_nested, properties={"a": "1"})
+
+    metadata_location = table.metadata_location
+    table.transaction().remove_properties("missing").commit_transaction()
+
+    loaded = test_catalog.load_table(identifier)
+    assert loaded.properties["a"] == "1"
+    # Nothing was removed, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+
+
+@mock_aws
 def test_create_v1_table(
     _bucket_initialize: None,
     _glue: boto3.client,
@@ -1026,6 +1051,42 @@ def test_commit_table_prunes_removed_properties(
     table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
     assert table_info["Table"]["Parameters"]["test_a"] == "test_a"
     assert "test_b" not in table_info["Table"]["Parameters"]
+
+
+@mock_aws
+def test_commit_table_keeps_glue_column_comments(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    catalog_name = "glue"
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog(
+        catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested)
+
+    glue_table = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    glue_table["StorageDescriptor"]["Columns"][0]["Comment"] = "comment set in Glue"
+    _glue.update_table(
+        DatabaseName=database_name,
+        TableInput={
+            "Name": table_name,
+            "TableType": glue_table["TableType"],
+            "Parameters": glue_table["Parameters"],
+            "StorageDescriptor": glue_table["StorageDescriptor"],
+        },
+    )
+
+    table.transaction().set_properties(test_a="test_a").commit_transaction()
+
+    columns = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"]
+    assert columns[0]["Name"] == "foo"
+    assert columns[0]["Comment"] == "comment set in Glue"
 
 
 @mock_aws

@@ -89,8 +89,9 @@ Iceberg tables support table properties to configure table behavior.
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
 | `write.avro.compression-codec`           | `{gzip,zstd,snappy}`               | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
-| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Nested fields collect at most counts |
+| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
 | `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
+| `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
 | `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. The default of 0 disables them          |
 | `write.metadata.previous-versions-max`   | Integer                            | 100                        | The max number of previous version metadata files to keep before deleting after commit.                                                              |
 | `write.metadata.delete-after-commit.enabled` | Boolean                        | False                      | Whether to automatically delete old *tracked* metadata files after each table commit. It will retain a number of the most recent metadata files, which can be set using property `write.metadata.previous-versions-max`. |
@@ -146,6 +147,7 @@ Iceberg works with the concept of a FileIO which is a pluggable module for readi
 - **hdfs**: `PyArrowFileIO`
 - **abfs**, **abfss**: `FsspecFileIO`
 - **oss**: `PyArrowFileIO`
+- **cos**, **cosn**: `PyArrowFileIO`
 - **hf**: `FsspecFileIO`
 
 You can also set the FileIO explicitly:
@@ -170,22 +172,35 @@ For the FileIO there are several configuration options available:
 | s3.role-session-name        | session                    | An optional identifier for the assumed role session.                                                                                                                                                                                                                    |
 | s3.role-arn                 | arn:aws:...                | AWS Role ARN. If provided instead of access_key and secret_key, temporary credentials will be fetched by assuming this role.                                                                                                                                            |
 | s3.signer                   | bearer                     | Configure the signature version of the FileIO.                                                                                                                                                                                                                          |
-| s3.signer.uri               | <http://my.signer:8080/s3> | Configure the remote signing uri if it differs from the catalog uri. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`.                                                                        |
-| s3.signer.endpoint          | v1/main/s3-sign            | Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`. The final request is sent to `<s3.signer.uri>/<s3.signer.endpoint>`. (default : v1/aws/s3/sign).                                                                          |
+| s3.signer.uri               | <http://my.signer:8080/s3> | Deprecated. Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`.                                                                                                                                 |
+| s3.signer.endpoint          | v1/main/s3-sign            | Deprecated. Configure the remote signing endpoint. Remote signing is only implemented for `FsspecFileIO`.                                                                                                                                                               |
+| signer.uri                  | <http://my.signer:8080/s3> | Deprecated. Configure the remote signing URI if it differs from the catalog URI. Remote signing is only implemented for `FsspecFileIO`.                                                                                                                                 |
+| signer.endpoint             | v1/main/s3-sign            | Deprecated. Configure the remote signing endpoint, as a path relative to `signer.uri` or an absolute URI. Remote signing is only implemented for `FsspecFileIO`. The default is the signing endpoint of the table if the REST catalog lists it, else v1/aws/s3/sign.    |
 | s3.region                   | us-west-2                  | Configure the default region used to initialize an `S3FileSystem`. `PyArrowFileIO` attempts to automatically tries to resolve the region if this isn't set (only supported for AWS S3 Buckets).                                                                         |
 | s3.resolve-region           | False                      | Only supported for `PyArrowFileIO`, when enabled, it will always try to resolve the location of the bucket (only supported for AWS S3 Buckets).                                                                                                                         |
 | s3.proxy-uri                | <http://my.proxy.com:8080> | Configure the proxy server to be used by the FileIO.                                                                                                                                                                                                                    |
+| http-client.proxy-endpoint  | <http://my.proxy.com:8080> | Java-compatible alias for `s3.proxy-uri`.                                                                                                                                                                                                                               |
 | s3.connect-timeout          | 60.0                       | Configure socket connection timeout, in seconds.                                                                                                                                                                                                                        |
 | s3.request-timeout          | 60.0                       | Configure socket read timeouts on Windows and macOS, in seconds.                                                                                                                                                                                                        |
+| http-client.type          | apache                     | Java-compatible HTTP client selection. Only controls which timeout keys are applied: `apache` (the default) or `urlconnection`.                                                                                                                                         |
+| http-client.apache.connection-timeout-ms         | 60000 | Java-compatible alias for `s3.connect-timeout`, in milliseconds. Applied when `http-client.type` is `apache` (the default). |
+| http-client.apache.socket-timeout-ms             | 60000 | Java-compatible alias for `s3.request-timeout`, in milliseconds. Applied when `http-client.type` is `apache` (the default). |
+| http-client.urlconnection.connection-timeout-ms  | 60000 | Java-compatible alias for `s3.connect-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
+| http-client.urlconnection.socket-timeout-ms      | 60000 | Java-compatible alias for `s3.request-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
 | s3.force-virtual-addressing | False                      | Whether to use virtual addressing of buckets. If true, then virtual addressing is always enabled. If false, then virtual addressing is only enabled if endpoint_override is empty. This can be used for non-AWS backends that only support virtual hosted-style access. |
+| s3.path-style-access        | False                      | Java-compatible inverse of `s3.force-virtual-addressing`. When true, virtual addressing is not forced, so path-style access is used with a custom `s3.endpoint`.                                                                                                       |
 | s3.retry-strategy-impl      | None                       | Ability to set a custom S3 retry strategy. A full path to a class needs to be given that extends the [S3RetryStrategy](https://github.com/apache/arrow/blob/639201bfa412db26ce45e73851432018af6c945e/python/pyarrow/_s3fs.pyx#L110) base class.                         |
 | s3.anonymous                | True                       | Configure whether to use anonymous connection. If False (default), uses key/secret if configured or boto's credential resolver.                                                                                                                                         |
 | s3.server-side-encryption   | aws:kms                    | Configure server-side encryption (e.g. `AES256` or `aws:kms`). Only supported by `FsspecFileIO`.                                                                                                                                     |
 | s3.sse-kms-key-id           | alias/my-key               | Configure the SSE-KMS key id (or ARN) for multipart uploads. Only supported by `FsspecFileIO`.                                                                                                                                                               |
+| s3.sse.type                 | kms                        | Java-compatible server-side encryption type (`s3`, `kms`, `dsse-kms`, or `none`). Ignored with a warning by `PyArrowFileIO`. Only supported by `FsspecFileIO`.                                                                                                 |
+| s3.sse.key                  | alias/my-key               | Java-compatible SSE-KMS key id (or ARN) used with `s3.sse.type=kms` or `dsse-kms`. Only supported by `FsspecFileIO`.                                                                                                                                          |
 | s3.ssl.ca-cert              | /etc/ssl/certs/ca.pem      | Path to a CA certificate bundle used to verify TLS connections to the S3 endpoint. Only supported by `PyArrowFileIO`, and requires pyarrow 21.0.0 or later. |
 | s3.allow-delayed-open       | True                       | Whether file-open methods may return before the object is actually opened. When enabled, writes of objects smaller than the multipart part size (10 MiB) are sent as a single `PutObject` request instead of a multipart upload (3 requests). Errors such as a missing bucket are then reported on write or close instead of on open. Only supported by `PyArrowFileIO`, and requires pyarrow 21.0.0 or later. |
 
 <!-- markdown-link-check-enable-->
+
+The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. `http-client.type` selects which timeout keys are applied, matching Java.
 
 Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
 
@@ -193,6 +208,14 @@ Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) 
 export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 ```
+
+Tencent COS is S3-compatible and uses the same options with `PyArrowFileIO`. Use `cos://` or `cosn://` locations and set:
+
+- `s3.endpoint` to the COS endpoint, for example `https://cos.ap-guangzhou.myqcloud.com`
+- `s3.force-virtual-addressing` to `true`, since COS buckets created after January 2024 only accept virtual-hosted-style access
+- `s3.region`, for example `ap-guangzhou`, since the automatic region lookup only works for AWS buckets
+
+If COS rejects the default integrity checksums, set the environment variables described above.
 
 ### HDFS
 
@@ -216,6 +239,8 @@ export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 | adls.connection-string       | AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqF...;BlobEndpoint=<http://localhost/> | A [connection string](https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string). This could be used to use FileIO with any adls-compatible object storage service that has a different endpoint (like [azurite](https://github.com/azure/azurite)). |
 | adls.account-name            | devstoreaccount1                                                                            | The account that you want to connect to                                                                                                                                                                                                                                               |
 | adls.account-key             | Eby8vdM02xNOcqF...                                                                          | The key to authentication against the account.                                                                                                                                                                                                                                        |
+| adls.auth.shared-key.account.name | devstoreaccount1                                                                       | Java-compatible alias for `adls.account-name`, used when `adls.account-name` is not set.                                                                                                                                                                                               |
+| adls.auth.shared-key.account.key  | Eby8vdM02xNOcqF...                                                                     | Java-compatible alias for `adls.account-key`, used when `adls.account-key` is not set.                                                                                                                                                                                                 |
 | adls.sas-token               | NuHOuuzdQN7VRM%2FOpOeqBlawRCA845IY05h9eu1Yte4%3D                                            | The shared access signature                                                                                                                                                                                                                                                           |
 | adls.tenant-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The tenant-id                                                                                                                                                                                                                                                                         |
 | adls.client-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The client-id                                                                                                                                                                                                                                                                         |
@@ -289,16 +314,6 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 | ----------- | ------------------------ | --------------------------------------------------------- |
 | hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                   |
 | hf.token    | hf_xxx                   | The Hugging Face token to access HF Datasets repositories |
-
-<!-- markdown-link-check-enable-->
-
-### PyArrow
-
-<!-- markdown-link-check-disable -->
-
-| Key                             | Example | Description                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| pyarrow.use-large-types-on-read | True    | Use large PyArrow types i.e. [large_string](https://arrow.apache.org/docs/python/generated/pyarrow.large_string.html), [large_binary](https://arrow.apache.org/docs/python/generated/pyarrow.large_binary.html) and [large_list](https://arrow.apache.org/docs/python/generated/pyarrow.large_list.html) field types on table scans. The default value is True. |
 
 <!-- markdown-link-check-enable-->
 

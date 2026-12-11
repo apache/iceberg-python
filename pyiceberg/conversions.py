@@ -33,7 +33,7 @@ import codecs
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import singledispatch
 from struct import Struct
 from typing import (
@@ -585,15 +585,20 @@ def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
 
 
 @from_json.register(BooleanType)
-def _(_: BooleanType, val: bool) -> bool:
+def _(primitive_type: BooleanType, val: Any) -> bool:
     """JSON bool automatically converts into a Python bool."""
+    if not isinstance(val, bool):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
 @from_json.register(IntegerType)
 @from_json.register(LongType)
-def _(_: IntegerType | LongType, val: int) -> int:
+def _(primitive_type: IntegerType | LongType, val: Any) -> int:
     """JSON int automatically converts to a Python int."""
+    # bool is a subclass of int
+    if isinstance(val, bool) or not isinstance(val, int) or not primitive_type.min <= val <= primitive_type.max:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
@@ -649,8 +654,10 @@ def _(_: FloatType | DoubleType, val: float) -> float:
 
 
 @from_json.register(StringType)
-def _(_: StringType, val: str) -> str:
+def _(primitive_type: StringType, val: Any) -> str:
     """JSON string serializes into a Python string."""
+    if not isinstance(val, str):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
@@ -676,9 +683,22 @@ def _(_: BinaryType, val: bytes | str) -> bytes:
 
 
 @from_json.register(DecimalType)
-def _(_: DecimalType, val: str) -> Decimal:
+def _(primitive_type: DecimalType, val: Any) -> Decimal:
     """Convert JSON string into a Python Decimal."""
-    return Decimal(val)
+    if isinstance(val, Decimal):
+        decimal_val = val
+    elif isinstance(val, str):
+        try:
+            decimal_val = Decimal(val)
+        except InvalidOperation as e:
+            raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
+    exponent = decimal_val.as_tuple().exponent
+    if not isinstance(exponent, int) or -exponent != primitive_type.scale:
+        raise ValueError(f"Cannot deserialize value, scale of value does not match type {primitive_type}: {val}")
+    return decimal_val
 
 
 @from_json.register(UUIDType)

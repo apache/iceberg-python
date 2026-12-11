@@ -17,7 +17,10 @@
 # pylint: disable=W0123,W0613
 import json
 import pickle
+import re
 from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
 
 import pydantic_core
 import pytest
@@ -270,7 +273,7 @@ def test_nested_field() -> None:
     assert str(field_var) == str(eval(repr(field_var)))
     assert field_var == pickle.loads(pickle.dumps(field_var))
 
-    with pytest.raises(pydantic_core.ValidationError, match=".*validation errors for NestedField.*"):
+    with pytest.raises(pydantic_core.ValidationError, match="Cannot deserialize value, value is not a valid string"):
         _ = (NestedField(1, "field", StringType(), required=True, write_default=(1, "a", True)),)  # type: ignore
 
 
@@ -555,6 +558,34 @@ def test_repr_decimal() -> None:
     assert repr(DecimalType(25, 19)) == "DecimalType(precision=25, scale=19)"
 
 
+def test_nested_field_decimal_default_scale() -> None:
+    for value in ["1.23", "-1.23", "0.00"]:
+        field = NestedField(1, "f", DecimalType(9, 2), initial_default=value, write_default=Decimal(value))
+        field_json = field.model_dump_json()
+        assert json.loads(field_json)["initial-default"] == json.loads(field_json)["write-default"] == value
+        assert NestedField.model_validate_json(field_json).model_dump_json() == field_json
+    for key in ["initial-default", "write-default"]:
+        for invalid in ["1.2", "1.234", "-1.2", "0"]:
+            with pytest.raises(ValueError, match=rf"scale of value does not match type decimal\(9, 2\): {invalid}"):
+                NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": "decimal(9, 2)", key: invalid}))
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize("invalid", ["abc", "", "1.2.3", 1, 1.5, True, ["1.00"]])
+def test_nested_field_decimal_default_invalid_json_value(key: str, invalid: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid decimal(9, 2): {invalid!r}")):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": "decimal(9, 2)", key: invalid}))
+
+
+def test_nested_field_decimal_default_json_number() -> None:
+    # A JSON number is rejected even when its scale matches the type
+    with pytest.raises(ValueError, match=re.escape("Cannot deserialize value, value is not a valid decimal(9, 0): 1")):
+        NestedField.model_validate_json('{"id": 1, "name": "f", "type": "decimal(9, 0)", "write-default": 1}')
+
+    field = NestedField.model_validate_json('{"id": 1, "name": "f", "type": "decimal(9, 2)", "write-default": "1.00"}')
+    assert field.write_default == Decimal("1.00")
+
+
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
     assert (
         repr(NestedField(1, "required_field", StringType(), required=False, initial_default=None, write_default=None))
@@ -581,8 +612,20 @@ def test_nested_field_initial_default_internal_value() -> None:
         assert field.initial_default == value
         assert field.initial_default_value == internal
         assert NestedField.model_validate_json(field.model_dump_json()).initial_default_value == internal
-    with pytest.raises(ValueError, match=r"Could not convert 1\.2 into a decimal\(9, 2\)"):
+    with pytest.raises(ValueError, match=r"scale of value does not match type decimal\(9, 2\): 1\.2"):
         NestedField(1, "f", DecimalType(9, 2), initial_default="1.2")
+
+
+def test_nested_field_integer_default_range() -> None:
+    for field_type, min_value, max_value in [(IntegerType(), -(2**31), 2**31 - 1), (LongType(), -(2**63), 2**63 - 1)]:
+        for value in [min_value, max_value]:
+            field = NestedField(1, "f", field_type, initial_default=value, write_default=value)
+            assert field.initial_default_value == value
+            assert NestedField.model_validate_json(field.model_dump_json()) == field
+        for key in ["initial-default", "write-default"]:
+            for invalid in [min_value - 1, max_value + 1, "1", True, 1.0]:
+                with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
 def test_serialization_nestedfield() -> None:
@@ -595,6 +638,20 @@ def test_serialization_nestedfield_no_doc() -> None:
     expected = '{"id":1,"name":"required_field","type":"string","required":true}'
     actual = NestedField(1, "required_field", StringType(), True).model_dump_json()
     assert expected == actual
+
+
+def test_nested_field_boolean_and_string_default_type() -> None:
+    cases: list[tuple[BooleanType | StringType, bool | str, list[str | int | float]]] = [
+        (BooleanType(), True, ["true", 1]),
+        (StringType(), "iceberg", [5, True, 1.0]),
+    ]
+    for field_type, valid, invalids in cases:
+        field = NestedField(1, "f", field_type, initial_default=valid, write_default=valid)  # type: ignore[type-var]
+        assert NestedField.model_validate_json(field.model_dump_json()) == field
+        for key in ["initial-default", "write-default"]:
+            for invalid in invalids:
+                with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
 def test_str_nestedfield() -> None:

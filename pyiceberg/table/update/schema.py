@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from pyiceberg.exceptions import ResolveError, ValidationError
 from pyiceberg.expressions import literal  # type: ignore
+from pyiceberg.expressions.literals import AboveMax, BelowMin
 from pyiceberg.schema import (
     PartnerAccessor,
     Schema,
@@ -42,6 +43,7 @@ from pyiceberg.table.name_mapping import (
 from pyiceberg.table.update import (
     AddSchemaUpdate,
     AssertCurrentSchemaId,
+    RemovePropertiesUpdate,
     SetCurrentSchemaUpdate,
     SetPropertiesUpdate,
     TableRequirement,
@@ -58,6 +60,18 @@ if TYPE_CHECKING:
     from pyiceberg.table import Transaction
 
 TABLE_ROOT_ID = -1
+
+
+def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
+    try:
+        # To make sure that the value is valid for the type
+        default_literal = literal(default_value).to(field_type)
+    except ValueError as e:
+        raise ValueError(f"Invalid default value: {e}") from e
+    # A value outside the type's range converts to a sentinel that holds the type's min or max
+    if isinstance(default_literal, (AboveMax, BelowMin)):
+        raise ValueError(f"Invalid default value: {default_value!r} is out of range for {field_type}")
+    return default_literal.value
 
 
 class _MoveOperation(Enum):
@@ -217,6 +231,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if len(parent) > 0:
             parent_field = self._schema.find_field(parent_full_path, self._case_sensitive)
             parent_type = parent_field.field_type
+            deleted_parent_ids = {parent_field.field_id}
             if isinstance(parent_type, MapType):
                 parent_field = parent_type.value_field
             elif isinstance(parent_type, ListType):
@@ -226,6 +241,10 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValueError(f"Cannot add column '{name}' to non-struct type: {parent_full_path}")
 
             parent_id = parent_field.field_id
+            deleted_parent_ids.add(parent_id)
+
+            if not deleted_parent_ids.isdisjoint(self._deletes):
+                raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
 
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
@@ -237,13 +256,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         new_type = assign_fresh_schema_ids(field_type, self.assign_new_column_id)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                initial_default = literal(default_value).to(new_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            initial_default = _to_default_value(default_value, new_type)
         else:
-            initial_default = default_value  # type: ignore
+            initial_default = default_value
 
         if (required and initial_default is None) and not self._allow_incompatible_changes:
             # Table format version 1 and 2 cannot add required column because there is no initial value
@@ -373,6 +388,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         name = ".".join(path)
 
         field = self._schema.find_field(name, self._case_sensitive)
+        # Compare against a pending update of the same column, if any
+        field = self._updates.get(field.field_id, field)
 
         if (field.required and required) or (field.optional and not required):
             # if the change is a noop, allow it even if allowIncompatibleChanges is false
@@ -384,26 +401,15 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if field.field_id in self._deletes:
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
-        if updated := self._updates.get(field.field_id):
-            self._updates[field.field_id] = NestedField(
-                field_id=updated.field_id,
-                name=updated.name,
-                field_type=updated.field_type,
-                doc=updated.doc,
-                required=required,
-                initial_default=updated.initial_default,
-                write_default=updated.write_default,
-            )
-        else:
-            self._updates[field.field_id] = NestedField(
-                field_id=field.field_id,
-                name=field.name,
-                field_type=field.field_type,
-                doc=field.doc,
-                required=required,
-                initial_default=field.initial_default,
-                write_default=field.write_default,
-            )
+        self._updates[field.field_id] = NestedField(
+            field_id=field.field_id,
+            name=field.name,
+            field_type=field.field_type,
+            doc=field.doc,
+            required=required,
+            initial_default=field.initial_default,
+            write_default=field.write_default,
+        )
 
     def _set_column_default_value(self, path: str | tuple[str, ...], default_value: Any) -> None:
         path = (path,) if isinstance(path, str) else path
@@ -412,11 +418,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         field = self._schema.find_field(name, self._case_sensitive)
 
         if default_value is not None:
-            try:
-                # To make sure that the value is valid for the type
-                default_value = literal(default_value).to(field.field_type).value
-            except ValueError as e:
-                raise ValueError(f"Invalid default value: {e}") from e
+            default_value = _to_default_value(default_value, field.field_type)
 
         if field.required and default_value == field.write_default:
             # if the change is a noop, allow it even if allowIncompatibleChanges is false
@@ -664,6 +666,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                     SetPropertiesUpdate(updates={TableProperties.DEFAULT_NAME_MAPPING: updated_name_mapping.model_dump_json()}),
                 )
 
+            updates += _column_property_updates(self._transaction.table_metadata.properties, self._schema, new_schema)
+
         return updates, requirements
 
     def _apply(self) -> Schema:
@@ -710,6 +714,38 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
     def assign_new_column_id(self) -> int:
         return next(self._last_column_id)
+
+
+def _column_property_updates(properties: dict[str, str], old_schema: Schema, new_schema: Schema) -> tuple[TableUpdate, ...]:
+    """Rename or remove the properties keyed by column name, so that they follow their columns to the new schema."""
+    from pyiceberg.table import TableProperties
+
+    renamed: dict[str, str] = {}
+    removals: list[str] = []
+    for key, value in properties.items():
+        prefix = next((prefix for prefix in TableProperties.COLUMN_PROPERTY_PREFIXES if key.startswith(f"{prefix}.")), None)
+        if prefix is None:
+            continue
+
+        field = old_schema._find_field_or_none(key[len(prefix) + 1 :], case_sensitive=True)
+        if field is None:
+            continue
+
+        old_name = old_schema.find_column_name(field.field_id)
+        new_name = new_schema.find_column_name(field.field_id)
+        if new_name != old_name:
+            removals.append(key)
+            if new_name is not None:
+                # The full-name key, which the writer applies, wins over a short name such as points.x for points.element.x
+                renamed[f"{prefix}.{new_name}"] = properties.get(f"{prefix}.{old_name}", value)
+
+    updates: tuple[TableUpdate, ...] = ()
+    if renamed:
+        updates += (SetPropertiesUpdate(updates=renamed),)
+    # Keep the keys that another renamed column takes over, e.g. when two columns swap names
+    if removals := [key for key in removals if key not in renamed]:
+        updates += (RemovePropertiesUpdate(removals=removals),)
+    return updates
 
 
 class _ApplyChanges(SchemaVisitor[IcebergType | None]):

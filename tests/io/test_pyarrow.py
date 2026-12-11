@@ -524,6 +524,83 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_pyarrow_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is False
+        assert client_kwargs["proxy_options"] == "http://proxy:8080"
+        assert client_kwargs["connect_timeout"] == 1.5
+        assert client_kwargs["request_timeout"] == 2.5
+
+
+def test_pyarrow_s3_uses_timeouts_of_the_selected_http_client() -> None:
+    for http_client, connect_timeout, request_timeout in (
+        ("apache", "1.5", "2.5"),
+        ("urlconnection", "1.6", "2.6"),
+    ):
+        file_io = PyArrowFileIO(
+            properties={
+                "http-client.type": http_client,
+                "http-client.apache.connection-timeout-ms": "1500",
+                "http-client.urlconnection.connection-timeout-ms": "1600",
+                "http-client.apache.socket-timeout-ms": "2500",
+                "http-client.urlconnection.socket-timeout-ms": "2600",
+            }
+        )
+
+        assert file_io.properties["s3.connect-timeout"] == connect_timeout
+        assert file_io.properties["s3.request-timeout"] == request_timeout
+
+    default_file_io = PyArrowFileIO(properties={"http-client.urlconnection.connection-timeout-ms": "1500"})
+    assert "s3.connect-timeout" not in default_file_io.properties
+
+
+def test_pyarrow_s3_native_properties_take_precedence_over_java_properties() -> None:
+    session_properties: Properties = {
+        "s3.region": "us-east-1",
+        "s3.path-style-access": "true",
+        "s3.force-virtual-addressing": "true",
+        "http-client.proxy-endpoint": "http://java-proxy:8080",
+        "s3.proxy-uri": "http://native-proxy:8080",
+        "http-client.apache.connection-timeout-ms": "1500",
+        "http-client.urlconnection.connection-timeout-ms": "1600",
+        "s3.connect-timeout": "2",
+        "http-client.apache.socket-timeout-ms": "2500",
+        "http-client.urlconnection.socket-timeout-ms": "2600",
+        "s3.request-timeout": "3",
+    }
+
+    with patch("pyarrow.fs.S3FileSystem") as mock_s3fs, patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
+        PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs
+        assert client_kwargs["force_virtual_addressing"] is True
+        assert client_kwargs["proxy_options"] == "http://native-proxy:8080"
+        assert client_kwargs["connect_timeout"] == 2.0
+        assert client_kwargs["request_timeout"] == 3.0
+
+
+def test_pyarrow_s3_warns_on_java_sse_type(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        PyArrowFileIO(properties={"s3.sse.type": "kms"})
+
+    assert "s3.sse.type is only supported by FsspecFileIO" in caplog.text
+
+
 def test_pyarrow_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",
@@ -1037,6 +1114,24 @@ def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
 
 
+def test_expression_to_pyarrow_field_names_with_dots() -> None:
+    schema = Schema(
+        NestedField(1, "user.id", StringType(), required=False),
+        NestedField(2, "addr", StructType(NestedField(3, "zip.code", StringType(), required=False)), required=False),
+    )
+    user_id = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    zip_code = BoundReference(schema.find_field(3), schema.accessor_for_field(3))
+    arrow_table = pa.table(
+        {
+            "id": [1, 2],
+            "user.id": ["a", "b"],
+            "addr": pa.array([{"zip.code": "x"}, {"zip.code": "y"}], type=pa.struct([("zip.code", pa.string())])),
+        }
+    )
+    for bound_expr in [BoundEqualTo(user_id, literal("b")), BoundEqualTo(zip_code, literal("y"))]:
+        assert arrow_table.filter(expression_to_pyarrow(bound_expr, schema))["id"].to_pylist() == [2], bound_expr
+
+
 def test_row_filter_starts_with_on_dictionary_encoded_strings(catalog: InMemoryCatalog) -> None:
     catalog.create_namespace("default")
     schema = pa.schema([("id", pa.int64()), ("fruit", pa.large_string()), ("addr", pa.struct([("city", pa.large_string())]))])
@@ -1166,6 +1261,89 @@ def test_row_filter_decimal_literal_wider_than_column(catalog: InMemoryCatalog) 
         ("amt IN (1.25, 1000.00)", [1]),
     ]:
         assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
+def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
+    """Filters compare in the table's types, not in the file's types after a type promotion."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+            NestedField(3, "amt", DecimalType(5, 2), required=False),
+        ),
+    )
+    table.append(
+        pa.table(
+            {
+                "id": pa.array([1, 2], pa.int64()),
+                "f": pa.array([0.1, 2.5], pa.float32()),
+                "amt": pa.array([Decimal("1.00"), Decimal("999.99")], pa.decimal128(5, 2)),
+            }
+        )
+    )
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+        update.update_column("amt", DecimalType(12, 2))
+    table = catalog.load_table("default.test_row_filter_after_type_promotion")
+
+    # Float32 0.1 is stored as 0.10000000149011612, which is greater than and not equal to the double 0.1
+    for row_filter, expected in [
+        ("f > 0.1", [1, 2]),
+        ("f != 0.1", [1, 2]),
+        ("f = 0.1", []),
+        ("f < 0.1", []),
+        ("f > 0.1 AND id = 2", [2]),
+        ("NOT (f > 0.1)", []),
+        ("f IN (0.1, 2.5)", [2]),
+        ("f NOT IN (2.5)", [1]),
+        ("amt < 1000.00", [1, 2]),
+        ("amt > 1.00", [2]),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:
+    """Filters keep the table's types after the promoted column is also renamed."""
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.test_row_filter_after_type_promotion_and_rename",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "f", FloatType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "f": pa.array([0.1, 2.5], pa.float32())}))
+    with table.update_schema() as update:
+        update.update_column("f", DoubleType())
+    with table.update_schema() as update:
+        update.rename_column("f", "g")
+    table = catalog.load_table("default.test_row_filter_after_type_promotion_and_rename")
+
+    for row_filter, expected in [
+        ("g > 0.1", [1, 2]),
+        ("g != 0.1", [1, 2]),
+        ("g = 0.1", []),
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
+    """A uuid table filters a file written as fixed(16) without a mismatched comparison kernel."""
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+    from pyiceberg.types import FixedType, UUIDType
+
+    value = uuid.uuid4()
+    table_schema = Schema(NestedField(1, "id", UUIDType(), required=False))
+    file_schema = Schema(NestedField(1, "id", FixedType(16), required=False))
+
+    bound_filter = bind(table_schema, EqualTo("id", value), case_sensitive=True)
+    resolved_filter = resolve_missing_columns(bound_filter, file_schema)
+    arrow_table = pa.table({"id": pa.array([value.bytes], type=pa.binary(16))})
+
+    filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))
+    assert filtered["id"].to_pylist() == [value.bytes]
 
 
 @pytest.fixture
@@ -3284,6 +3462,12 @@ def test_stats_aggregator_orders_negative_zero_below_zero(vals: list[float], pri
         (DecimalType(precision=2, scale=2), "FIXED_LEN_BYTE_ARRAY"),
         # Allowed FIXED_LEN_BYTE_ARRAY -> INT64
         (DecimalType(precision=12, scale=2), "FIXED_LEN_BYTE_ARRAY"),
+        # Allowed INT64 -> INT32
+        (DecimalType(precision=9, scale=2), "INT64"),
+        # Allowed INT32 -> FIXED_LEN_BYTE_ARRAY
+        (DecimalType(precision=38, scale=2), "INT32"),
+        # Allowed INT64 -> FIXED_LEN_BYTE_ARRAY
+        (DecimalType(precision=38, scale=2), "INT64"),
     ],
 )
 def test_stats_aggregator_conditionally_allowed_types_pass(iceberg_type: PrimitiveType, physical_type_string: str) -> None:
@@ -3299,6 +3483,10 @@ def test_stats_aggregator_conditionally_allowed_types_pass(iceberg_type: Primiti
     [
         # Fail case: INT64 cannot be cast to INT32
         (IntegerType(), "INT64"),
+        # Fail case: only DECIMAL can be stored as FIXED_LEN_BYTE_ARRAY instead of INT64
+        (LongType(), "FIXED_LEN_BYTE_ARRAY"),
+        # Fail case: the statistics of a DECIMAL stored as BYTE_ARRAY are not decoded
+        (DecimalType(precision=38, scale=2), "BYTE_ARRAY"),
     ],
 )
 def test_stats_aggregator_physical_type_does_not_match_expected_raise_error(
@@ -3351,13 +3539,77 @@ def test_bin_pack_record_batches_microbatched(arrow_table_with_null: pa.Table) -
     bins = list(bin_pack_record_batches(iter(batches), target_file_size=bin_size))
     assert len(bins) > 1
     assert sum(b.num_rows for bin_ in bins for b in bin_) == arrow_table_with_null.num_rows * 5
-    # All but the last bin should have crossed the size threshold.
-    for bin_ in bins[:-1]:
-        assert sum(b.nbytes for b in bin_) >= bin_size
+    # Bins are kept at or below the target size.
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= bin_size
+
+
+def test_bin_pack_record_batches_splits_oversized_batch() -> None:
+    table = pa.table({"x": list(range(10_000))})
+    batch = table.to_batches()[0]
+    target = table.nbytes // 4
+    bins = list(bin_pack_record_batches(iter([batch]), target_file_size=target))
+    assert len(bins) == 4
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= target
+    assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(table)
+
+
+def test_bin_pack_record_batches_splits_batch_after_partial_buffer() -> None:
+    small = pa.table({"x": list(range(10))}).to_batches()[0]
+    table = pa.table({"x": list(range(10_000))})
+    bins = list(bin_pack_record_batches(iter([small, table.to_batches()[0]]), target_file_size=table.nbytes // 4))
+    assert len(bins) > 1
+    assert sum(b.num_rows for bin_ in bins for b in bin_) == table.num_rows + small.num_rows
+    for bin_ in bins:
+        assert sum(b.nbytes for b in bin_) <= table.nbytes // 4
+
+
+def test_bin_pack_record_batches_exact_target_flushes_without_reading_ahead() -> None:
+    table = pa.table({"x": list(range(100))})
+    single_row = pa.table({"x": [100]}).to_batches()[0]
+    consumed: list[int] = []
+
+    def tracking_iter() -> Iterator[pa.RecordBatch]:
+        for i, batch in enumerate([table.to_batches()[0], single_row]):
+            consumed.append(i)
+            yield batch
+
+    bins_iter = bin_pack_record_batches(tracking_iter(), target_file_size=table.nbytes)
+    first_bin = next(bins_iter)
+    assert sum(b.nbytes for b in first_bin) == table.nbytes
+    assert consumed == [0]
+    assert [sum(b.num_rows for b in bin_) for bin_ in bins_iter] == [1]
+
+
+def test_bin_pack_record_batches_dictionary_column() -> None:
+    # The dictionary alone is larger than the target: sizing slices by
+    # slice(...).nbytes would count it in every slice and emit one row per bin.
+    dictionary = pa.array([f"category-value-{i:06d}" for i in range(10_000)])
+    indices = pa.array([i % 10_000 for i in range(20_000)], type=pa.int32())
+    batch = pa.record_batch([pa.DictionaryArray.from_arrays(indices, dictionary)], names=["c"])
+    assert batch.slice(0, 0).nbytes > 64 * 1024
+
+    bins = list(bin_pack_record_batches(iter([batch]), target_file_size=64 * 1024))
+
+    assert 1 < len(bins) <= 10
+    assert sum(b.num_rows for bin_ in bins for b in bin_) == batch.num_rows
+    assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(pa.Table.from_batches([batch]))
 
 
 def test_bin_pack_record_batches_empty() -> None:
     assert list(bin_pack_record_batches(iter([]), target_file_size=1024)) == []
+
+
+def test_bin_pack_record_batches_skips_empty_batches() -> None:
+    empty = pa.table({"x": ["a"]}).to_batches()[0].slice(0, 0)
+    oversized_row = pa.table({"x": ["a" * 1024]}).to_batches()[0]
+
+    for batches in ([empty, oversized_row], [oversized_row, empty], [empty, empty, oversized_row]):
+        bins = list(bin_pack_record_batches(iter(batches), target_file_size=64))
+        assert [sum(b.num_rows for b in bin_) for bin_ in bins] == [1]
+
+    assert list(bin_pack_record_batches(iter([empty]), target_file_size=64)) == []
 
 
 def test_bin_pack_record_batches_is_lazy(arrow_table_with_null: pa.Table) -> None:
@@ -3598,6 +3850,29 @@ def test_schema_downcast(table_schema_simple: Schema) -> None:
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_schema_compatible_with_name_mapping(table_schema_simple: Schema) -> None:
+    # The table renamed "foo" (field ID 1) to "qux", and the columns have no field IDs.
+    renamed_schema = Schema(NestedField(1, "qux", StringType(), required=False), *table_schema_simple.fields[1:])
+    other_schema = pa.schema(
+        (
+            pa.field("foo", pa.string(), nullable=True),
+            pa.field("bar", pa.int32(), nullable=False),
+            pa.field("baz", pa.bool_(), nullable=True),
+        )
+    )
+
+    file_schema = _check_pyarrow_schema_compatible(
+        renamed_schema, other_schema, name_mapping=create_mapping_from_schema(table_schema_simple)
+    )
+    assert file_schema.find_field("foo").field_id == 1
+
+    # Without a name mapping, the columns are matched by the names of the requested schema.
+    file_schema = _check_pyarrow_schema_compatible(renamed_schema, other_schema.set(0, pa.field("qux", pa.string())))
+    assert file_schema.find_field("qux").field_id == 1
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: foo"):
+        _check_pyarrow_schema_compatible(renamed_schema, other_schema)
+
+
 def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_path: str) -> None:
     # Each file is valid for its table, but its column paths differ from the table's names.
     nested_schema = Schema(
@@ -3683,6 +3958,79 @@ def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_pat
         assert dict(table.inspect.files().to_pylist()[0]["value_counts"]) == value_counts
 
 
+def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # The files have no field IDs. The first add_files stores the table's name mapping, and the renames
+    # keep the old names in it, so a file that still uses them is matched the way the scan reads it.
+    # The short names of the list of structs, like address.zip, must not count as a second column.
+    catalog.create_namespace("default")
+    identifier = "default.add_files_table_name_mapping"
+    catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "name", StringType(), required=False),
+            NestedField(3, "address", ListType(4, StructType(NestedField(5, "zip", LongType())), element_required=False)),
+        ),
+    )
+    file_schema = pa.schema([("id", pa.int64()), ("name", pa.string()), ("address", pa.list_(pa.struct([("zip", pa.int64())])))])
+    file_locs = []
+    for row_id, name, zip_code in [(1, "a", 98101), (2, "b", 10001), (3, "c", 94105)]:
+        file_loc = f"{tmp_path}/{row_id}.parquet"
+        pq.write_table(pa.table({"id": [row_id], "name": [name], "address": [[{"zip": zip_code}]]}, schema=file_schema), file_loc)
+        file_locs.append(file_loc)
+
+    catalog.load_table(identifier).add_files(file_locs[:1])
+    with catalog.load_table(identifier).update_schema() as update:
+        update.rename_column("name", "full_name")
+        update.rename_column("address.element.zip", "postal_code")
+    catalog.load_table(identifier).add_files(file_locs[1:2])
+
+    table = catalog.load_table(identifier)
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": 1, "full_name": "a", "address": [{"postal_code": 98101}]},
+        {"id": 2, "full_name": "b", "address": [{"postal_code": 10001}]},
+    ]
+    assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 5: 1}] * 2
+
+    # Both the old and the new name of a column in one file, in either order, resolve to one field ID, like a field ID
+    # that a file has twice. Such files are rejected.
+    old_name, new_name = pa.field("name", pa.string()), pa.field("full_name", pa.string())
+    both_zips = pa.field("address", pa.list_(pa.struct([("zip", pa.int64()), ("postal_code", pa.int64())])))
+    id_2 = {"PARQUET:field_id": "2"}
+    for i, (columns, error) in enumerate(
+        [
+            ([old_name, new_name], "2: full_name, name"),
+            ([new_name, old_name], "2: full_name, name"),
+            ([both_zips], "5: address.element.postal_code, address.element.zip"),
+            ([old_name.with_metadata(id_2), new_name.with_metadata(id_2)], "2: full_name, name"),
+        ]
+    ):
+        file_loc = f"{tmp_path}/duplicate_{i}.parquet"
+        pq.write_table(pa.Table.from_pylist([{}], schema=pa.schema(columns)), file_loc)
+        with pytest.raises(ValueError, match=f"Multiple file columns resolve to field ID {error}"):
+            catalog.load_table(identifier).add_files([file_loc])
+    assert catalog.load_table(identifier).current_snapshot() == table.current_snapshot()
+
+    # The mapping keeps the names of a dropped column too, but they no longer match a column of the table.
+    with table.update_schema() as update:
+        update.delete_column("full_name")
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: name"):
+        catalog.load_table(identifier).add_files(file_locs[2:])
+
+    # A stored mapping that lacks a column of the table cannot resolve that column, so the file is rejected.
+    incomplete = catalog.create_table(
+        "default.add_files_incomplete_name_mapping",
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "name", StringType(), required=False)),
+        properties={TableProperties.DEFAULT_NAME_MAPPING: '[{"field-id": 1, "names": ["id"]}]'},
+    )
+    file_loc = f"{tmp_path}/incomplete.parquet"
+    pq.write_table(pa.table({"id": [1], "name": ["a"]}), file_loc)
+    metadata = incomplete.metadata
+    with pytest.raises(ValueError, match="Could not find field with name: name"):
+        incomplete.add_files([file_loc])
+    assert catalog.load_table("default.add_files_incomplete_name_mapping").metadata == metadata
+
+
 def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCatalog, tmp_path: str) -> None:
     # The file's "a" is field ID 2 and its "b" is field ID 1, the reverse of the table, as after renames.
     # Its bounds have to be recorded by field ID, or both filters below prune the file.
@@ -3738,6 +4086,33 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
 
         with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
             catalog.load_table(identifier).add_files([file_loc])
+
+
+def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Files written for decimal(9, 2) and decimal(18, 2) store the column as INT32 and INT64. Both stay valid for a
+    # wider decimal column, which PyIceberg itself writes as FIXED_LEN_BYTE_ARRAY.
+    catalog.create_namespace("default")
+    values = [Decimal("1.25"), Decimal("-3.50")]
+    for file_type, physical_type, table_type in (
+        (pa.decimal128(9, 2), "INT32", DecimalType(20, 2)),
+        (pa.decimal128(18, 2), "INT64", DecimalType(38, 2)),
+    ):
+        identifier = f"default.add_files_{physical_type.lower()}_decimal"
+        catalog.create_table(identifier, schema=Schema(NestedField(1, "amount", table_type, required=False)))
+        file_loc = f"{tmp_path}/{physical_type.lower()}_decimal.parquet"
+        pq.write_table(pa.table({"amount": pa.array(values, file_type)}), file_loc, store_decimal_as_integer=True)
+        assert pq.read_metadata(file_loc).row_group(0).column(0).physical_type == physical_type
+
+        catalog.load_table(identifier).add_files([file_loc])
+
+        table = catalog.load_table(identifier)
+        data_file = next(iter(table.scan().plan_files())).file
+        assert data_file.lower_bounds[1] == to_bytes(table_type, Decimal("-3.50"))
+        assert data_file.upper_bounds[1] == to_bytes(table_type, Decimal("1.25"))
+        assert list(table.scan(row_filter="amount > 1.25").plan_files()) == []
+        result = table.scan(row_filter="amount < 0").to_arrow()["amount"]
+        assert result.type == pa.decimal128(table_type.precision, table_type.scale)
+        assert result.to_pylist() == [Decimal("-3.50")]
 
 
 def test_partition_for_demo() -> None:
@@ -3929,6 +4304,28 @@ def test_determine_partitions_with_column_named_like_partition_helper() -> None:
         ],
         "eu": [{"id": 2, "_partition_region": "b", "region": "eu"}],
     }
+
+
+def test_determine_partitions_with_dots_in_nested_field_names() -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(
+            id=2,
+            name="a.b",
+            field_type=StructType(NestedField(id=3, name="zip.code", field_type=StringType(), required=False)),
+            required=False,
+        ),
+    )
+    spec = PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="zip"))
+    arrow_table = pa.Table.from_pydict(
+        {"id": [1, 2, 3], "a.b": [{"zip.code": "x"}, {"zip.code": "y"}, {"zip.code": "x"}]},
+        schema=schema.as_arrow(),
+    )
+
+    partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+    ids_by_partition = {p.partition_key.partition[0]: sorted(p.arrow_table_partition["id"].to_pylist()) for p in partitions}
+    assert ids_by_partition == {"x": [1, 3], "y": [2]}
 
 
 @pytest.mark.parametrize("transform", [IdentityTransform(), BucketTransform(4), TruncateTransform(1)])
@@ -4601,6 +4998,44 @@ def test_write_file_parquet_round_trip(tmp_path: Path, table_schema_simple: Sche
     assert result.column_names == ["foo", "bar", "baz"]
 
 
+def test_write_file_column_metrics_mode_with_sanitized_column_names(tmp_path: Path) -> None:
+    """write_file() applies write.metadata.metrics.column.<name> to columns that are renamed in the Parquet file."""
+    table_schema = Schema(
+        NestedField(1, "user-id", StringType(), required=False),
+        NestedField(2, "user.id", StringType(), required=False),
+        NestedField(3, "info", StructType(NestedField(4, "e-mail", StringType(), required=False)), required=False),
+    )
+    long_value = "x" * 40
+    arrow_data = pa.table(
+        {
+            "user-id": ["a"],
+            "user.id": [long_value],
+            "info": pa.array([{"e-mail": "b"}], type=pa.struct([("e-mail", pa.string())])),
+        }
+    )
+    table_metadata = TableMetadataV2(
+        location=f"file://{tmp_path}",
+        last_column_id=4,
+        format_version=2,
+        schemas=[table_schema],
+        partition_specs=[PartitionSpec()],
+        properties={
+            "write.metadata.metrics.column.user-id": "none",
+            "write.metadata.metrics.column.user.id": "full",
+            "write.metadata.metrics.column.info.e-mail": "none",
+        },
+    )
+    task = WriteTask(write_uuid=uuid.uuid4(), task_id=0, record_batches=arrow_data.to_batches(), schema=table_schema)
+
+    (data_file,) = write_file(io=PyArrowFileIO(), table_metadata=table_metadata, tasks=iter([task]))
+
+    assert 1 not in data_file.value_counts
+    assert 1 not in data_file.lower_bounds
+    assert 4 not in data_file.value_counts
+    assert data_file.lower_bounds[2] == long_value.encode()
+    assert data_file.upper_bounds[2] == long_value.encode()
+
+
 def test_write_file_encrypts_parquet_for_encrypted_table(tmp_path: Path, table_schema_simple: Schema) -> None:
     from pyarrow.parquet import encryption
 
@@ -4864,6 +5299,37 @@ def test_adls_account_name_property_wins_over_location() -> None:
 
 
 @skip_if_pyarrow_too_old
+def test_adls_java_shared_key_properties() -> None:
+    """Java configs name the shared key with adls.auth.shared-key.*."""
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.auth.shared-key.account.name": "configured",
+                "adls.auth.shared-key.account.key": "secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "configured"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "secret"
+
+
+@skip_if_pyarrow_too_old
+def test_adls_native_shared_key_properties_take_precedence() -> None:
+    with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
+        PyArrowFileIO(
+            {
+                "adls.account-name": "native",
+                "adls.account-key": "native-secret",
+                "adls.auth.shared-key.account.name": "java",
+                "adls.auth.shared-key.account.key": "java-secret",
+            }
+        ).fs_by_scheme("abfss", "warehouse")
+
+    assert mock_azure_fs.call_args.kwargs["account_name"] == "native"
+    assert mock_azure_fs.call_args.kwargs["account_key"] == "native-secret"
+
+
+@skip_if_pyarrow_too_old
 def test_adls_no_account_name_from_container_only_location() -> None:
     """A container only netloc carries no account, so nothing should be inferred from it."""
     with patch("pyarrow.fs.AzureFileSystem") as mock_azure_fs:
@@ -4969,6 +5435,17 @@ def test_pyarrow_io_multi_fs() -> None:
 
         # Same PyArrowFileIO instance resolves local file input to LocalFileSystem
         assert isinstance(pyarrow_file_io.new_input("file:///path/to/file")._filesystem, LocalFileSystem)
+
+
+def test_pyarrow_io_tencent_cos_schemes() -> None:
+    pyarrow_file_io = PyArrowFileIO({"s3.region": "ap-guangzhou"})
+
+    with patch("pyarrow.fs.resolve_s3_region") as mock_s3_region_resolver:
+        mock_s3_region_resolver.return_value = None
+
+        # Tencent COS is S3-compatible, so both of its schemes resolve to the S3 filesystem
+        for scheme in ["cos", "cosn"]:
+            assert isinstance(pyarrow_file_io.new_input(f"{scheme}://bucket/path/to/file")._filesystem, S3FileSystem)
 
 
 class SomeRetryStrategy(AwsDefaultS3RetryStrategy):
