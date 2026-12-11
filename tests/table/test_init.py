@@ -62,6 +62,7 @@ from pyiceberg.table.snapshots import (
     Summary,
 )
 from pyiceberg.table.sorting import (
+    UNSORTED_SORT_ORDER,
     NullOrder,
     SortDirection,
     SortField,
@@ -92,6 +93,7 @@ from pyiceberg.table.update import (
     RemoveStatisticsUpdate,
     SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
+    SetDefaultSpecUpdate,
     SetPartitionStatisticsUpdate,
     SetPropertiesUpdate,
     SetSnapshotRefUpdate,
@@ -1905,6 +1907,45 @@ def test_update_metadata_add_sort_order_uses_current_schema(
     else:
         with pytest.raises(IcebergValidationError, match=error):
             update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_re_adding_existing_partition_spec_is_not_checked_again(table_v2: Table) -> None:
+    # The existing spec is identity(x), and x is dropped from the current schema before the spec is re-added
+    existing_spec = table_v2.metadata.spec()
+    schema_without_x = Schema(
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddPartitionSpecUpdate(spec=PartitionSpec(spec_id=1)),
+        SetDefaultSpecUpdate(spec_id=-1),
+        AddSchemaUpdate(schema_=schema_without_x),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddPartitionSpecUpdate(spec=existing_spec),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_re_adding_existing_sort_order_is_not_checked_again(table_v2: Table) -> None:
+    # The existing sort order sorts by y and bucket(z), and z is dropped from the current schema before it is re-added
+    existing_sort_order = table_v2.metadata.sort_order_by_id(3)
+    assert existing_sort_order is not None
+    schema_without_z = Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER),
+        SetDefaultSortOrderUpdate(sort_order_id=UNSORTED_SORT_ORDER.order_id),
+        AddSchemaUpdate(schema_=schema_without_z),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddSortOrderUpdate(sort_order=existing_sort_order),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
 
 
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
