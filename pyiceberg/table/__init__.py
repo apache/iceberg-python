@@ -1648,6 +1648,7 @@ class Table:
 
         The incremental append scan returns the rows added by append snapshots in a snapshot
         range that match the provided row_filter, projected onto the table's current schema.
+        Non-append snapshots in the range are skipped, so this is not a changelog scan.
 
         Args:
             from_snapshot_id_exclusive:
