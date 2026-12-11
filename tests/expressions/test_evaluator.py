@@ -2039,3 +2039,41 @@ def test_strict_metrics_eval_bounds_after_promotion(
 
     evaluator = _StrictMetricsEvaluator(schema, op("col", lit))
     assert evaluator.eval(data_file) == expected
+
+
+def _float_metrics_file(lower: float, upper: float) -> DataFile:
+    return DataFile.from_args(
+        file_path=f"file-{lower}-{upper}.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=1,
+        value_counts={1: 100},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 0},
+        lower_bounds={1: to_bytes(FloatType(), lower)},
+        upper_bounds={1: to_bytes(FloatType(), upper)},
+    )
+
+
+def test_float_bounds_compared_at_float_precision() -> None:
+    schema = Schema(NestedField(1, "f", FloatType(), required=True))
+    rounded_up = _float_metrics_file(0.1, 0.2)
+    rounded_down = _float_metrics_file(0.5, 0.7)
+
+    for expr, data_file, reason in (
+        (EqualTo("f", 0.1), rounded_up, "the literal is the lower bound"),
+        (In("f", [0.1]), rounded_up, "the lower bound is in the set"),
+        (GreaterThan("f", 0.1), rounded_up, "the lower bound rounds up from the literal"),
+        (GreaterThanOrEqual("f", 0.1), rounded_up, "the lower bound rounds up from the literal"),
+        (LessThan("f", 0.7), rounded_down, "the upper bound rounds down from the literal"),
+        (LessThanOrEqual("f", 0.7), rounded_down, "the upper bound rounds down from the literal"),
+    ):
+        assert _InclusiveMetricsEvaluator(schema, expr).eval(data_file), f"Should read: {reason}"
+
+    single_value = _float_metrics_file(0.1, 0.1)
+
+    assert _StrictMetricsEvaluator(schema, EqualTo("f", 0.1)).eval(single_value), "Should match: only value equals the literal"
+    assert not _StrictMetricsEvaluator(schema, NotEqualTo("f", 0.1)).eval(single_value), (
+        "Should not match: only value equals the literal"
+    )
