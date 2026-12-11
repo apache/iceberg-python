@@ -332,15 +332,7 @@ class InspectTable:
             pa.Table: Entry metadata across all snapshots, or an empty table
                 if the table has no snapshots.
         """
-        snapshots = self.tbl.snapshots()
-        if not snapshots:
-            return self._get_entries_schema().empty_table()
-
-        executor = ExecutorFactory.get_or_create()
-        encryption_manager = self.tbl.encryption_manager
-        manifest_lists = list(executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), snapshots))
-        unique_manifests = {manifest.manifest_path: manifest for manifest_list in manifest_lists for manifest in manifest_list}
-        return self._entries_from_manifests(unique_manifests.values())
+        return self._entries_from_manifests(self._all_unique_manifests().values())
 
     def refs(self) -> pa.Table:
         """Return all snapshot references (branches and tags) as a PyArrow Table.
@@ -1019,6 +1011,12 @@ class InspectTable:
         )
         return pa.concat_tables(manifests_by_snapshots)
 
+    def _all_unique_manifests(self) -> dict[str, ManifestFile]:
+        executor = ExecutorFactory.get_or_create()
+        encryption_manager = self.tbl.encryption_manager
+        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), self.tbl.snapshots())
+        return {manifest.manifest_path: manifest for manifest_list in manifest_lists for manifest in manifest_list}
+
     def _all_files(self, data_file_filter: set[DataFileContent] | None = None) -> pa.Table:
         """Return file metadata across all snapshots, optionally filtered by content type.
 
@@ -1036,15 +1034,13 @@ class InspectTable:
         import pyarrow as pa
 
         executor = ExecutorFactory.get_or_create()
-        encryption_manager = self.tbl.encryption_manager
-        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), self.tbl.snapshots())
-
-        unique_manifests = {(manifest.manifest_path, manifest) for manifest_list in manifest_lists for manifest in manifest_list}
+        unique_manifests = self._all_unique_manifests()
         if not unique_manifests:
             return self._get_files_schema().empty_table()
 
         file_lists = executor.map(
-            lambda args: self._get_files_from_manifest(*args), [(manifest, data_file_filter) for _, manifest in unique_manifests]
+            lambda args: self._get_files_from_manifest(*args),
+            [(manifest, data_file_filter) for manifest in unique_manifests.values()],
         )
 
         return pa.concat_tables(file_lists)

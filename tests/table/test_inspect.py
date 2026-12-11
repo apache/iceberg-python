@@ -191,13 +191,14 @@ def test_all_entries_includes_entries_from_every_snapshot(catalog: InMemoryCatal
     arrow_schema = pa.schema([pa.field("x", pa.int64(), nullable=True)])
     tbl.append(pa.table({"x": [1]}, schema=arrow_schema))
     tbl.append(pa.table({"x": [2]}, schema=arrow_schema))
+    tbl.overwrite(pa.table({"x": [2]}, schema=arrow_schema))
 
-    all_entries = tbl.inspect.all_entries().to_pylist()
     current_entries = tbl.inspect.entries().to_pylist()
+    all_entries = tbl.inspect.all_entries().to_pylist()
 
-    assert len(all_entries) == 2
-    assert {row["data_file"]["file_path"] for row in all_entries} == {row["data_file"]["file_path"] for row in current_entries}
-    assert {row["snapshot_id"] for row in all_entries} == {snapshot.snapshot_id for snapshot in tbl.metadata.snapshots}
+    # The earlier files are no longer in the current snapshot, but all_entries still has their ADDED and DELETED entries
+    assert len(current_entries) == 1
+    assert sorted(row["status"] for row in all_entries) == [1, 1, 1, 2, 2]
 
 
 def test_all_entries_empty_table(catalog: InMemoryCatalog) -> None:
