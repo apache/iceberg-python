@@ -33,6 +33,7 @@ from typing import (
     TypeAlias,
     TypeVar,
     Union,
+    cast,
     overload,
     runtime_checkable,
 )
@@ -347,7 +348,7 @@ class PaginationList(list[T]):
     def sort(self, *, key: Callable[[T], Any] | None = None, reverse: bool = False) -> None:
         """Sort the items in place, fetching all pages first."""
         self._fetch_all()
-        list.__setitem__(self, slice(None), sorted(self, key=key, reverse=reverse))
+        list.__setitem__(self, slice(None), sorted(cast(Any, self), key=key, reverse=reverse))
 
     def reverse(self) -> None:
         """Reverse the items in place, fetching all pages first."""
