@@ -72,9 +72,22 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
+from pyiceberg.expressions import (
+    AlwaysFalse,
+    AlwaysTrue,
+    And,
+    BooleanExpression,
+    BoundIsNaN,
+    BoundNotEqualTo,
+    BoundNotIn,
+    BoundPredicate,
+    BoundTerm,
+    Or,
+    UnboundPredicate,
+)
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
+    BooleanExpressionVisitor,
     BoundBooleanExpressionVisitor,
     bind,
     extract_field_ids,
@@ -1843,6 +1856,45 @@ def _get_column_projection_values(
     return projected_missing_fields
 
 
+class _NaNSafeFilterVisitor(BooleanExpressionVisitor[BooleanExpression]):
+    """Weaken an expression so that pyarrow can prune on it without dropping NaN rows.
+
+    Parquet statistics exclude NaN, so a row group whose non-NaN values are all equal reports min == max. pyarrow then
+    prunes it for predicates that the NaN values satisfy: IsNaN, NotEqualTo and NotIn on a float or double column.
+    Those predicates become AlwaysTrue and the And/Or structure is kept, so the result is implied by the expression.
+    The expression must be bound and already rewritten by `rewrite_not`.
+    """
+
+    def visit_true(self) -> BooleanExpression:
+        return AlwaysTrue()
+
+    def visit_false(self) -> BooleanExpression:
+        return AlwaysFalse()
+
+    def visit_not(self, child_result: BooleanExpression) -> BooleanExpression:
+        raise ValueError(f"NOT should be rewritten: {child_result}")
+
+    def visit_and(self, left_result: BooleanExpression, right_result: BooleanExpression) -> BooleanExpression:
+        return And(left_result, right_result)
+
+    def visit_or(self, left_result: BooleanExpression, right_result: BooleanExpression) -> BooleanExpression:
+        return Or(left_result, right_result)
+
+    def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
+        raise TypeError(f"Not a bound predicate: {predicate}")
+
+    def visit_bound_predicate(self, predicate: BoundPredicate) -> BooleanExpression:
+        if isinstance(predicate, (BoundIsNaN, BoundNotEqualTo, BoundNotIn)) and isinstance(
+            predicate.term.ref().field.field_type, (FloatType, DoubleType)
+        ):
+            return AlwaysTrue()
+        return predicate
+
+
+def _nan_safe_filter(expr: BooleanExpression) -> BooleanExpression:
+    return boolean_expression_visit(expr, _NaNSafeFilterVisitor())
+
+
 def _task_to_record_batches(
     io: FileIO,
     task: FileScanTask,
@@ -1893,6 +1945,8 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
+        # The part of the filter that the scanner may push down to Arrow
+        scanner_filter = None
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so float to double and decimal precision promotions compare in the table's type. Arrow compares the
@@ -1902,7 +1956,16 @@ def _task_to_record_batches(
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            pyarrow_filter = expression_to_pyarrow(rewrite_not(file_row_filter), file_schema)
+            bound_file_filter = rewrite_not(file_row_filter)
+            pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
+            nan_safe_filter = _nan_safe_filter(bound_file_filter)
+            if nan_safe_filter == bound_file_filter:
+                scanner_filter = pyarrow_filter
+            elif nan_safe_filter is not AlwaysTrue():
+                # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
+                # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
+                # filter that cannot drop such rows are pushed down.
+                scanner_filter = expression_to_pyarrow(nan_safe_filter, file_schema)
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -1910,7 +1973,11 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None
+        if positional_deletes or row_id_index is not None:
+            # Positional deletes and row IDs need every row, so nothing is pushed down
+            scanner_filter = None
+        # Set when the scanner does not apply the whole filter, so each batch is filtered after the read
+        filter_after_read = scanner_filter is not pyarrow_filter
         last_updated_index = next(
             (
                 index
@@ -1923,9 +1990,8 @@ def _task_to_record_batches(
         fragment_scanner = ds.Scanner.from_fragment(
             fragment=fragment,
             schema=physical_schema,
-            # This will push down the query to Arrow.
-            # But in case there are positional deletes or row IDs, rows must be counted before filtering
-            filter=pyarrow_filter if not filter_after_read else None,
+            # Push down the part of the filter that is safe to apply in Arrow; the rest is applied after the read
+            filter=scanner_filter,
             columns=[col.name for col in file_project_schema.columns],
         )
 
