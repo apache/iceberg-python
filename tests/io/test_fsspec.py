@@ -708,7 +708,7 @@ def test_adls_account_name_extracted_from_uri_hostname() -> None:
 
 def test_fsspec_adls_accepts_java_connection_string_endpoint() -> None:
     session_properties: Properties = {
-        "adls.connection-string.connectionaccount.dfs.core.windows.net": ("https://connectionaccount.dfs.core.windows.net"),
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "https://connectionaccount.dfs.core.windows.net",
     }
 
     with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
@@ -733,6 +733,24 @@ def test_fsspec_adls_connection_string_endpoint_without_scheme() -> None:
         )
 
         assert mock_adlfs.call_args.kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://connectionaccount.dfs.core.windows.net",
+        "https://connectionaccount.dfs.core.windows.net/devstoreaccount1",
+    ],
+)
+def test_fsspec_adls_connection_string_endpoint_rejects_unsupported_endpoints(endpoint: str) -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": endpoint,
+    }
+
+    with pytest.raises(ValueError, match="only supports https endpoints without a path"):
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
 
 
 def test_fsspec_adls_connection_string_must_match_the_host() -> None:

@@ -304,7 +304,10 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     account_host = properties.get(ADLS_ACCOUNT_HOST)
     if hostname and (endpoint := properties.get(f"{ADLS_CONNECTION_STRING}.{hostname}")):
         # Java's adls.connection-string.<host> holds the endpoint for that host, not an Azure connection string
-        account_host = urlparse(endpoint).netloc or endpoint
+        parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+        if parsed.scheme != "https" or parsed.path.strip("/"):
+            raise ValueError(f"The fsspec ADLS FileIO only supports https endpoints without a path, got: {endpoint}")
+        account_host = parsed.netloc
 
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
