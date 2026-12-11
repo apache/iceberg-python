@@ -812,11 +812,11 @@ def test_overwrite_reads_each_parent_manifest_once(
     catalog: Catalog, arrow_table_simple: pa.Table, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     catalog.create_namespace("default")
-    table = catalog.create_table("default.overwrite_reads_once", arrow_table_simple.schema)
+    table = catalog.create_table("default.overwrite_reads_each_parent_manifest_once", arrow_table_simple.schema)
     for _ in range(3):
         table.append(arrow_table_simple)
 
-    table = catalog.load_table("default.overwrite_reads_once")
+    table = catalog.load_table(table.name())
     snapshot = table.current_snapshot()
     assert snapshot is not None
     data_manifests = {
@@ -867,6 +867,33 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     committed = catalog.load_table(overwrite_table.name())
     assert committed.scan().to_arrow()["foo"].to_pylist() == []
     assert _total_data_file_count(committed) == 0
+
+
+def test_overwrite_missing_required_delete_does_not_leave_rewritten_manifest(
+    catalog: Catalog, arrow_table_simple: pa.Table
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.overwrite_missing_required_delete_does_not_leave_rewritten_manifest", arrow_table_simple.schema
+    )
+    kept_file = _write_data_file(table, arrow_table_simple)
+    deleted_file = _write_data_file(table, arrow_table_simple)
+    with table.transaction() as tx:
+        with tx.update_snapshot().fast_append() as append:
+            append.append_data_file(kept_file)
+            append.append_data_file(deleted_file)
+
+    table = catalog.load_table(table.name())
+    missing_file = _write_data_file(table, arrow_table_simple)
+
+    with pytest.raises(ValidationException, match="Missing required files to delete"):
+        with table.transaction() as tx:
+            with tx.update_snapshot().overwrite() as overwrite:
+                overwrite.delete_data_file(deleted_file)
+                overwrite.delete_data_file(missing_file)
+
+    metadata_path = Path(urlparse(table.location()).path) / "metadata"
+    assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
 
 
 def test_overwrite_rejects_explicit_delete_without_parent_snapshot(
