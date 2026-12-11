@@ -2821,6 +2821,20 @@ def session_catalog() -> Catalog:
 
 
 @pytest.fixture(scope="session")
+def session_catalog_lakekeeper() -> Catalog:
+    # No S3 credentials: Lakekeeper signs every request to the object store
+    return load_catalog(
+        "lakekeeper",
+        **{
+            "type": "rest",
+            "uri": "http://localhost:8182/catalog",
+            "warehouse": "lakekeeper",
+            "header.X-Iceberg-Access-Delegation": "remote-signing",
+        },
+    )
+
+
+@pytest.fixture(scope="session")
 def session_catalog_hive() -> Catalog:
     return load_catalog(
         "local",

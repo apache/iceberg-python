@@ -15,12 +15,74 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from typing import Any
+
+import requests
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import current_date, date_add, expr
 
 from pyiceberg.catalog import load_catalog
 from pyiceberg.schema import Schema
 from pyiceberg.types import FixedType, NestedField, UUIDType
+
+LAKEKEEPER_MANAGEMENT_URI = "http://localhost:8182/management/v1"
+LAKEKEEPER_WAREHOUSE = "lakekeeper"
+
+
+def _lakekeeper(method: str, path: str, json: dict[str, Any] | None = None) -> requests.Response:
+    response = requests.request(method, f"{LAKEKEEPER_MANAGEMENT_URI}/{path}", json=json)
+    if not response.ok:
+        raise RuntimeError(f"Lakekeeper {method} {path} failed with {response.status_code}: {response.text}")
+    return response
+
+
+def provision_lakekeeper() -> None:
+    """Bootstrap Lakekeeper and create a warehouse that only allows access through remote signing.
+
+    This is idempotent, so the script can be re-run against containers that are already up
+    (e.g. `python dev/provision.py` after `make test-integration-setup`). Lakekeeper rejects
+    bootstrapping a second time and creating a warehouse with a name that already exists,
+    so both steps are skipped when they have already been done.
+    """
+    # Bootstrapping can only be done once per Lakekeeper instance
+    if not _lakekeeper("GET", "info").json()["bootstrapped"]:
+        _lakekeeper("POST", "bootstrap", json={"accept-terms-of-use": True})
+
+    # Warehouse names are unique, so skip creation if a previous run already created it
+    warehouses = _lakekeeper("GET", "warehouse").json()["warehouses"]
+    if any(warehouse["name"] == LAKEKEEPER_WAREHOUSE for warehouse in warehouses):
+        return
+
+    _lakekeeper(
+        "POST",
+        "warehouse",
+        json={
+            "warehouse-name": LAKEKEEPER_WAREHOUSE,
+            "storage-profile": {
+                "type": "s3",
+                "bucket": "warehouse",
+                "key-prefix": "lakekeeper",
+                "region": "us-east-1",
+                # Lakekeeper shares the network namespace of the object store, see docker-compose-integration.yml
+                "endpoint": "http://localhost:9000",
+                "path-style-access": True,
+                "flavor": "s3-compat",
+                "sts-enabled": False,
+                "remote-signing-enabled": True,
+                "remote-signing-url-style": "path",
+            },
+            "storage-credential": {
+                "type": "s3",
+                "credential-type": "access-key",
+                "aws-access-key-id": "admin",
+                "aws-secret-access-key": "password",
+            },
+            "delete-profile": {"type": "hard"},
+        },
+    )
+
+
+provision_lakekeeper()
 
 # Create SparkSession against the remote Spark Connect server
 spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
