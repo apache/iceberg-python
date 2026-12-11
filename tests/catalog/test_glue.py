@@ -14,18 +14,26 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+import json
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from typing import Any
 from unittest import mock
 
 import boto3
 import pyarrow as pa
 import pytest
+from botocore.awsrequest import AWSPreparedRequest, AWSResponse
 from botocore.credentials import AssumeRoleCredentialFetcher
+from botocore.exceptions import ReadTimeoutError
 from moto import mock_aws
 
 from pyiceberg.catalog import _get_aws_session_with_assumed_role
 from pyiceberg.catalog.glue import GLUE_CONNECTION_S3_TABLES, GlueCatalog
 from pyiceberg.exceptions import (
+    CommitFailedException,
+    CommitStateUnknownException,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIcebergTableError,
@@ -96,6 +104,93 @@ def _patch_moto_for_s3tables(monkeypatch: pytest.MonkeyPatch) -> None:
     # writes to succeed.
     s3 = boto3.client("s3", region_name="us-east-1")
     s3.create_bucket(Bucket=S3TABLES_WAREHOUSE_LOCATION)
+
+
+def _patch_moto_for_table_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patch moto to reject an UpdateTable with an outdated VersionId, as Glue does."""
+    from moto.core.exceptions import JsonRESTError
+    from moto.glue.responses import GlueResponse
+
+    _original_update_table = GlueResponse.update_table
+
+    def _update_table_with_version_check(self):  # type: ignore
+        table = self.glue_backend.get_table(self.parameters["DatabaseName"], self.parameters["TableInput"]["Name"])
+        version_id = table.as_dict()["VersionId"]
+        if self.parameters.get("VersionId", version_id) != version_id:
+            raise JsonRESTError("ConcurrentModificationException", "Update table failed due to concurrent modifications.")
+        return _original_update_table(self)
+
+    monkeypatch.setattr(GlueResponse, "update_table", _update_table_with_version_check)
+
+
+def _retry_first_attempt(catalog: GlueCatalog, before_retry: Callable[[], None] | None = None) -> None:
+    """Make the client send the next update a second time, as when the response to its first attempt is lost."""
+    retried = False
+
+    def needs_retry(attempts: int, **kwargs: Any) -> int | None:
+        nonlocal retried
+        if retried:
+            return None
+        retried = True
+        if before_retry is not None:
+            before_retry()
+        return 0
+
+    catalog.glue.meta.events.register_first("needs-retry.glue.UpdateTable", needs_retry)
+
+
+class _RawResponse(BytesIO):
+    def stream(self, **kwargs: Any) -> Iterator[bytes]:
+        yield self.read()
+
+
+def _glue_error_response(request: AWSPreparedRequest, status: int, code: str) -> AWSResponse:
+    """Return a Glue error response to the request, as Glue would send it."""
+    body = json.dumps({"__type": code, "message": "Answered by the test"}).encode()
+    return AWSResponse(request.url, status, {}, _RawResponse(body))
+
+
+def _answer_first_attempt(
+    catalog: GlueCatalog,
+    answer: Callable[[AWSPreparedRequest], AWSResponse],
+    before_answer: Callable[[], None] | None = None,
+) -> None:
+    """Answer the first attempt of the next update in place of Glue."""
+    answered = False
+
+    def before_send(request: AWSPreparedRequest, **kwargs: Any) -> AWSResponse | None:
+        nonlocal answered
+        if answered:
+            return None
+        answered = True
+        if before_answer is not None:
+            before_answer()
+        response = answer(request)
+        # Moto handles every request sent to an AWS endpoint, including one that is answered here
+        request.url = "https://answered.invalid/"
+        return response
+
+    catalog.glue.meta.events.register_first("before-send.glue.UpdateTable", before_send)
+
+
+def _raise_read_timeout(request: AWSPreparedRequest) -> AWSResponse:
+    raise ReadTimeoutError(endpoint_url=request.url)
+
+
+def _server_error(request: AWSPreparedRequest) -> AWSResponse:
+    return _glue_error_response(request, 500, "InternalServiceException")
+
+
+def _glue_catalog(moto_endpoint_url: str, database_name: str, **properties: Any) -> GlueCatalog:
+    """Create a Glue catalog with a database, writing to the moto bucket."""
+    catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}", **properties})
+    catalog.create_namespace(namespace=database_name)
+    return catalog
+
+
+def _other_writer(catalog: GlueCatalog) -> GlueCatalog:
+    """Return another catalog for the same Glue tables, with its own client."""
+    return GlueCatalog("glue", **catalog.properties)
 
 
 @mock_aws
@@ -1420,6 +1515,244 @@ def test_commit_overwrite_table_snapshot_properties(
     assert summary["snapshot_prop_a"] is None
     assert summary["snapshot_prop_b"] == "test_prop_b"
     assert len(updated_table_metadata.metadata_log) == 2
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "fail", [pytest.param(_raise_read_timeout, id="read-timeout"), pytest.param(_server_error, id="server-error")]
+)
+def test_commit_table_retried_update_that_landed_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    fail: Callable[[AWSPreparedRequest], AWSResponse],
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+
+    def apply_then_fail(request: AWSPreparedRequest) -> AWSResponse:
+        boto3.client("glue", region_name="us-east-1").update_table(**json.loads(request.body))
+        return fail(request)
+
+    # Glue applies the first attempt but its response is lost, so Glue rejects the retry because the table moved past
+    # its version
+    _answer_first_attempt(test_catalog, apply_then_fail)
+    _retry_first_attempt(test_catalog)
+    table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+    assert test_catalog.load_table(identifier).properties["owner"] == "pyiceberg"
+
+
+@mock_aws
+def test_commit_table_retried_append_whose_snapshot_was_expired_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    def append_on_top_and_expire() -> None:
+        # The other writer's snapshot still references the manifest of the snapshot it expires
+        other_table = _other_writer(test_catalog).load_table(identifier)
+        landed_snapshot_id = other_table.metadata.current_snapshot_id
+        assert landed_snapshot_id is not None
+        other_table.append(df)
+        other_table.maintenance.expire_snapshots().by_id(landed_snapshot_id).commit()
+
+    # The first attempt lands, so Glue rejects the retry because the table moved past its version
+    _retry_first_attempt(test_catalog, before_retry=append_on_top_and_expire)
+    table.append(df)
+
+    assert test_catalog.load_table(identifier).scan().to_arrow().num_rows == 2
+
+
+@mock_aws
+def test_commit_table_retried_append_that_left_the_metadata_log_has_unknown_state(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple, properties={"write.metadata.previous-versions-max": "1"})
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    def append_on_top_and_expire() -> None:
+        # Two commits on top of the first attempt push it out of the metadata log
+        other_table = _other_writer(test_catalog).load_table(identifier)
+        landed_snapshot_id = other_table.metadata.current_snapshot_id
+        assert landed_snapshot_id is not None
+        other_table.append(df)
+        other_table.maintenance.expire_snapshots().by_id(landed_snapshot_id).commit()
+
+    # The first attempt lands, so Glue rejects the retry, but the table no longer shows it. Its files are kept.
+    _retry_first_attempt(test_catalog, before_retry=append_on_top_and_expire)
+    with pytest.raises(CommitStateUnknownException):
+        table.append(df)
+
+    assert test_catalog.load_table(identifier).scan().to_arrow().num_rows == 2
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_raise_read_timeout, id="read-timeout"),
+        pytest.param(_server_error, id="server-error"),
+        pytest.param(lambda request: _glue_error_response(request, 400, "OperationTimeoutException"), id="operation-timeout"),
+        pytest.param(lambda request: _glue_error_response(request, 400, "RequestTimeoutException"), id="request-timeout"),
+    ],
+)
+def test_commit_table_update_that_failed_without_being_applied_has_unknown_state(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    answer: Callable[[AWSPreparedRequest], AWSResponse],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name, **{"glue.max-retries": 0})
+    table = test_catalog.create_table(identifier, table_schema_simple)
+
+    # Glue may still apply an update that failed without being rejected
+    _answer_first_attempt(test_catalog, answer)
+    with pytest.raises(CommitStateUnknownException):
+        table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+    assert "owner" not in test_catalog.load_table(identifier).properties
+
+
+@mock_aws
+def test_commit_table_retried_update_with_failed_status_check_has_unknown_state(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+
+    def drop_table(**kwargs: Any) -> None:
+        _other_writer(test_catalog).drop_table(identifier)
+
+    # The first attempt lands, so Glue rejects the retry, and the table is dropped before the commit status is checked
+    _retry_first_attempt(test_catalog)
+    test_catalog.glue.meta.events.register("after-call.glue.UpdateTable", drop_table)
+
+    with pytest.raises(CommitStateUnknownException):
+        table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+
+@mock_aws
+def test_commit_table_conflict_without_retry_raises_commit_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+
+    def set_property_concurrently(**kwargs: Any) -> None:
+        _other_writer(test_catalog).load_table(identifier).transaction().set_properties(other="value").commit_transaction()
+
+    def drop_table(**kwargs: Any) -> None:
+        _other_writer(test_catalog).drop_table(identifier)
+
+    test_catalog.glue.meta.events.register("before-call.glue.UpdateTable", set_property_concurrently)
+    # A check would fail on the dropped table, but a rejection of a request sent once proves it did not land
+    test_catalog.glue.meta.events.register("after-call.glue.UpdateTable", drop_table)
+
+    with pytest.raises(CommitFailedException, match="Glue detected concurrent update"):
+        table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "glue_catalog",
+    [
+        pytest.param(_glue_catalog, id="catalog-client"),
+        pytest.param(
+            lambda url, database: _glue_catalog(url, database, client=boto3.client("glue", region_name="us-east-1")),
+            id="user-client",
+        ),
+    ],
+)
+def test_commit_table_append_that_conflicts_after_throttling_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    glue_catalog: Callable[[str, str], GlueCatalog],
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    def append_concurrently() -> None:
+        _other_writer(test_catalog).load_table(identifier).append(df)
+
+    # Glue throttles the first attempt while another writer appends, then rejects the retry because the table moved past
+    # its version. Glue rejected both attempts, so the transaction retries the commit.
+    _answer_first_attempt(
+        test_catalog, lambda request: _glue_error_response(request, 400, "ThrottlingException"), before_answer=append_concurrently
+    )
+    _retry_first_attempt(test_catalog)
+    table.append(df)
+
+    assert test_catalog.load_table(identifier).scan().to_arrow().num_rows == 2
+
+
+@mock_aws
+def test_commit_table_retried_update_that_landed_without_attempt_record_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    _patch_moto_for_table_versions(monkeypatch)
+    identifier = (database_name, table_name)
+    test_catalog = _glue_catalog(moto_endpoint_url, database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    # A client assigned after the catalog was created doesn't record whether Glue rejected each attempt
+    test_catalog.glue = boto3.client("glue", region_name="us-east-1")
+
+    # The first attempt lands, so Glue rejects the retry because the table moved past its version
+    _retry_first_attempt(test_catalog)
+    table.transaction().set_properties(owner="pyiceberg").commit_transaction()
+
+    assert test_catalog.load_table(identifier).properties["owner"] == "pyiceberg"
 
 
 @mock_aws
