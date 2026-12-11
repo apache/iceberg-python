@@ -200,9 +200,14 @@ def _validate_deleted_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
-    if any(conflicting_entries):
-        conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries}
+    conflicting_snapshots: set[int] = set()
+    conflicting_entries = False
+    for entry in _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive):
+        conflicting_entries = True
+        if entry.snapshot_id is not None:
+            conflicting_snapshots.add(entry.snapshot_id)
+
+    if conflicting_entries:
         raise ValidationException(f"Deleted data files were found matching the filter for snapshots {conflicting_snapshots}!")
 
 
@@ -342,9 +347,14 @@ def _validate_added_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
-    if any(conflicting_entries):
-        conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries if entry.snapshot_id is not None}
+    conflicting_snapshots: set[int] = set()
+    conflicting_entries = False
+    for entry in _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive):
+        conflicting_entries = True
+        if entry.snapshot_id is not None:
+            conflicting_snapshots.add(entry.snapshot_id)
+
+    if conflicting_entries:
         raise ValidationException(f"Added data files were found matching the filter for snapshots {conflicting_snapshots}!")
 
 
