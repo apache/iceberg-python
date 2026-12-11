@@ -420,6 +420,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         name = ".".join(path)
 
         field = self._schema.find_field(name, self._case_sensitive)
+        # Compare against a pending update of the same column, if any
+        field = self._updates.get(field.field_id, field)
 
         if default_value is not None:
             default_value = _to_default_value(default_value, field.field_type)
@@ -434,26 +436,15 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if field.field_id in self._deletes:
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
-        if updated := self._updates.get(field.field_id):
-            self._updates[field.field_id] = NestedField(
-                field_id=updated.field_id,
-                name=updated.name,
-                field_type=updated.field_type,
-                doc=updated.doc,
-                required=updated.required,
-                initial_default=updated.initial_default,
-                write_default=default_value,
-            )
-        else:
-            self._updates[field.field_id] = NestedField(
-                field_id=field.field_id,
-                name=field.name,
-                field_type=field.field_type,
-                doc=field.doc,
-                required=field.required,
-                initial_default=field.initial_default,
-                write_default=default_value,
-            )
+        self._updates[field.field_id] = NestedField(
+            field_id=field.field_id,
+            name=field.name,
+            field_type=field.field_type,
+            doc=field.doc,
+            required=field.required,
+            initial_default=field.initial_default,
+            write_default=default_value,
+        )
 
     def update_column(
         self,
