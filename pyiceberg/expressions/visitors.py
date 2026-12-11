@@ -65,6 +65,8 @@ from pyiceberg.types import (
     DoubleType,
     FloatType,
     IcebergType,
+    IntegerType,
+    LongType,
     PrimitiveType,
     TimestampType,
     TimestamptzType,
@@ -950,7 +952,7 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    float to double and decimal precision promotions. Every other predicate is bound to the file's type, as before.
+    integer to long, float to double, and decimal precision promotions. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
@@ -969,6 +971,8 @@ def translate_column_names(
 
 def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
     """Whether a predicate must stay bound to the table type so its literal is not narrowed to the file's type."""
+    if isinstance(file_type, IntegerType) and isinstance(table_type, LongType):
+        return True
     if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
         return True
     return (
