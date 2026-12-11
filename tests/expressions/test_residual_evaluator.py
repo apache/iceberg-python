@@ -124,25 +124,29 @@ def test_residual_evaluator_reuses_in_bindings(monkeypatch: pytest.MonkeyPatch) 
     assert bound_fields == ["key", "key_part", "key_part"]
 
 
-def test_residual_visitor_isolates_concurrent_partitions() -> None:
+def test_residual_evaluator_isolates_concurrent_partitions(monkeypatch: pytest.MonkeyPatch) -> None:
     barrier = Barrier(2, timeout=5)
+    visit_predicate = ResidualVisitor.visit_unbound_predicate
 
-    class ConcurrentResidualVisitor(ResidualVisitor):
-        def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
-            barrier.wait()
-            return super().visit_unbound_predicate(predicate)
+    def synchronized_visit(visitor: ResidualVisitor, predicate: UnboundPredicate) -> BooleanExpression:
+        barrier.wait()
+        return visit_predicate(visitor, predicate)
 
+    monkeypatch.setattr(ResidualVisitor, "visit_unbound_predicate", synchronized_visit)
     schema = Schema(NestedField(1, "key", IntegerType()))
     spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "key_part"))
-    visitor = ConcurrentResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=EqualTo("key", 1))
+    evaluator = residual_evaluator_of(schema=schema, spec=spec, case_sensitive=True, expr=EqualTo("key", 1))
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        assert list(executor.map(visitor.eval, [Record(1), Record(2)])) == [AlwaysTrue(), AlwaysFalse()]
+        assert list(executor.map(evaluator.residual_for, [Record(1), Record(2)])) == [AlwaysTrue(), AlwaysFalse()]
 
 
 def test_residual_visitor_subclass_can_customize_evaluation() -> None:
     class FalseForTrueResidualVisitor(ResidualVisitor):
+        calls = 0
+
         def visit_true(self) -> BooleanExpression:
+            self.calls += 1
             return AlwaysFalse()
 
     schema = Schema(NestedField(1, "a", IntegerType()))
@@ -150,6 +154,7 @@ def test_residual_visitor_subclass_can_customize_evaluation() -> None:
     visitor = FalseForTrueResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=AlwaysTrue())
 
     assert visitor.eval(Record(1)) == AlwaysFalse()
+    assert visitor.calls == 1
 
 
 def test_case_insensitive_identity_transform_residuals() -> None:
