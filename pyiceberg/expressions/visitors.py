@@ -1911,10 +1911,8 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         return preparation.bindings, preparation.projections
 
     def eval(self, partition_data: Record) -> BooleanExpression:
-        visitor = copy(self)
-        visitor._bindings, visitor._projections = self._prepared
-        visitor.struct = partition_data
-        return visit(self.expr, visitor=visitor)
+        self.struct = partition_data
+        return visit(self.expr, visitor=self)
 
     def visit_true(self) -> BooleanExpression:
         return AlwaysTrue()
@@ -2110,6 +2108,13 @@ class ResidualEvaluator(ResidualVisitor):
         return self.eval(partition_data)
 
 
+class _PartitionedResidualEvaluator(ResidualEvaluator):
+    def residual_for(self, partition_data: Record) -> BooleanExpression:
+        visitor = copy(self)
+        visitor._bindings, visitor._projections = self._prepared
+        return visitor.eval(partition_data)
+
+
 class UnpartitionedResidualEvaluator(ResidualEvaluator):
     # Finds the residuals for an Expression the partitions in the given PartitionSpec
     def __init__(self, schema: Schema, expr: BooleanExpression):
@@ -2126,5 +2131,5 @@ def residual_evaluator_of(
     return (
         UnpartitionedResidualEvaluator(schema=schema, expr=expr)
         if spec.is_unpartitioned()
-        else ResidualEvaluator(spec=spec, expr=expr, schema=schema, case_sensitive=case_sensitive)
+        else _PartitionedResidualEvaluator(spec=spec, expr=expr, schema=schema, case_sensitive=case_sensitive)
     )
