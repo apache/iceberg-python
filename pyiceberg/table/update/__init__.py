@@ -448,6 +448,10 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
         if spec.spec_id == update.spec.spec_id and spec != update.spec:
             raise ValueError(f"Partition spec with id {spec.spec_id} already exists: {spec}")
 
+    # As in Java, a spec that already exists is not checked again
+    if update.spec not in base_metadata.partition_specs:
+        update.spec.check_compatible(base_metadata.schema())
+
     metadata_updates: dict[str, Any] = {
         "partition_specs": base_metadata.partition_specs + [update.spec],
         "last_partition_id": max(
@@ -657,6 +661,10 @@ def _(update: AddSortOrderUpdate, base_metadata: TableMetadata, context: _TableM
         # Only raise in case of a discrepancy
         if sort.order_id == update.sort_order.order_id and sort != update.sort_order:
             raise ValueError(f"Sort-order with id {sort.order_id} already exists: {sort}")
+
+    # As in Java, a sort order that already exists is not checked again
+    if update.sort_order not in base_metadata.sort_orders:
+        update.sort_order.check_compatible(base_metadata.schema())
 
     context.add_update(update)
     return base_metadata.model_copy(
