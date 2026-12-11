@@ -17,6 +17,7 @@
 # pylint:disable=redefined-outer-name
 import json
 import re
+import sys
 import uuid
 from copy import copy
 from pathlib import Path
@@ -39,11 +40,13 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
+from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import ToOutputFile
 from pyiceberg.table import (
     CommitTableRequest,
+    FileScanTask,
     StagedTable,
     StaticTable,
     Table,
@@ -533,6 +536,28 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert list(scan.plan_files()) == []
     assert scan.count() == 0
     assert len(scan.to_arrow()) == 0
+
+
+def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_file = DataFile.from_args(
+        file_path="s3://bucket/data.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=1,
+    )
+    tasks = [FileScanTask(data_file)]
+    scan = table_v2.scan()
+    monkeypatch.setattr(scan, "plan_files", lambda: tasks)
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # Without a residual or delete files, the record count of the file is used
+    assert scan.count() == 3
+
+    # Otherwise the file has to be read
+    tasks.append(FileScanTask(data_file, residual=EqualTo("x", 1)))
+    with pytest.raises(ModuleNotFoundError):
+        scan.count()
 
 
 def test_incremental_append_scan_default(table_v2: Table) -> None:
@@ -3174,6 +3199,33 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
             overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_without_pyarrow(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "category", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.delete_without_pyarrow", schema=schema, partition_spec=spec)
+    table.append(pa.table({"id": [1, 2, 3, 4], "category": ["a", "a", "b", "b"]}, schema=schema_to_pyarrow(schema)))
+
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # The file of category a only holds matching rows, so it is dropped without reading it
+    table.delete(EqualTo("category", "a"))
+
+    # The file of category b also holds a row to keep, so it has to be rewritten
+    with pytest.raises(ModuleNotFoundError):
+        table.delete(EqualTo("id", 3))
+
+    assert len(table.snapshots()) == 2
+    assert [(task.file.partition, task.file.record_count) for task in table.scan().plan_files()] == [(Record("b"), 2)]
 
 
 def test_delete_files_removes_data_files(catalog: Catalog) -> None:
