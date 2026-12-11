@@ -2063,13 +2063,22 @@ def test_float_bounds_compared_at_float_precision() -> None:
 
     for expr, data_file, reason in (
         (EqualTo("f", 0.1), rounded_up, "the literal is the lower bound"),
-        (In("f", [0.1]), rounded_up, "the lower bound is in the set"),
-        (GreaterThan("f", 0.1), rounded_up, "the lower bound rounds up from the literal"),
-        (GreaterThanOrEqual("f", 0.1), rounded_up, "the lower bound rounds up from the literal"),
-        (LessThan("f", 0.7), rounded_down, "the upper bound rounds down from the literal"),
-        (LessThanOrEqual("f", 0.7), rounded_down, "the upper bound rounds down from the literal"),
+        (In("f", [0.1, 999.0]), rounded_up, "the lower bound is in the set"),
+        (LessThan("f", 0.7), rounded_down, "the literal is above the lower bound"),
+        (LessThanOrEqual("f", 0.7), rounded_down, "the literal is above the lower bound"),
     ):
         assert _InclusiveMetricsEvaluator(schema, expr).eval(data_file), f"Should read: {reason}"
+
+    # The only value of this file is 1.2 as a float, which is greater than 1.2 as a double.
+    # It is skipped only when the literal is narrowed to the column type before the comparison.
+    at_bound = _float_metrics_file(1.2, 1.2)
+
+    assert not _InclusiveMetricsEvaluator(schema, GreaterThan("f", 1.2)).eval(at_bound), (
+        "Should not read: the only value equals the literal at the column precision"
+    )
+    assert _InclusiveMetricsEvaluator(schema, GreaterThanOrEqual("f", 1.2)).eval(at_bound), (
+        "Should read: the only value is not below the literal"
+    )
 
     single_value = _float_metrics_file(0.1, 0.1)
 
