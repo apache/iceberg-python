@@ -308,6 +308,9 @@ def validate_partition_name(
         raise ValueError("Undefined name")
     if field_name in partition_names:
         raise ValueError(f"Partition name has to be unique: {field_name}")
+    if schema.find_column_name(source_id) is None:
+        # No conflict if the source column was dropped: the field belongs to a historical spec or is a v1 void field
+        return
 
     try:
         schema_field = schema.find_field(field_name)

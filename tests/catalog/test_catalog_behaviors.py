@@ -1917,6 +1917,65 @@ def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, forma
         tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
 
 
+def test_readd_column_after_identity_partition_drop(catalog: Catalog) -> None:
+    # Follows Java's TestAlterTablePartitionFields.testReaddColumnAfterIdentityPartitionDrop
+    catalog.create_namespace("default")
+    identifier = f"default.readd_column_after_identity_partition_drop_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+            NestedField(3, "data", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+    )
+    tbl.update_spec().remove_field("category").commit()
+    tbl.update_schema().rename_column("category", "old_category").commit()
+
+    # The removed partition field still has its source column, so a new column cannot take its name
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.update_schema().delete_column("old_category").commit()
+    tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.append(pa.Table.from_pydict({"id": [1], "data": ["a"], "category": ["books"]}, schema=schema_to_pyarrow(tbl.schema())))
+    assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": "a", "category": "books"}]
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_evolve_table_after_partition_source_name_reused(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.evolve_table_after_partition_source_name_reused_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+        properties={"format-version": str(format_version)},
+    )
+    tbl.update_spec().remove_field("category").commit()
+    # The column is dropped and re-added by another engine, such as Spark with Iceberg 1.11
+    readded = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(3, "category", StringType(), required=False),
+        schema_id=1,
+    )
+    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=readded), SetCurrentSchemaUpdate()))
+    tbl.refresh()
+
+    tbl.update_schema().union_by_name(tbl.schema()).commit()
+    tbl.update_schema().add_column("data", StringType()).commit()
+    assert [(field.field_id, field.name) for field in tbl.schema().fields] == [(1, "id"), (3, "category"), (4, "data")]
+
+    # On v1 the removed field stays in the current spec as a void field, which update_spec checks too
+    tbl.update_spec().add_identity("id").commit()
+    assert tbl.spec().fields[-1].name == "id"
+
+
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_nan_identity_partition_{catalog.name}"
