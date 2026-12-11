@@ -3673,11 +3673,14 @@ def _sort_table_for_write(table_metadata: TableMetadata, table: pa.Table) -> tup
 
     null_placement = "at_start" if NullOrder.NULLS_FIRST in null_orders else "at_end"
     sort_keys: list[tuple[str, str, str]] = [(name, order, null_placement) for name, order in sort_key_pairs]
-    if int(pa.__version__.split(".")[0]) >= 25:
-        # Per-key null placement replaced the SortOptions-level argument in Arrow 25.
-        indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_keys))
-    else:
-        indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_key_pairs), null_placement=cast(Any, null_placement))
+    try:
+        if int(pa.__version__.split(".")[0]) >= 25:
+            # Per-key null placement replaced the SortOptions-level argument in Arrow 25.
+            indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_keys))
+        else:
+            indices = pc.sort_indices(sort_table, sort_keys=cast(Any, sort_key_pairs), null_placement=cast(Any, null_placement))
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return table, None
     return table.take(indices), sort_order.order_id
 
 

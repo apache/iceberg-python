@@ -36,6 +36,7 @@ from uuid import uuid4
 
 import pyarrow
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
@@ -3649,6 +3650,27 @@ def test_sort_table_for_write_leaves_unsupported_sort_orders_unsorted() -> None:
     sorted_table, sort_order_id = _sort_table_for_write(metadata, table_without_sort_column)
 
     assert sorted_table is table_without_sort_column
+    assert sort_order_id is None
+
+
+def test_sort_table_for_write_falls_back_when_arrow_cannot_sort(monkeypatch: pytest.MonkeyPatch) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    metadata = new_table_metadata(
+        schema=schema,
+        partition_spec=PartitionSpec(),
+        sort_order=SortOrder(SortField(1, IdentityTransform(), SortDirection.ASC, NullOrder.NULLS_LAST)),
+        location="file:///tmp/unsorted-error",
+    )
+    table = pa.table({"id": [2, 1]})
+
+    def raise_not_implemented(*args: Any, **kwargs: Any) -> pa.Array:
+        raise pa.ArrowNotImplementedError("sorting is not supported")
+
+    monkeypatch.setattr(pc, "sort_indices", raise_not_implemented)
+
+    sorted_table, sort_order_id = _sort_table_for_write(metadata, table)
+
+    assert sorted_table is table
     assert sort_order_id is None
 
 
