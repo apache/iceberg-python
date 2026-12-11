@@ -151,6 +151,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
+    _IndexByName,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -460,7 +461,7 @@ class PyArrowFileIO(FileIO):
         if scheme in {"oss"}:
             return self._initialize_oss_fs()
 
-        elif scheme in {"s3", "s3a", "s3n"}:
+        elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
             return self._initialize_s3_fs(netloc)
 
         elif scheme in {"hdfs", "viewfs"}:
@@ -2696,6 +2697,70 @@ def match_metrics_mode(mode: str) -> MetricsMode:
         raise ValueError(f"Unsupported metrics mode: {mode}")
 
 
+class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
+    """Collect the primitive field ids that get the default metrics mode.
+
+    Mirrors Java's MetricsConfig.limitFieldIds: struct fields add their primitive children
+    before descending into nested fields, and list and map add their primitive element, key,
+    or value ids before descending.
+    """
+
+    limit: int
+    field_ids: set[int]
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.field_ids = set()
+
+    def _should_continue(self) -> bool:
+        return len(self.field_ids) < self.limit
+
+    def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
+        struct_result()
+        return None
+
+    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+        for field in struct.fields:
+            if not self._should_continue():
+                break
+            if isinstance(field.field_type, PrimitiveType):
+                self.field_ids.add(field.field_id)
+        for field_result in field_results:
+            if not self._should_continue():
+                break
+            field_result()
+        return None
+
+    def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
+        field_result()
+        return None
+
+    def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
+            self.field_ids.add(list_type.element_id)
+        element_result()
+        return None
+
+    def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
+        if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
+            self.field_ids.add(map_type.key_id)
+        if self._should_continue() and isinstance(map_type.value_type, PrimitiveType):
+            self.field_ids.add(map_type.value_id)
+        key_result()
+        value_result()
+        return None
+
+    def primitive(self, primitive: PrimitiveType) -> None:
+        return None
+
+
+def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
+    """Return the primitive field ids that get the default metrics mode, in schema order."""
+    limiter = _LimitMetricsFieldIds(limit)
+    pre_order_visit(schema, limiter)
+    return limiter.field_ids
+
+
 @dataclass(frozen=True)
 class StatisticsCollector:
     field_id: int
@@ -2709,15 +2774,35 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _schema: Schema
     _properties: dict[str, str]
     _default_mode: str
+    _configured_default: bool
+    _inferred_field_ids: set[int]
+    _collection_depth: int = 0
 
     def __init__(self, schema: Schema, properties: dict[str, str]):
         from pyiceberg.table import TableProperties
 
         self._schema = schema
         self._properties = properties
+        self._configured_default = TableProperties.DEFAULT_WRITE_METRICS_MODE in self._properties
         self._default_mode = self._properties.get(
             TableProperties.DEFAULT_WRITE_METRICS_MODE, TableProperties.DEFAULT_WRITE_METRICS_MODE_DEFAULT
         )
+        max_inferred = property_as_int(
+            properties,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+            TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+        )
+        if max_inferred is None:
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        elif max_inferred < 0:
+            logger.warning(
+                "Invalid value for %s (negative): %s, falling back to %s",
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
+                max_inferred,
+                TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
+            )
+            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
+        self._inferred_field_ids = _limit_metrics_field_ids(schema, max_inferred)
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -2739,7 +2824,11 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         self, list_type: ListType, element_result: Callable[[], builtins.list[StatisticsCollector]]
     ) -> builtins.list[StatisticsCollector]:
         self._field_id = list_type.element_id
-        return element_result()
+        self._collection_depth += 1
+        try:
+            return element_result()
+        finally:
+            self._collection_depth -= 1
 
     def map(
         self,
@@ -2747,10 +2836,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         key_result: Callable[[], builtins.list[StatisticsCollector]],
         value_result: Callable[[], builtins.list[StatisticsCollector]],
     ) -> builtins.list[StatisticsCollector]:
-        self._field_id = map_type.key_id
-        k = key_result()
-        self._field_id = map_type.value_id
-        v = value_result()
+        self._collection_depth += 1
+        try:
+            self._field_id = map_type.key_id
+            k = key_result()
+            self._field_id = map_type.value_id
+            v = value_result()
+        finally:
+            self._collection_depth -= 1
         return k + v
 
     def primitive(self, primitive: PrimitiveType) -> builtins.list[StatisticsCollector]:
@@ -2760,11 +2853,14 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         if column_name is None:
             return []
 
-        metrics_mode = match_metrics_mode(self._default_mode)
-
         col_mode = self._properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{column_name}")
         if col_mode:
             metrics_mode = match_metrics_mode(col_mode)
+        elif not self._configured_default and self._field_id not in self._inferred_field_ids:
+            # Columns past the limit keep their place in the plan without collecting metrics.
+            metrics_mode = MetricsMode(MetricModeTypes.NONE)
+        else:
+            metrics_mode = match_metrics_mode(self._default_mode)
 
         if (
             not (isinstance(primitive, StringType) or isinstance(primitive, BinaryType))
@@ -2772,9 +2868,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         ):
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
-        is_nested = column_name.find(".") >= 0
-
-        if is_nested and metrics_mode.type in [MetricModeTypes.TRUNCATE, MetricModeTypes.FULL]:
+        if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
+            # Bounds for list and map elements cannot be used for filtering and Java drops them
             metrics_mode = MetricsMode(MetricModeTypes.COUNTS)
 
         return [StatisticsCollector(field_id=self._field_id, iceberg_type=primitive, mode=metrics_mode, column_name=column_name)]
@@ -3241,6 +3336,18 @@ class ParquetFormatModel(FileFormatModel):
 FileFormatFactory.register(ParquetFormatModel())
 
 
+def _metrics_properties_for_file_schema(properties: Properties, table_schema: Schema, file_schema: Schema) -> Properties:
+    from pyiceberg.table import TableProperties
+
+    file_properties = dict(properties)
+    for field_id in file_schema.field_ids:
+        table_column_name = table_schema.find_column_name(field_id)
+        if col_mode := properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{table_column_name}"):
+            file_column_name = file_schema.find_column_name(field_id)
+            file_properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{file_column_name}"] = col_mode
+    return file_properties
+
+
 def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteTask]) -> Iterator[DataFile]:
     from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
 
@@ -3257,8 +3364,10 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         table_schema = table_metadata.schema()
         if (sanitized_schema := sanitize_column_names(table_schema)) != table_schema:
             file_schema = sanitized_schema
+            file_properties = _metrics_properties_for_file_schema(table_metadata.properties, table_schema, file_schema)
         else:
             file_schema = table_schema
+            file_properties = table_metadata.properties
 
         downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         batches = [
@@ -3279,7 +3388,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
         fo = io.new_output(file_path)
         key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(fo, file_schema, table_metadata.properties, key_metadata=key_metadata)
+        writer = format_model.create_writer(fo, file_schema, file_properties, key_metadata=key_metadata)
         with writer:
             writer.write(arrow_table)
         statistics = writer.result()
@@ -3405,11 +3514,14 @@ def _check_pyarrow_schema_compatible(
     provided_schema: pa.Schema,
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
+    name_mapping: NameMapping | None = None,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
+    If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
+    `requested_schema`.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3417,7 +3529,8 @@ def _check_pyarrow_schema_compatible(
     Raises:
         ValueError: If the schemas are not compatible.
     """
-    name_mapping = requested_schema.name_mapping
+    if name_mapping is None:
+        name_mapping = requested_schema.name_mapping
 
     try:
         provided_schema = pyarrow_to_schema(
@@ -3431,6 +3544,9 @@ def _check_pyarrow_schema_compatible(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
         additional_names = set(provided_schema._name_to_id.keys()) - set(requested_schema._name_to_id.keys())
+        if not additional_names:
+            # The table has every file column, so keep the original error, such as a column the name mapping lacks
+            raise
         raise ValueError(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."
@@ -3453,7 +3569,17 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
-    file_schema = _check_pyarrow_schema_compatible(schema, arrow_schema, format_version=table_metadata.format_version)
+    # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
+    file_schema = _check_pyarrow_schema_compatible(
+        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+    )
+    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
+    names_by_id: dict[int, list[str]] = {}
+    for name, field_id in visit(file_schema, _IndexByName()).items():
+        names_by_id.setdefault(field_id, []).append(name)
+    for field_id, names in sorted(names_by_id.items()):
+        if len(names) > 1:
+            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)

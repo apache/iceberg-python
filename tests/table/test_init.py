@@ -28,7 +28,7 @@ from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
@@ -70,6 +70,7 @@ from pyiceberg.table.statistics import BlobMetadata, PartitionStatisticsFile, St
 from pyiceberg.table.update import (
     AddEncryptionKeyUpdate,
     AddPartitionSpecUpdate,
+    AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
@@ -873,12 +874,62 @@ def test_default_value_bounds_are_valid(table_v2: Table) -> None:
     assert new_schema.find_field("d").initial_default == 2**31 - 1
 
 
+def test_add_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.b"):
+        update.add_column(("a", "b", "c"), IntegerType())
+
+
+def test_add_column_under_deleted_ancestor_with_list(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(NestedField(2, "l", ListType(3, StructType(NestedField(4, "x", IntegerType())), element_required=False))),
+        )
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l\.element"):
+        update.add_column(("a", "l", "element", "y"), IntegerType())
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l"):
+        update.add_column(("a", "l", "y"), IntegerType())
+
+
+def test_add_column_under_surviving_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.add_column(("a", "b", "c"), IntegerType())
+    assert update._apply().find_field("a.b.c").field_type == IntegerType()
+
+
 def test_add_column_to_deleted_struct(table_v2: Table) -> None:
     schema = Schema(NestedField(1, "s", StructType(NestedField(2, "a", IntegerType()))))
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
     update.delete_column("s")
     with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: s"):
         update.add_column(("s", "b"), IntegerType())
+
+
+def test_add_column_to_deleted_list_of_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("l")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: l"):
+        update.add_column(("l", "b"), IntegerType())
+
+
+def test_add_column_to_deleted_map_with_struct_value(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("m")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: m"):
+        update.add_column(("m", "b"), IntegerType())
 
 
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
@@ -986,6 +1037,97 @@ def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) ->
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
     with pytest.raises(ValueError, match="Cannot move field points.z to a different struct"):
         update.move_before(("points", "z"), ("struct", "field1"))
+
+
+def test_update_schema_moves_column_properties(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "email", StringType(), required=False),
+        NestedField(2, "n", LongType(), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "lat", DoubleType(), required=False)), required=False),
+    )
+    properties = {"write.metadata.metrics.column.email": "none", "write.metadata.metrics.column.location.lat": "none"}
+    table = catalog.create_table("default.column_properties", schema=schema, properties=properties)
+
+    with table.update_schema() as update:
+        update.rename_column("email", "contact_email")
+        update.rename_column("location", "loc")
+    assert table.properties == {
+        "write.metadata.metrics.column.contact_email": "none",
+        "write.metadata.metrics.column.loc.lat": "none",
+    }
+
+    # The metrics mode still applies to the renamed columns, so only n has a value count
+    table.append(pa.table({"contact_email": ["bob@example.com"], "n": pa.array([1], pa.int64()), "loc": [{"lat": 1.0}]}))
+    assert [task.file.value_counts for task in table.scan().plan_files()] == [{2: 1}]
+
+    # Dropping a column removes its properties, also when a new column takes its name
+    with table.update_schema() as update:
+        update.delete_column("contact_email")
+        update.add_column("contact_email", StringType())
+        update.delete_column("loc")
+    assert catalog.load_table("default.column_properties").properties == {}
+
+
+def test_update_schema_column_properties_in_transaction(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(*(NestedField(field_id, name, LongType(), required=False) for field_id, name in enumerate("abc", start=1)))
+    table = catalog.create_table("default.column_properties", schema=schema)
+    prefixes = [
+        "write.metadata.metrics.column",
+        "write.parquet.bloom-filter-enabled.column",
+        "write.parquet.bloom-filter-fpp.column",
+        "write.parquet.bloom-filter-ndv.column",
+        "write.parquet.stats-enabled.column",
+        "write.parquet.compression-codec.column",
+        "write.parquet.compression-level.column",
+        "write.parquet.dict-encoding-enabled.column",
+    ]
+
+    with table.transaction() as txn:
+        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "B", "c", "missing"]})
+        with txn.update_schema() as update:
+            update.delete_column("a")
+            update.rename_column("b", "a")
+            update.rename_column("c", "missing")
+
+    # The properties of b and c move to their new names, the ones of the dropped a are removed, and B matches no column
+    assert catalog.load_table("default.column_properties").properties == {
+        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("B", "B"), ("missing", "c")]
+    }
+
+
+def test_update_schema_prefers_full_name_column_property(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    lat = NestedField(3, "lat", LongType(), required=False)
+    schema = Schema(NestedField(1, "points", ListType(2, StructType(lat), element_required=False), required=False))
+    full_name = {"write.metadata.metrics.column.points.element.lat": "none"}
+    short_name = {"write.metadata.metrics.column.points.lat": "full"}
+
+    orders = {"default.full_first": {**full_name, **short_name}, "default.short_first": {**short_name, **full_name}}
+    for identifier, column_properties in orders.items():
+        properties = {"write.metadata.metrics.default": "none", **column_properties}
+        table = catalog.create_table(identifier, schema=schema, properties=properties)
+        with table.update_schema() as update:
+            update.rename_column("points", "pts")
+        assert table.properties == {
+            "write.metadata.metrics.default": "none",
+            "write.metadata.metrics.column.pts.element.lat": "none",
+        }
+
+        # The writer applies the full-name key, so lat still has no metrics
+        table.append(pa.table({"pts": [[{"lat": 1}]]}))
+        assert [task.file.value_counts for task in table.scan().plan_files()] == [{}]
+
+    # A short-name key alone moves to the full name, as in Java
+    table = catalog.create_table("default.short_only", schema=schema, properties=short_name)
+    with table.update_schema() as update:
+        update.rename_column("points", "pts")
+    assert table.properties == {"write.metadata.metrics.column.pts.element.lat": "full"}
 
 
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
@@ -1216,6 +1358,32 @@ def test_update_column_required_after_pending_optional_fails_without_allow_incom
     update.update_column("x", required=False)
     with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
         update.update_column("x", required=True)
+
+
+def test_set_default_value_pending_optional(table_v2: Table) -> None:
+    """The default value check compares against the pending update, not the original column."""
+    schema = Schema(NestedField(1, "d", IntegerType(), required=True, initial_default=10, write_default=10))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.make_column_optional("d").set_default_value("d", None)
+    field = update._apply().find_field("d")
+    assert not field.required
+    assert field.write_default is None
+
+
+def test_set_default_value_pending_restore_original(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "d", IntegerType(), required=True, initial_default=10, write_default=10))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.set_default_value("d", 20).set_default_value("d", 10)
+    assert update._apply().find_field("d").write_default == 10
+
+
+def test_set_default_value_pending_type(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "d", IntegerType()))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.update_column("d", LongType()).set_default_value("d", 2**40)
+    field = update._apply().find_field("d")
+    assert field.field_type == LongType()
+    assert field.write_default == 2**40
 
 
 def test_update_map_key_fails(table_v2: Table) -> None:
@@ -1476,6 +1644,35 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
     assert len(test_context._updates) == 2
     assert test_context._updates[1] == transaction._updates[1]  # pylint: disable=W0212
     assert test_context.is_added_schema(2)
+
+
+def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    other_schema = Schema(
+        *existing_schema.fields,
+        NestedField(field_id=4, name="extra", field_type=LongType(), required=False),
+        schema_id=existing_schema.schema_id,
+    )
+
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
+        update_table_metadata(table_v2.metadata, (AddSchemaUpdate(schema_=other_schema),))
+
+
+def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    test_context = _TableMetadataUpdateContext()
+
+    new_metadata = _apply_table_update(
+        AddSchemaUpdate(schema_=existing_schema), base_metadata=table_v2.metadata, context=test_context
+    )
+
+    assert new_metadata == table_v2.metadata
+    assert [schema.schema_id for schema in new_metadata.schemas] == [0, 1]
+    assert new_metadata.last_column_id == table_v2.metadata.last_column_id
+    # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
+    assert test_context.is_added_schema(1)
 
 
 def test_update_metadata_table_schema(table_v2: Table) -> None:
@@ -3007,6 +3204,54 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
             overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_files_removes_data_files(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files", schema=schema)
+    table.append(pa.table({"x": [1, 2]}, schema=schema_to_pyarrow(schema)))
+    table.append(pa.table({"x": [3]}, schema=schema_to_pyarrow(schema)))
+    table = catalog.load_table("default.delete_files")
+
+    files = table.inspect.files().to_pylist()
+    assert len(files) == 2
+    file_to_delete = next(data_file["file_path"] for data_file in files if data_file["record_count"] == 1)
+
+    table.delete_files([file_to_delete], snapshot_properties={"source": "test"})
+
+    table = catalog.load_table("default.delete_files")
+    assert table.scan().to_arrow().to_pylist() == [{"x": 1}, {"x": 2}]
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.summary is not None
+    assert snapshot.summary.additional_properties["source"] == "test"
+    assert snapshot.summary.operation == Operation.DELETE
+
+
+def test_delete_files_rejects_missing_and_duplicate_paths(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files_errors", schema=schema)
+    table.append(pa.table({"x": [1]}, schema=schema_to_pyarrow(schema)))
+    file_path = next(data_file["file_path"] for data_file in table.inspect.files().to_pylist())
+
+    with pytest.raises(ValueError, match="File paths must be unique"):
+        table.delete_files([file_path, file_path])
+
+    with pytest.raises(ValidationException, match="Missing required files to delete"):
+        table.delete_files(["file:///missing.parquet"])
+
+    with pytest.raises(ValueError, match="Branch does not exist: missing"):
+        table.delete_files([file_path], branch="missing")
 
 
 def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalog) -> None:

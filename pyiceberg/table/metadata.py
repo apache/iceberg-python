@@ -696,6 +696,8 @@ def new_table_metadata(
     fresh_schema = assign_fresh_schema_ids(schema)
     fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, schema, fresh_schema)
     fresh_sort_order = assign_fresh_sort_order_ids(sort_order, schema, fresh_schema)
+    fresh_partition_spec.check_compatible(fresh_schema)
+    fresh_sort_order.check_compatible(fresh_schema)
 
     if table_uuid is None:
         table_uuid = uuid.uuid4()

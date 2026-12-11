@@ -42,6 +42,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
@@ -49,18 +50,20 @@ from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField,
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
     BooleanType,
     DoubleType,
     IntegerType,
+    ListType,
     LongType,
     NestedField,
     StringType,
     TimestampNanoType,
+    TimestampType,
     UnknownType,
 )
 
@@ -327,6 +330,74 @@ def test_create_table_location_override(
     )
     assert catalog.load_table(test_table_identifier) == table
     assert table.location() == new_location
+
+
+@pytest.mark.parametrize(
+    "partition_spec, sort_order, error",
+    [
+        (
+            PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="l")),
+            UNSORTED_SORT_ORDER,
+            "Cannot partition by non-primitive source field",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="s_day")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field s with type string for transform: day",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=5, field_id=1000, transform=BucketTransform(4), name="d_bucket")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field d with type double for transform: bucket",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=3, transform=IdentityTransform())),
+            "Cannot sort by non-primitive source field",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=2, transform=DayTransform())),
+            "Invalid source field s with type string for transform: day",
+        ),
+    ],
+)
+def test_create_table_rejects_incompatible_spec_or_sort_order(
+    catalog: Catalog,
+    test_table_identifier: Identifier,
+    partition_spec: PartitionSpec,
+    sort_order: SortOrder,
+    error: str,
+) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "s", StringType(), required=False),
+        NestedField(3, "l", ListType(4, IntegerType()), required=False),
+        NestedField(5, "d", DoubleType(), required=False),
+    )
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    with pytest.raises(IcebergValidationError, match=error):
+        catalog.create_table(test_table_identifier, schema, partition_spec=partition_spec, sort_order=sort_order)
+
+    assert not catalog.table_exists(test_table_identifier)
+
+
+def test_create_table_with_compatible_spec_and_sort_order(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "ts", TimestampType(), required=False))
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    table = catalog.create_table(
+        test_table_identifier,
+        schema,
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day")),
+        sort_order=SortOrder(SortField(source_id=1, transform=IdentityTransform())),
+    )
+
+    assert table.spec().fields[0].transform == DayTransform()
+    assert table.sort_order().fields[0].transform == IdentityTransform()
 
 
 def test_create_table_removes_trailing_slash_from_location(
@@ -675,6 +746,7 @@ def test_catalog_commit_table_applies_schema_updates(
         NestedField(2, "y", LongType(), doc="comment"),
         NestedField(3, "z", LongType()),
         NestedField(4, "add", LongType()),
+        schema_id=1,
     )
 
     response = table.catalog.commit_table(
