@@ -609,11 +609,14 @@ def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _Tab
         for snapshot in base_metadata.snapshots
         if snapshot.snapshot_id not in update.snapshot_ids
     ]
-    snapshot_log = [
-        snapshot_log_entry
-        for snapshot_log_entry in base_metadata.snapshot_log
-        if snapshot_log_entry.snapshot_id not in update.snapshot_ids
-    ]
+    # A removed entry drops the history before it, otherwise time travel would skip the removed snapshot
+    remaining_ids = {snapshot.snapshot_id for snapshot in snapshots}
+    snapshot_log: list[SnapshotLogEntry] = []
+    for snapshot_log_entry in base_metadata.snapshot_log:
+        if snapshot_log_entry.snapshot_id in remaining_ids:
+            snapshot_log.append(snapshot_log_entry)
+        else:
+            snapshot_log.clear()
 
     remove_ref_updates = (
         RemoveSnapshotRefUpdate(ref_name=ref_name)

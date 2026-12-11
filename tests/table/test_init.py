@@ -1867,6 +1867,22 @@ def test_update_remove_snapshots(table_v2: Table) -> None:
     assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
 
 
+def test_update_remove_snapshots_drops_history_before_removed_entry(table_v2: Table) -> None:
+    removed = 3051729675574597004
+    kept = 3055729675574597004
+    log = [
+        SnapshotLogEntry(snapshot_id=kept, timestamp_ms=1000),
+        SnapshotLogEntry(snapshot_id=removed, timestamp_ms=2000),
+        SnapshotLogEntry(snapshot_id=kept, timestamp_ms=3000),
+    ]
+    metadata = table_v2.metadata.model_copy(update={"snapshot_log": log})
+
+    new_metadata = update_table_metadata(metadata, (RemoveSnapshotsUpdate(snapshot_ids=[removed]),))
+
+    # Keeping the entry at 1000 would make time travel to 2500 return the wrong snapshot
+    assert new_metadata.snapshot_log == [SnapshotLogEntry(snapshot_id=kept, timestamp_ms=3000)]
+
+
 def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:
     new_metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[]),))
 
