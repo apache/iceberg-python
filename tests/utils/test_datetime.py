@@ -26,6 +26,7 @@ from pyiceberg.utils.datetime import (
     days_to_date,
     days_to_months,
     days_to_years,
+    is_utc_timestamptz,
     micros_to_days,
     micros_to_hours,
     micros_to_months,
@@ -138,6 +139,7 @@ def test_datetime_to_nanos(datetime_: datetime, nanos: int) -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612700),
         ("2025-02-23T20:21:44.37561278", 1740342104375612780),
         ("2025-02-23T20:21:44.375612001", 1740342104375612001),
+        ("2025-02-23T20:21", 1740342060000000000),
     ],
 )
 def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
@@ -201,6 +203,23 @@ def test_timestamptz_to_nanos_requires_decimal_point_for_fraction() -> None:
 
 
 @pytest.mark.parametrize(
+    "timestamp, is_utc",
+    [
+        ("2025-02-23T20:21:44.375612001Z", True),
+        ("2025-02-23T20:21:44.375612001z", True),
+        ("2025-02-23T20:21:44.375612001+00:00", True),
+        ("2025-02-23T20:21:44.375612001+00:00:00", True),
+        ("2025-02-23T20:21:44.375612001-00:00", True),
+        ("2025-02-23T16:21:44.375612001-04:00", False),
+        ("2025-02-23T20:21:44.375612001", False),
+        ("invalid", False),
+    ],
+)
+def test_is_utc_timestamptz(timestamp: str, is_utc: bool) -> None:
+    assert is_utc_timestamptz(timestamp) is is_utc
+
+
+@pytest.mark.parametrize(
     "timestamp, micros",
     [
         ("1970-01-01T00:00:00", 0),
@@ -208,6 +227,7 @@ def test_timestamptz_to_nanos_requires_decimal_point_for_fraction() -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612),
         ("2025-02-23T20:21:44.37561278", 1740342104375612),
         ("2025-02-23T20:21:44.375612001", 1740342104375612),
+        ("2025-02-23T20:21", 1740342060000000),
     ],
 )
 def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
