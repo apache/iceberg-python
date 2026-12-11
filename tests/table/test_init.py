@@ -3138,7 +3138,7 @@ def test_add_snapshot_update_fails_with_stale_sequence_number(table: Table) -> N
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match=(
             f"Cannot add snapshot with sequence number {last_sequence_number} "
             f"older than last sequence number {last_sequence_number}"

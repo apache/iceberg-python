@@ -502,7 +502,19 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
         and update.snapshot.parent_snapshot_id is not None
     ):
-        raise ValueError(
+        # Retryable, like Java's RetryableValidationException: the snapshot was built on stale metadata
+        raise CommitFailedException(
+            f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
+            f"older than last sequence number {base_metadata.last_sequence_number}"
+        )
+    elif (
+        base_metadata.format_version >= 2
+        and update.snapshot.sequence_number is not None
+        and update.snapshot.sequence_number < base_metadata.last_sequence_number
+    ):
+        # A snapshot without a parent (e.g. from a replace) was built on stale metadata, and the spec requires
+        # last-sequence-number to only increase
+        raise CommitFailedException(
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )

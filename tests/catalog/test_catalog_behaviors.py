@@ -49,6 +49,7 @@ from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
+from pyiceberg.table.refs import MAIN_BRANCH
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
@@ -202,6 +203,210 @@ def test_create_table_transaction(catalog: Catalog, format_version: int) -> None
     tbl = catalog.load_table(identifier=identifier)
     assert tbl.format_version == format_version
     assert len(tbl.scan().to_arrow()) == 6
+
+
+def test_create_or_replace_table(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a", "b"], "bar": pa.array([1, 2], pa.int32())})
+
+    # Creates the table when it does not exist
+    table = catalog.create_or_replace_table_transaction(
+        random_table_identifier, df.schema, properties={"keep": "me"}
+    ).commit_transaction()
+    table.append(df)
+    old_snapshot_id = table.metadata.current_snapshot_id
+
+    new_df = pa.table({"bar": pa.array([3], pa.int32()), "baz": [True]})
+    with catalog.create_or_replace_table_transaction(random_table_identifier, new_df.schema, properties={"new": "prop"}) as txn:
+        txn.append(new_df)
+
+    replaced = catalog.load_table(random_table_identifier)
+    assert replaced.metadata.table_uuid == table.metadata.table_uuid
+    # bar keeps its field ID, baz gets a new one above last-column-id
+    assert [(f.name, f.field_id) for f in replaced.schema().fields] == [("bar", 2), ("baz", 3)]
+    assert replaced.properties["keep"] == "me" and replaced.properties["new"] == "prop"
+    # History is kept, but the new snapshot starts a fresh lineage with only the new data
+    assert old_snapshot_id in [s.snapshot_id for s in replaced.snapshots()]
+    assert replaced.current_snapshot().parent_snapshot_id is None  # type: ignore
+    assert replaced.scan().to_arrow() == new_df
+
+
+def test_replace_table_reuses_partition_spec_and_schema(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    schema = Schema(NestedField(1, "foo", StringType()), NestedField(2, "bar", IntegerType()))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="bar"))
+    catalog.create_table(random_table_identifier, schema, partition_spec=spec)
+
+    unpartitioned = catalog.replace_table_transaction(random_table_identifier, schema).commit_transaction()
+    assert unpartitioned.spec().is_unpartitioned()
+    assert unpartitioned.current_snapshot() is None
+
+    replaced = catalog.replace_table_transaction(random_table_identifier, schema, partition_spec=spec).commit_transaction()
+    assert replaced.metadata.default_spec_id == 0
+    assert replaced.spec().fields[0].field_id == 1000
+    assert len(replaced.metadata.schemas) == 1
+
+
+def test_replace_table_transaction_raises_when_table_does_not_exist(
+    catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
+) -> None:
+    with pytest.raises(NoSuchTableError):
+        catalog.replace_table_transaction(random_table_identifier, table_schema_simple)
+
+
+def test_replace_table_fails_when_table_is_recreated(
+    catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    catalog.create_table(random_table_identifier, table_schema_simple)
+    txn = catalog.replace_table_transaction(random_table_identifier, table_schema_simple)
+
+    catalog.drop_table(random_table_identifier)
+    catalog.create_table(random_table_identifier, table_schema_simple)
+
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+
+
+def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
+    catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    table = catalog.create_table(random_table_identifier, table_schema_simple)
+    new_schema = Schema(NestedField(1, "foo", StringType()), NestedField(2, "qux", IntegerType()))
+
+    # A concurrent change that adds no column IDs would otherwise reuse the ID of the schema added by the replace
+    txn = catalog.replace_table_transaction(random_table_identifier, new_schema)
+    table.update_schema().rename_column("baz", "renamed").commit()
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+
+    txn = catalog.replace_table_transaction(random_table_identifier, table.schema(), sort_order=SortOrder(SortField(source_id=1)))
+    table.update_sort_order().desc("foo", IdentityTransform()).commit()
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+
+    loaded = catalog.load_table(random_table_identifier)
+    assert loaded.schema() == table.schema()
+    assert len(loaded.metadata.schemas) == 2
+
+
+def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a", "b"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    table.append(df)
+    snapshot_id = table.metadata.current_snapshot_id
+    table.manage_snapshots().create_branch(snapshot_id, "audit").create_branch(snapshot_id, "other").commit()  # type: ignore
+
+    # A concurrent commit to a branch written by the replace fails it, instead of being dropped from the branch.
+    # A concurrent commit to another branch makes the sequence number of a snapshot with a parent stale.
+    for branch, concurrent_branch in [(MAIN_BRANCH, MAIN_BRANCH), ("audit", "audit"), ("audit", "other")]:
+        txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
+        txn.append(df, branch=branch)
+        manifest_list = txn.table_metadata.snapshot_by_name(branch).manifest_list  # type: ignore
+
+        table.append(df, branch=concurrent_branch)
+        with pytest.raises(CommitFailedException):
+            txn.commit_transaction()
+        assert not table.io.new_input(manifest_list).exists()
+
+        with pytest.raises(RuntimeError, match="cannot be reused"):
+            txn.commit_transaction()
+
+
+def test_replace_table_fails_when_sequence_number_advanced(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    table.append(df)
+    table.manage_snapshots().create_branch(table.metadata.current_snapshot_id, "audit").commit()  # type: ignore
+
+    txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
+    txn.append(df)
+    manifest_list = txn.table_metadata.snapshot_by_name(MAIN_BRANCH).manifest_list  # type: ignore
+
+    # Commits to a branch the replace does not write, then expired, still advanced last-sequence-number
+    table.append(df, branch="audit")
+    table.append(df, branch="audit")
+    audit_snapshot_ids = [s.snapshot_id for s in table.snapshots() if s.snapshot_id != table.metadata.current_snapshot_id]
+    table.manage_snapshots().remove_branch("audit").commit()
+    table.maintenance.expire_snapshots().by_ids(audit_snapshot_ids).commit()
+
+    with pytest.raises(CommitFailedException, match="older than last sequence number"):
+        txn.commit_transaction()
+    assert not table.io.new_input(manifest_list).exists()
+    assert catalog.load_table(random_table_identifier).metadata.last_sequence_number == 3
+
+
+@pytest.mark.filterwarnings("ignore:Delete operation did not match any records")
+def test_replace_table_dynamic_partition_overwrite_uses_new_spec(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a", "b"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    table.append(df)
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
+
+    with catalog.replace_table_transaction(random_table_identifier, table.schema(), partition_spec=spec) as txn:
+        txn.dynamic_partition_overwrite(df)
+
+    replaced = catalog.load_table(random_table_identifier)
+    assert {task.file.spec_id for task in replaced.scan().plan_files()} == {replaced.spec().spec_id}
+    assert replaced.scan().to_arrow().sort_by("foo") == df
+
+
+def test_replace_v1_table_partitioning(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    schema = Schema(NestedField(1, "foo", StringType()))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
+    catalog.create_table(random_table_identifier, schema, partition_spec=spec, properties={"format-version": "1"})
+
+    # Also when upgrading: Java keeps the current v1 partition fields, which is not supported yet
+    for properties in [{}, {TableProperties.FORMAT_VERSION: "2"}]:
+        with pytest.raises(ValueError, match="upgrade it to format version 2 first"):
+            catalog.replace_table_transaction(random_table_identifier, schema, partition_spec=spec, properties=properties)
+
+    # An unpartitioned v1 table has nothing to keep, so it can become partitioned when upgraded to v2
+    unpartitioned_identifier = (*random_table_identifier[:-1], f"{random_table_identifier[-1]}_unpartitioned")
+    catalog.create_table(unpartitioned_identifier, schema, properties={"format-version": "1"})
+    with pytest.raises(ValueError, match="set format-version to 2"):
+        catalog.replace_table_transaction(unpartitioned_identifier, schema, partition_spec=spec)
+    with catalog.replace_table_transaction(
+        unpartitioned_identifier, schema, partition_spec=spec, properties={TableProperties.FORMAT_VERSION: "2"}
+    ) as txn:
+        txn.append(pa.table({"foo": ["a"]}))
+    replaced = catalog.load_table(unpartitioned_identifier)
+    assert replaced.format_version == 2
+    assert [f.field_id for f in replaced.spec().fields] == [1000]
+    assert replaced.scan().to_arrow().num_rows == 1
+
+
+def test_replace_table_writes_to_new_location(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a", "b"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+    new_location = f"{table.location()}_replaced"
+
+    with catalog.replace_table_transaction(random_table_identifier, df.schema, location=new_location) as txn:
+        txn.append(df)
+
+    replaced = catalog.load_table(random_table_identifier)
+    snapshot = replaced.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.manifest_list.startswith(new_location)
+    assert all(m.manifest_path.startswith(new_location) for m in snapshot.manifests(replaced.io))
+    assert all(task.file.file_path.startswith(new_location) for task in replaced.scan().plan_files())
+
+
+def test_replace_table_rejects_invalid_format_version(
+    catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    catalog.create_table(random_table_identifier, table_schema_simple)
+
+    for properties in [{TableProperties.FORMAT_VERSION: "99"}, {TableProperties.ENCRYPTION_KEY_ID: "key"}]:
+        with pytest.raises(ValueError):
+            catalog.replace_table_transaction(random_table_identifier, table_schema_simple, properties=properties)
 
 
 def test_create_table_default_sort_order(
