@@ -70,6 +70,7 @@ from pyiceberg.table.statistics import BlobMetadata, PartitionStatisticsFile, St
 from pyiceberg.table.update import (
     AddEncryptionKeyUpdate,
     AddPartitionSpecUpdate,
+    AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
@@ -1643,6 +1644,35 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
     assert len(test_context._updates) == 2
     assert test_context._updates[1] == transaction._updates[1]  # pylint: disable=W0212
     assert test_context.is_added_schema(2)
+
+
+def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    other_schema = Schema(
+        *existing_schema.fields,
+        NestedField(field_id=4, name="extra", field_type=LongType(), required=False),
+        schema_id=existing_schema.schema_id,
+    )
+
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
+        update_table_metadata(table_v2.metadata, (AddSchemaUpdate(schema_=other_schema),))
+
+
+def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    test_context = _TableMetadataUpdateContext()
+
+    new_metadata = _apply_table_update(
+        AddSchemaUpdate(schema_=existing_schema), base_metadata=table_v2.metadata, context=test_context
+    )
+
+    assert new_metadata == table_v2.metadata
+    assert [schema.schema_id for schema in new_metadata.schemas] == [0, 1]
+    assert new_metadata.last_column_id == table_v2.metadata.last_column_id
+    # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
+    assert test_context.is_added_schema(1)
 
 
 def test_update_metadata_table_schema(table_v2: Table) -> None:

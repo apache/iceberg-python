@@ -400,6 +400,18 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 @_apply_table_update.register(AddSchemaUpdate)
 def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     update.schema_.check_format_version_compatibility(base_metadata.format_version)
+
+    existing_schema = base_metadata.schema_by_id(update.schema_.schema_id)
+    if existing_schema is not None:
+        # Only raise in case of a discrepancy
+        if existing_schema != update.schema_:
+            raise ValueError(f"Schema with id {existing_schema.schema_id} already exists: {existing_schema}")
+
+        # The schema is already there, so there is nothing to add. The update is still recorded so that a
+        # following SetCurrentSchemaUpdate(-1) resolves to it.
+        context.add_update(update)
+        return base_metadata
+
     metadata_updates: dict[str, Any] = {
         "last_column_id": max(base_metadata.last_column_id, update.schema_.highest_field_id),
         "schemas": base_metadata.schemas + [update.schema_],
