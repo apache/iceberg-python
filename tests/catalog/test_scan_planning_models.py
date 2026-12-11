@@ -662,10 +662,8 @@ def test_plan_files_preserves_hex_bounds_and_key_metadata(
         json={
             "status": "completed",
             "plan-id": "plan-123",
-            "delete-files": [rest_delete_file], 
-            "file-scan-tasks": [
-                {"data-file": rest_data_file, "delete-file-references": [0]}  
-            ],
+            "delete-files": [rest_delete_file],
+            "file-scan-tasks": [{"data-file": rest_data_file, "delete-file-references": [0]}],
             "plan-tasks": [],
         },
         status_code=200,
