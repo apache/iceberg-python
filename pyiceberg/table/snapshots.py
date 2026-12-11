@@ -47,6 +47,8 @@ ADDED_RECORDS = "added-records"
 DELETED_DATA_FILES = "deleted-data-files"
 DELETED_RECORDS = "deleted-records"
 ADDED_EQUALITY_DELETE_FILES = "added-equality-delete-files"
+ADDED_DVS = "added-dvs"
+REMOVED_DVS = "removed-dvs"
 REMOVED_DELETE_FILES = "removed-delete-files"
 REMOVED_EQUALITY_DELETES = "removed-equality-deletes"
 REMOVED_EQUALITY_DELETE_FILES = "removed-equality-delete-files"
@@ -114,6 +116,8 @@ class UpdateMetrics:
     removed_eq_delete_files: int
     added_pos_delete_files: int
     removed_pos_delete_files: int
+    added_dvs: int
+    removed_dvs: int
     added_delete_files: int
     removed_delete_files: int
     added_records: int
@@ -132,6 +136,8 @@ class UpdateMetrics:
         self.removed_eq_delete_files = 0
         self.added_pos_delete_files = 0
         self.removed_pos_delete_files = 0
+        self.added_dvs = 0
+        self.removed_dvs = 0
         self.added_delete_files = 0
         self.removed_delete_files = 0
         self.added_records = 0
@@ -149,7 +155,10 @@ class UpdateMetrics:
             self.added_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.added_delete_files += 1
-            self.added_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.added_dvs += 1
+            else:
+                self.added_pos_delete_files += 1
             self.added_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.added_delete_files += 1
@@ -166,7 +175,10 @@ class UpdateMetrics:
             self.deleted_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.removed_delete_files += 1
-            self.removed_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.removed_dvs += 1
+            else:
+                self.removed_pos_delete_files += 1
             self.removed_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.removed_delete_files += 1
@@ -187,6 +199,8 @@ class UpdateMetrics:
         set_when_positive(properties, self.removed_pos_delete_files, REMOVED_POSITION_DELETE_FILES)
         set_when_positive(properties, self.added_delete_files, ADDED_DELETE_FILES)
         set_when_positive(properties, self.removed_delete_files, REMOVED_DELETE_FILES)
+        set_when_positive(properties, self.added_dvs, ADDED_DVS)
+        set_when_positive(properties, self.removed_dvs, REMOVED_DVS)
         set_when_positive(properties, self.added_records, ADDED_RECORDS)
         set_when_positive(properties, self.deleted_records, DELETED_RECORDS)
         set_when_positive(properties, self.added_pos_deletes, ADDED_POSITION_DELETES)
