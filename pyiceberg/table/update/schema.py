@@ -305,8 +305,15 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         field = self._schema.find_field(full_name, case_sensitive=self._case_sensitive)
 
-        if field.field_id in self._adds:
-            raise ValueError(f"Cannot delete a column that has additions: {full_name}")
+        # Additions are keyed by the struct they are added to, which can be nested in this column,
+        # for example the element of a list or the value of a map
+        id_to_parent = self._schema._lazy_id_to_parent
+        for added_parent_id in self._adds:
+            parent_id: int | None = added_parent_id
+            while parent_id is not None:
+                if parent_id == field.field_id:
+                    raise ValueError(f"Cannot delete a column that has additions: {full_name}")
+                parent_id = id_to_parent.get(parent_id)
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
 
