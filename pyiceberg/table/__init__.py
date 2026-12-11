@@ -2172,7 +2172,7 @@ class StaticTable(Table):
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)
