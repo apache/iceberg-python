@@ -45,7 +45,9 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -236,6 +238,23 @@ def test_uuid_identity_partition_record_value_and_path() -> None:
         assert partition_record_value(spec.fields[0], raw, schema) == value, raw
     # The partition path holds the uuid string, as in Java
     assert spec.partition_to_path(Record(value), schema) == "u=00000000-0000-0000-0000-000000000001"
+
+
+def test_timestamp_ns_identity_partition_path() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="ts", field_type=TimestampNanoType(), required=False),
+        NestedField(field_id=2, name="tstz", field_type=TimestamptzNanoType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="ts"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="tstz"),
+    )
+    value = 1512151975038194789
+    # The partition path holds the ISO timestamp, as in Java
+    assert (
+        spec.partition_to_path(Record(value, value), schema)
+        == "ts=2017-12-01T18%3A12%3A55.038194789/tstz=2017-12-01T18%3A12%3A55.038194789%2B00%3A00"
+    )
 
 
 @pytest.mark.parametrize(
