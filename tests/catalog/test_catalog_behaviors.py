@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pydantic_core import ValidationError
 from pytest_lazy_fixtures import lf
@@ -49,6 +50,7 @@ from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
+from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
@@ -460,6 +462,43 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     catalog.create_namespace(namespace)
     table = catalog.create_table(test_table_identifier, pyarrow_table.schema)
     table.append(pyarrow_table)
+
+
+def test_add_column_refuses_name_still_used_by_name_mapping(
+    catalog_with_warehouse: Catalog,
+    tmp_path: Path,
+) -> None:
+    imported = tmp_path / "imported.parquet"
+    pq.write_table(pa.table({"a": [1, 3]}), imported)
+
+    catalog_with_warehouse.create_namespace("default")
+    table = catalog_with_warehouse.create_table(("default", "imported"), Schema(NestedField(1, "a", LongType())))
+    table.add_files([f"file://{imported}"])
+
+    with table.update_schema() as update:
+        update.rename_column("a", "b")
+
+    with pytest.raises(ValueError, match="name mapping already assigns it to another field"):
+        with table.update_schema() as update:
+            update.add_column("a", LongType())
+
+    assert table.scan().to_arrow().to_pydict() == {"b": [1, 3]}
+
+
+def test_add_column_reuses_name_of_deleted_column(catalog_with_warehouse: Catalog) -> None:
+    catalog_with_warehouse.create_namespace("default")
+    schema = Schema(NestedField(1, "foo", StringType(), required=True))
+    table = catalog_with_warehouse.create_table(
+        ("default", "deleted_then_added"),
+        schema,
+        properties={TableProperties.DEFAULT_NAME_MAPPING: create_mapping_from_schema(schema).model_dump_json()},
+    )
+
+    with table.update_schema() as update:
+        update.delete_column("foo")
+        update.add_column("foo", StringType())
+
+    assert table.schema() == Schema(NestedField(2, "foo", StringType(), required=False))
 
 
 @pytest.mark.parametrize(
