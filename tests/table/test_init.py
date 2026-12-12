@@ -1424,6 +1424,9 @@ def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
             update.make_column_optional(target)
         with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
             update.set_default_value(target, 1)
+        parent = tuple(target.split(".")) if isinstance(target, str) else target
+        with pytest.raises(ValueError, match="Cannot add to a column that will be deleted"):
+            update.add_column((*parent[:-1], "c"), IntegerType())
 
     # a deleted descendant does not block changes to its ancestors
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
