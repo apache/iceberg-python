@@ -29,7 +29,6 @@ from sqlalchemy import (
     String,
     create_engine,
     delete,
-    func,
     insert,
     select,
     text,
@@ -586,40 +585,32 @@ class SqlCatalog(MetastoreCatalog):
         namespace_tuple = Catalog.identifier_to_tuple(identifier)
         namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
         namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
-
-        # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
-        # so the prefix is also compared with "=", which follows the same rules as the exact lookups
         prefix = f"{namespace}."
+
+        # LIKE keeps the lookup index-friendly, but is case-insensitive on some backends (SQLite, MySQL _ci collations),
+        # so the exact prefix check happens in Python. Avoid func.substr, it is not supported by SQL Server.
         with Session(self.engine) as session:
-            stmt = (
-                select(IcebergTables)
+            tables_stmt = (
+                select(IcebergTables.table_namespace)
                 .where(
                     IcebergTables.catalog_name == self.name,
                     (IcebergTables.table_namespace == namespace)
-                    | (
-                        IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
-                        & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
-                    ),
+                    | (IcebergTables.table_namespace.like(namespace_starts_with, escape="!")),
                 )
-                .limit(1)
+                .distinct()
             )
-            result = session.execute(stmt).all()
-            if result:
+            if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(tables_stmt)):
                 return True
-            stmt = (
-                select(IcebergNamespaceProperties)
+            properties_stmt = (
+                select(IcebergNamespaceProperties.namespace)
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
                     (IcebergNamespaceProperties.namespace == namespace)
-                    | (
-                        IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
-                        & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)
-                    ),
+                    | (IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")),
                 )
-                .limit(1)
+                .distinct()
             )
-            result = session.execute(stmt).all()
-            if result:
+            if any(ns == namespace or ns.startswith(prefix) for ns in session.scalars(properties_stmt)):
                 return True
         return False
 
