@@ -44,6 +44,7 @@ from hive_metastore.ttypes import (
     LockType,
     MetaException,
     NoSuchObjectException,
+    PrincipalType,
     SerDeInfo,
     StorageDescriptor,
     UnlockRequest,
@@ -113,7 +114,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
-from pyiceberg.utils.properties import property_as_bool, property_as_float
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -123,6 +124,9 @@ if TYPE_CHECKING:
 
 COMMENT = "comment"
 OWNER = "owner"
+HIVE_METASTORE_TABLE_OWNER = "hive.metastore.table.owner"
+HIVE_METASTORE_DATABASE_OWNER = "hive.metastore.database.owner"
+HIVE_METASTORE_DATABASE_OWNER_TYPE = "hive.metastore.database.owner-type"
 
 # If set to true, HiveCatalog will operate in Hive2 compatibility mode
 HIVE2_COMPATIBLE = "hive.hive2-compatible"
@@ -136,6 +140,8 @@ HIVE_KERBEROS_SERVICE_HOST = "hive.kerberos-service-host"
 
 LOCK_CHECK_MIN_WAIT_TIME = "lock-check-min-wait-time"
 LOCK_CHECK_MAX_WAIT_TIME = "lock-check-max-wait-time"
+LOCK_CHECK_MIN_WAIT_TIME_MS = "iceberg.hive.lock-check-min-wait-ms"
+LOCK_CHECK_MAX_WAIT_TIME_MS = "iceberg.hive.lock-check-max-wait-ms"
 LOCK_CHECK_RETRIES = "lock-check-retries"
 DEFAULT_LOCK_CHECK_MIN_WAIT_TIME = 0.1  # 100 milliseconds
 DEFAULT_LOCK_CHECK_MAX_WAIT_TIME = 60  # 1 min
@@ -144,6 +150,19 @@ DO_NOT_UPDATE_STATS = "DO_NOT_UPDATE_STATS"
 DO_NOT_UPDATE_STATS_DEFAULT = "true"
 
 logger = logging.getLogger(__name__)
+
+
+def _lock_check_wait_time(
+    properties: Properties,
+    seconds_property: str,
+    milliseconds_property: str,
+    default: float,
+) -> float:
+    if (seconds := property_as_float(properties, seconds_property)) is not None:
+        return seconds
+    if (milliseconds := property_as_float(properties, milliseconds_property)) is not None:
+        return milliseconds / 1000
+    return default
 
 
 class _HiveClient:
@@ -228,6 +247,8 @@ def _construct_parameters(
 
     if metadata_properties:
         for key, value in metadata_properties.items():
+            if key.lower() == HIVE_METASTORE_TABLE_OWNER:
+                continue
             if key not in properties:
                 properties[key] = str(value)
 
@@ -235,12 +256,22 @@ def _construct_parameters(
 
 
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
+    if HIVE_METASTORE_DATABASE_OWNER_TYPE in properties and HIVE_METASTORE_DATABASE_OWNER not in properties:
+        raise ValueError(f"{HIVE_METASTORE_DATABASE_OWNER_TYPE} requires {HIVE_METASTORE_DATABASE_OWNER}")
+
     params = {}
     for key, value in properties.items():
         if key == COMMENT:
             database.description = value
         elif key == LOCATION:
             database.locationUri = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER:
+            database.ownerName = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER_TYPE:
+            try:
+                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value)]
+            except KeyError as e:
+                raise ValueError(f"Invalid {HIVE_METASTORE_DATABASE_OWNER_TYPE}: {value}") from e
         else:
             params[key] = value
     database.parameters = params
@@ -305,8 +336,12 @@ class HiveCatalog(MetastoreCatalog):
         self._client = self._create_hive_client(properties)
         self._hive2_compatible = property_as_bool(properties, HIVE2_COMPATIBLE, HIVE2_COMPATIBLE_DEFAULT)
 
-        self._lock_check_min_wait_time = property_as_float(properties, LOCK_CHECK_MIN_WAIT_TIME, DEFAULT_LOCK_CHECK_MIN_WAIT_TIME)
-        self._lock_check_max_wait_time = property_as_float(properties, LOCK_CHECK_MAX_WAIT_TIME, DEFAULT_LOCK_CHECK_MAX_WAIT_TIME)
+        self._lock_check_min_wait_time = _lock_check_wait_time(
+            properties, LOCK_CHECK_MIN_WAIT_TIME, LOCK_CHECK_MIN_WAIT_TIME_MS, DEFAULT_LOCK_CHECK_MIN_WAIT_TIME
+        )
+        self._lock_check_max_wait_time = _lock_check_wait_time(
+            properties, LOCK_CHECK_MAX_WAIT_TIME, LOCK_CHECK_MAX_WAIT_TIME_MS, DEFAULT_LOCK_CHECK_MAX_WAIT_TIME
+        )
         self._lock_check_retries = property_as_float(
             properties,
             LOCK_CHECK_RETRIES,
@@ -369,7 +404,7 @@ class HiveCatalog(MetastoreCatalog):
         return HiveTable(
             dbName=database_name,
             tableName=table_name,
-            owner=table.properties[OWNER] if table.properties and OWNER in table.properties else getpass.getuser(),
+            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or getpass.getuser(),
             createTime=current_time_millis // 1000,
             lastAccessTime=current_time_millis // 1000,
             sd=_construct_hive_storage_descriptor(
@@ -851,6 +886,10 @@ class HiveCatalog(MetastoreCatalog):
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
+                if database.ownerName is not None:
+                    properties[HIVE_METASTORE_DATABASE_OWNER] = database.ownerName
+                    if database.ownerType is not None:
+                        properties[HIVE_METASTORE_DATABASE_OWNER_TYPE] = PrincipalType._VALUES_TO_NAMES[database.ownerType]
                 return properties
         except NoSuchObjectException as e:
             raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
@@ -881,13 +920,29 @@ class HiveCatalog(MetastoreCatalog):
 
             removed: set[str] = set()
             updated: set[str] = set()
+            owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
 
             if removals:
+                if removals & owner_keys and not owner_keys <= removals:
+                    raise ValueError(
+                        f"Removing {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key in removals:
                     if key in parameters:
                         parameters.pop(key)
                         removed.add(key)
+                if HIVE_METASTORE_DATABASE_OWNER in removals:
+                    # Java resets the owner to the current user, see HiveCatalog#convertToDatabase
+                    database.ownerName = getpass.getuser()
+                    database.ownerType = PrincipalType.USER
+                    removed.update(owner_keys)
             if updates:
+                if updates.keys() & owner_keys and not owner_keys <= updates.keys():
+                    raise ValueError(
+                        f"Setting {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key, value in updates.items():
                     parameters[key] = value
                     updated.add(key)

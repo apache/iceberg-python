@@ -24,9 +24,9 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
-from math import isfinite, isnan
+from math import isfinite, isinf, isnan
 from typing import Any, Generic
 from uuid import UUID
 
@@ -45,7 +45,9 @@ from pyiceberg.types import (
     IntegerType,
     LongType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -56,7 +58,9 @@ from pyiceberg.utils.datetime import (
     datetime_to_micros,
     days_to_date,
     micros_to_days,
+    micros_to_time,
     micros_to_timestamp,
+    micros_to_timestamptz,
     time_str_to_micros,
     time_to_micros,
     timestamp_to_micros,
@@ -171,6 +175,8 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, Decimal):
         return DecimalLiteral(value)
     elif isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return TimestamptzLiteral(datetime_to_micros(value))
         return TimestampLiteral(datetime_to_micros(value))
     elif isinstance(value, date):
         return DateLiteral(date_to_days(value))
@@ -358,7 +364,7 @@ class LongLiteral(Literal[int]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(self.value)
+        return TimestamptzLiteral(self.value)
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
@@ -369,6 +375,16 @@ class LongLiteral(Literal[int]):
             sign, digits, _ = unscaled.as_tuple()
             zeros = (0,) * type_var.scale
             return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
+
+
+def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
+    if not isfinite(value):
+        raise ValueError(f"Could not convert {value} into a {type_var}, value is not finite")
+    # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
+    shortest = Decimal(str(value))
+    # Quantize needs a context precision that covers every digit of the result, which can exceed the default 28 digits
+    with localcontext(prec=max(getcontext().prec, shortest.adjusted() + type_var.scale + 2)):
+        return shortest.quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP)
 
 
 class FloatLiteral(Literal[float]):
@@ -414,9 +430,7 @@ class FloatLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        return DecimalLiteral(Decimal(self.value).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return DecimalLiteral(_float_to_decimal(self.value, type_var))
 
 
 class DoubleLiteral(Literal[float]):
@@ -433,6 +447,8 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
+        if isinf(self.value):
+            return FloatLiteral(self.value)
         if FloatType.max < self.value:
             return FloatAboveMax()
         elif FloatType.min > self.value:
@@ -441,9 +457,7 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        return DecimalLiteral(Decimal(self.value).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return DecimalLiteral(_float_to_decimal(self.value, type_var))
 
 
 class DateLiteral(Literal[int]):
@@ -473,6 +487,10 @@ class TimeLiteral(Literal[int]):
     def __init__(self, value: int) -> None:
         super().__init__(value, int)
 
+    @model_serializer
+    def ser_model(self) -> str:
+        return micros_to_time(self.root).isoformat()
+
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
         raise TypeError(f"Cannot convert TimeLiteral into {type_var}")
@@ -491,10 +509,10 @@ class TimestampLiteral(Literal[int]):
         return micros_to_timestamp(self.root).isoformat()
 
     def increment(self) -> Literal[int]:
-        return TimestampLiteral(self.value + 1)
+        return type(self)(self.value + 1)
 
     def decrement(self) -> Literal[int]:
-        return TimestampLiteral(self.value - 1)
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -506,11 +524,52 @@ class TimestampLiteral(Literal[int]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
+        return TimestamptzLiteral(self.value)
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(micros_to_days(self.value))
+
+
+class TimestamptzLiteral(TimestampLiteral):
+    """Timestamp literal for a timestamptz value, serialized with the +00:00 offset that the spec requires."""
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return micros_to_timestamptz(self.root).isoformat()
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestamptzLiteral into {type_var}")
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(self.value)
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
         return self
 
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
+
+
+class TimestampNanoLiteral(Literal[int]):
+    def __init__(self, value: int) -> None:
+        super().__init__(value, int)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestampNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return self
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return self
 
 
 class DecimalLiteral(Literal[Decimal]):
@@ -637,7 +696,7 @@ class StringLiteral(Literal[str]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(timestamptz_to_micros(self.value))
+        return TimestamptzLiteral(timestamptz_to_micros(self.value))
 
     @to.register(UUIDType)
     def _(self, _: UUIDType) -> Literal[UUID]:

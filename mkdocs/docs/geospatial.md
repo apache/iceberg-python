@@ -1,6 +1,6 @@
 # Geospatial Types
 
-PyIceberg supports Iceberg v3 geospatial primitive types: `geometry` and `geography`.
+PyIceberg can read `geometry` and `geography` columns from Iceberg tables.
 
 ## Overview
 
@@ -13,16 +13,31 @@ Both types store values as WKB (Well-Known Binary) bytes.
 
 ## Requirements
 
-- Iceberg format version 3 or higher
-- Optional: `geoarrow-pyarrow` for GeoArrow extension type metadata and interoperability. Without it, geometry and geography are written as binary in Parquet while the Iceberg schema still preserves the spatial type. Install with `pip install pyiceberg[geoarrow]`.
+- An existing Iceberg table in format version 3 or later that contains geospatial columns. Create and populate the table with an engine that supports geospatial writes, such as Spark with geospatial support enabled.
+- The scan example requires PyArrow and GeoArrow support. Install them with `pip install "pyiceberg[pyarrow,geoarrow]"`.
 
 ## Usage
+
+### Reading an Existing Table
+
+This example assumes the [default catalog](configuration.md#catalogs) contains an Iceberg table named `db.spatial_table` with `location` and `boundary` columns.
+
+```python
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog("default")
+table = catalog.load_table("db.spatial_table")
+spatial_data = table.scan(selected_fields=("location", "boundary")).to_arrow()
+print(spatial_data.schema)
+```
+
+With the GeoArrow extra installed, the returned PyArrow table represents the geospatial columns as `geoarrow.wkb` extension types. Without `geoarrow-types`, converting the table schema to Arrow gives `large_binary` for geospatial columns. Scanning geospatial Parquet columns in that configuration can raise `ResolveError`.
 
 ### Declaring Columns
 
 ```python
 from pyiceberg.schema import Schema
-from pyiceberg.types import NestedField, GeometryType, GeographyType
+from pyiceberg.types import GeographyType, GeometryType, IntegerType, NestedField
 
 # Schema with geometry and geography columns
 schema = Schema(
@@ -54,7 +69,7 @@ GeographyType()
 GeographyType("EPSG:4326")
 
 # Custom CRS and algorithm
-GeographyType("EPSG:4326", "planar")
+GeographyType("EPSG:4326", "vincenty")
 ```
 
 ### String Type Syntax
@@ -68,7 +83,7 @@ NestedField(2, "region", "geography", required=True)
 
 # With parameters
 NestedField(3, "location", "geometry('EPSG:4326')", required=True)
-NestedField(4, "boundary", "geography('EPSG:4326', 'planar')", required=True)
+NestedField(4, "boundary", "geography('EPSG:4326', 'vincenty')", required=True)
 ```
 
 ## Data Representation
@@ -77,34 +92,13 @@ Values are represented as WKB (Well-Known Binary) bytes at runtime:
 
 ```python
 # Example: Point(0, 0) in WKB format
-point_wkb = bytes.fromhex("0101000000000000000000000000000000000000")
+point_wkb = bytes.fromhex("010100000000000000000000000000000000000000")
 ```
 
 ## Current Limitations
 
-1. **WKB/WKT Conversion**: Converting between WKB bytes and WKT strings requires external libraries (like Shapely). PyIceberg does not include this conversion to avoid heavy dependencies.
+1. **WKB/WKT Conversion**: Converting between WKB bytes and WKT strings requires external libraries (like Shapely). Leave geospatial column defaults unset when using PyIceberg, since those defaults require WKT conversion.
 
 2. **Spatial Predicates**: Spatial filtering (e.g., ST_Contains, ST_Intersects) is not yet supported for query pushdown.
 
 3. **Bounds Metrics**: Geometry/geography columns do not currently contribute to data file bounds metrics.
-
-4. **Without geoarrow-pyarrow**: When the `geoarrow-pyarrow` package is not installed, geometry and geography columns are stored as binary without GeoArrow extension type metadata. The Iceberg schema preserves type information, but other tools reading the Parquet files directly may not recognize them as spatial types. Install with `pip install pyiceberg[geoarrow]` for full GeoArrow support.
-
-## Format Version
-
-Geometry and geography types require Iceberg format version 3:
-
-```python
-from pyiceberg.table import TableProperties
-
-# Creating a v3 table
-table = catalog.create_table(
-    identifier="db.spatial_table",
-    schema=schema,
-    properties={
-        TableProperties.FORMAT_VERSION: "3"
-    }
-)
-```
-
-Attempting to use these types with format version 1 or 2 will raise a validation error.
