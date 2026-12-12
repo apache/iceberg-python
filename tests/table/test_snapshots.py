@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name,eval-used
+import gc
 import re
 import uuid
+import weakref
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -27,6 +29,7 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.expressions import AlwaysFalse
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -777,6 +780,26 @@ def test_append_snapshot_producer_uses_fast_append_when_manifest_merge_disabled(
     append = transaction._append_snapshot_producer({})
 
     assert type(append) is _FastAppendFiles
+
+
+def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(table_v2: Table) -> None:
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        producer = table_v2.transaction().update_snapshot().overwrite()
+        spec_id = table_v2.spec().spec_id
+        partition_filters = producer.partition_filters
+        assert partition_filters[spec_id] is AlwaysFalse()
+        producer._build_manifest_evaluator(spec_id)
+        producer_ref = weakref.ref(producer)
+
+        del producer
+
+        assert producer_ref() is None
+        assert partition_filters[spec_id] is AlwaysFalse()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.fixture
