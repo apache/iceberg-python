@@ -69,6 +69,7 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    StructType,
     TimestampType,
 )
 
@@ -1322,6 +1323,37 @@ def test_strict_some_nulls(strict_data_file_schema: Schema, strict_data_file_2: 
     assert not should_read, "Should not match: equal on some nulls column"
 
 
+def test_strict_metrics_evaluator_nested_struct_field() -> None:
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "x", IntegerType(), required=False)), required=False),
+    )
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={3: 2},
+        null_value_counts={3: 0},
+        nan_value_counts=None,
+        lower_bounds={3: to_bytes(IntegerType(), 1)},
+        upper_bounds={3: to_bytes(IntegerType(), 1)},
+    )
+
+    for predicate in [
+        GreaterThan("s.x", 0),
+        GreaterThanOrEqual("s.x", 1),
+        LessThan("s.x", 2),
+        LessThanOrEqual("s.x", 1),
+        EqualTo("s.x", 1),
+        NotEqualTo("s.x", 0),
+        In("s.x", {1, 2}),
+        NotIn("s.x", {0, 2}),
+    ]:
+        assert _StrictMetricsEvaluator(schema, predicate).eval(data_file) == ROWS_MUST_MATCH
+
+
 def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     data_file = DataFile.from_args(
@@ -1431,6 +1463,31 @@ def test_strict_not_equal_and_not_in_with_mixed_nans_and_matching_bounds(field_t
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5.0, 6.0})).eval(data_file)
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-NaN value is 5.0"
+
+
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+def test_strict_not_in_with_nan_upper_bound(field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "x", field_type, required=False))
+    # Column contains {1.0, NaN}: min is 1.0, max is NaN (NaN sorts greatest).
+    # The non-NaN row 1.0 is in the literal set, so the file cannot be proven
+    # to fully match NotIn, even though the NaN count is known.
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 1},
+        lower_bounds={1: to_bytes(field_type, 1.0)},
+        upper_bounds={1: to_bytes(field_type, float("nan"))},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, NotIn("x", {1.0, 2.0})).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, (
+        "NaN upper bound makes the bounds unusable: the non-NaN row 1.0 is in the literal set"
+    )
 
 
 @pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])

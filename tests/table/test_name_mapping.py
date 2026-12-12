@@ -111,6 +111,27 @@ def test_json_mapped_field_no_names_deserialization() -> None:
     assert MappedField(field_id=1, names=[]) == MappedField.model_validate_json(mapped_field_with_null_fields)
 
 
+def test_json_mapped_field_missing_names_defaults_to_empty() -> None:
+    name_mapping = parse_mapping_from_json(
+        '[{"field-id": 1, "fields": [{"field-id": 2, "names": ["b"]}]}, {"field-id": 3}, {"field-id": 4, "names": ["d"]}]'
+    )
+
+    assert name_mapping == NameMapping(
+        [
+            MappedField(field_id=1, fields=[MappedField(field_id=2, names=["b"])]),
+            MappedField(field_id=3, names=[]),
+            MappedField(field_id=4, names=["d"]),
+        ]
+    )
+    assert MappedField(field_id=3).names == []
+    assert str(name_mapping) == "[\n  ([] -> 1 ([b] -> 2))\n  ([] -> 3)\n  ([d] -> 4)\n]"
+    assert name_mapping.model_dump_json() == (
+        '[{"names":[],"field-id":1,"fields":[{"names":["b"],"field-id":2}]},{"names":[],"field-id":3},{"names":["d"],"field-id":4}]'
+    )
+    # A mapped field without names is not reachable by name, nor are its children
+    assert name_mapping._field_by_name == {"d": MappedField(field_id=4, names=["d"])}
+
+
 def test_json_mapped_field_no_field_id_deserialization() -> None:
     mapped_field = """{
         "names": []
@@ -297,6 +318,20 @@ def test_mapping_by_name(table_name_mapping_nested: NameMapping) -> None:
 
 def test_update_mapping_no_updates_or_adds(table_name_mapping_nested: NameMapping) -> None:
     assert update_mapping(table_name_mapping_nested, {}, {}) == table_name_mapping_nested
+
+
+def test_update_mapping_does_not_modify_input(table_name_mapping_nested: NameMapping) -> None:
+    original = table_name_mapping_nested.model_copy(deep=True)
+
+    updated = update_mapping(
+        table_name_mapping_nested,
+        {1: NestedField(1, "foo_update", StringType(), True)},
+        {-1: [NestedField(18, "add_18", StringType(), True)]},
+    )
+
+    assert table_name_mapping_nested == original
+    assert updated != original
+    assert updated.root[0].names == ["foo", "foo_update"]
 
 
 def test_update_mapping(table_name_mapping_nested: NameMapping) -> None:
