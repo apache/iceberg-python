@@ -181,6 +181,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._parent_snapshot_id = self._current_branch_head_id()
         self._starting_snapshot_id = self._parent_snapshot_id
         self._predicate = AlwaysFalse()
+        self._partition_filters: dict[int, BooleanExpression] = {}
         self._case_sensitive = True
         self._commit_window = None
         self._isolation_operation: Operation = Operation.DELETE
@@ -537,16 +538,16 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         """Return whether a concurrent append conflicts with this operation."""
         return True
 
-    def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
-        project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
-        return project(self._predicate)
-
-    @cached_property
-    def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+    def _partition_filter(self, spec_id: int) -> BooleanExpression:
+        partition_filter = self._partition_filters.get(spec_id)
+        if partition_filter is None:
+            project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
+            partition_filter = project(self._predicate)
+            self._partition_filters[spec_id] = partition_filter
+        return partition_filter
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
-        return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
+        return manifest_evaluator(self.spec(spec_id), self.schema(), self._partition_filter(spec_id), self._case_sensitive)
 
     def delete_by_predicate(self, predicate: BooleanExpression, case_sensitive: bool = True) -> None:
         self._predicate = Or(self._predicate, predicate)
@@ -560,8 +561,8 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             group.add(data_file.partition)
 
         for spec_id, partition_records in partition_to_overwrite.items():
-            self.partition_filters[spec_id] = Or(
-                self.partition_filters[spec_id],
+            self._partition_filters[spec_id] = Or(
+                self._partition_filter(spec_id),
                 self._transaction._build_partition_predicate(
                     partition_records=partition_records,
                     partition_fields=[field.name for field in self.spec(spec_id).fields],
