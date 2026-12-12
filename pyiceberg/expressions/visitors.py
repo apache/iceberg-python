@@ -50,7 +50,9 @@ from pyiceberg.expressions import (
     BoundStartsWith,
     BoundTerm,
     BoundUnaryPredicate,
+    IsNull,
     Not,
+    NotNull,
     Or,
     UnboundPredicate,
 )
@@ -59,12 +61,13 @@ from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, L, LiteralValue, Record, StructProtocol
 from pyiceberg.types import (
+    DecimalType,
     DoubleType,
     FloatType,
     IcebergType,
-    NestedField,
+    IntegerType,
+    LongType,
     PrimitiveType,
-    StructType,
     TimestampType,
     TimestamptzType,
 )
@@ -575,9 +578,6 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         if field.lower_bound is None:
             return ROWS_CANNOT_MATCH
 
-        if len(literals) > IN_PREDICATE_LIMIT:
-            return ROWS_MIGHT_MATCH
-
         lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
 
         if all(lower > val for val in literals):
@@ -922,7 +922,9 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
             # https://iceberg.apache.org/spec/#column-projection
             # Evaluate column projection first if it exists, otherwise default to the initial-default-value
             field_value = (
-                self.projected_field_values[field_id] if field.field_id in self.projected_field_values else field.initial_default
+                self.projected_field_values[field_id]
+                if field.field_id in self.projected_field_values
+                else field.initial_default_value
             )
             return (
                 AlwaysTrue()
@@ -930,20 +932,66 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 else AlwaysFalse()
             )
 
+        return self._visit_present_column(predicate, file_column_name)
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        return self._as_unbound(predicate, file_column_name)
+
+    def _as_unbound(self, predicate: BoundPredicate, column_name: str) -> BooleanExpression:
         if isinstance(predicate, BoundUnaryPredicate):
-            return predicate.as_unbound(file_column_name)
+            return predicate.as_unbound(column_name)
         elif isinstance(predicate, BoundLiteralPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literal)
+            return predicate.as_unbound(column_name, predicate.literal)
         elif isinstance(predicate, BoundSetPredicate):
-            return predicate.as_unbound(file_column_name, predicate.literals)
+            return predicate.as_unbound(column_name, predicate.literals)
         else:
             raise ValueError(f"Unsupported predicate: {predicate}")
+
+
+class _MissingColumnResolver(_ColumnNameTranslator):
+    """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
+
+    A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
+    integer to long, float to double, and decimal precision promotions. Every other predicate is bound to the file's type.
+    """
+
+    def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
+        field = predicate.term.ref().field
+        file_type = self.file_schema.find_type(field.field_id)
+        if _widens_literal(file_type, field.field_type):
+            return predicate
+        return bind(self.file_schema, self._as_unbound(predicate, file_column_name), case_sensitive=self.case_sensitive)
 
 
 def translate_column_names(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
     return visit(expr, _ColumnNameTranslator(file_schema, case_sensitive, projected_field_values))
+
+
+def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
+    """Whether a predicate must stay bound to the table type so its literal is not narrowed to the file's type."""
+    if isinstance(file_type, IntegerType) and isinstance(table_type, LongType):
+        return True
+    if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
+        return True
+    return (
+        isinstance(file_type, DecimalType)
+        and isinstance(table_type, DecimalType)
+        and file_type.scale == table_type.scale
+        and file_type.precision < table_type.precision
+    )
+
+
+def resolve_missing_columns(
+    expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
+) -> BooleanExpression:
+    """Replace predicates on columns missing from the file with constants.
+
+    A predicate on a column whose file type would narrow a promoted literal stays bound to the schema it was bound
+    to. Every other predicate is bound to the file's type.
+    """
+    return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
 
 class _ExpressionFieldIDs(BooleanExpressionVisitor[set[int]]):
@@ -1389,10 +1437,6 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_CANNOT_MATCH
 
-        if len(literals) > IN_PREDICATE_LIMIT:
-            # skip evaluating the predicate if the number of values is too big
-            return ROWS_MIGHT_MATCH
-
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
@@ -1519,14 +1563,12 @@ class StrictProjection(ProjectionEvaluator):
 class _StrictMetricsEvaluator:
     """Bind a strict metrics expression once and evaluate files without mutating prepared state."""
 
-    struct: StructType
     expr: BooleanExpression
     include_empty_files: bool
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
     ) -> None:
-        self.struct = schema.as_struct()
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
 
@@ -1547,17 +1589,11 @@ class _StrictMetricsEvaluator:
             # Treat an unknown count conservatively rather than as an empty file.
             return ROWS_MIGHT_NOT_MATCH
 
-        return visit(self.expr, _StrictMetricsEvaluationVisitor(self.struct, file))
+        return visit(self.expr, _StrictMetricsEvaluationVisitor(file))
 
 
 class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     """Evaluate strict metrics for one data file."""
-
-    struct: StructType
-
-    def __init__(self, struct: StructType, file: DataFile) -> None:
-        super().__init__(file)
-        self.struct = struct
 
     def visit_is_null(self, term: BoundTerm) -> bool:
         # no need to check whether the field is required because binding evaluates that case
@@ -1608,7 +1644,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         upper_bytes = self.upper_bounds.get(field_id)
         if upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
             if upper < literal.value:
@@ -1626,7 +1662,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         upper_bytes = self.upper_bounds.get(field_id)
         if upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
             if upper <= literal.value:
@@ -1644,7 +1680,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
 
             if self._is_nan(lower):
@@ -1666,7 +1702,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
 
             if self._is_nan(lower):
@@ -1689,7 +1725,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         lower_bytes = self.lower_bounds.get(field_id)
         upper_bytes = self.upper_bounds.get(field_id)
         if lower_bytes is not None and upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
@@ -1711,7 +1747,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
@@ -1740,7 +1776,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
             return ROWS_MIGHT_NOT_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1775,7 +1811,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
@@ -1794,6 +1830,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if upper_bytes is not None:
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
+            if self._is_nan(upper):
+                # NaN indicates unreliable bounds.
+                # See the StrictMetricsEvaluator docs for more.
+                return ROWS_MIGHT_NOT_MATCH
+
             literals = {val for val in literals if upper >= val}
 
             if len(literals) == 0:
@@ -1806,13 +1847,6 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
     def visit_not_starts_with(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_NOT_MATCH
-
-    def _get_field(self, field_id: int) -> NestedField:
-        field = self.struct.field(field_id=field_id)
-        if field is None:
-            raise ValueError(f"Cannot find field, might be nested or missing: {field_id}")
-
-        return field
 
     def _can_contain_nulls(self, field_id: int) -> bool:
         return (null_count := self.null_counts.get(field_id)) is not None and null_count > 0
@@ -1969,35 +2003,28 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
             return predicate
 
         for part in parts:
-            strict_projection = part.transform.strict_project(part.name, predicate)
-            strict_result = None
-
-            if strict_projection is not None:
-                bound = strict_projection.bind(self.partition_schema, case_sensitive=self.case_sensitive)
-                if isinstance(bound, BoundPredicate):
-                    strict_result = super().visit_bound_predicate(bound)
-                else:
-                    # if the result is not a predicate, then it must be a constant like alwaysTrue or alwaysFalse
-                    strict_result = bound
-
-            if isinstance(strict_result, AlwaysTrue):
+            if isinstance(self._eval_projection(part.transform.strict_project(part.name, predicate)), AlwaysTrue):
                 return AlwaysTrue()
 
-            inclusive_projection = part.transform.project(part.name, predicate)
-            inclusive_result = None
-            if inclusive_projection is not None:
-                bound_inclusive = inclusive_projection.bind(self.partition_schema, case_sensitive=self.case_sensitive)
-                if isinstance(bound_inclusive, BoundPredicate):
-                    # using predicate method specific to inclusive
-                    inclusive_result = super().visit_bound_predicate(bound_inclusive)
-                else:
-                    # if the result is not a predicate, then it must be a constant like alwaysTrue or
-                    # alwaysFalse
-                    inclusive_result = bound_inclusive
-            if isinstance(inclusive_result, AlwaysFalse):
+            if isinstance(self._eval_projection(part.transform.project(part.name, predicate)), AlwaysFalse):
                 return AlwaysFalse()
 
         return predicate
+
+    def _eval_projection(self, projection: UnboundPredicate | None) -> BooleanExpression | None:
+        if projection is None:
+            return None
+
+        bound = projection.bind(self.partition_schema, case_sensitive=self.case_sensitive)
+        if not isinstance(bound, BoundPredicate):
+            # if the result is not a predicate, then it must be a constant like alwaysTrue or alwaysFalse
+            return bound
+
+        # A NULL partition value only decides null checks; leave other predicates to the reader's NULL semantics
+        if bound.as_unbound not in (IsNull, NotNull) and bound.term.eval(self.struct) is None:
+            return None
+
+        return super().visit_bound_predicate(bound)
 
     def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
         bound = predicate.bind(self.schema, case_sensitive=self.case_sensitive)

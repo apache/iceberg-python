@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.exc import ArgumentError
 
 from pyiceberg.catalog import load_catalog
@@ -32,6 +32,7 @@ from pyiceberg.catalog.sql import (
     SqlCatalogBaseTable,
 )
 from pyiceberg.exceptions import (
+    NamespaceAlreadyExistsError,
     NoSuchPropertyException,
     NoSuchTableError,
     TableAlreadyExistsError,
@@ -456,6 +457,70 @@ def test_invalid_schema_version_raises(warehouse: Path) -> None:
             schema_version="invalid",
         )
 
+    with pytest.raises(ValueError, match="Invalid schema_version"):
+        SqlCatalog(
+            name="test",
+            engine=None,
+            uri="sqlite:///:memory:",
+            warehouse=f"file://{warehouse}",
+            **{"jdbc.schema-version": "V2"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("properties", "expect_tables"),
+    [
+        ({"jdbc.init-catalog-tables": "false"}, False),
+        ({"init_catalog_tables": "false", "jdbc.init-catalog-tables": "true"}, False),
+        ({"jdbc.init-catalog-tables": "true"}, True),
+        ({"init_catalog_tables": "true", "jdbc.init-catalog-tables": "false"}, True),
+    ],
+)
+def test_java_jdbc_init_catalog_tables_property(
+    alchemy_engine: Engine,
+    catalog_name: str,
+    catalog_uri: str,
+    properties: dict[str, str],
+    expect_tables: bool,
+) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    catalog = SqlCatalog(name=catalog_name, engine=None, uri=catalog_uri, **properties)
+    if expect_tables:
+        confirm_all_tables_exist(catalog)
+    else:
+        confirm_no_tables_exist(alchemy_engine)
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_version"),
+    [
+        ({"schema_version": "v0", "jdbc.schema-version": "V1"}, "v0"),
+        ({"jdbc.schema-version": "V0"}, "v0"),
+        ({"jdbc.schema-version": "V1"}, "v1"),
+        ({"schema_version": "v1", "jdbc.schema-version": "V0"}, "v1"),
+    ],
+)
+def test_java_jdbc_schema_version_property(
+    tmp_path: Path,
+    warehouse: Path,
+    properties: dict[str, str],
+    expected_version: str,
+) -> None:
+    uri = f"sqlite:///{tmp_path.as_posix()}/test-jdbc-schema-version.db"
+    engine = _create_v0_db(uri)
+    assert "iceberg_type" not in get_columns(engine)
+
+    catalog = SqlCatalog(
+        name="test",
+        engine=None,
+        uri=uri,
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.init-catalog-tables": "false", **properties},
+    )
+    assert catalog._schema_version == expected_version
+    assert ("iceberg_type" in get_columns(catalog.engine)) == (expected_version == "v1")
+
 
 def test_list_tables_works_on_v0_schema(warehouse: Path) -> None:
     """list_tables should work on V0 schemas without iceberg_type column."""
@@ -559,3 +624,52 @@ def test_create_and_load_table_on_v0_schema(warehouse: Path) -> None:
 
     # iceberg_type column must still be absent from the DB (no migration occurred)
     assert "iceberg_type" not in get_columns(catalog.engine)
+
+
+def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
+    catalog = SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
+    catalog.create_namespace("ns", {"comment": "this is a test description"})
+    assert catalog.load_namespace_properties("ns") == {"comment": "this is a test description"}
+
+    # Java's JdbcCatalog.removeProperties deletes the rows and relies on the exists marker
+    with catalog.engine.connect() as conn:
+        conn.execute(
+            text(
+                "DELETE FROM iceberg_namespace_properties "
+                "WHERE catalog_name = 'test' AND namespace = 'ns' AND property_key = 'comment'"
+            )
+        )
+        conn.commit()
+
+    assert catalog.namespace_exists("ns")
+    assert catalog.load_namespace_properties("ns") == {}
+
+
+def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:
+    """Concurrent create_namespace requests should raise NamespaceAlreadyExistsError."""
+    uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-create-namespace"
+    warehouse_uri = f"file://{warehouse}"
+    catalog_1 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    catalog_2 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    try:
+        injected = False
+
+        @event.listens_for(catalog_1.engine, "before_cursor_execute")
+        def inject_concurrent_insert(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            _parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            nonlocal injected
+            if not injected and "INSERT INTO iceberg_namespace_properties" in statement:
+                injected = True
+                catalog_2.create_namespace("concurrent_ns")
+
+        with pytest.raises(NamespaceAlreadyExistsError):
+            catalog_1.create_namespace("concurrent_ns")
+    finally:
+        catalog_1.close()
+        catalog_2.close()

@@ -284,9 +284,9 @@ def test_partition_to_py_raise_on_incorrect_precision_or_scale(
         (
             UUIDType(),
             b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
-            b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
+            uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
         ),
-        (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7"),
+        (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
         (FixedType(3), b"foo", b"foo"),
         (BinaryType(), b"foo", b"foo"),
         (DecimalType(5, 2), b"\x30\x39", Decimal("123.45")),
@@ -297,6 +297,31 @@ def test_partition_to_py_raise_on_incorrect_precision_or_scale(
 def test_from_bytes(primitive_type: PrimitiveType, b: bytes, result: Any) -> None:
     """Test converting from bytes"""
     assert conversions.from_bytes(primitive_type, b) == result
+
+
+def test_from_bytes_date_bound_promoted_to_timestamp() -> None:
+    # A bound written before a date -> timestamp promotion keeps its 4-byte day count
+    cases: list[tuple[PrimitiveType, bytes, int]] = [
+        (TimestampType(), struct.pack("<i", 18793), 1623715200000000),  # 2021-06-15
+        (TimestampType(), struct.pack("<i", -3653), -315619200000000),  # 1960-01-01
+        (TimestampNanoType(), struct.pack("<i", 18793), 1623715200000000000),
+        (TimestampNanoType(), struct.pack("<i", -3653), -315619200000000000),
+        # The 8-byte encoding is unchanged
+        (TimestampType(), struct.pack("<q", 1623715200000000), 1623715200000000),
+        (TimestampNanoType(), struct.pack("<q", 1623715200000000000), 1623715200000000000),
+    ]
+    for primitive_type, b, expected in cases:
+        assert conversions.from_bytes(primitive_type, b) == expected, primitive_type
+
+
+def test_from_bytes_date_bound_promoted_to_timestamp_beyond_int64() -> None:
+    # A bound can be wider than the data, so the scaled value stays exact outside the int64 range
+    cases: list[tuple[PrimitiveType, int, int]] = [
+        (TimestampNanoType(), 106752, 9223372800000000000),
+        (TimestampNanoType(), -106752, -9223372800000000000),
+    ]
+    for primitive_type, days, expected in cases:
+        assert conversions.from_bytes(primitive_type, struct.pack("<i", days)) == expected
 
 
 @pytest.mark.parametrize(
@@ -322,9 +347,9 @@ def test_from_bytes(primitive_type: PrimitiveType, b: bytes, result: Any) -> Non
         (
             UUIDType(),
             b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
-            b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
+            uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
         ),
-        (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7"),
+        (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
         (FixedType(3), b"foo", b"foo"),
         (BinaryType(), b"foo", b"foo"),
         (DecimalType(5, 2), b"\x30\x39", Decimal("123.45")),
@@ -578,10 +603,23 @@ def test_datetime_obj_to_bytes(primitive_type: PrimitiveType, value: datetime | 
         (DecimalType(9, 4), Decimal("123.4500"), "123.4500"),
         (DecimalType(9, 0), Decimal("2"), "2"),
         (DecimalType(9, 9), Decimal("0.123456789"), "0.123456789"),
+        (DecimalType(20, 8), Decimal("0.00000000"), "0.00000000"),
+        (DecimalType(20, 8), Decimal("-0.00000012"), "-0.00000012"),
+        (DecimalType(38, 18), Decimal("0.000000000000000001"), "0.000000000000000001"),
         (DateType(), date(2017, 11, 16), "2017-11-16"),
         (TimeType(), time(22, 31, 8, 123456), "22:31:08.123456"),
         (TimestampType(), datetime(2017, 11, 16, 22, 31, 8, 123456), "2017-11-16T22:31:08.123456"),
         (TimestamptzType(), datetime(2017, 11, 16, 22, 31, 8, 123456, tzinfo=UTC), "2017-11-16T22:31:08.123456+00:00"),
+        (TimestampNanoType(), 1510871468123456789, "2017-11-16T22:31:08.123456789"),
+        (TimestamptzNanoType(), 1510871468123456789, "2017-11-16T22:31:08.123456789+00:00"),
+        (TimestampNanoType(), 1510871468123000000, "2017-11-16T22:31:08.123"),
+        (TimestampNanoType(), 1510871468000000000, "2017-11-16T22:31:08"),
+        (TimestampNanoType(), datetime(2017, 11, 16, 22, 31, 8, 123456), "2017-11-16T22:31:08.123456"),
+        (
+            TimestamptzNanoType(),
+            datetime(2017, 11, 16, 22, 31, 8, 123456, tzinfo=UTC),
+            "2017-11-16T22:31:08.123456+00:00",
+        ),
         (StringType(), "iceberg", "iceberg"),
         (BinaryType(), b"\x01\x02\x03\xff", "010203ff"),
         (FixedType(4), b"\x01\x02\x03\xff", "010203ff"),
@@ -607,6 +645,8 @@ def test_json_single_serialization(primitive_type: PrimitiveType, value: Any, ex
         (TimeType(), time(22, 31, 8, 123456)),
         (TimestampType(), datetime(2017, 11, 16, 22, 31, 8, 123456)),
         (TimestamptzType(), datetime(2017, 11, 16, 22, 31, 8, 123456, tzinfo=UTC)),
+        (TimestampNanoType(), 1510871468123456789),
+        (TimestamptzNanoType(), 1510871468123456789),
         (StringType(), "iceberg"),
         (BinaryType(), b"\x01\x02\x03\xff"),
         (FixedType(4), b"\x01\x02\x03\xff"),
@@ -625,12 +665,28 @@ def test_json_serialize_roundtrip(primitive_type: PrimitiveType, value: Any) -> 
             "2017-11-16T22:31:08.123456789+00:00",
             datetime(2017, 11, 16, 22, 31, 8, 123456, tzinfo=UTC),
         ),
+        (TimestampNanoType(), "2017-11-16T22:31:08.123456789", 1510871468123456789),
+        (
+            TimestamptzNanoType(),
+            "2017-11-16T22:31:08.123456789+00:00",
+            1510871468123456789,
+        ),
+        (
+            TimestamptzNanoType(),
+            "2017-11-16T22:31:08.123456789z",
+            1510871468123456789,
+        ),
     ],
 )
 def test_json_single_deserialization_with_nano_precision(
     primitive_type: PrimitiveType, json_val: str, expected: datetime
 ) -> None:
     assert conversions.from_json(primitive_type, json_val) == expected
+
+
+def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:
+    with pytest.raises(ValueError, match=r"offset must be \+00:00"):
+        conversions.from_json(TimestamptzNanoType(), "2007-12-03T10:15:30+01:00")
 
 
 def test_unknown_type_conversions() -> None:

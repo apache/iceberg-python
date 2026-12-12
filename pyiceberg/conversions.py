@@ -33,7 +33,7 @@ import codecs
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import singledispatch
 from struct import Struct
 from typing import (
@@ -70,17 +70,22 @@ from pyiceberg.utils.datetime import (
     datetime_to_micros,
     datetime_to_nanos,
     days_to_date,
+    is_utc_timestamptz,
     micros_to_time,
     micros_to_timestamp,
     micros_to_timestamptz,
     time_str_to_micros,
     time_to_micros,
     timestamp_to_micros,
+    timestamp_to_nanos,
     timestamptz_to_micros,
+    timestamptz_to_nanos,
     to_human_day,
     to_human_time,
     to_human_timestamp,
+    to_human_timestamp_ns,
     to_human_timestamptz,
+    to_human_timestamptz_ns,
 )
 from pyiceberg.utils.decimal import decimal_to_bytes, unscaled_to_decimal
 
@@ -89,6 +94,10 @@ _INT_STRUCT = Struct("<i")
 _LONG_STRUCT = Struct("<q")
 _FLOAT_STRUCT = Struct("<f")
 _DOUBLE_STRUCT = Struct("<d")
+
+# Scaled bounds are not range checked: a bound can be wider than the data, and Python ints keep comparisons exact
+_MICROS_PER_DAY = 86_400 * 1_000_000
+_NANOS_PER_DAY = 86_400 * 1_000_000_000
 
 
 def handle_none(func: Callable) -> Callable:  # type: ignore
@@ -352,11 +361,25 @@ def _(_: PrimitiveType, b: bytes) -> int:
 
 
 @from_bytes.register(TimeType)
-@from_bytes.register(TimestampType)
 @from_bytes.register(TimestamptzType)
-@from_bytes.register(TimestampNanoType)
 @from_bytes.register(TimestamptzNanoType)
 def _(_: PrimitiveType, b: bytes) -> int:
+    return _LONG_STRUCT.unpack(b)[0]
+
+
+@from_bytes.register(TimestampType)
+def _(_: TimestampType, b: bytes) -> int:
+    if len(b) < 8:
+        # If the length is 4 bytes, it is a date promoted to timestamp, stored as days from the epoch
+        return _INT_STRUCT.unpack(b)[0] * _MICROS_PER_DAY
+    return _LONG_STRUCT.unpack(b)[0]
+
+
+@from_bytes.register(TimestampNanoType)
+def _(_: TimestampNanoType, b: bytes) -> int:
+    if len(b) < 8:
+        # If the length is 4 bytes, it is a date promoted to timestamp_ns, stored as days from the epoch
+        return _INT_STRUCT.unpack(b)[0] * _NANOS_PER_DAY
     return _LONG_STRUCT.unpack(b)[0]
 
 
@@ -388,11 +411,15 @@ def _(_: StringType, b: bytes) -> str:
 
 @from_bytes.register(BinaryType)
 @from_bytes.register(FixedType)
-@from_bytes.register(UUIDType)
 @from_bytes.register(GeometryType)
 @from_bytes.register(GeographyType)
 def _(_: PrimitiveType, b: bytes) -> bytes:
     return b
+
+
+@from_bytes.register(UUIDType)
+def _(_: UUIDType, b: bytes) -> uuid.UUID:
+    return uuid.UUID(bytes=b)
 
 
 @from_bytes.register(DecimalType)
@@ -465,6 +492,22 @@ def _(_: TimestamptzType, val: int | datetime) -> str:
     return to_human_timestamptz(val)
 
 
+@to_json.register(TimestampNanoType)
+def _(_: TimestampNanoType, val: int | datetime) -> str:
+    """Python datetime (without timezone) or nanoseconds since epoch serializes into an ISO8601 timestamp."""
+    if isinstance(val, datetime):
+        val = datetime_to_nanos(val)
+    return to_human_timestamp_ns(val)
+
+
+@to_json.register(TimestamptzNanoType)
+def _(_: TimestamptzNanoType, val: int | datetime) -> str:
+    """Python datetime (with timezone) or nanoseconds since epoch serializes into an ISO8601 timestamp."""
+    if isinstance(val, datetime):
+        val = datetime_to_nanos(val)
+    return to_human_timestamptz_ns(val)
+
+
 @to_json.register(FloatType)
 @to_json.register(DoubleType)
 def _(_: FloatType | DoubleType, val: float) -> float:
@@ -502,6 +545,10 @@ def _(_: DecimalType, val: Decimal) -> str:
     decimal point is used to indicate scale, for values with a negative scale,
     the scientific notation is used and the exponent must equal the negated scale.
     """
+    exponent = val.as_tuple().exponent
+    if isinstance(exponent, int) and exponent <= 0:
+        # str() switches to scientific notation for small values, such as 0E-8
+        return f"{val:f}"
     return str(val)
 
 
@@ -559,15 +606,20 @@ def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
 
 
 @from_json.register(BooleanType)
-def _(_: BooleanType, val: bool) -> bool:
+def _(primitive_type: BooleanType, val: Any) -> bool:
     """JSON bool automatically converts into a Python bool."""
+    if not isinstance(val, bool):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
 @from_json.register(IntegerType)
 @from_json.register(LongType)
-def _(_: IntegerType | LongType, val: int) -> int:
+def _(primitive_type: IntegerType | LongType, val: Any) -> int:
     """JSON int automatically converts to a Python int."""
+    # bool is a subclass of int
+    if isinstance(val, bool) or not isinstance(val, int) or not primitive_type.min <= val <= primitive_type.max:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
@@ -615,6 +667,37 @@ def _(_: TimestamptzType, val: str | int | datetime) -> datetime:
         return val
 
 
+@from_json.register(TimestampNanoType)
+def _(_: TimestampNanoType, val: str | int | datetime) -> int:
+    """JSON ISO8601 string into nanoseconds since epoch.
+
+    Python datetime cannot hold nanoseconds, so the value stays an int.
+    """
+    if isinstance(val, str):
+        return timestamp_to_nanos(val)
+    elif isinstance(val, datetime):
+        return datetime_to_nanos(val)
+    else:
+        return val
+
+
+@from_json.register(TimestamptzNanoType)
+def _(_: TimestamptzNanoType, val: str | int | datetime) -> int:
+    """JSON ISO8601 string into nanoseconds since epoch.
+
+    Python datetime cannot hold nanoseconds, so the value stays an int.
+    """
+    if isinstance(val, str):
+        nanos = timestamptz_to_nanos(val)
+        if not is_utc_timestamptz(val):
+            raise ValueError(f"Cannot parse default as a {TimestamptzNanoType()} value: {val}, offset must be +00:00")
+        return nanos
+    elif isinstance(val, datetime):
+        return datetime_to_nanos(val)
+    else:
+        return val
+
+
 @from_json.register(FloatType)
 @from_json.register(DoubleType)
 def _(_: FloatType | DoubleType, val: float) -> float:
@@ -623,8 +706,10 @@ def _(_: FloatType | DoubleType, val: float) -> float:
 
 
 @from_json.register(StringType)
-def _(_: StringType, val: str) -> str:
+def _(primitive_type: StringType, val: Any) -> str:
     """JSON string serializes into a Python string."""
+    if not isinstance(val, str):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return val
 
 
@@ -650,9 +735,22 @@ def _(_: BinaryType, val: bytes | str) -> bytes:
 
 
 @from_json.register(DecimalType)
-def _(_: DecimalType, val: str) -> Decimal:
+def _(primitive_type: DecimalType, val: Any) -> Decimal:
     """Convert JSON string into a Python Decimal."""
-    return Decimal(val)
+    if isinstance(val, Decimal):
+        decimal_val = val
+    elif isinstance(val, str):
+        try:
+            decimal_val = Decimal(val)
+        except InvalidOperation as e:
+            raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
+    exponent = decimal_val.as_tuple().exponent
+    if not isinstance(exponent, int) or -exponent != primitive_type.scale:
+        raise ValueError(f"Cannot deserialize value, scale of value does not match type {primitive_type}: {val}")
+    return decimal_val
 
 
 @from_json.register(UUIDType)
