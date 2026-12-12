@@ -27,7 +27,7 @@ from pathlib import PosixPath
 import pytest
 from pytest_mock import MockerFixture
 
-from pyiceberg.catalog import Catalog, load_catalog
+from pyiceberg.catalog import Catalog, MetastoreCatalog, load_catalog
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.schema import Schema
@@ -136,3 +136,16 @@ class TestCatalogClose:
 
         assert pool_errors == []
         assert [str(w.message) for w in caught_warnings] == []
+
+
+@pytest.mark.parametrize(
+    "file_name, version",
+    [
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.gz.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json.gz", 1),
+        ("v1.metadata.json", -1),
+    ],
+)
+def test_parse_metadata_version(file_name: str, version: int) -> None:
+    assert MetastoreCatalog._parse_metadata_version(f"s3://bucket/db/tb/metadata/{file_name}") == version
