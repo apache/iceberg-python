@@ -132,6 +132,10 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
 
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
+GLUE_DESCRIPTION = "comment"
+GLUE_DESCRIPTION_LEGACY = "Description"
+
 ICEBERG_FIELD_ID = "iceberg.field.id"
 ICEBERG_FIELD_OPTIONAL = "iceberg.field.optional"
 ICEBERG_FIELD_CURRENT = "iceberg.field.current"
@@ -222,8 +226,14 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
         return GLUE_PRIMITIVE_TYPES[primitive_type]
 
 
-def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
+def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = None) -> list["ColumnTypeDef"]:
     results: dict[str, ColumnTypeDef] = {}
+    # Keep comments set on the Glue columns, as Java's IcebergToGlueConverter does
+    glue_comments = {
+        column["Name"]: column["Comment"]
+        for column in (glue_table or {}).get("StorageDescriptor", {}).get("Columns", [])
+        if "Comment" in column
+    }
 
     def _append_to_results(field: NestedField, is_current: bool) -> None:
         if field.name in results:
@@ -243,6 +253,8 @@ def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
         )
         if field.doc:
             results[field.name]["Comment"] = field.doc
+        elif field.name in glue_comments:
+            results[field.name]["Comment"] = glue_comments[field.name]
 
     if current_schema := metadata.schema_by_id(metadata.current_schema_id):
         for field in current_schema.columns:
@@ -277,15 +289,31 @@ def _construct_table_input(
             prev_metadata_properties=prev_metadata_properties,
         ),
         "StorageDescriptor": {
-            "Columns": _to_columns(metadata),
+            "Columns": _to_columns(metadata, glue_table),
             "Location": metadata.location,
         },
     }
 
-    if "Description" in properties:
-        table_input["Description"] = properties["Description"]
+    if (description := _description_from_properties(properties)) is not None:
+        table_input["Description"] = description
 
     return table_input
+
+
+def _description_from_properties(properties: Properties) -> str | None:
+    if GLUE_DESCRIPTION in properties:
+        return properties[GLUE_DESCRIPTION]
+    return properties.get(GLUE_DESCRIPTION_LEGACY)
+
+
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
+        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
+            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -315,10 +343,12 @@ def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef"
 
 def _construct_database_input(database_name: str, properties: Properties) -> "DatabaseInputTypeDef":
     database_input: DatabaseInputTypeDef = {"Name": database_name}
+    if (description := _description_from_properties(properties)) is not None:
+        database_input["Description"] = description
     parameters = {}
     for k, v in properties.items():
-        if k == "Description":
-            database_input["Description"] = v
+        if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
+            continue
         elif k == LOCATION:
             database_input["LocationUri"] = v
         else:
@@ -983,8 +1013,9 @@ class GlueCatalog(MetastoreCatalog):
         properties = dict(database.get("Parameters", {}))
         if "LocationUri" in database:
             properties["location"] = database["LocationUri"]
+        # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
-            properties["Description"] = database["Description"]
+            properties[GLUE_DESCRIPTION] = database["Description"]
 
         return properties
 
@@ -1002,8 +1033,10 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )

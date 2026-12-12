@@ -62,6 +62,19 @@ def test_create_dynamodb_catalog_with_table_name(_dynamodb, _bucket_initialize: 
     assert response["Table"]["TableName"] == custom_table_name
     assert response["Table"]["TableStatus"] == ACTIVE
 
+    java_table_name = "java_table_name"
+    DynamoDbCatalog("test_ddb_catalog", client=None, **{"dynamodb.table-name": java_table_name})
+    response = _dynamodb.describe_table(TableName=java_table_name)
+    assert response["Table"]["TableName"] == java_table_name
+    assert response["Table"]["TableStatus"] == ACTIVE
+
+    native_table_name = "native_table_name"
+    DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"table-name": native_table_name, "dynamodb.table-name": "ignored_table_name"}
+    )
+    response = _dynamodb.describe_table(TableName=native_table_name)
+    assert response["Table"]["TableName"] == native_table_name
+
 
 @mock_aws
 def test_create_table_with_database_location(
