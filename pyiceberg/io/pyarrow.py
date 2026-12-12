@@ -948,9 +948,9 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     _schema: Schema | None
     _downcast_ns_types: dict[int, pa.DataType]
 
-    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] | None = None):
+    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT):
         self._schema = schema
-        self._downcast_ns_types = downcast_ns_types or {}
+        self._downcast_ns_types = downcast_ns_types
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -1190,7 +1190,7 @@ class _NullNaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
 
 
 def expression_to_pyarrow(
-    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] | None = None
+    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
 ) -> pc.Expression:
     """Convert an Iceberg boolean expression to a PyArrow expression.
 
@@ -1960,7 +1960,7 @@ def _task_to_record_batches(
             pyarrow_filter = expression_to_pyarrow(
                 rewrite_not(file_row_filter),
                 file_schema,
-                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else None,
+                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
             )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
