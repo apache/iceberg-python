@@ -153,6 +153,7 @@ from pyiceberg.schema import (
     _check_schema_compatible,
     _IndexByName,
     build_position_accessors,
+    index_by_id,
     pre_order_visit,
     promote,
     prune_columns,
@@ -967,9 +968,11 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     """
 
     _schema: Schema | None
+    _downcast_ns_types: dict[int, pa.DataType]
 
-    def __init__(self, schema: Schema | None = None):
+    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT):
         self._schema = schema
+        self._downcast_ns_types = downcast_ns_types
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -986,8 +989,20 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return term.ref().field.name
 
     def _get_field(self, term: BoundTerm) -> pc.Expression:
-        """Get the field, cast to the table's type when the file holds a narrower promoted type."""
+        """Get the field holding the values the scan returns.
+
+        A nanosecond file column that the scan downcasts to microseconds is compared after the same downcast, so a
+        filter matches the value the scan returns rather than the nanoseconds in the file. A file that holds a narrower
+        promoted type is then cast to the table's type.
+        """
         field_ref = pc.field(self._get_field_name(term))
+        downcast = self._downcast_ns_types.get(term.ref().field.field_id)
+        if downcast is not None:
+            if pa.types.is_timestamp(downcast):
+                field_ref = _floor_ns_timestamp_to_us(field_ref, downcast)
+            else:
+                # A time of day is never negative, so the plain cast rounds down as the projection does
+                field_ref = field_ref.cast(downcast, safe=False)
         table_type = term.ref().field.field_type
         if self._schema is not None:
             try:
@@ -1160,18 +1175,44 @@ class _NaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
         boolean_expression_visit(expr, self)
 
 
-def expression_to_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
+def expression_to_pyarrow(
+    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
+) -> pc.Expression:
     """Convert an Iceberg boolean expression to a PyArrow expression.
 
     Args:
         expr: The Iceberg boolean expression to convert.
         schema: Optional Iceberg schema to resolve full field paths for nested fields.
                 If provided, nested struct fields will use dotted paths (e.g., "parent.child").
+        downcast_ns_types: Optional microsecond Arrow types by field ID for nanosecond timestamp and time file columns
+                that the scan downcasts. Comparisons on these fields use the downcast values.
 
     Returns:
         A PyArrow compute expression.
     """
-    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema))
+    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema, downcast_ns_types))
+
+
+def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[int, pa.DataType]:
+    """Return the microsecond Arrow type, by field ID, of each nanosecond timestamp or time file column the scan downcasts."""
+    downcast: dict[int, pa.DataType] = {}
+    for field_id, field in index_by_id(file_schema).items():
+        if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
+            continue
+        name = file_schema.find_column_name(field_id)
+        if name is None:
+            continue
+        arrow_type: pa.DataType = pa.struct(list(physical_schema))
+        for part in name.split("."):
+            if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
+                break
+            arrow_type = arrow_type.field(part).type
+        else:
+            if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.timestamp("us", tz=arrow_type.tz)
+            elif pa.types.is_time64(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.time64("us")
+    return downcast
 
 
 def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
@@ -1900,7 +1941,11 @@ def _task_to_record_batches(
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            pyarrow_filter = expression_to_pyarrow(rewrite_not(file_row_filter), file_schema)
+            pyarrow_filter = expression_to_pyarrow(
+                rewrite_not(file_row_filter),
+                file_schema,
+                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
+            )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -2245,6 +2290,23 @@ def _to_requested_schema(
     return pa.RecordBatch.from_struct_array(struct_array)
 
 
+_NsTimestamps = TypeVar("_NsTimestamps", pa.Array, pc.Expression)
+
+
+def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampType) -> _NsTimestamps:
+    """Downcast nanosecond timestamps to microseconds, rounding down as Java reads INT96 timestamps.
+
+    A plain unsafe cast truncates toward zero, which moves a value before 1970 with a sub-microsecond
+    part one microsecond later, e.g. 1969-12-31T23:59:59.999999999 to 1970-01-01T00:00:00. Accepts an
+    array, for the projection, or an expression, for a row filter, so both see the same values.
+    """
+    # Divide the epoch nanoseconds rather than use floor_temporal, which cannot parse some UTC aliases such as "Z".
+    nanos = values.cast(pa.int64())
+    quotient = pc.divide(nanos, 1000)  # truncates toward zero
+    remainder = pc.subtract(nanos, pc.multiply(quotient, 1000))
+    return pc.subtract(quotient, pc.less(remainder, 0).cast(pa.int64())).cast(target_type)
+
+
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):
     _file_schema: Schema
     _include_field_ids: bool
@@ -2290,7 +2352,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
@@ -2303,7 +2365,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
