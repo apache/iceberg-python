@@ -153,6 +153,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     ([\w-]{36})        # UUID (36 characters, including hyphens)
     (?:\.\w+)?         # optional codec name
     \.metadata\.json   # file extension
+    (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
     re.X,
 )

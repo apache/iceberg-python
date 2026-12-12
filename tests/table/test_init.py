@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import gzip
 import json
 import re
 import uuid
@@ -781,6 +782,17 @@ def test_static_table_same_as_table(table_v2: Table, metadata_location: str) -> 
 def test_static_table_gz_same_as_table(table_v2: Table, metadata_location_gz: str) -> None:
     static_table = StaticTable.from_metadata(metadata_location_gz)
     assert isinstance(static_table, Table)
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_legacy_gz_name_same_as_table(table_v2: Table, tmp_path: Path) -> None:
+    # Java still reads the legacy "<name>.metadata.json.gz" file name
+    metadata_location = str(tmp_path / f"{uuid.uuid4()}.metadata.json.gz")
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(metadata_location)
+    assert static_table.metadata_location == metadata_location
     assert static_table.metadata == table_v2.metadata
 
 
