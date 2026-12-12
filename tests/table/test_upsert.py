@@ -1025,6 +1025,12 @@ def test_upsert_composite_key_preserves_rows_outside_source_keys(catalog: Catalo
         {"k1": 2, "k2": "b", "v": 4},
         {"k1": 2, "k2": "c", "v": 5},
     ]
+    appended = sum(
+        int(snapshot.summary.get("added-records", "0"))
+        for snapshot in tbl.snapshots()
+        if snapshot.summary.operation == Operation.APPEND
+    )
+    assert appended == 4 + 2 + 1
 
 
 def test_upsert_composite_key_large_batch(catalog: Catalog) -> None:
