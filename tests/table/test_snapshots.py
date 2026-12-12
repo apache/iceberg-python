@@ -18,6 +18,7 @@
 import re
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -828,9 +829,14 @@ def test_overwrite_reads_each_parent_manifest_once(
     reads: Counter[str] = Counter()
     original_fetch = ManifestFile.fetch_manifest_entry
 
-    def counting_fetch(self: ManifestFile, io: FileIO, discard_deleted: bool = True) -> list[ManifestEntry]:
+    def counting_fetch(
+        self: ManifestFile,
+        io: FileIO,
+        discard_deleted: bool = True,
+        entry_filter: Callable[[ManifestEntry], bool] | None = None,
+    ) -> list[ManifestEntry]:
         reads[self.manifest_path] += 1
-        return original_fetch(self, io, discard_deleted=discard_deleted)
+        return original_fetch(self, io, discard_deleted=discard_deleted, entry_filter=entry_filter)
 
     monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", counting_fetch)
 

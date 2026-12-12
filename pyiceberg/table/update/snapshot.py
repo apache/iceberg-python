@@ -817,26 +817,17 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
         executor = ExecutorFactory.get_or_create()
         manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
 
-        def _fetch_entries(manifest: ManifestFile) -> tuple[ManifestFile, list[ManifestEntry] | None]:
+        def _classify(
+            manifest: ManifestFile,
+        ) -> tuple[ManifestFile, list[ManifestEntry], list[ManifestEntry]]:
             # A manifest that does not match the partitions of the files to delete is kept as-is.
             if not manifest_evaluators[manifest.partition_spec_id](manifest):
-                return manifest, None
-            return manifest, list(manifest.fetch_manifest_entry(self._io, discard_deleted=True))
-
-        existing_manifests: list[ManifestFile] = []
-        deleted_entries: list[ManifestEntry] = []
-        manifests_to_rewrite: list[tuple[ManifestFile, list[ManifestEntry]]] = []
-
-        for manifest_file, entries in executor.map(_fetch_entries, previous_snapshot.manifests(self._io)):
-            if entries is None:
-                existing_manifests.append(manifest_file)
-                continue
-
-            entries_to_write: list[ManifestEntry] = []
-            manifest_deleted_entries: list[ManifestEntry] = []
-            for entry in entries:
+                return manifest, [], []
+            deleted: list[ManifestEntry] = []
+            kept: list[ManifestEntry] = []
+            for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True):
                 if entry.data_file.content == DataFileContent.DATA and entry.data_file in self._deleted_data_files:
-                    manifest_deleted_entries.append(
+                    deleted.append(
                         ManifestEntry.from_args(
                             status=ManifestEntryStatus.DELETED,
                             snapshot_id=self._snapshot_id,
@@ -846,19 +837,26 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
                         )
                     )
                 else:
-                    entries_to_write.append(entry)
+                    kept.append(entry)
+            # Only hold on to the surviving entries when the manifest has to be rewritten
+            return manifest, deleted, kept if deleted else []
 
-            if len(manifest_deleted_entries) == 0:
+        existing_manifests: list[ManifestFile] = []
+        deleted_entries: list[ManifestEntry] = []
+        manifests_to_rewrite: list[tuple[ManifestFile, list[ManifestEntry]]] = []
+
+        for manifest_file, manifest_deleted_entries, entries_to_write in executor.map(
+            _classify, previous_snapshot.manifests(self._io)
+        ):
+            if not manifest_deleted_entries:
                 existing_manifests.append(manifest_file)
                 continue
 
             deleted_entries.extend(manifest_deleted_entries)
 
-            # Delete all files from manifest
-            if len(entries_to_write) == 0:
-                continue
-
-            manifests_to_rewrite.append((manifest_file, entries_to_write))
+            # Drop the manifest when all its files are deleted
+            if entries_to_write:
+                manifests_to_rewrite.append((manifest_file, entries_to_write))
 
         self._validate_required_deletes(deleted_entries)
 
