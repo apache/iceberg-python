@@ -624,51 +624,59 @@ def _(primitive_type: IntegerType | LongType, val: Any) -> int:
 
 
 @from_json.register(DateType)
-def _(_: DateType, val: str | int | date) -> date:
+def _(primitive_type: DateType, val: Any) -> date:
     """JSON date is string encoded."""
     if isinstance(val, str):
-        val = date_str_to_days(val)
-    if isinstance(val, int):
+        return days_to_date(date_str_to_days(val))
+    elif isinstance(val, int) and not isinstance(val, bool):
         return days_to_date(val)
-    else:
+    elif isinstance(val, date) and not isinstance(val, datetime):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimeType)
-def _(_: TimeType, val: str | int | time) -> time:
+def _(primitive_type: TimeType, val: Any) -> time:
     """JSON ISO8601 string into Python time."""
     if isinstance(val, str):
-        val = time_str_to_micros(val)
-    if isinstance(val, int):
+        return micros_to_time(time_str_to_micros(val))
+    elif isinstance(val, int) and not isinstance(val, bool):
         return micros_to_time(val)
-    else:
+    elif isinstance(val, time):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestampType)
-def _(_: PrimitiveType, val: str | int | datetime) -> datetime:
+def _(primitive_type: TimestampType, val: Any) -> datetime:
     """JSON ISO8601 string into Python datetime."""
     if isinstance(val, str):
-        val = timestamp_to_micros(val)
-    if isinstance(val, int):
+        return micros_to_timestamp(timestamp_to_micros(val))
+    elif isinstance(val, int) and not isinstance(val, bool):
         return micros_to_timestamp(val)
-    else:
+    elif isinstance(val, datetime):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestamptzType)
-def _(_: TimestamptzType, val: str | int | datetime) -> datetime:
+def _(primitive_type: TimestamptzType, val: Any) -> datetime:
     """JSON ISO8601 string into Python datetime."""
     if isinstance(val, str):
-        val = timestamptz_to_micros(val)
-    if isinstance(val, int):
+        return micros_to_timestamptz(timestamptz_to_micros(val))
+    elif isinstance(val, int) and not isinstance(val, bool):
         return micros_to_timestamptz(val)
-    else:
+    elif isinstance(val, datetime):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestampNanoType)
-def _(_: TimestampNanoType, val: str | int | datetime) -> int:
+def _(primitive_type: TimestampNanoType, val: Any) -> int:
     """JSON ISO8601 string into nanoseconds since epoch.
 
     Python datetime cannot hold nanoseconds, so the value stays an int.
@@ -677,12 +685,14 @@ def _(_: TimestampNanoType, val: str | int | datetime) -> int:
         return timestamp_to_nanos(val)
     elif isinstance(val, datetime):
         return datetime_to_nanos(val)
-    else:
+    elif isinstance(val, int) and not isinstance(val, bool):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestamptzNanoType)
-def _(_: TimestamptzNanoType, val: str | int | datetime) -> int:
+def _(primitive_type: TimestamptzNanoType, val: Any) -> int:
     """JSON ISO8601 string into nanoseconds since epoch.
 
     Python datetime cannot hold nanoseconds, so the value stays an int.
@@ -694,15 +704,19 @@ def _(_: TimestamptzNanoType, val: str | int | datetime) -> int:
         return nanos
     elif isinstance(val, datetime):
         return datetime_to_nanos(val)
-    else:
+    elif isinstance(val, int) and not isinstance(val, bool):
         return val
+    else:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(FloatType)
 @from_json.register(DoubleType)
-def _(_: FloatType | DoubleType, val: float) -> float:
+def _(primitive_type: FloatType | DoubleType, val: Any) -> float:
     """JSON float deserializes into a Python float."""
-    return val
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    return float(val)
 
 
 @from_json.register(StringType)
@@ -714,10 +728,12 @@ def _(primitive_type: StringType, val: Any) -> str:
 
 
 @from_json.register(FixedType)
-def _(t: FixedType, val: str | bytes) -> bytes:
+def _(t: FixedType, val: Any) -> bytes:
     """JSON hexadecimal encoded string into bytes."""
     if isinstance(val, str):
         val = codecs.decode(val.encode(UTF8), "hex")
+    elif not isinstance(val, bytes):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {t}: {val!r}")
 
     if len(t) != len(val):
         raise ValueError(f"FixedType has length {len(t)}, which is different from the value: {len(val)}")
@@ -726,12 +742,14 @@ def _(t: FixedType, val: str | bytes) -> bytes:
 
 
 @from_json.register(BinaryType)
-def _(_: BinaryType, val: bytes | str) -> bytes:
+def _(primitive_type: BinaryType, val: Any) -> bytes:
     """JSON hexadecimal encoded string into bytes."""
-    if isinstance(val, str):
+    if isinstance(val, bytes):
+        return val
+    elif isinstance(val, str):
         return codecs.decode(val.encode(UTF8), "hex")
     else:
-        return val
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(DecimalType)
@@ -754,14 +772,16 @@ def _(primitive_type: DecimalType, val: Any) -> Decimal:
 
 
 @from_json.register(UUIDType)
-def _(_: UUIDType, val: str | bytes | uuid.UUID) -> uuid.UUID:
+def _(primitive_type: UUIDType, val: Any) -> uuid.UUID:
     """Convert JSON string into Python UUID."""
-    if isinstance(val, str):
+    if isinstance(val, uuid.UUID):
+        return val
+    elif isinstance(val, str):
         return uuid.UUID(val)
     elif isinstance(val, bytes):
         return uuid.UUID(bytes=val)
     else:
-        return val
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(GeometryType)
