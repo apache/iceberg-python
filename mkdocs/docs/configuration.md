@@ -510,7 +510,7 @@ Legacy OAuth2 Properties will be removed in PyIceberg 1.0 in place of pluggable 
 
 | Key                 | Example                          | Description                                                                                        |
 | ------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------- |
-| rest.sigv4-enabled  | true                             | Sign requests to the REST Server using AWS SigV4 protocol                                          |
+| rest.sigv4-enabled  | true                             | Sign requests to the REST Server using AWS SigV4 protocol (can also be enabled via `rest.auth.type=sigv4`) |
 | rest.signing-region | us-east-1                        | The region to use when SigV4 signing a request                                                     |
 | rest.signing-name   | execute-api                      | The service signing name to use when SigV4 signing a request                                       |
 
@@ -520,7 +520,7 @@ The RESTCatalog supports pluggable authentication via the `auth` configuration b
 
 ###### Supported Authentication Types
 
-- `noop`: No authentication (no Authorization header sent).
+- `noop` (alias: `none`): No authentication (no Authorization header sent).
 - `basic`: HTTP Basic authentication.
 - `oauth2`: OAuth2 client credentials flow.
 - `custom`: Custom authentication manager (requires `auth.impl`).
@@ -604,6 +604,16 @@ auth:
 - If `auth.type` is `custom`, you **must** specify `auth.impl` with the full class path to your custom AuthManager.
 - If `auth.type` is not `custom`, specifying `auth.impl` is not allowed.
 - The configuration block under each type (e.g., `basic`, `oauth2`, `custom`) is passed as keyword arguments to the corresponding AuthManager.
+
+###### Java-Compatible Flat Properties
+
+For compatibility with Iceberg Java REST catalog configurations, the following flat properties are also accepted when the nested `auth` block is not set (the nested `auth` block and `rest.sigv4-enabled` take precedence when explicitly configured):
+
+| Key                        | Example | Description                                                          |
+| -------------------------- | ------- | -------------------------------------------------------------------- |
+| `rest.auth.type`           | basic   | Authentication type: `none`, `basic`, `oauth2`, `sigv4`, or `google` |
+| `rest.auth.basic.username` | myuser  | Username for HTTP Basic authentication when `rest.auth.type=basic`   |
+| `rest.auth.basic.password` | mypass  | Password for HTTP Basic authentication when `rest.auth.type=basic`   |
 
 <!-- markdown-link-check-enable-->
 
