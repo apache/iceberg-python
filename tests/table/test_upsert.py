@@ -955,3 +955,83 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def _city_table(catalog: Catalog, identifier: str) -> Table:
+    _drop_table(catalog, identifier)
+    schema = Schema(
+        NestedField(1, "city", StringType(), required=True),
+        NestedField(2, "population", IntegerType(), required=True),
+        identifier_field_ids=[1],
+    )
+    tbl = catalog.create_table(identifier, schema=schema)
+    tbl.append(
+        pa.Table.from_pylist(
+            [{"city": "Amsterdam", "population": 921402}],
+            schema=schema_to_pyarrow(tbl.schema()),
+        )
+    )
+    return tbl
+
+
+def test_upsert_after_adding_column(catalog: Catalog) -> None:
+    """A column added without a new data snapshot is null in existing files and must still match."""
+    tbl = _city_table(catalog, "default.test_upsert_after_adding_column")
+
+    with tbl.update_schema() as update:
+        update.add_column("country", StringType())
+
+    df = pa.Table.from_pylist(
+        [
+            {"city": "Amsterdam", "population": 950000, "country": "NL"},
+            {"city": "Berlin", "population": 3432000, "country": "DE"},
+        ],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["city"]) == [
+        {"city": "Amsterdam", "population": 950000, "country": "NL"},
+        {"city": "Berlin", "population": 3432000, "country": "DE"},
+    ]
+
+
+def test_upsert_after_renaming_column(catalog: Catalog) -> None:
+    """Renaming a non-key column must not make an unchanged row look new or changed."""
+    tbl = _city_table(catalog, "default.test_upsert_after_renaming_column")
+
+    with tbl.update_schema() as update:
+        update.rename_column("population", "inhabitants")
+
+    df = pa.Table.from_pylist(
+        [{"city": "Amsterdam", "inhabitants": 921402}],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=0, expected_inserted=0)
+    assert tbl.scan().to_arrow().to_pylist() == [{"city": "Amsterdam", "inhabitants": 921402}]
+
+
+def test_upsert_after_renaming_join_column(catalog: Catalog) -> None:
+    """Join columns are read from the matched rows, so those rows must use the current names."""
+    tbl = _city_table(catalog, "default.test_upsert_after_renaming_join_column")
+
+    with tbl.update_schema() as update:
+        update.rename_column("city", "city_name")
+
+    df = pa.Table.from_pylist(
+        [
+            {"city_name": "Amsterdam", "population": 950000},
+            {"city_name": "Berlin", "population": 3432000},
+        ],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["city_name"]) == [
+        {"city_name": "Amsterdam", "population": 950000},
+        {"city_name": "Berlin", "population": 3432000},
+    ]
