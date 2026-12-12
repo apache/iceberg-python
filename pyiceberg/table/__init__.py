@@ -2164,7 +2164,7 @@ class StaticTable(Table):
             # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
             lines = stream.read().decode("utf-8").splitlines()
 
-        content = lines[0].strip() if lines else ""
+        content = lines[0] if lines else ""
         if content.endswith(".metadata.json"):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
