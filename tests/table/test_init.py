@@ -2101,6 +2101,21 @@ def test_update_metadata_re_adding_existing_sort_order_does_not_duplicate_it(tab
     assert re_added.model_copy(update={"last_updated_ms": added.last_updated_ms}) == added
 
 
+def test_update_metadata_re_adding_existing_sort_order_can_be_set_as_default(table_v2: Table) -> None:
+    new_sort_order = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+    added = update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=new_sort_order),))
+
+    # Order 4 already exists, so adding it again must still let "the last added order" resolve to it
+    updated = update_table_metadata(
+        added, (AddSortOrderUpdate(sort_order=new_sort_order), SetDefaultSortOrderUpdate(sort_order_id=-1))
+    )
+
+    assert updated.default_sort_order_id == 4
+    assert [sort_order.order_id for sort_order in updated.sort_orders] == [
+        sort_order.order_id for sort_order in added.sort_orders
+    ]
+
+
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
     base_metadata = table_v1.metadata
     transaction = table_v1.transaction()
