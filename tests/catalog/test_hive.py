@@ -63,6 +63,7 @@ from pyiceberg.catalog.hive import (
     LOCK_CHECK_RETRIES,
     HiveCatalog,
     _construct_hive_storage_descriptor,
+    _FailoverHiveClient,
     _HiveClient,
 )
 from pyiceberg.exceptions import (
@@ -1604,10 +1605,11 @@ def test_create_hive_client_multiple_uris_skips_unreachable_uri(reachable_first:
     unreachable.close()
     properties = {"uri": ",".join(uris if reachable_first else reversed(uris))}
 
-    with HiveCatalog._create_hive_client(properties):
-        pass
-
-    reachable.close()
+    try:
+        with HiveCatalog._create_hive_client(properties):
+            pass
+    finally:
+        reachable.close()
 
 
 def test_create_hive_client_failure() -> None:
@@ -1694,6 +1696,44 @@ def test_kerberized_client_uses_fresh_transport_on_reuse(
             second_transport_id = id(client._transport)
 
         assert first_transport_id != second_transport_id
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")
+def test_kerberized_client_falls_back_after_failed_handshake(
+    kerberized_hive_metastore_fake_url: str,
+) -> None:
+    server = SaslServer(
+        # Port 0 means pick any available port.
+        socket=thrift.transport.TSocket.TServerSocket(port=0),
+        # Always return a message with status 4 (ERROR).
+        response=struct.pack(">BI", 4, 0),
+    )
+    server.start()
+    client = HiveCatalog._create_hive_client(
+        {"uri": f"thrift://localhost:{server.port},{kerberized_hive_metastore_fake_url}", HIVE_KERBEROS_AUTH: "true"}
+    )
+    assert isinstance(client, _FailoverHiveClient)
+    with (
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientStep",
+            return_value=None,
+        ),
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientResponse",
+            return_value=base64.b64encode(b"Some Response"),
+        ),
+        patch(
+            "puresasl.mechanisms.GSSAPIMechanism.complete",
+            return_value=True,
+        ),
+    ):
+        try:
+            for _ in range(2):
+                with client:
+                    pass
+            assert not client._clients[0]._transport.isOpen()
+        finally:
+            server.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")

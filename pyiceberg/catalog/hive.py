@@ -207,8 +207,8 @@ class _HiveClient:
         """Make sure the transport is initialized and open."""
         if self._was_opened:
             self._transport = self._init_thrift_transport()
-        self._transport.open()
         self._was_opened = True
+        self._transport.open()
         return self._client()
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
@@ -232,6 +232,7 @@ class _FailoverHiveClient:
             try:
                 open_client = client.__enter__()
             except TTransport.TTransportException:
+                client.__exit__(None, None, None)
                 continue
             self._open_client = client
             return open_client
