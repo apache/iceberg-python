@@ -40,6 +40,8 @@ from pyiceberg.io import (
     ADLS_CONNECTION_STRING,
     ADLS_CREDENTIAL,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     ADLS_TOKEN,
     AWS_ACCESS_KEY_ID,
@@ -81,6 +83,7 @@ from pyiceberg.io import (
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.io.signer import (
     SIGNERS as SIGNERS,
@@ -98,7 +101,6 @@ from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool
-from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +216,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     from azure.core.credentials import AccessToken
     from azure.core.credentials_async import AsyncTokenCredential
 
-    account_name = properties.get(ADLS_ACCOUNT_NAME)
+    account_name = get_first_property_value(properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
     sas_token = properties.get(ADLS_SAS_TOKEN)
 
     for key, per_account_sas_token in {
@@ -247,17 +249,23 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     else:
         credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
 
+    # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
+    # non-None value as truthy, so a string from the config has to be parsed first.
+    adls_anon: bool | None = None
+    if properties.get(ADLS_ANON) not in (None, ""):
+        adls_anon = property_as_bool(properties, ADLS_ANON, False)
+
     return AzureBlobFileSystem(
         connection_string=properties.get(ADLS_CONNECTION_STRING),
         credential=credential,
         account_name=account_name,
-        account_key=properties.get(ADLS_ACCOUNT_KEY),
+        account_key=get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
         sas_token=sas_token,
         tenant_id=properties.get(ADLS_TENANT_ID),
         client_id=properties.get(ADLS_CLIENT_ID),
         client_secret=properties.get(ADLS_CLIENT_SECRET),
         account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=properties.get(ADLS_ANON),
+        anon=adls_anon,
     )
 
 
@@ -278,6 +286,8 @@ SCHEME_TO_FS: dict[str, Callable[..., AbstractFileSystem]] = {
     "s3n": _s3,
     "abfs": _adls,
     "abfss": _adls,
+    "wasb": _adls,
+    "wasbs": _adls,
     "gs": _gs,
     "gcs": _gs,
     "hf": _hf,
@@ -389,17 +399,17 @@ class FsspecOutputFile(OutputFile):
         return FsspecInputFile(location=self.location, fs=self._fs)
 
 
-class FsspecFileIO(_TransientStateMixin, FileIO):
+class FsspecFileIO(FileIO):
     """A FileIO implementation that uses fsspec."""
 
-    _transient_attrs = ("_thread_locals",)
+    _transient_attrs = (*FileIO._transient_attrs, "_thread_locals")
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        self._init_transient()
-        super().__init__(properties=properties)
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
+        super()._init_transient()
         self._thread_locals = threading.local()
 
     @override
