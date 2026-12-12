@@ -292,6 +292,17 @@ class _TableMetadataUpdateContext:
             update.sort_order.order_id == sort_order_id for update in self._updates if isinstance(update, AddSortOrderUpdate)
         )
 
+    def intermediate_snapshot_ids(self, current_snapshot_id: int | None) -> set[int]:
+        """Return the added snapshots that were set as the current snapshot, but replaced by a later update."""
+        return {
+            update.snapshot_id
+            for update in self._updates
+            if isinstance(update, SetSnapshotRefUpdate)
+            and update.ref_name == MAIN_BRANCH
+            and update.snapshot_id != current_snapshot_id
+            and self.is_added_snapshot(update.snapshot_id)
+        }
+
     def has_changes(self) -> bool:
         return len(self._updates) > 0
 
@@ -356,6 +367,11 @@ def _(update: SetPropertiesUpdate, base_metadata: TableMetadata, context: _Table
     properties = dict(base_metadata.properties)
     properties.update(update.updates)
 
+    if properties == base_metadata.properties:
+        # Every key already has the requested value, so there is no change to record. Recording the
+        # update anyway would bump last_updated_ms and defeat the catalogs' skip-commit check.
+        return base_metadata
+
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
 
@@ -366,8 +382,16 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
         return base_metadata
 
     properties = dict(base_metadata.properties)
+    removed = False
     for key in update.removals:
-        properties.pop(key)
+        # Ignore keys that aren't set, since a concurrent commit may have removed them
+        removed |= properties.pop(key, None) is not None
+
+    if not removed:
+        # Nothing was removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
 
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
@@ -375,6 +399,19 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 
 @_apply_table_update.register(AddSchemaUpdate)
 def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    update.schema_.check_format_version_compatibility(base_metadata.format_version)
+
+    existing_schema = base_metadata.schema_by_id(update.schema_.schema_id)
+    if existing_schema is not None:
+        # Only raise in case of a discrepancy
+        if existing_schema != update.schema_:
+            raise ValueError(f"Schema with id {existing_schema.schema_id} already exists: {existing_schema}")
+
+        # The schema is already there, so there is nothing to add. The update is still recorded so that a
+        # following SetCurrentSchemaUpdate(-1) resolves to it.
+        context.add_update(update)
+        return base_metadata
+
     metadata_updates: dict[str, Any] = {
         "last_column_id": max(base_metadata.last_column_id, update.schema_.highest_field_id),
         "schemas": base_metadata.schemas + [update.schema_],
@@ -410,6 +447,10 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
         # Only raise in case of a discrepancy
         if spec.spec_id == update.spec.spec_id and spec != update.spec:
             raise ValueError(f"Partition spec with id {spec.spec_id} already exists: {spec}")
+
+    # As in Java, a spec that already exists is not checked again
+    if update.spec not in base_metadata.partition_specs:
+        update.spec.check_compatible(base_metadata.schema())
 
     metadata_updates: dict[str, Any] = {
         "partition_specs": base_metadata.partition_specs + [update.spec],
@@ -465,6 +506,18 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
+    elif base_metadata.format_version < 3:
+        invalid_fields = [
+            field_name
+            for field_name, value in (
+                ("added-rows", update.snapshot.added_rows),
+                ("first-row-id", update.snapshot.first_row_id),
+                ("key-id", update.snapshot.key_id),
+            )
+            if value is not None
+        ]
+        if invalid_fields:
+            raise ValueError(f"Invalid snapshot fields for v{base_metadata.format_version}: {invalid_fields}")
     elif base_metadata.format_version >= 3 and update.snapshot.first_row_id is None:
         raise ValueError("Cannot add snapshot without first row id")
     elif (
@@ -511,6 +564,9 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
     if snapshot is None:
         raise ValueError(f"Cannot set {update.ref_name} to unknown snapshot {snapshot_ref.snapshot_id}")
 
+    if update.ref_name == MAIN_BRANCH and snapshot_ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+        raise ValueError(f"Cannot set {MAIN_BRANCH} to a tag, it must be a branch")
+
     metadata_updates: dict[str, Any] = {}
     if context.is_added_snapshot(snapshot_ref.snapshot_id):
         metadata_updates["last_updated_ms"] = snapshot.timestamp_ms
@@ -534,6 +590,12 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
 
 @_apply_table_update.register(RemoveSnapshotsUpdate)
 def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    if not update.snapshot_ids:
+        # Nothing is removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
+
     for remove_snapshot_id in update.snapshot_ids:
         if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
@@ -600,6 +662,10 @@ def _(update: AddSortOrderUpdate, base_metadata: TableMetadata, context: _TableM
         if sort.order_id == update.sort_order.order_id and sort != update.sort_order:
             raise ValueError(f"Sort-order with id {sort.order_id} already exists: {sort}")
 
+    # As in Java, a sort order that already exists is not checked again
+    if update.sort_order not in base_metadata.sort_orders:
+        update.sort_order.check_compatible(base_metadata.schema())
+
     context.add_update(update)
     return base_metadata.model_copy(
         update={
@@ -642,8 +708,9 @@ def _(update: SetStatisticsUpdate, base_metadata: TableMetadata, context: _Table
 
 @_apply_table_update.register(RemoveStatisticsUpdate)
 def _(update: RemoveStatisticsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    # Removing an absent entry is a no-op, so the metadata is not changed
     if not any(stat.snapshot_id == update.snapshot_id for stat in base_metadata.statistics):
-        raise ValueError(f"Statistics with snapshot id {update.snapshot_id} does not exist")
+        return base_metadata
 
     statistics = filter_statistics_by_snapshot_id(base_metadata.statistics, update.snapshot_id)
     context.add_update(update)
@@ -754,6 +821,11 @@ def update_table_metadata(
 
     for update in updates:
         new_metadata = _apply_table_update(update, new_metadata, context)
+
+    # Intermediate snapshots are never committed as the current snapshot, so they are not part of the history
+    if intermediate_snapshot_ids := context.intermediate_snapshot_ids(new_metadata.current_snapshot_id):
+        snapshot_log = [entry for entry in new_metadata.snapshot_log if entry.snapshot_id not in intermediate_snapshot_ids]
+        new_metadata = new_metadata.model_copy(update={"snapshot_log": snapshot_log})
 
     # last_updated_ms must not precede the base's, which becomes the latest metadata-log entry
     if context.has_changes():

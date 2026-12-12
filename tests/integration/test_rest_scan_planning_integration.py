@@ -325,6 +325,25 @@ def test_rest_scan_with_filters(scan_catalog: RestCatalog, session_catalog: Cata
 
 
 @pytest.mark.integration
+def test_rest_scan_with_limit(scan_catalog: RestCatalog) -> None:
+    identifier = "default.test_rest_scan_limit"
+
+    table = recreate_table(scan_catalog, identifier, schema=Schema(NestedField(1, "id", LongType())))
+    # Only the first file has id 1. The min and max metrics of the other files cannot exclude it.
+    table.append(pa.Table.from_pydict({"id": [1]}))
+    for _ in range(4):
+        table.append(pa.Table.from_pydict({"id": [0, 2]}))
+
+    try:
+        # The server plans only enough files for the limit.
+        assert len(list(table.scan(limit=1).plan_files())) == 1
+        # With a row filter, the server must plan all 5 candidate files, or the scan can miss the matching row.
+        assert len(list(table.scan(row_filter=EqualTo("id", 1), limit=1).plan_files())) == 5
+    finally:
+        scan_catalog.drop_table(identifier)
+
+
+@pytest.mark.integration
 def test_rest_scan_empty_table(scan_catalog: RestCatalog, session_catalog: Catalog) -> None:
     identifier = "default.test_empty_table"
 
