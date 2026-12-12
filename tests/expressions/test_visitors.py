@@ -98,6 +98,7 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    StructType,
     TimestampType,
     TimestamptzType,
     TimeType,
@@ -1689,6 +1690,30 @@ def test_expression_evaluator_null() -> None:
     assert expression_evaluator(schema, LessThan("a", 1), case_sensitive=True)(struct) is False
     assert expression_evaluator(schema, StartsWith("a", 1), case_sensitive=True)(struct) is False
     assert expression_evaluator(schema, NotStartsWith("a", 1), case_sensitive=True)(struct) is True
+
+
+def test_expression_evaluator_null_struct_parent() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "s", StructType(NestedField(3, "x", LongType(), required=True))),
+        schema_id=1,
+    )
+    struct = Record(1, None)
+
+    assert expression_evaluator(schema, IsNull("s.x"), case_sensitive=True)(struct) is True
+    assert expression_evaluator(schema, NotNull("s.x"), case_sensitive=True)(struct) is False
+    assert expression_evaluator(schema, EqualTo("s.x", 5), case_sensitive=True)(struct) is False
+    assert expression_evaluator(schema, NotEqualTo("s.x", 5), case_sensitive=True)(struct) is True
+    assert expression_evaluator(schema, GreaterThan("s.x", 5), case_sensitive=True)(struct) is False
+    assert expression_evaluator(schema, LessThanOrEqual("s.x", 5), case_sensitive=True)(struct) is False
+
+    optional_child_schema = Schema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "s", StructType(NestedField(3, "x", LongType(), required=False))),
+        schema_id=1,
+    )
+    assert expression_evaluator(optional_child_schema, IsNull("s.x"), case_sensitive=True)(struct) is True
+    assert expression_evaluator(optional_child_schema, NotNull("s.x"), case_sensitive=True)(struct) is False
 
 
 def test_expression_evaluator_does_not_mutate_prepared_state() -> None:

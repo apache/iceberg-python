@@ -3448,6 +3448,23 @@ def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalo
     assert table.scan().to_arrow()["k"].to_pylist() == [3]
 
 
+def test_delete_keeps_null_rows_when_required_field_under_optional_ancestor(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "x", LongType(), required=True)), required=False),
+    )
+    table = catalog.create_table("default.delete_nested_optional_struct", schema=schema)
+    struct_type = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    table.append(pa.table({"id": [1, 2], "s": pa.array([None, {"x": 5}], type=struct_type)}))
+
+    table.delete("s.x == 5")
+
+    assert table.scan().to_arrow()["id"].to_pylist() == [1]
+
+
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
     seen_locations: list[str | None] = []
     real_load_file_io = load_file_io

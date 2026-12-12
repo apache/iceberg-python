@@ -926,9 +926,12 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
                 if field.field_id in self.projected_field_values
                 else field.initial_default_value
             )
+            # The field is absent from the file, so a required field can still be null here.
+            # Evaluate against an optional copy, otherwise the required leaf makes IsNull fold to false.
+            optional_field = field.model_copy(update={"required": False})
             return (
                 AlwaysTrue()
-                if expression_evaluator(Schema(field), pred, case_sensitive=self.case_sensitive)(Record(field_value))
+                if expression_evaluator(Schema(optional_field), pred, case_sensitive=self.case_sensitive)(Record(field_value))
                 else AlwaysFalse()
             )
 

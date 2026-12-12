@@ -78,6 +78,7 @@ from pyiceberg.expressions import (
     LessThanOrEqual,
     Not,
     NotEqualTo,
+    NotNull,
     Or,
 )
 from pyiceberg.expressions.literals import literal
@@ -4488,6 +4489,32 @@ def test_scan_plans_uuid_identity_partitions(catalog: InMemoryCatalog) -> None:
         scan = table.scan(row_filter=row_filter)
         assert {task.file.partition[0] for task in scan.plan_files()} == expected, row_filter
         assert scan.count() == len(expected), row_filter
+
+
+def test_scan_keeps_required_field_under_optional_ancestor(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(1, "s", StructType(NestedField(2, "x", LongType(), required=True)), required=False),
+        schema_id=1,
+    )
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_is_null_nested", schema=schema)
+    table.append(pa.table({"s": pa.array([None], type=pa.struct([pa.field("x", pa.int64(), nullable=False)]))}))
+
+    assert len(list(table.scan(row_filter=IsNull("s.x")).plan_files())) == 1
+    assert table.scan(row_filter=IsNull("s.x")).to_arrow().num_rows == 1
+    assert table.scan(row_filter=NotNull("s.x")).to_arrow().num_rows == 0
+
+
+def test_scan_keeps_required_field_added_after_file_write(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_is_null_evolved", schema=Schema(NestedField(1, "id", LongType())))
+    table.append(pa.table({"id": [1, 2]}))
+
+    with table.update_schema() as update:
+        update.add_column("s", StructType(NestedField(3, "x", LongType(), required=True)))
+
+    assert table.scan(row_filter=IsNull("s.x")).to_arrow()["id"].to_pylist() == [1, 2]
+    assert table.scan(row_filter=NotNull("s.x")).to_arrow().num_rows == 0
 
 
 def test_scan_prunes_uuid_files_by_bounds(catalog: InMemoryCatalog) -> None:
