@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name,eval-used
+import gc
 import re
 import uuid
+import weakref
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -777,6 +779,22 @@ def test_append_snapshot_producer_uses_fast_append_when_manifest_merge_disabled(
     append = transaction._append_snapshot_producer({})
 
     assert type(append) is _FastAppendFiles
+
+
+def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(table_v2: Table) -> None:
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        producer = table_v2.transaction().update_snapshot().overwrite()
+        producer._build_manifest_evaluator(table_v2.spec().spec_id)
+        producer_ref = weakref.ref(producer)
+
+        del producer
+
+        assert producer_ref() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.fixture
