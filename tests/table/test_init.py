@@ -1391,6 +1391,47 @@ def test_set_default_value_pending_type(table_v2: Table) -> None:
     assert field.write_default == 2**40
 
 
+def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(
+                NestedField(2, "b", StructType(NestedField(3, "x", IntegerType(), required=True))),
+                NestedField(
+                    4,
+                    "l",
+                    ListType(5, StructType(NestedField(6, "y", IntegerType(), required=True)), element_required=False),
+                ),
+            ),
+        )
+    )
+    cases: list[tuple[str | tuple[str, ...], str | tuple[str, ...]]] = [
+        ("a", ("a", "b", "x")),
+        (("a", "b"), ("a", "b", "x")),
+        ("a", "a.b.x"),
+        ("a", ("a", "l", "element", "y")),
+        (("a", "l"), ("a", "l", "element", "y")),
+    ]
+    for deleted, target in cases:
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.delete_column(deleted)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.update_column(target, doc="d")
+        with pytest.raises(ValueError, match="Cannot rename a column that will be deleted"):
+            update.rename_column(target, "z")
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.make_column_optional(target)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.set_default_value(target, 1)
+
+    # a deleted descendant does not block changes to its ancestors
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.update_column(("a", "b"), doc="d")
+    assert update._apply().find_field("a.b").doc == "d"
+
+
 def test_update_map_key_fails(table_v2: Table) -> None:
     """Test that updating map keys is not allowed."""
     # Add a map column

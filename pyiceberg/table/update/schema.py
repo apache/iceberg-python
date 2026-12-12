@@ -231,7 +231,6 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if len(parent) > 0:
             parent_field = self._schema.find_field(parent_full_path, self._case_sensitive)
             parent_type = parent_field.field_type
-            deleted_parent_ids = {parent_field.field_id}
             if isinstance(parent_type, MapType):
                 parent_field = parent_type.value_field
             elif isinstance(parent_type, ListType):
@@ -241,14 +240,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValueError(f"Cannot add column '{name}' to non-struct type: {parent_full_path}")
 
             parent_id = parent_field.field_id
-            deleted_parent_ids.add(parent_id)
 
-            if not deleted_parent_ids.isdisjoint(self._deletes):
+            if self._is_deleted(parent_id):
                 raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
-
-            for depth in range(1, len(parent)):
-                if self._schema.find_field(".".join(parent[:depth]), self._case_sensitive).field_id in self._deletes:
-                    raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
 
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
@@ -340,7 +334,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         path_from = ".".join(path_from) if isinstance(path_from, tuple) else path_from
         field_from = self._schema.find_field(path_from, self._case_sensitive)
 
-        if field_from.field_id in self._deletes:
+        if self._is_deleted(field_from.field_id):
             raise ValueError(f"Cannot rename a column that will be deleted: {path_from}")
 
         if updated := self._updates.get(field_from.field_id):
@@ -387,6 +381,17 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             except ValueError:
                 self._identifier_field_names.add(field_name)
 
+    def _is_deleted(self, field_id: int) -> bool:
+        # A field is also deleted when a column that contains it is deleted
+        seen: set[int] = set()
+        current: int | None = field_id
+        while current is not None and current not in seen:
+            if current in self._deletes:
+                return True
+            seen.add(current)
+            current = self._schema._lazy_id_to_parent.get(current)
+        return False
+
     def _set_column_requirement(self, path: str | tuple[str, ...], required: bool) -> None:
         path = (path,) if isinstance(path, str) else path
         name = ".".join(path)
@@ -402,7 +407,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if not self._allow_incompatible_changes and required:
             raise ValueError(f"Cannot change column nullability: {name}: optional -> required")
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
         self._updates[field.field_id] = NestedField(
@@ -433,7 +438,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if not self._allow_incompatible_changes and field.required and default_value is None:
             raise ValueError("Cannot change change default-value of a required column to None")
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
         self._updates[field.field_id] = NestedField(
@@ -472,7 +477,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         field = self._schema.find_field(full_name, self._case_sensitive)
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {full_name}")
 
         if field_type is not None:
