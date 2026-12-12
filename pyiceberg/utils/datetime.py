@@ -28,13 +28,14 @@ from datetime import (
 
 EPOCH_DATE = date.fromisoformat("1970-01-01")
 EPOCH_TIMESTAMP = datetime.fromisoformat("1970-01-01T00:00:00.000000")
-ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(.\d{1,9})?")
-ISO_TIMESTAMP_NANO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(.\d{1,6})?(\d{1,3})?")
+# Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
+ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?")
+ISO_TIMESTAMP_NANO = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?:(:\d{2})(?:(\.\d{1,6})(\d{1,3})?)?)?")
 EPOCH_TIMESTAMPTZ = datetime.fromisoformat("1970-01-01T00:00:00.000000+00:00")
 # Seconds are optional and the zone can be an offset or the UTC designator, as in Java's ISO_DATE_TIME
-ISO_TIMESTAMPTZ = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(.\d{1,9})?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])")
+ISO_TIMESTAMPTZ = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])")
 ISO_TIMESTAMPTZ_NANO = re.compile(
-    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?:(:\d{2})(.\d{1,6})?(\d{1,3})?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])"
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?:(:\d{2})(?:(\.\d{1,6})(\d{1,3})?)?)?([-+]\d{2}:\d{2}(?::\d{2})?|[Zz])"
 )
 
 
@@ -125,11 +126,12 @@ def timestamp_to_nanos(timestamp_str: str) -> int:
     if match := ISO_TIMESTAMP_NANO.fullmatch(timestamp_str):
         # Python datetime does not have native nanoseconds support
         # Hence we need to extract nanoseconds timestamp manually
-        # group(3) holds the sub-microsecond digits (fraction positions 7-9), so
+        # group(4) holds the sub-microsecond digits (fraction positions 7-9), so
         # right-pad to 3 digits before reading them as nanoseconds (e.g. "7" -> 700).
-        ns_str = (match.group(3) or "0").ljust(3, "0")
-        ms_str = match.group(2) if match.group(2) else ""
-        timestamp_str_without_ns_str = match.group(1) + ms_str
+        ns_str = (match.group(4) or "0").ljust(3, "0")
+        seconds_str = match.group(2) or ""
+        ms_str = match.group(3) or ""
+        timestamp_str_without_ns_str = match.group(1) + seconds_str + ms_str
         return datetime_to_nanos(datetime.fromisoformat(timestamp_str_without_ns_str)) + int(ns_str)
     if ISO_TIMESTAMPTZ_NANO.fullmatch(timestamp_str):
         # When we can match a timestamp without a zone, we can give a more specific error
@@ -140,6 +142,12 @@ def timestamp_to_nanos(timestamp_str: str) -> int:
 def _utc_offset(offset: str) -> str:
     # datetime.fromisoformat does not accept a lowercase "z" designator
     return "+00:00" if offset in ("Z", "z") else offset
+
+
+def is_utc_timestamptz(timestamptz_str: str) -> bool:
+    """Check that an ISO-8601 timestamp with zone has a UTC offset, like Java's DateTimeUtil.isUTCTimestamptz."""
+    match = ISO_TIMESTAMPTZ_NANO.fullmatch(timestamptz_str)
+    return match is not None and match.group(5).lstrip("+-") in {"Z", "z", "00:00", "00:00:00"}
 
 
 def timestamptz_to_nanos(timestamptz_str: str) -> int:
@@ -231,6 +239,19 @@ def to_human_timestamptz(timestamp_micros: int) -> str:
 def to_human_timestamp(timestamp_micros: int) -> str:
     """Convert a TimestampType value to human string."""
     return (EPOCH_TIMESTAMP + timedelta(microseconds=timestamp_micros)).isoformat()
+
+
+def to_human_timestamp_ns(timestamp_nanos: int) -> str:
+    """Convert a TimestampNanoType value to human string."""
+    seconds, nanos = divmod(timestamp_nanos, 1_000_000_000)
+    timestamp = (EPOCH_TIMESTAMP + timedelta(seconds=seconds)).isoformat()
+    # Drop trailing zeros of the fraction, like Java's ISO_LOCAL_DATE_TIME
+    return f"{timestamp}.{nanos:09d}".rstrip("0") if nanos else timestamp
+
+
+def to_human_timestamptz_ns(timestamp_nanos: int) -> str:
+    """Convert a TimestamptzNanoType value to human string."""
+    return f"{to_human_timestamp_ns(timestamp_nanos)}+00:00"
 
 
 def micros_to_hours(micros: int) -> int:

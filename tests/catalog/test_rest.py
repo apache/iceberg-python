@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import pickle
 import platform
@@ -2010,6 +2011,54 @@ def test_create_staged_table_with_storage_credentials(
     txn = catalog.create_table_transaction(identifier=("fokko", "fokko2"), schema=table_schema_simple)
 
     assert txn._table.io.properties["gcs.oauth2.token"] == "vended"
+
+
+def test_load_table_passes_the_remote_signing_properties_to_file_io(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    remote_signing_config = {"properties": {"key": "value"}, "headers": {"X-Custom-Header": ["a", "b"]}}
+    rest_mock.get(
+        f"{TEST_URI}v1/prefix/namespaces/fokko/tables/table",
+        json={**example_table_metadata_with_snapshot_v1_rest_json, "remote-signing-config": remote_signing_config},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
+    cases = [
+        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        # A server that does not list the signing endpoint of the table gets no endpoint property,
+        # so the signer keeps the deprecated default endpoint.
+        (endpoints, None),
+    ]
+
+    for supported_endpoints, expected_endpoint in cases:
+        rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": supported_endpoints})
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, prefix="prefix")
+        table = catalog.load_table(("fokko", "table"))
+
+        assert table.io.properties.get("rest.remote-signing.endpoint") == expected_endpoint
+        assert json.loads(table.io.properties["rest.remote-signing.config"]) == remote_signing_config
+
+
+def test_create_staged_table_passes_the_remote_signing_endpoint_to_file_io(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+    example_table_metadata_no_snapshot_v1: dict[str, Any],
+) -> None:
+    endpoints = [str(endpoint) for endpoint in [*TEST_SUPPORTED_ENDPOINTS, Capability.V1_TABLE_REMOTE_SIGN]]
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": endpoints})
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/tables",
+        json={"metadata": example_table_metadata_no_snapshot_v1, "config": {}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    txn = catalog.create_table_transaction(identifier=("fokko", "fokko2"), schema=table_schema_simple)
+
+    assert txn._table.io.properties["rest.remote-signing.endpoint"] == "v1/namespaces/fokko/tables/fokko2/sign"
+    # The response has no remote signing config, so the FileIO gets none.
+    assert "rest.remote-signing.config" not in txn._table.io.properties
 
 
 def test_create_table_409(rest_mock: Mocker, table_schema_simple: Schema) -> None:

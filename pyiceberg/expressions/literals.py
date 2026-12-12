@@ -45,7 +45,9 @@ from pyiceberg.types import (
     IntegerType,
     LongType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -507,10 +509,10 @@ class TimestampLiteral(Literal[int]):
         return micros_to_timestamp(self.root).isoformat()
 
     def increment(self) -> Literal[int]:
-        return TimestampLiteral(self.value + 1)
+        return type(self)(self.value + 1)
 
     def decrement(self) -> Literal[int]:
-        return TimestampLiteral(self.value - 1)
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -536,12 +538,6 @@ class TimestamptzLiteral(TimestampLiteral):
     def ser_model(self) -> str:
         return micros_to_timestamptz(self.root).isoformat()
 
-    def increment(self) -> Literal[int]:
-        return TimestamptzLiteral(self.value + 1)
-
-    def decrement(self) -> Literal[int]:
-        return TimestamptzLiteral(self.value - 1)
-
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
         raise TypeError(f"Cannot convert TimestamptzLiteral into {type_var}")
@@ -557,6 +553,23 @@ class TimestamptzLiteral(TimestampLiteral):
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
+
+
+class TimestampNanoLiteral(Literal[int]):
+    def __init__(self, value: int) -> None:
+        super().__init__(value, int)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestampNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return self
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return self
 
 
 class DecimalLiteral(Literal[Decimal]):
