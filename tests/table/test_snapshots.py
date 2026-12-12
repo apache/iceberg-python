@@ -29,6 +29,7 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.expressions import AlwaysFalse
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -786,12 +787,16 @@ def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(
     gc.disable()
     try:
         producer = table_v2.transaction().update_snapshot().overwrite()
-        producer._build_manifest_evaluator(table_v2.spec().spec_id)
+        spec_id = table_v2.spec().spec_id
+        partition_filters = producer.partition_filters
+        assert partition_filters[spec_id] is AlwaysFalse()
+        producer._build_manifest_evaluator(spec_id)
         producer_ref = weakref.ref(producer)
 
         del producer
 
         assert producer_ref() is None
+        assert partition_filters[spec_id] is AlwaysFalse()
     finally:
         if gc_was_enabled:
             gc.enable()
