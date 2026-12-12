@@ -68,6 +68,7 @@ from pyiceberg.catalog.hive import (
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchPropertyException,
     NoSuchTableError,
@@ -1077,6 +1078,22 @@ def test_rename_table_rejects_non_iceberg_table(hive_table: HiveTable) -> None:
         catalog.rename_table(("default", "new_tabl2e"), ("default", "new_tabl3e"))
 
     # Java validates the source is an Iceberg table before renaming, see HiveCatalog#renameTableOrView
+    catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
+
+
+def test_rename_table_rejects_non_iceberg_table_type(hive_table: HiveTable) -> None:
+    non_iceberg_table = copy.deepcopy(hive_table)
+    non_iceberg_table.parameters["table_type"] = "hive"
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=non_iceberg_table)
+
+    with pytest.raises(NoSuchIcebergTableError):
+        catalog.rename_table(("default", "hive_table"), ("default", "renamed_table"))
+
     catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
 
 
