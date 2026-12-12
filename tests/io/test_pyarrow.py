@@ -78,6 +78,7 @@ from pyiceberg.expressions import (
     LessThanOrEqual,
     Not,
     NotEqualTo,
+    NotNull,
     Or,
 )
 from pyiceberg.expressions.literals import literal
@@ -112,6 +113,7 @@ from pyiceberg.io.pyarrow import (
     compute_statistics_plan,
     data_file_statistics_from_parquet_metadata,
     expression_to_pyarrow,
+    parquet_file_to_data_file,
     parquet_path_to_id_mapping,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -129,7 +131,7 @@ from pyiceberg.table.deletion_vector import (
 )
 from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
-from pyiceberg.table.name_mapping import create_mapping_from_schema
+from pyiceberg.table.name_mapping import NameMapping, create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
 from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
@@ -1622,11 +1624,19 @@ def file_map(schema_map: Schema, tmpdir: str) -> str:
 
 
 def project(
-    schema: Schema, files: list[str], expr: BooleanExpression | None = None, table_schema: Schema | None = None
+    schema: Schema,
+    files: list[str],
+    expr: BooleanExpression | None = None,
+    table_schema: Schema | None = None,
+    name_mapping: NameMapping | None = None,
 ) -> pa.Table:
     def _set_spec_id(datafile: DataFile) -> DataFile:
         datafile.spec_id = 0
         return datafile
+
+    properties: dict[str, str] = {}
+    if name_mapping is not None:
+        properties[TableProperties.DEFAULT_NAME_MAPPING] = name_mapping.model_dump_json()
 
     return ArrowScan(
         table_metadata=TableMetadataV2(
@@ -1635,6 +1645,7 @@ def project(
             format_version=2,
             schemas=[table_schema or schema],
             partition_specs=[PartitionSpec()],
+            properties=properties,
         ),
         io=PyArrowFileIO(),
         projected_schema=schema,
@@ -3850,6 +3861,376 @@ def test_schema_mismatch_additional_field(table_schema_simple: Schema) -> None:
         ValueError, match=r"PyArrow table contains more columns: new_field. Update the schema first \(hint, use union_by_name\)."
     ):
         _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
+def test_schema_mismatch_additional_field_without_id(table_schema_simple: Schema) -> None:
+    # Appending a table read from a data file (with field IDs) plus a new column without one
+    # must still be rejected, rather than dropping the new column
+    other_schema = pa.schema(
+        (
+            pa.field("foo", pa.string(), nullable=True, metadata={"PARQUET:field_id": "1"}),
+            pa.field("bar", pa.int32(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+            pa.field("baz", pa.bool_(), nullable=True, metadata={"PARQUET:field_id": "3"}),
+            pa.field("country", pa.string(), nullable=True),
+        )
+    )
+
+    with pytest.raises(
+        ValueError, match=r"PyArrow table contains more columns: country. Update the schema first \(hint, use union_by_name\)."
+    ):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
+@pytest.mark.parametrize(
+    "key_metadata, value_metadata, use_name_mapping",
+    [
+        ({"PARQUET:field_id": "2"}, None, False),
+        ({"PARQUET:field_id": "2"}, None, True),
+        (None, {"PARQUET:field_id": "3"}, False),
+        (None, {"PARQUET:field_id": "3"}, True),
+    ],
+)
+def test_projection_map_with_id_on_key_or_value_only(
+    tmpdir: str,
+    key_metadata: dict[str, str] | None,
+    value_metadata: dict[str, str] | None,
+    use_name_mapping: bool,
+) -> None:
+    # A map with an ID only on its key or only on its value is kept and read by
+    # position, like Java. A name mapping does not change the result once the file has IDs.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(key_id=2, key_type=StringType(), value_id=3, value_type=IntegerType(), value_required=False),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata=key_metadata),
+                    pa.field("value", pa.int32(), metadata=value_metadata),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[("k", 1)], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/partial-map-ids.parquet", arrow_schema, table)
+    name_mapping = table_schema.name_mapping if use_name_mapping else None
+    result = project(table_schema, [file], name_mapping=name_mapping)
+    assert result["foo"].to_pylist() == [[("k", 1)], [], None]
+
+
+def test_projection_does_not_replace_existing_map_key_value_ids(tmpdir: str) -> None:
+    # A file that already has IDs on every field should keep them. If the map
+    # key and value IDs are not the table's, the map is missing and reads as
+    # null, rather than being remapped by position (which can raise on a type
+    # mismatch, such as a string value under an int column).
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(key_id=3, key_type=StringType(), value_id=4, value_type=IntegerType(), value_required=False),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "30"}),
+                    pa.field("value", pa.string(), metadata={"PARQUET:field_id": "40"}),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[("k", "not-an-int")], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/mismatched-map-ids.parquet", arrow_schema, table)
+    result = project(table_schema, [file])
+    assert result["foo"].to_pylist() == [None, None, None]
+
+
+def test_projection_map_value_list_without_element_id(tmpdir: str) -> None:
+    # When the kept side of a map is a list without IDs, the list element gets a
+    # placeholder that must be replaced with the table's element ID.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(
+                key_id=3,
+                key_type=StringType(),
+                value_id=4,
+                value_type=ListType(5, IntegerType(), element_required=False),
+                value_required=False,
+            ),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "3"}),
+                    pa.field("value", pa.list_(pa.field("element", pa.int32()))),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[("k", [1, 2])], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/map-value-list-no-element-id.parquet", arrow_schema, table)
+    result = project(table_schema, [file])
+    assert result["foo"].to_pylist() == [[("k", [1, 2])], [], None]
+
+
+def test_projection_map_time_travel_after_column_delete(tmpdir: str) -> None:
+    # After delete_column("foo"), a time-travel read of an older snapshot still
+    # has the map on the projected schema, not the current table schema.
+    # The remaining column keeps the current schema truthy; an empty Schema is
+    # falsy and would be ignored by the project() helper.
+    snapshot_schema = Schema(
+        NestedField(1, "bar", StringType(), required=False),
+        NestedField(
+            2,
+            "foo",
+            MapType(key_id=3, key_type=StringType(), value_id=4, value_type=IntegerType(), value_required=False),
+            required=False,
+        ),
+    )
+    current_schema = Schema(NestedField(1, "bar", StringType(), required=False))
+    arrow_schema = pa.schema(
+        [
+            pa.field("bar", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "3"}),
+                    pa.field("value", pa.int32()),
+                ),
+                metadata={"PARQUET:field_id": "2"},
+            ),
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [
+            pa.array(["a", "b", "c"]),
+            pa.array([[("k", 1)], [], None], type=arrow_schema.field("foo").type),
+        ],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/map-time-travel.parquet", arrow_schema, table)
+    result = project(snapshot_schema, [file], table_schema=current_schema)
+    assert result["bar"].to_pylist() == ["a", "b", "c"]
+    assert result["foo"].to_pylist() == [[("k", 1)], [], None]
+
+
+def test_projection_drops_map_with_partial_struct_key(tmpdir: str) -> None:
+    # When a struct map key has an ID but some of its fields do not, pruning
+    # those fields would leave null map keys and abort a filtered scan. Drop
+    # the map instead, as the previous reader did.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(
+                key_id=3,
+                key_type=StructType(
+                    NestedField(5, "x", IntegerType(), required=True),
+                    NestedField(6, "y", StringType(), required=True),
+                ),
+                value_id=4,
+                value_type=IntegerType(),
+                value_required=False,
+            ),
+            required=False,
+        )
+    )
+    key_type = pa.struct(
+        [
+            pa.field("x", pa.int32(), nullable=False, metadata={"PARQUET:field_id": "5"}),
+            pa.field("y", pa.string(), nullable=False),
+        ]
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", key_type, nullable=False, metadata={"PARQUET:field_id": "3"}),
+                    pa.field("value", pa.int32()),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[({"x": 1, "y": "a"}, 10)], [({"x": 2, "y": "b"}, 20)], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/partial-struct-key-map.parquet", arrow_schema, table)
+    unfiltered = project(table_schema, [file])
+    assert unfiltered["foo"].to_pylist() == [None, None, None]
+    filtered = project(table_schema, [file], expr=NotNull("foo"))
+    assert filtered.num_rows == 0
+
+
+def test_projection_map_inside_list(tmpdir: str) -> None:
+    # A map nested in a list still needs its placeholder key/value IDs aligned,
+    # which requires recursing into the list element in _align_iceberg_type.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            ListType(
+                2,
+                MapType(key_id=3, key_type=StringType(), value_id=4, value_type=IntegerType(), value_required=False),
+                element_required=False,
+            ),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.list_(
+                    pa.field(
+                        "element",
+                        pa.map_(
+                            pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "3"}),
+                            pa.field("value", pa.int32()),
+                        ),
+                        metadata={"PARQUET:field_id": "2"},
+                    )
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[[("k", 1)]], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/map-inside-list.parquet", arrow_schema, table)
+    result = project(table_schema, [file])
+    assert result["foo"].to_pylist() == [[[("k", 1)]], [], None]
+
+
+def test_projection_map_as_map_value(tmpdir: str) -> None:
+    # A map nested as another map's value still needs its placeholder IDs
+    # aligned, which requires recursing into the map value in _align_iceberg_type.
+    table_schema = Schema(
+        NestedField(
+            1,
+            "foo",
+            MapType(
+                key_id=2,
+                key_type=StringType(),
+                value_id=3,
+                value_type=MapType(key_id=4, key_type=StringType(), value_id=5, value_type=IntegerType(), value_required=False),
+                value_required=False,
+            ),
+            required=False,
+        )
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+                    pa.field(
+                        "value",
+                        pa.map_(
+                            pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "4"}),
+                            pa.field("value", pa.int32()),
+                        ),
+                        metadata={"PARQUET:field_id": "3"},
+                    ),
+                ),
+                metadata={"PARQUET:field_id": "1"},
+            )
+        ]
+    )
+    table = pa.Table.from_arrays(
+        [pa.array([[("outer", [("k", 1)])], [], None], type=arrow_schema.field("foo").type)],
+        schema=arrow_schema,
+    )
+    file = _write_table_to_file(f"{tmpdir}/map-as-map-value.parquet", arrow_schema, table)
+    result = project(table_schema, [file])
+    assert result["foo"].to_pylist() == [[("outer", [("k", 1)])], [], None]
+
+
+def test_projection_partial_field_ids(tmpdir: str) -> None:
+    # Columns without a field ID are ignored on read, even if their type is not supported
+    schema = Schema(NestedField(1, "foo", StringType(), required=False))
+    arrow_schema = pa.schema(
+        [
+            pa.field("col-2b93b371", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("_row-id-col-922d6355", pa.time32("ms")),
+        ]
+    )
+    table = pa.Table.from_arrays([pa.array(["a", "b", "c"]), pa.array([1, 2, 3], type=pa.time32("ms"))], schema=arrow_schema)
+    file = _write_table_to_file(f"{tmpdir}/partial-ids.parquet", arrow_schema, table)
+
+    result = project(schema, [file])
+    assert result.column_names == ["foo"]
+    assert result["foo"].to_pylist() == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    "bar_metadata, rejected",
+    [
+        ({"PARQUET:field_id": "2"}, False),  # all columns have field IDs
+        (None, True),  # only some columns have field IDs
+    ],
+)
+def test_parquet_file_to_data_file_partial_field_ids(tmp_path: Path, bar_metadata: dict[str, str] | None, rejected: bool) -> None:
+    # The reader ignores columns without a field ID, so add_files must not accept a file
+    # where only some columns have one, as those columns would be read as null
+    table_schema = Schema(
+        NestedField(1, "foo", StringType(), required=False),
+        NestedField(2, "bar", StringType(), required=False),
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("bar", pa.string(), metadata=bar_metadata),
+        ]
+    )
+    table = pa.Table.from_arrays([pa.array(["a"]), pa.array(["from file"])], schema=arrow_schema)
+    file_path = _write_table_to_file(f"{tmp_path}/partial-ids.parquet", arrow_schema, table)
+    table_metadata = TableMetadataV2(
+        location=f"file://{tmp_path}",
+        last_column_id=2,
+        format_version=2,
+        schemas=[table_schema],
+        partition_specs=[PartitionSpec()],
+    )
+
+    if rejected:
+        with pytest.raises(ValueError, match="has field IDs on only some of its columns"):
+            parquet_file_to_data_file(io=PyArrowFileIO(), table_metadata=table_metadata, file_path=file_path)
+    else:
+        data_file = parquet_file_to_data_file(io=PyArrowFileIO(), table_metadata=table_metadata, file_path=file_path)
+        assert data_file.record_count == 1
 
 
 def test_schema_compatible(table_schema_simple: Schema) -> None:

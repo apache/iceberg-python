@@ -41,6 +41,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertToIcebergWithoutIDs,
     _expression_to_complementary_pyarrow,
     _geoarrow_crs_to_iceberg,
+    _has_any_field_ids,
     _HasIds,
     _NaNUnmentionedTermsCollector,
     _pyarrow_schema_ensure_large_types,
@@ -694,6 +695,247 @@ def test_nested_schema_has_partial_missing_ids() -> None:
     visitor = _HasIds()
     has_ids = visit_pyarrow(schema, visitor)
     assert not has_ids
+
+
+def _id(field_id: int) -> dict[str, str]:
+    return {"PARQUET:field_id": str(field_id)}
+
+
+def test_pyarrow_to_schema_prunes_fields_without_ids() -> None:
+    # A Databricks UniForm file may attach IDs only to data columns, leaving
+    # row-tracking columns unannotated. Without pruning, the file falls back to
+    # name mapping, which fails when physical names differ from the mapped names.
+    file_schema = pa.schema(
+        [
+            pa.field("col-2b93b371", pa.string(), metadata=_id(1)),
+            pa.field("_row-id-col-922d6355", pa.int64()),
+        ]
+    )
+    expected = Schema(NestedField(1, "col-2b93b371", StringType(), required=False))
+    name_mappings = [None, NameMapping([MappedField(field_id=1, names=["store_id"])])]
+    for name_mapping in name_mappings:
+        assert pyarrow_to_schema(file_schema, name_mapping, prune_fields_without_ids=True) == expected
+
+
+def test_pyarrow_to_schema_partial_ids_without_pruning() -> None:
+    # Without pruning (e.g. on write), partial IDs still fall back to the name mapping
+    file_schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), metadata=_id(1)),
+            pa.field("bar", pa.int64()),
+        ]
+    )
+    with pytest.raises(ValueError, match="Parquet file does not have field-ids"):
+        pyarrow_to_schema(file_schema)
+
+
+def test_pyarrow_to_schema_prunes_before_type_conversion() -> None:
+    # time32[ms] is not supported, but the column has no ID so it is never read
+    file_schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), metadata=_id(1)),
+            pa.field("bar", pa.time32("ms")),
+        ]
+    )
+    expected = Schema(NestedField(1, "foo", StringType(), required=False))
+    assert pyarrow_to_schema(file_schema, prune_fields_without_ids=True) == expected
+
+
+def test_pyarrow_to_schema_reads_by_id_when_all_fields_pruned() -> None:
+    # The only ID is on a list whose element has none, so every field is pruned. The file
+    # still has field IDs, so it is read by ID (like with one more column with an ID) instead
+    # of falling back to the name mapping.
+    file_schema = pa.schema(
+        [
+            pa.field("foo", pa.list_(pa.field("element", pa.int32())), metadata=_id(1)),
+            pa.field("bar", pa.string()),
+        ]
+    )
+    name_mapping = NameMapping(
+        [
+            MappedField(field_id=1, names=["foo"], fields=[MappedField(field_id=3, names=["element"])]),
+            MappedField(field_id=2, names=["bar"]),
+        ]
+    )
+    assert pyarrow_to_schema(file_schema, name_mapping, prune_fields_without_ids=True) == Schema()
+
+
+def test_pyarrow_to_schema_prunes_nested_fields_without_ids() -> None:
+    schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), nullable=False, metadata={"PARQUET:field_id": "1", "doc": "foo doc"}),
+            pa.field(
+                "quux",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata=_id(7)),
+                    pa.field(
+                        "value",
+                        pa.map_(pa.field("key", pa.string(), nullable=False), pa.field("value", pa.int32())),
+                        nullable=False,
+                    ),
+                ),
+                nullable=False,
+                metadata={"PARQUET:field_id": "6", "doc": "quux doc"},
+            ),
+            pa.field(
+                "person",
+                pa.struct(
+                    [
+                        pa.field("name", pa.string(), metadata=_id(16)),
+                        pa.field("age", pa.int32()),
+                    ]
+                ),
+                metadata=_id(15),
+            ),
+        ]
+    )
+    actual = str(pyarrow_to_schema(schema, prune_fields_without_ids=True))
+    expected = """table {
+  1: foo: required string (foo doc)
+  6: quux: required map<string, map<string, int>> (quux doc)
+  15: person: optional struct<16: name: optional string>
+}"""
+    assert actual == expected
+
+
+def test_pyarrow_to_schema_prunes_list_without_element_id() -> None:
+    schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), metadata=_id(1)),
+            pa.field("no_element_id", pa.list_(pa.field("element", pa.int32())), metadata=_id(2)),
+            pa.field("with_element_id", pa.list_(pa.field("element", pa.int32(), metadata=_id(4))), metadata=_id(3)),
+        ]
+    )
+    expected = Schema(
+        NestedField(1, "foo", StringType(), required=False),
+        NestedField(3, "with_element_id", ListType(4, IntegerType(), element_required=False), required=False),
+    )
+    assert pyarrow_to_schema(schema, prune_fields_without_ids=True) == expected
+
+
+@pytest.mark.parametrize(
+    "key_metadata, value_metadata, expected_key_id, expected_value_id",
+    [
+        (None, _id(4), None, 4),  # value only; key gets a placeholder and is matched by position
+        (_id(3), None, 3, None),  # key only; value gets a placeholder and is matched by position
+    ],
+)
+def test_pyarrow_to_schema_keeps_map_when_only_key_or_value_has_id(
+    key_metadata: dict[str, str] | None,
+    value_metadata: dict[str, str] | None,
+    expected_key_id: int | None,
+    expected_value_id: int | None,
+) -> None:
+    schema = pa.schema(
+        [
+            pa.field("foo", pa.string(), metadata=_id(1)),
+            pa.field(
+                "partial_map",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata=key_metadata),
+                    pa.field("value", pa.int32(), metadata=value_metadata),
+                ),
+                metadata=_id(2),
+            ),
+            pa.field(
+                "full_map",
+                pa.map_(
+                    pa.field("key", pa.string(), nullable=False, metadata=_id(6)),
+                    pa.field("value", pa.int32(), metadata=_id(7)),
+                ),
+                metadata=_id(5),
+            ),
+        ]
+    )
+    result = pyarrow_to_schema(schema, prune_fields_without_ids=True)
+    assert result.find_field(1) == NestedField(1, "foo", StringType(), required=False)
+    partial_map = result.find_field(2)
+    assert partial_map.name == "partial_map"
+    assert isinstance(partial_map.field_type, MapType)
+    if expected_key_id is not None:
+        assert partial_map.field_type.key_id == expected_key_id
+    else:
+        assert partial_map.field_type.key_id < 0
+    if expected_value_id is not None:
+        assert partial_map.field_type.value_id == expected_value_id
+    else:
+        assert partial_map.field_type.value_id < 0
+    assert partial_map.field_type.key_type == StringType()
+    assert partial_map.field_type.value_type == IntegerType()
+    assert result.find_field(5) == NestedField(
+        5,
+        "full_map",
+        MapType(key_id=6, key_type=StringType(), value_id=7, value_type=IntegerType(), value_required=False),
+        required=False,
+    )
+
+
+def test_pyarrow_to_schema_drops_map_when_struct_key_loses_fields() -> None:
+    # A struct key with an ID on only some of its fields would lose fields when
+    # pruned; dropping the map avoids null map keys that abort a filtered scan.
+    schema = pa.schema(
+        [
+            pa.field(
+                "foo",
+                pa.map_(
+                    pa.field(
+                        "key",
+                        pa.struct(
+                            [
+                                pa.field("x", pa.int32(), nullable=False, metadata=_id(5)),
+                                pa.field("y", pa.string(), nullable=False),
+                            ]
+                        ),
+                        nullable=False,
+                        metadata=_id(3),
+                    ),
+                    pa.field("value", pa.int32()),
+                ),
+                metadata=_id(1),
+            )
+        ]
+    )
+    assert pyarrow_to_schema(schema, prune_fields_without_ids=True) == Schema()
+
+
+def test_has_any_field_ids_detects_ids_only_on_nested_fields() -> None:
+    # IDs only on nested fields; a top-level-only check would miss these.
+    schema = pa.schema(
+        [
+            pa.field(
+                "person",
+                pa.struct(
+                    [
+                        pa.field("name", pa.string(), metadata=_id(2)),
+                        pa.field("age", pa.int32()),
+                    ]
+                ),
+            ),
+            pa.field("extra", pa.string()),
+        ]
+    )
+    assert _has_any_field_ids(schema)
+
+    # Because a nested field has an ID, the file is read by ID rather than the name mapping.
+    # The top-level fields themselves have no ID, so they are pruned.
+    name_mapping = NameMapping(
+        [
+            MappedField(
+                field_id=1,
+                names=["person"],
+                fields=[MappedField(field_id=2, names=["name"]), MappedField(field_id=3, names=["age"])],
+            ),
+            MappedField(field_id=4, names=["extra"]),
+        ]
+    )
+    assert pyarrow_to_schema(schema, name_mapping, prune_fields_without_ids=True) == Schema()
+
+
+def test_pyarrow_to_schema_without_any_ids_uses_name_mapping_when_pruning() -> None:
+    schema = pa.schema([pa.field("foo", pa.string())])
+    name_mapping = NameMapping([MappedField(field_id=1, names=["foo"])])
+    expected = Schema(NestedField(1, "foo", StringType(), required=False))
+    assert pyarrow_to_schema(schema, name_mapping, prune_fields_without_ids=True) == expected
 
 
 def test_pyarrow_schema_to_schema_missing_ids_and_name_mapping(pyarrow_schema_simple_without_ids: pa.Schema) -> None:
