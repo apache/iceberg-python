@@ -124,6 +124,16 @@ def test_create_table_raises_error_when_table_already_exists(
         catalog.create_table(test_table_identifier, table_schema_nested)
 
 
+def test_create_table_transaction_raises_error_when_table_already_exists(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    catalog.create_table(test_table_identifier, table_schema_nested)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table_transaction(test_table_identifier, table_schema_nested)
+
+
 def test_table_exists(catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema) -> None:
     namespace = Catalog.namespace_from(test_table_identifier)
     catalog.create_namespace(namespace)
