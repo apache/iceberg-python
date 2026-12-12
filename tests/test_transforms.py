@@ -471,6 +471,21 @@ def test_truncate_integer_minimum_wraps() -> None:
 
 
 @pytest.mark.parametrize(
+    "type_var,input_var,expected",
+    [
+        (IntegerType(), -(2**31), 2147483296),
+        (IntegerType(), -(2**31) + 100, 2147483296),
+        (IntegerType(), -(2**31) + 1000, -2147483000),
+        (LongType(), -(2**63), 9223372036854775616),
+        (LongType(), -(2**63) + 100, 9223372036854775616),
+        (LongType(), -(2**63) + 1000, -9223372036854775000),
+    ],
+)
+def test_truncate_integer_overflow(type_var: PrimitiveType, input_var: int, expected: int) -> None:
+    assert TruncateTransform(1000).transform(type_var)(input_var) == expected  # type: ignore
+
+
+@pytest.mark.parametrize(
     "input_var,expected",
     [
         (Decimal("12.34"), Decimal("12.30")),
@@ -1047,6 +1062,27 @@ def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) ->
             Decimal("19.24"),
             Decimal("18.14999999999999857891452847979962825775146484374"),
         },
+    )
+
+
+def test_projection_truncate_int_overflow_equal(bound_reference_int: BoundReference) -> None:
+    value = literal(-(2**31)).to(IntegerType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_int, literal=value)) == EqualTo(
+        term="name", literal=2147483296
+    )
+
+
+def test_projection_truncate_int_overflow_in(bound_reference_int: BoundReference) -> None:
+    literals = {literal(-(2**31)).to(IntegerType()), literal(5).to(IntegerType())}
+    assert TruncateTransform(1000).project("name", BoundIn(term=bound_reference_int, literals=literals)) == In(
+        term="name", literals={2147483296, 0}
+    )
+
+
+def test_projection_truncate_long_overflow_equal(bound_reference_long: BoundReference) -> None:
+    value = literal(-(2**63)).to(LongType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_long, literal=value)) == EqualTo(
+        term="name", literal=9223372036854775616
     )
 
 
@@ -1775,6 +1811,38 @@ def test_bucket_pyarrow_transforms(
 ) -> None:
     transform: Transform[Any, Any] = BucketTransform(num_buckets=num_buckets)
     assert expected == transform.pyarrow_transform(source_type)(input_arr)
+
+
+@pytest.mark.parametrize(
+    "transform, source_type, plain",
+    [
+        pytest.param(IdentityTransform(), StringType(), pa.array(["a", "b", None]), id="identity"),
+        pytest.param(VoidTransform(), StringType(), pa.array(["a", "b", None]), id="void"),
+        pytest.param(BucketTransform(num_buckets=8), StringType(), pa.array(["a", "b", None]), id="bucket"),
+        pytest.param(TruncateTransform(width=2), StringType(), pa.array(["abc", "def", None]), id="truncate"),
+        pytest.param(YearTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="year"),
+        pytest.param(MonthTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="month"),
+        pytest.param(DayTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="day"),
+        pytest.param(
+            HourTransform(),
+            TimestampType(),
+            pa.array([datetime(2020, 1, 1), datetime(2021, 6, 1), None]),
+            id="hour",
+        ),
+    ],
+)
+def test_pyarrow_transform_decodes_dictionary_arrays(
+    transform: Transform[Any, Any], source_type: PrimitiveType, plain: pa.Array
+) -> None:
+    transform_func = transform.pyarrow_transform(source_type)
+    encoded = plain.dictionary_encode()
+
+    assert transform_func(encoded).to_pylist() == transform_func(plain).to_pylist()
+
+    chunked_plain = pa.chunked_array([plain.slice(0, 1), plain.slice(1)])
+    chunked_encoded = pa.chunked_array([chunk.dictionary_encode() for chunk in chunked_plain.iterchunks()])
+
+    assert transform_func(chunked_encoded).to_pylist() == transform_func(chunked_plain).to_pylist()
 
 
 def test_bucket_pyarrow_void_transform() -> None:

@@ -145,6 +145,16 @@ def _pyiceberg_transform_wrapper(
     return _transform
 
 
+def _decode_dictionary(array: "ArrayLike") -> "ArrayLike":
+    pa = try_import("pyarrow")
+
+    if isinstance(array, pa.Array) and pa.types.is_dictionary(array.type):
+        return array.dictionary_decode()
+    if isinstance(array, pa.ChunkedArray) and pa.types.is_dictionary(array.type):
+        return pa.chunked_array([chunk.dictionary_decode() for chunk in array.iterchunks()])
+    return array
+
+
 class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
     """Transform base class for concrete transforms.
 
@@ -383,7 +393,8 @@ class BucketTransform(Transform[S, int]):
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.bucket, self._num_buckets)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.bucket, self._num_buckets)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class TimeResolution(IntEnum):
@@ -498,7 +509,8 @@ class YearTransform(TimeTransform[S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pa = try_import("pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.year, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.year, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class MonthTransform(TimeTransform[S]):
@@ -559,7 +571,8 @@ class MonthTransform(TimeTransform[S]):
         pa = try_import("pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.month, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.month, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class DayTransform(TimeTransform[S]):
@@ -628,7 +641,8 @@ class DayTransform(TimeTransform[S]):
         pa = try_import("pyarrow", extras_name="pyarrow")
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.day, expected_type=pa.int32())
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.day, expected_type=pa.int32())
+        return lambda array: transform(_decode_dictionary(array))
 
 
 class HourTransform(TimeTransform[S]):
@@ -680,7 +694,8 @@ class HourTransform(TimeTransform[S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.hour)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.hour)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 def _base64encode(buffer: bytes) -> str:
@@ -754,6 +769,20 @@ class IdentityTransform(Transform[S, S]):
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         return lambda v: v
+
+
+_INT_MIN = -(2**31)
+_LONG_MIN = -(2**63)
+
+
+def _truncate_int(value: int) -> int:
+    """Wrap a truncated int to the signed 32-bit range, matching Java overflow."""
+    return (value - _INT_MIN) % (2**32) + _INT_MIN
+
+
+def _truncate_long(value: int) -> int:
+    """Wrap a truncated long to the signed 64-bit range, matching Java overflow."""
+    return (value - _LONG_MIN) % (2**64) + _LONG_MIN
 
 
 class TruncateTransform(Transform[S, S]):
@@ -864,9 +893,10 @@ class TruncateTransform(Transform[S, S]):
 
     def transform(self, source: IcebergType) -> Callable[[S | None], S | None]:
         if isinstance(source, (IntegerType, LongType)):
+            wrap = _truncate_int if isinstance(source, IntegerType) else _truncate_long
 
             def truncate_func(v: Any) -> Any:
-                return _wrap_integer(v - v % self._width, source)
+                return wrap(v - v % self._width)
 
         elif isinstance(source, (StringType, BinaryType)):
 
@@ -908,7 +938,8 @@ class TruncateTransform(Transform[S, S]):
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         pyiceberg_core_transform = try_import("pyiceberg_core", extras_name="pyiceberg-core").transform
 
-        return _pyiceberg_transform_wrapper(pyiceberg_core_transform.truncate, self._width)
+        transform = _pyiceberg_transform_wrapper(pyiceberg_core_transform.truncate, self._width)
+        return lambda array: transform(_decode_dictionary(array))
 
 
 @singledispatch
@@ -1032,19 +1063,6 @@ class VoidTransform(Transform[S, None], Singleton):
         return lambda arr: pa.nulls(len(arr), type=arr.type)
 
 
-def _integer_bounds(source: IcebergType) -> tuple[int, int]:
-    """Return the minimum value and the size of the range of an integer type."""
-    if isinstance(source, IntegerType):
-        return -(2**31), 2**32
-    return -(2**63), 2**64
-
-
-def _wrap_integer(value: int, source: IcebergType) -> int:
-    """Wrap an integer into the range of the source type, like Java's two's complement arithmetic."""
-    minimum, modulus = _integer_bounds(source)
-    return (value - minimum) % modulus + minimum
-
-
 def _truncate_integer_strict(
     name: str,
     pred: BoundLiteralPredicate,
@@ -1058,7 +1076,7 @@ def _truncate_integer_strict(
     type's range, which does not sort with the other partition values. No single predicate on the
     partition value can account for that, so those ranges have no strict projection.
     """
-    minimum, _ = _integer_bounds(source)
+    minimum = _INT_MIN if isinstance(source, IntegerType) else _LONG_MIN
     floor_mod = minimum % width
     if floor_mod == 0 or not isinstance(pred.literal, LongLiteral):
         return _truncate_number_strict(name, pred, transform)

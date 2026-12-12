@@ -15,12 +15,21 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import json
+from typing import Any
 
 import pytest
 
 from pyiceberg.cli.output import ConsoleOutput, JsonOutput
+from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.refs import SnapshotRefType
+from pyiceberg.types import LongType, NestedField
+from pyiceberg.view import View
+from pyiceberg.view.metadata import ViewMetadata
+
+# A closed Rich tag short enough to fit a Snapshot Refs cell. With markup enabled,
+# Rich consumes the brackets and leaves "x".
+_RICH_MARKUP = "[red]x[/]"
 
 
 def test_json_describe_refs_emits_one_object_per_ref(capsys: pytest.CaptureFixture[str]) -> None:
@@ -53,3 +62,72 @@ def test_files_of_encrypted_table(table_v3_encrypted: Table, capsys: pytest.Capt
     ConsoleOutput().files(table_v3_encrypted, history=True)
 
     assert "Snapshot 1" in capsys.readouterr().out
+
+
+def test_describe_properties_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
+    ConsoleOutput().describe_properties({_RICH_MARKUP: _RICH_MARKUP})
+
+    assert capsys.readouterr().out.count(_RICH_MARKUP) == 2
+
+
+def test_describe_table_renders_rich_markup_literally(table_v1: Table, capsys: pytest.CaptureFixture[str]) -> None:
+    snapshot = table_v1.metadata.snapshots[0].model_copy(update={"manifest_list": _RICH_MARKUP})
+    table_v1.metadata = table_v1.metadata.model_copy(update={"properties": {"owner": _RICH_MARKUP}, "snapshots": [snapshot]})
+    table_v1.metadata_location = _RICH_MARKUP
+
+    ConsoleOutput().describe_table(table_v1)
+
+    # Metadata location, the property value, and the snapshot manifest path in the tree.
+    assert capsys.readouterr().out.count(_RICH_MARKUP) == 3
+
+
+def test_describe_view_renders_rich_markup_literally(
+    example_view_metadata_v1: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    metadata = ViewMetadata.model_validate(example_view_metadata_v1).model_copy(
+        update={"location": _RICH_MARKUP, "properties": {"comment": _RICH_MARKUP}}
+    )
+    view = View(("default", "test_view"), metadata, metadata_location=_RICH_MARKUP)
+
+    ConsoleOutput().describe_view(view)
+
+    # Metadata location, view location, and the property value.
+    assert capsys.readouterr().out.count(_RICH_MARKUP) == 3
+
+
+def test_schema_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
+    schema = Schema(NestedField(1, _RICH_MARKUP, LongType(), required=False, doc=_RICH_MARKUP))
+
+    ConsoleOutput().schema(schema)
+
+    assert capsys.readouterr().out.count(_RICH_MARKUP) == 2
+
+
+def test_describe_refs_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
+    ConsoleOutput().describe_refs(
+        [
+            (
+                _RICH_MARKUP,
+                SnapshotRefType.BRANCH,
+                {
+                    "min_snapshots_to_keep": "1",
+                    "max_snapshot_age_ms": "2",
+                    "max_ref_age_ms": _RICH_MARKUP,
+                },
+            )
+        ]
+    )
+
+    assert capsys.readouterr().out.count(_RICH_MARKUP) == 2
+
+
+def test_text_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
+    ConsoleOutput().text(_RICH_MARKUP)
+
+    assert _RICH_MARKUP in capsys.readouterr().out
+
+
+def test_identifiers_render_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
+    ConsoleOutput().identifiers([(_RICH_MARKUP, "table")])
+
+    assert f"{_RICH_MARKUP}.table" in capsys.readouterr().out
