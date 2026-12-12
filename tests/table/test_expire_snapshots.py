@@ -17,15 +17,30 @@
 import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
+import pyarrow as pa
 import pytest
 
+from pyiceberg.catalog.memory import InMemoryCatalog
+from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.schema import Schema
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.statistics import PartitionStatisticsFile
-from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
+from pyiceberg.table.update import (
+    AssertCurrentSchemaId,
+    AssertDefaultSpecId,
+    AssertRefSnapshotId,
+    RemovePartitionSpecsUpdate,
+    RemoveSchemasUpdate,
+    RemoveSnapshotsUpdate,
+    SetPartitionStatisticsUpdate,
+    update_table_metadata,
+)
 from pyiceberg.table.update.snapshot import ExpireSnapshots
+from pyiceberg.types import LongType, NestedField, StringType
 
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
@@ -372,3 +387,140 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
 
     assert [snapshot.snapshot_id for snapshot in new_metadata.snapshots] == [KEEP_SNAPSHOT]
     assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [KEEP_SNAPSHOT]
+
+
+def _evolved_table(tmp_path: Path, format_version: int = 2) -> Table:
+    """Create a table whose old data used schema 0 and spec 0, and whose current snapshot only uses schema 1 and spec 1."""
+    catalog = InMemoryCatalog("test", warehouse=f"file://{tmp_path}")
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.evolved",
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+    table.append(pa.table({"id": [1]}))
+    with table.update_schema() as update:
+        update.add_column("data", StringType())
+    with table.update_spec() as update:
+        update.add_identity("id")
+    table.overwrite(pa.table({"id": [2], "data": ["b"]}))
+    return table
+
+
+def _spec_and_schema_ids(table: Table) -> tuple[list[int], list[int]]:
+    return [spec.spec_id for spec in table.metadata.partition_specs], [schema.schema_id for schema in table.metadata.schemas]
+
+
+def test_clean_expired_metadata_removes_unused_specs_and_schemas(tmp_path: Path) -> None:
+    table = _evolved_table(tmp_path)
+    assert _spec_and_schema_ids(table) == ([0, 1], [0, 1])
+
+    table.maintenance.expire_snapshots().older_than(datetime.now() + timedelta(seconds=1)).clean_expired_metadata().commit()
+
+    table = table.catalog.load_table(table.name())
+    assert len(table.metadata.snapshots) == 1
+    assert _spec_and_schema_ids(table) == ([1], [1])
+    assert table.scan().to_arrow().to_pylist() == [{"id": 2, "data": "b"}]
+
+
+def test_expire_snapshots_keeps_specs_and_schemas_by_default(tmp_path: Path) -> None:
+    table = _evolved_table(tmp_path)
+
+    table.maintenance.expire_snapshots().older_than(datetime.now() + timedelta(seconds=1)).commit()
+
+    table = table.catalog.load_table(table.name())
+    assert len(table.metadata.snapshots) == 1
+    assert _spec_and_schema_ids(table) == ([0, 1], [0, 1])
+
+    table.maintenance.expire_snapshots().clean_expired_metadata(False).commit()
+    assert _spec_and_schema_ids(table.catalog.load_table(table.name())) == ([0, 1], [0, 1])
+
+
+def test_clean_expired_metadata_keeps_specs_and_schemas_used_by_retained_snapshots(tmp_path: Path) -> None:
+    table = _evolved_table(tmp_path)
+    first_snapshot_id = table.metadata.snapshots[0].snapshot_id
+
+    for ref in ("branch", "tag"):
+        with table.manage_snapshots() as manage:
+            if ref == "branch":
+                manage.create_branch(first_snapshot_id, "old")
+            else:
+                manage.create_tag(first_snapshot_id, "old")
+
+        table.maintenance.expire_snapshots().older_than(datetime.now() + timedelta(seconds=1)).clean_expired_metadata().commit()
+
+        assert [snapshot.snapshot_id for snapshot in table.metadata.snapshots] == [
+            first_snapshot_id,
+            table.metadata.current_snapshot_id,
+        ]
+        assert _spec_and_schema_ids(table) == ([0, 1], [0, 1]), ref
+
+        with table.manage_snapshots() as manage:
+            if ref == "branch":
+                manage.remove_branch("old")
+            else:
+                manage.remove_tag("old")
+
+    # Once the ref is gone the old snapshot, spec and schema can be removed
+    table.maintenance.expire_snapshots().by_id(first_snapshot_id).clean_expired_metadata().commit()
+    assert _spec_and_schema_ids(table) == ([1], [1])
+
+
+def test_clean_expired_metadata_without_expiring_snapshots(tmp_path: Path) -> None:
+    catalog = InMemoryCatalog("test", warehouse=f"file://{tmp_path}")
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.no_snapshots", schema=Schema(NestedField(1, "id", LongType(), required=False)))
+    with table.update_schema() as update:
+        update.add_column("data", StringType())
+    with table.update_spec() as update:
+        update.add_identity("id")
+
+    table.maintenance.expire_snapshots().clean_expired_metadata().commit()
+
+    # The current schema and the default spec are always kept
+    assert _spec_and_schema_ids(table) == ([1], [1])
+    assert table.metadata.current_schema_id == 1
+    assert table.metadata.default_spec_id == 1
+
+
+def test_clean_expired_metadata_keeps_all_schemas_when_a_snapshot_has_no_schema_id(tmp_path: Path) -> None:
+    table = _evolved_table(tmp_path, format_version=1)
+    first_snapshot_id = table.metadata.snapshots[0].snapshot_id
+    with table.manage_snapshots() as manage:
+        manage.create_tag(first_snapshot_id, "old")
+
+    # v1 snapshots may be written without a schema id
+    table.metadata = table.metadata.model_copy(
+        update={"snapshots": [snapshot.model_copy(update={"schema_id": None}) for snapshot in table.metadata.snapshots]}
+    )
+
+    expire = ExpireSnapshots(table.transaction()).older_than(datetime.now() + timedelta(seconds=1)).clean_expired_metadata()
+    updates, _ = expire._commit()
+
+    assert not any(isinstance(update, RemoveSchemasUpdate) for update in updates)
+
+
+def test_clean_expired_metadata_requirements(tmp_path: Path) -> None:
+    table = _evolved_table(tmp_path)
+    current_snapshot_id = table.metadata.current_snapshot_id
+    assert current_snapshot_id is not None
+    with table.manage_snapshots() as manage:
+        manage.create_branch(current_snapshot_id, "dev")
+        manage.create_tag(current_snapshot_id, "release")
+
+    expire = ExpireSnapshots(table.transaction()).older_than(datetime.now() + timedelta(seconds=1)).clean_expired_metadata()
+    updates, requirements = expire._commit()
+
+    assert RemovePartitionSpecsUpdate(spec_ids=[0]) in updates
+    assert RemoveSchemasUpdate(schema_ids=[0]) in updates
+    # Like Java, the default spec, the current schema and every branch other than main must be unchanged
+    assert set(requirements) == {
+        AssertDefaultSpecId(default_spec_id=1),
+        AssertCurrentSchemaId(current_schema_id=1),
+        AssertRefSnapshotId(ref="dev", snapshot_id=current_snapshot_id),
+    }
+
+    # A concurrent commit to the branch could have used a removed spec, so the commit fails
+    table.append(pa.table({"id": [3], "data": ["c"]}), branch="dev")
+    with pytest.raises(CommitFailedException, match="branch dev has changed"):
+        table.catalog.commit_table(table, requirements, updates)

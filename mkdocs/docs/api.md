@@ -1711,6 +1711,14 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+Expiring snapshots can leave partition specs and schemas that no remaining snapshot uses. Call `clean_expired_metadata()` to remove them as well. The current schema and the default partition spec are always kept:
+
+```python
+table.maintenance.expire_snapshots().older_than(
+    datetime.now() - timedelta(days=3)
+).clean_expired_metadata().commit()
+```
+
 #### Real-world Example
 
 ```python

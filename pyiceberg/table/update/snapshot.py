@@ -71,7 +71,11 @@ from pyiceberg.table.snapshots import (
 )
 from pyiceberg.table.update import (
     AddSnapshotUpdate,
+    AssertCurrentSchemaId,
+    AssertDefaultSpecId,
     AssertRefSnapshotId,
+    RemovePartitionSpecsUpdate,
+    RemoveSchemasUpdate,
     RemoveSnapshotRefUpdate,
     RemoveSnapshotsUpdate,
     SetSnapshotRefUpdate,
@@ -1432,12 +1436,14 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _updates: tuple[TableUpdate, ...]
     _requirements: tuple[TableRequirement, ...]
     _snapshot_ids_to_expire: set[int]
+    _clean_expired_metadata: bool
 
     def __init__(self, transaction: Transaction) -> None:
         super().__init__(transaction)
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
+        self._clean_expired_metadata = False
 
     def _commit(self) -> UpdatesAndRequirements:
         """
@@ -1454,7 +1460,55 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         self._snapshot_ids_to_expire -= protected_ids
         update = RemoveSnapshotsUpdate(snapshot_ids=self._snapshot_ids_to_expire)
         self._updates += (update,)
+        if self._clean_expired_metadata:
+            self._remove_unused_specs_and_schemas()
         return self._updates, self._requirements
+
+    def _remove_unused_specs_and_schemas(self) -> None:
+        """Remove the partition specs and schemas that no retained snapshot uses.
+
+        Mirrors Java's RemoveSnapshots: the default spec and the current schema are always kept,
+        a spec is in use if a retained snapshot has a manifest written with it, and a schema is in
+        use if it is the schema of a retained snapshot.
+        """
+        metadata = self._transaction.table_metadata
+        retained_snapshots = [
+            snapshot for snapshot in metadata.snapshots if snapshot.snapshot_id not in self._snapshot_ids_to_expire
+        ]
+
+        used_spec_ids = {metadata.default_spec_id}
+        all_spec_ids = {spec.spec_id for spec in metadata.partition_specs}
+        if len(all_spec_ids) > 1:
+            table = self._transaction._table
+            for snapshot in retained_snapshots:
+                if used_spec_ids >= all_spec_ids:
+                    break
+                used_spec_ids.update(
+                    manifest.partition_spec_id for manifest in snapshot.manifests(table.io, table.encryption_manager)
+                )
+        spec_ids_to_remove = sorted(all_spec_ids - used_spec_ids)
+
+        # Snapshots written without a schema id (allowed in v1) could use any schema, so keep them all
+        schema_ids_to_remove: list[int] = []
+        if all(snapshot.schema_id is not None for snapshot in retained_snapshots):
+            used_schema_ids = {metadata.current_schema_id} | {snapshot.schema_id for snapshot in retained_snapshots}
+            schema_ids_to_remove = sorted({schema.schema_id for schema in metadata.schemas} - used_schema_ids)
+
+        if not spec_ids_to_remove and not schema_ids_to_remove:
+            return
+
+        # Writers to a branch other than main may still use an older spec or schema, so require that no branch moved
+        self._requirements += tuple(
+            AssertRefSnapshotId(snapshot_id=ref.snapshot_id, ref=name)
+            for name, ref in metadata.refs.items()
+            if ref.snapshot_ref_type == SnapshotRefType.BRANCH and name != MAIN_BRANCH
+        )
+        if spec_ids_to_remove:
+            self._updates += (RemovePartitionSpecsUpdate(spec_ids=spec_ids_to_remove),)
+            self._requirements += (AssertDefaultSpecId(default_spec_id=metadata.default_spec_id),)
+        if schema_ids_to_remove:
+            self._updates += (RemoveSchemasUpdate(schema_ids=schema_ids_to_remove),)
+            self._requirements += (AssertCurrentSchemaId(current_schema_id=metadata.current_schema_id),)
 
     def _get_protected_snapshot_ids(self) -> set[int]:
         """
@@ -1527,4 +1581,20 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         for snapshot in self._transaction.table_metadata.snapshots:
             if snapshot.timestamp_ms < expire_from and snapshot.snapshot_id not in protected_ids:
                 self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
+        return self
+
+    def clean_expired_metadata(self, clean: bool = True) -> ExpireSnapshots:
+        """
+        Remove the partition specs and schemas that are no longer used by any retained snapshot.
+
+        The default partition spec and the current schema are always kept. Cleaning also runs when
+        no snapshots are expired. Off by default.
+
+        Args:
+            clean (bool): Whether to remove unused partition specs and schemas on commit.
+
+        Returns:
+            This for method chaining.
+        """
+        self._clean_expired_metadata = clean
         return self
