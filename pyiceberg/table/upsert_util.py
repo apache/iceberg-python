@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import functools
+import math
 import operator
 
 import pyarrow as pa
@@ -53,6 +54,78 @@ def has_duplicate_rows(df: pyarrow_table, join_cols: list[str]) -> bool:
     return len(df.select(join_cols).group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
 
 
+def _py_struct_field_type(value_type: pa.DataType | None, field_name: object) -> pa.DataType | None:
+    if not isinstance(field_name, str) or value_type is None or not pa.types.is_struct(value_type):
+        return None
+    field_index = value_type.get_field_index(field_name)
+    if field_index < 0:
+        return None
+    return value_type.field(field_index).type
+
+
+def _py_list_value_type(value_type: pa.DataType | None) -> pa.DataType | None:
+    if value_type is None:
+        return None
+    if pa.types.is_list(value_type):
+        return value_type.value_type
+    if pa.types.is_large_list(value_type):
+        return value_type.value_type
+    if pa.types.is_fixed_size_list(value_type):
+        return value_type.value_type
+    return None
+
+
+def _py_map_entries_equal(left: object, right: object, map_type: pa.MapType) -> bool:
+    """Return whether two maps have the same entries, ignoring entry order."""
+    if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right):
+        return False
+    pending = [True] * len(right)
+    for left_entry in left:
+        if not isinstance(left_entry, tuple) or len(left_entry) != 2:
+            return False
+        matched = False
+        for index, right_entry in enumerate(right):
+            if not pending[index] or not isinstance(right_entry, tuple) or len(right_entry) != 2:
+                continue
+            keys_equal = _py_values_equal(left_entry[0], right_entry[0], map_type.key_type)
+            values_equal = _py_values_equal(left_entry[1], right_entry[1], map_type.item_type)
+            if keys_equal and values_equal:
+                pending[index] = False
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
+def _py_values_equal(left: object, right: object, value_type: pa.DataType | None) -> bool:
+    """Return whether two Python values are equal, treating NaN as equal to NaN."""
+    # Python equality is false for NaN, and that result propagates through the dicts,
+    # lists, and tuples from to_pylist(). Null and NaN stay unequal. Map entry order
+    # is not significant; list order is.
+    if left is right or left == right:
+        return True
+    if isinstance(left, float) and isinstance(right, float) and math.isnan(left) and math.isnan(right):
+        return True
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
+            return False
+        for key, left_value in left.items():
+            field_type = _py_struct_field_type(value_type, key)
+            if key not in right or not _py_values_equal(left_value, right[key], field_type):
+                return False
+        return True
+    if value_type is not None and pa.types.is_map(value_type) and isinstance(left, list) and isinstance(right, list):
+        return _py_map_entries_equal(left, right, value_type)
+    # to_pylist() produces tuples for map entries and lists for list columns.
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        child_type = _py_list_value_type(value_type)
+        return len(left) == len(right) and all(
+            _py_values_equal(left_item, right_item, child_type) for left_item, right_item in zip(left, right, strict=True)
+        )
+    return False
+
+
 def _values_differ(
     source_values: pa.Array | pa.ChunkedArray, target_values: pa.Array | pa.ChunkedArray
 ) -> pa.Array | pa.ChunkedArray:
@@ -63,8 +136,12 @@ def _values_differ(
         # PyArrow has no comparison kernel for nested types
         source_list = source_values.to_pylist()
         target_list = target_values.to_pylist()
+        value_type = source_values.type
         return pa.array(
-            [source_value != target_value for source_value, target_value in zip(source_list, target_list, strict=True)],
+            [
+                not _py_values_equal(source_value, target_value, value_type)
+                for source_value, target_value in zip(source_list, target_list, strict=True)
+            ],
             type=pa.bool_(),
         )
 
