@@ -2497,11 +2497,25 @@ def _rest_file_to_data_file(rest_file: RESTContentFile, default_referenced_data_
         value_counts = rest_file.value_counts.to_dict() if rest_file.value_counts else None
         null_value_counts = rest_file.null_value_counts.to_dict() if rest_file.null_value_counts else None
         nan_value_counts = rest_file.nan_value_counts.to_dict() if rest_file.nan_value_counts else None
+        lower_bounds = (
+            {field_id: bytes.fromhex(value) for field_id, value in rest_file.lower_bounds.to_dict().items()}
+            if rest_file.lower_bounds
+            else None
+        )
+        upper_bounds = (
+            {field_id: bytes.fromhex(value) for field_id, value in rest_file.upper_bounds.to_dict().items()}
+            if rest_file.upper_bounds
+            else None
+        )
     else:
         column_sizes = None
         value_counts = None
         null_value_counts = None
         nan_value_counts = None
+        lower_bounds = None
+        upper_bounds = None
+
+    key_metadata = bytes.fromhex(rest_file.key_metadata) if rest_file.key_metadata else None
 
     referenced_data_file = None
     if isinstance(rest_file, RESTPositionDeleteFile):
@@ -2525,6 +2539,9 @@ def _rest_file_to_data_file(rest_file: RESTContentFile, default_referenced_data_
         value_counts=value_counts,
         null_value_counts=null_value_counts,
         nan_value_counts=nan_value_counts,
+        lower_bounds=lower_bounds,
+        upper_bounds=upper_bounds,
+        key_metadata=key_metadata,
         split_offsets=rest_file.split_offsets,
         sort_order_id=rest_file.sort_order_id,
         referenced_data_file=referenced_data_file,

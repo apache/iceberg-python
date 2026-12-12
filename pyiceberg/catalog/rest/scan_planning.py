@@ -94,8 +94,8 @@ class RESTDataFile(RESTContentFile):
     value_counts: CountMap | None = Field(alias="value-counts", default=None)
     null_value_counts: CountMap | None = Field(alias="null-value-counts", default=None)
     nan_value_counts: CountMap | None = Field(alias="nan-value-counts", default=None)
-    lower_bounds: ValueMap | None = Field(alias="lower-bounds", default=None)
-    upper_bounds: ValueMap | None = Field(alias="upper-bounds", default=None)
+    lower_bounds: KeyValueMap[str] | None = Field(alias="lower-bounds", default=None)
+    upper_bounds: KeyValueMap[str] | None = Field(alias="upper-bounds", default=None)
 
 
 class RESTPositionDeleteFile(RESTContentFile):
