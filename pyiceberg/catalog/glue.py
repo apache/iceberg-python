@@ -132,6 +132,10 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
 
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
+GLUE_DESCRIPTION = "comment"
+GLUE_DESCRIPTION_LEGACY = "Description"
+
 ICEBERG_FIELD_ID = "iceberg.field.id"
 ICEBERG_FIELD_OPTIONAL = "iceberg.field.optional"
 ICEBERG_FIELD_CURRENT = "iceberg.field.current"
@@ -290,17 +294,33 @@ def _construct_table_input(
         },
     }
 
-    if "Description" in properties:
-        table_input["Description"] = properties["Description"]
+    if (description := _description_from_properties(properties)) is not None:
+        table_input["Description"] = description
     elif (
         glue_table is not None
         and "Description" in glue_table
-        and not (prev_metadata_properties and "Description" in prev_metadata_properties)
+        and not (prev_metadata_properties and _description_from_properties(prev_metadata_properties) is not None)
     ):
-        # Keep a description set outside PyIceberg unless the table properties removed it.
+        # Keep a description set outside PyIceberg unless the previous table properties removed it.
         table_input["Description"] = glue_table["Description"]
 
     return table_input
+
+
+def _description_from_properties(properties: Properties) -> str | None:
+    if GLUE_DESCRIPTION in properties:
+        return properties[GLUE_DESCRIPTION]
+    return properties.get(GLUE_DESCRIPTION_LEGACY)
+
+
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
+        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
+            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -330,10 +350,12 @@ def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef"
 
 def _construct_database_input(database_name: str, properties: Properties) -> "DatabaseInputTypeDef":
     database_input: DatabaseInputTypeDef = {"Name": database_name}
+    if (description := _description_from_properties(properties)) is not None:
+        database_input["Description"] = description
     parameters = {}
     for k, v in properties.items():
-        if k == "Description":
-            database_input["Description"] = v
+        if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
+            continue
         elif k == LOCATION:
             database_input["LocationUri"] = v
         else:
@@ -998,8 +1020,9 @@ class GlueCatalog(MetastoreCatalog):
         properties = dict(database.get("Parameters", {}))
         if "LocationUri" in database:
             properties["location"] = database["LocationUri"]
+        # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
-            properties["Description"] = database["Description"]
+            properties[GLUE_DESCRIPTION] = database["Description"]
 
         return properties
 
@@ -1017,8 +1040,10 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )
