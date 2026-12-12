@@ -1590,6 +1590,26 @@ def test_create_hive_client_multiple_uris() -> None:
         assert client is not None
 
 
+@pytest.mark.parametrize("reachable_first", [True, False])
+def test_create_hive_client_multiple_uris_skips_unreachable_uri(reachable_first: bool) -> None:
+    # Port 0 means pick any available port.
+    reachable = thrift.transport.TSocket.TServerSocket(port=0)
+    reachable.listen()
+    unreachable = thrift.transport.TSocket.TServerSocket(port=0)
+    unreachable.listen()
+    uris = [
+        f"thrift://localhost:{reachable.handle.getsockname()[1]}",
+        f"thrift://localhost:{unreachable.handle.getsockname()[1]}",
+    ]
+    unreachable.close()
+    properties = {"uri": ",".join(uris if reachable_first else reversed(uris))}
+
+    with HiveCatalog._create_hive_client(properties):
+        pass
+
+    reachable.close()
+
+
 def test_create_hive_client_failure() -> None:
     properties = {"uri": "thrift://localhost:10000,thrift://localhost:10001", "ugi": "user"}
 

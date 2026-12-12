@@ -217,6 +217,32 @@ class _HiveClient:
             self._transport.close()
 
 
+class _FailoverHiveClient:
+    """Helper class to fall back to the next metastore when one can't be reached."""
+
+    _clients: list[_HiveClient]
+    _open_client: _HiveClient
+
+    def __init__(self, clients: list[_HiveClient]):
+        self._clients = clients
+
+    def __enter__(self) -> Client:
+        """Open the transport of the first metastore that can be reached."""
+        for client in self._clients[:-1]:
+            try:
+                open_client = client.__enter__()
+            except TTransport.TTransportException:
+                continue
+            self._open_client = client
+            return open_client
+        self._open_client = self._clients[-1]
+        return self._open_client.__enter__()
+
+    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+        """Close the transport that was opened."""
+        self._open_client.__exit__(exctype, excinst, exctb)
+
+
 def _construct_hive_storage_descriptor(schema: Schema, location: str | None, hive2_compatible: bool = False) -> StorageDescriptor:
     ser_de_info = SerDeInfo(serializationLib="org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe")
     return StorageDescriptor(
@@ -329,7 +355,7 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
 
 
 class HiveCatalog(MetastoreCatalog):
-    _client: _HiveClient
+    _client: _HiveClient | _FailoverHiveClient
 
     def __init__(self, name: str, **properties: str):
         super().__init__(name, **properties)
@@ -349,19 +375,25 @@ class HiveCatalog(MetastoreCatalog):
         )
 
     @staticmethod
-    def _create_hive_client(properties: dict[str, str]) -> _HiveClient:
+    def _create_hive_client(properties: dict[str, str]) -> _HiveClient | _FailoverHiveClient:
+        clients = []
         last_exception = None
         for uri in properties[URI].split(","):
             try:
-                return _HiveClient(
+                hive_client = _HiveClient(
                     uri,
                     properties.get("ugi"),
                     property_as_bool(properties, HIVE_KERBEROS_AUTH, HIVE_KERBEROS_AUTH_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_NAME, HIVE_KERBEROS_SERVICE_NAME_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_HOST),
                 )
+                clients.append(hive_client)
             except BaseException as e:
                 last_exception = e
+        if len(clients) > 1:
+            return _FailoverHiveClient(clients)
+        if clients:
+            return clients[0]
         if last_exception is not None:
             raise last_exception
         else:
