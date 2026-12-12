@@ -94,6 +94,7 @@ from pyiceberg.io import (
     REMOTE_SIGNING_CONFIG,
     REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
+    S3_REQUEST_SIGNER,
     S3_SIGNER,
     FileIO,
     load_file_io,
@@ -696,6 +697,12 @@ class RestCatalog(Catalog):
             merged_properties.pop(S3_SIGNER, None)
         if self._auth_manager:
             merged_properties[AUTH_MANAGER] = self._auth_manager
+        # Build the signer here when the catalog knows the remote signing endpoint, so the
+        # FileIO reuses this instance. Legacy signer properties are left for FileIO to resolve.
+        if merged_properties.get(S3_SIGNER) and merged_properties.get(REMOTE_SIGNING_ENDPOINT):
+            from pyiceberg.io.signer import create_s3_request_signer
+
+            merged_properties[S3_REQUEST_SIGNER] = create_s3_request_signer(merged_properties)
         return load_file_io(merged_properties, location)
 
     def _effective_scan_planning_mode(self, table_config: Properties) -> ScanPlanningMode:
