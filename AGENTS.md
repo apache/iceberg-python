@@ -105,6 +105,10 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - **Clean build artifacts:** `make clean`
 - **Use a specific Python:** prefix with `PYTHON=3.12`, e.g. `PYTHON=3.12 make install`
 
+## Skills
+
+Project skills live in `.agents/skills/` (symlinked as `.claude/skills/`). For a Fokko-style PR review, follow `.agents/skills/fokkos-verdict/SKILL.md`.
+
 ## PR & Commit Conventions
 
 - Ensure that there are no existing PRs for this feature before beginning development.
