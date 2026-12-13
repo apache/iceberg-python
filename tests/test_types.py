@@ -588,6 +588,50 @@ def test_nested_field_decimal_default_json_number() -> None:
     assert field.write_default == Decimal("1.00")
 
 
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize(
+    "type_str, invalid",
+    [
+        ("fixed[4]", 1),
+        ("fixed[4]", True),
+        ("fixed[4]", [1, 2, 3, 4]),
+        ("binary", 1),
+        ("binary", True),
+        ("binary", ["01"]),
+        ("uuid", 1),
+        ("uuid", True),
+        ("uuid", ["00000000-0000-0000-0000-000000000000"]),
+        ("float", True),
+        ("float", "1.5"),
+        ("float", [1.5]),
+        ("double", True),
+        ("double", "1.5"),
+        ("double", [1.5]),
+        ("date", True),
+        ("date", 1.5),
+        ("date", ["2020-01-01"]),
+        ("time", True),
+        ("time", 1.5),
+        ("time", ["12:00:00"]),
+        ("timestamp", True),
+        ("timestamp", 1.5),
+        ("timestamp", ["2020-01-01T00:00:00"]),
+        ("timestamptz", True),
+        ("timestamptz", 1.5),
+        ("timestamptz", ["2020-01-01T00:00:00+00:00"]),
+        ("timestamp_ns", True),
+        ("timestamp_ns", 1.5),
+        ("timestamp_ns", ["2020-01-01T00:00:00"]),
+        ("timestamptz_ns", True),
+        ("timestamptz_ns", 1.5),
+        ("timestamptz_ns", ["2020-01-01T00:00:00+00:00"]),
+    ],
+)
+def test_nested_field_default_invalid_json_value(key: str, type_str: str, invalid: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {type_str}: {invalid!r}")):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: invalid}))
+
+
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
     assert (
         repr(NestedField(1, "required_field", StringType(), required=False, initial_default=None, write_default=None))
