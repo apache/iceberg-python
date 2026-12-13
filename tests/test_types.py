@@ -26,6 +26,7 @@ import pydantic_core
 import pytest
 
 from pyiceberg.exceptions import ValidationError
+from pyiceberg.schema import Schema
 from pyiceberg.types import (
     DEFAULT_GEOGRAPHY_ALGORITHM,
     DEFAULT_GEOGRAPHY_CRS,
@@ -53,6 +54,7 @@ from pyiceberg.types import (
     TimestamptzNanoType,
     TimestamptzType,
     TimeType,
+    UnknownType,
     UUIDType,
     strtobool,
     transform_dict_value_to_str,
@@ -277,6 +279,29 @@ def test_nested_field() -> None:
 
     with pytest.raises(pydantic_core.ValidationError, match="Cannot deserialize value, value is not a valid string"):
         _ = (NestedField(1, "field", StringType(), required=True, write_default=(1, "a", True)),)  # type: ignore
+
+
+@pytest.mark.parametrize("field_type", [UnknownType(), "unknown"], ids=["instance", "string"])
+def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type: field"):
+        NestedField(1, "field", field_type, required=True)
+
+    assert NestedField(1, "field", field_type).optional
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "unknown", "required": True}]},
+        {"type": "list", "element-id": 2, "element": "unknown", "element-required": True},
+        {"type": "map", "key-id": 2, "key": "unknown", "value-id": 3, "value": "string", "value-required": False},
+        {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "unknown", "value-required": True},
+    ],
+    ids=["struct-child", "list-element", "map-key", "map-value"],
+)
+def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
