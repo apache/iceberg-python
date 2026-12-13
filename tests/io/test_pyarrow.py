@@ -7953,7 +7953,7 @@ def test_to_arrow_batch_reader_does_not_read_ahead(tmpdir: str) -> None:
     io = _CountingFileIO(PyArrowFileIO())
 
     reader = _to_arrow_batch_reader_via_file_scan_tasks(
-        _MockScan(table_metadata, io),
+        _MockScan(table_metadata, io),  # type: ignore[arg-type]
         iceberg_schema,
         tasks,
     )
