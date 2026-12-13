@@ -54,7 +54,7 @@ class S3RequestSigner(abc.ABC):
         self.properties = properties
 
     @abc.abstractmethod
-    def __call__(self, request: "AWSRequest", **_: Any) -> None:
+    def __call__(self, request: AWSRequest, **_: Any) -> None:
         pass
 
 
@@ -109,7 +109,7 @@ class S3V4RestSigner(S3RequestSigner):
                 return self.properties[key]
         return None
 
-    def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
+    def __call__(self, request: AWSRequest, operation_name: str | None = None, **_: Any) -> None:
         signer_headers: dict[str, str] = {}
 
         auth_header: str | None = None
@@ -178,6 +178,7 @@ def create_s3_request_signer(properties: Properties) -> S3RequestSigner:
         ValueError: If the configured signer is not available.
     """
     signer = properties.get(S3_SIGNER)
-    if signer_cls := SIGNERS.get(signer):
-        return signer_cls(properties)
+    if signer is not None:
+        if signer_cls := SIGNERS.get(str(signer)):
+            return signer_cls(properties)
     raise ValueError(f"Signer not available: {signer}")
