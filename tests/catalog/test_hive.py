@@ -699,7 +699,6 @@ def test_create_table_with_given_location_removes_trailing_slash(
     assert metadata.model_dump() == expected.model_dump()
 
 
-@patch("time.time", MagicMock(return_value=12345))
 @pytest.mark.parametrize(
     "iceberg_type",
     [TimestampNanoType(), TimestamptzNanoType(), GeometryType(), GeographyType()],
@@ -711,6 +710,7 @@ def test_schema_to_hive_unsupported_type(iceberg_type: IcebergType) -> None:
         visit(schema, SchemaToHiveConverter(hive2_compatible=False))
 
 
+@patch("time.time", MagicMock(return_value=12345))
 def test_create_v1_table(table_schema_simple: Schema, hive_database: HiveDatabase, hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
