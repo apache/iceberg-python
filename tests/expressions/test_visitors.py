@@ -76,6 +76,7 @@ from pyiceberg.expressions.visitors import (
     _ManifestEvalVisitor,
     expression_evaluator,
     expression_to_plain_format,
+    resolve_missing_columns,
     rewrite_not,
     rewrite_to_dnf,
     translate_column_names,
@@ -93,6 +94,7 @@ from pyiceberg.types import (
     FloatType,
     IcebergType,
     IntegerType,
+    LongType,
     NestedField,
     PrimitiveType,
     StringType,
@@ -2059,3 +2061,46 @@ def test_translate_column_names_missing_column_projected_field_ignores_initial_d
 
     # Should evaluate to AlwaysFalse since projected field value doesn't match the expression literal
     assert translated_expr == AlwaysFalse()
+
+
+def test_resolve_missing_columns_keeps_present_predicates_bound_to_table_types() -> None:
+    """Predicates on columns present in the file keep the table's types, so literals are not narrowed after promotion."""
+    table_schema = Schema(
+        NestedField(field_id=1, name="f", field_type=DoubleType(), required=False),
+        NestedField(field_id=2, name="missing_col", field_type=IntegerType(), required=False),
+        schema_id=1,
+    )
+    file_schema = Schema(NestedField(field_id=1, name="f", field_type=FloatType(), required=False))
+
+    bound_expr = visit(GreaterThan("f", 0.1), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundGreaterThan)
+    assert resolved.term.ref().field.field_type == DoubleType()
+    assert resolved.literal.value == 0.1
+
+    # A predicate on a column missing from the file resolves to a constant next to a predicate that stays bound
+    bound_expr = visit(
+        And(GreaterThan("f", 0.1), EqualTo("missing_col", 42)), visitor=BindVisitor(schema=table_schema, case_sensitive=True)
+    )
+    assert resolve_missing_columns(bound_expr, file_schema) == AlwaysFalse()
+
+    bound_expr = visit(
+        And(GreaterThan("f", 0.1), IsNull("missing_col")), visitor=BindVisitor(schema=table_schema, case_sensitive=True)
+    )
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+    assert resolved == bound_expr.left
+    assert isinstance(resolved, BoundGreaterThan)
+
+
+def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
+    """A predicate on a column promoted from integer to long keeps a literal outside the integer range."""
+    table_schema = Schema(NestedField(field_id=1, name="v", field_type=LongType(), required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="v", field_type=IntegerType(), required=False))
+
+    bound_expr = visit(LessThan("v", IntegerType.max + 1), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundLessThan)
+    assert resolved.term.ref().field.field_type == LongType()
+    assert resolved.literal.value == IntegerType.max + 1

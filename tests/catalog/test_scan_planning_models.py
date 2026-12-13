@@ -41,6 +41,7 @@ from pyiceberg.catalog.rest.scan_planning import (
     StorageCredential,
     ValueMap,
 )
+from pyiceberg.exceptions import ServerError
 from pyiceberg.expressions import AlwaysTrue, EqualTo, Reference
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.manifest import FileFormat
@@ -511,6 +512,8 @@ def test_plan_scan_with_pagination(rest_scan_catalog: RestCatalog, requests_mock
         status_code=200,
     )
 
+    requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123", status_code=204)
+
     row_filter = EqualTo("x", 1)
     request = PlanTableScanRequest(filter=row_filter)
 
@@ -521,6 +524,12 @@ def test_plan_scan_with_pagination(rest_scan_catalog: RestCatalog, requests_mock
     assert tasks[1].file.file_path == "s3://bucket/tbl/data/file2.parquet"
     assert tasks[0].residual == AlwaysTrue()
     assert tasks[1].residual == row_filter
+    # The client cancels the plan once, after it fetches the last plan task.
+    assert [(r.method, r.path) for r in requests_mock.request_history if r.path != "/v1/config"] == [
+        ("POST", "/v1/namespaces/db/tables/tbl/plan"),
+        ("POST", "/v1/namespaces/db/tables/tbl/tasks"),
+        ("DELETE", "/v1/namespaces/db/tables/tbl/plan/plan-123"),
+    ]
 
 
 def test_plan_scan_with_delete_files(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
@@ -771,6 +780,53 @@ def test_plan_scan_async_cancelled(rest_scan_catalog: RestCatalog, requests_mock
         rest_scan_catalog.plan_scan(("db", "tbl"), request)
 
 
+def test_plan_scan_cancels_plan_when_polling_fails(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "submitted", "plan-id": "plan-poll"},
+        status_code=200,
+    )
+    requests_mock.get(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-poll",
+        json={"error": {"message": "plan store is down", "type": "ServerError", "code": 500}},
+        status_code=500,
+    )
+    cancel_mock = requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-poll", status_code=204)
+
+    with pytest.raises(ServerError, match="plan store is down"):
+        rest_scan_catalog.plan_scan(("db", "tbl"), PlanTableScanRequest())
+    assert cancel_mock.call_count == 1
+
+
+def test_plan_scan_cancels_plan_when_fetching_plan_tasks_fails(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "submitted", "plan-id": "plan-123"},
+        status_code=200,
+    )
+    # The completed _fetch_planning_result response has no plan-id.
+    requests_mock.get(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123",
+        json={
+            "status": "completed",
+            "delete-files": [],
+            "file-scan-tasks": [{"data-file": _rest_data_file()}],
+            "plan-tasks": ["token-batch-2"],
+        },
+        status_code=200,
+    )
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/tasks",
+        json={"error": {"message": "task store is down", "type": "ServerError", "code": 500}},
+        status_code=500,
+    )
+    cancel_mock = requests_mock.delete(f"{TEST_URI}v1/namespaces/db/tables/tbl/plan/plan-123", status_code=204)
+
+    with pytest.raises(ServerError, match="task store is down"):
+        rest_scan_catalog.plan_scan(("db", "tbl"), PlanTableScanRequest())
+    assert cancel_mock.call_count == 1
+
+
 def test_plan_scan_empty_result(rest_scan_catalog: RestCatalog, requests_mock: Mocker) -> None:
     requests_mock.post(
         f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
@@ -862,6 +918,24 @@ def test_scan_uses_server_side_planning_from_load_table_config(
     tasks = list(scan.plan_files())
     assert [task.file.file_path for task in tasks] == ["s3://bucket/tbl/data/file1.parquet"]
     assert plan_mock.call_count == 1
+
+
+def test_scan_sends_limit_as_min_rows_requested_without_row_filter(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    _mock_load_table(requests_mock, example_table_metadata_v2, {})
+    plan_mock = requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={"status": "completed", "plan-id": "plan-123", "delete-files": [], "file-scan-tasks": [], "plan-tasks": []},
+        status_code=200,
+    )
+    table = rest_scan_catalog.load_table(("db", "tbl"))
+
+    list(table.scan(limit=2).plan_files())
+    assert plan_mock.last_request.json()["min-rows-requested"] == 2
+
+    list(table.scan(row_filter="x != 1", limit=2).plan_files())
+    assert "min-rows-requested" not in plan_mock.last_request.json()
 
 
 @pytest.mark.parametrize("paginated", [False, True])
