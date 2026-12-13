@@ -76,6 +76,7 @@ from pyiceberg.table.update import (
 )
 from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
 from pyiceberg.types import strtobool
+from pyiceberg.utils.properties import get_first_property_value
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -88,6 +89,11 @@ DEFAULT_ECHO_VALUE = "false"
 DEFAULT_POOL_PRE_PING_VALUE = "false"
 DEFAULT_INIT_CATALOG_TABLES = "true"
 ICEBERG_TABLE_TYPE = "TABLE"
+
+SCHEMA_VERSION = "schema_version"
+SCHEMA_VERSION_JAVA = "jdbc.schema-version"
+INIT_CATALOG_TABLES = "init_catalog_tables"
+INIT_CATALOG_TABLES_JAVA = "jdbc.init-catalog-tables"
 
 
 class SqlCatalogBaseTable(MappedAsDataclass, DeclarativeBase):
@@ -153,12 +159,16 @@ class SqlCatalog(MetastoreCatalog):
             - Existing v0 catalogs are not migrated unless schema_version='v1' is explicitly set.
         """
         # Get schema version from properties, ok if None
-        schema_version_prop = self.properties.get("schema_version", "v0")
+        raw_schema_version = get_first_property_value(self.properties, SCHEMA_VERSION, SCHEMA_VERSION_JAVA)
+        schema_version_prop = "v0" if raw_schema_version is None else str(raw_schema_version).lower()
         if schema_version_prop not in ("v0", "v1"):
-            raise ValueError(f"Invalid schema_version property: '{schema_version_prop}'. Must be 'v0' or 'v1'.")
+            raise ValueError(f"Invalid schema_version property: '{raw_schema_version}'. Must be 'v0' or 'v1'.")
 
         # Determine if catalog tables should be created if absent
-        init_catalog_tables = strtobool(self.properties.get("init_catalog_tables", DEFAULT_INIT_CATALOG_TABLES))
+        init_catalog_tables_prop = get_first_property_value(self.properties, INIT_CATALOG_TABLES, INIT_CATALOG_TABLES_JAVA)
+        init_catalog_tables = strtobool(
+            DEFAULT_INIT_CATALOG_TABLES if init_catalog_tables_prop is None else str(init_catalog_tables_prop)
+        )
 
         with Session(self.engine) as session:
             # 1. Check if catalog tables exist; create if absent

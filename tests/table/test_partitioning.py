@@ -48,7 +48,6 @@ from pyiceberg.types import (
     TimestampType,
     TimestamptzType,
     TimeType,
-    UnknownType,
     UUIDType,
 )
 
@@ -225,7 +224,7 @@ def test_partition_type_missing_source_field(table_schema_simple: Schema) -> Non
 
     assert spec.partition_type(table_schema_simple) == StructType(
         NestedField(field_id=1000, name="str_truncate", field_type=StringType(), required=False),
-        NestedField(field_id=1001, name="int_bucket", field_type=UnknownType(), required=False),
+        NestedField(field_id=1001, name="int_bucket", field_type=IntegerType(), required=False),
     )
 
 

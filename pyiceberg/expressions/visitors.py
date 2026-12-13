@@ -65,9 +65,9 @@ from pyiceberg.types import (
     DoubleType,
     FloatType,
     IcebergType,
-    NestedField,
+    IntegerType,
+    LongType,
     PrimitiveType,
-    StructType,
     TimestampType,
     TimestamptzType,
 )
@@ -952,7 +952,7 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    float to double and decimal precision promotions. Every other predicate is bound to the file's type, as before.
+    integer to long, float to double, and decimal precision promotions. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
@@ -971,6 +971,8 @@ def translate_column_names(
 
 def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
     """Whether a predicate must stay bound to the table type so its literal is not narrowed to the file's type."""
+    if isinstance(file_type, IntegerType) and isinstance(table_type, LongType):
+        return True
     if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
         return True
     return (
@@ -1561,14 +1563,12 @@ class StrictProjection(ProjectionEvaluator):
 class _StrictMetricsEvaluator:
     """Bind a strict metrics expression once and evaluate files without mutating prepared state."""
 
-    struct: StructType
     expr: BooleanExpression
     include_empty_files: bool
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
     ) -> None:
-        self.struct = schema.as_struct()
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
 
@@ -1589,17 +1589,11 @@ class _StrictMetricsEvaluator:
             # Treat an unknown count conservatively rather than as an empty file.
             return ROWS_MIGHT_NOT_MATCH
 
-        return visit(self.expr, _StrictMetricsEvaluationVisitor(self.struct, file))
+        return visit(self.expr, _StrictMetricsEvaluationVisitor(file))
 
 
 class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     """Evaluate strict metrics for one data file."""
-
-    struct: StructType
-
-    def __init__(self, struct: StructType, file: DataFile) -> None:
-        super().__init__(file)
-        self.struct = struct
 
     def visit_is_null(self, term: BoundTerm) -> bool:
         # no need to check whether the field is required because binding evaluates that case
@@ -1650,7 +1644,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         upper_bytes = self.upper_bounds.get(field_id)
         if upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
             if upper < literal.value:
@@ -1668,7 +1662,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         upper_bytes = self.upper_bounds.get(field_id)
         if upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
             if upper <= literal.value:
@@ -1686,7 +1680,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
 
             if self._is_nan(lower):
@@ -1708,7 +1702,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
 
             if self._is_nan(lower):
@@ -1731,7 +1725,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         lower_bytes = self.lower_bounds.get(field_id)
         upper_bytes = self.upper_bounds.get(field_id)
         if lower_bytes is not None and upper_bytes is not None:
-            field = self._get_field(field_id)
+            field = term.ref().field
             lower = _from_byte_buffer(field.field_type, lower_bytes)
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
@@ -1753,7 +1747,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
@@ -1782,7 +1776,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
             return ROWS_MIGHT_NOT_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1817,7 +1811,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
-        field = self._get_field(field_id)
+        field = term.ref().field
 
         lower_bytes = self.lower_bounds.get(field_id)
         if lower_bytes is not None:
@@ -1836,6 +1830,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if upper_bytes is not None:
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
+            if self._is_nan(upper):
+                # NaN indicates unreliable bounds.
+                # See the StrictMetricsEvaluator docs for more.
+                return ROWS_MIGHT_NOT_MATCH
+
             literals = {val for val in literals if upper >= val}
 
             if len(literals) == 0:
@@ -1848,13 +1847,6 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
     def visit_not_starts_with(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_NOT_MATCH
-
-    def _get_field(self, field_id: int) -> NestedField:
-        field = self.struct.field(field_id=field_id)
-        if field is None:
-            raise ValueError(f"Cannot find field, might be nested or missing: {field_id}")
-
-        return field
 
     def _can_contain_nulls(self, field_id: int) -> bool:
         return (null_count := self.null_counts.get(field_id)) is not None and null_count > 0
