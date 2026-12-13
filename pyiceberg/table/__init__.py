@@ -629,11 +629,6 @@ class Transaction:
             snapshot_properties: Custom properties to be added to the snapshot summary
             branch: Branch Reference to run the append operation
         """
-        try:
-            import pyarrow as pa
-        except ModuleNotFoundError as e:
-            raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
-
         df = self._prepare_arrow_input(df)
 
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
