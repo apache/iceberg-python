@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
+import weakref
 from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
@@ -543,7 +544,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     @cached_property
     def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+        """Cache partition projections by spec ID with a weak reference to the producer."""
+        producer = weakref.proxy(self)
+        return KeyDefaultDict(lambda spec_id: producer._build_partition_projection(spec_id))
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
