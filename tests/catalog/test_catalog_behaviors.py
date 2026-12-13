@@ -1728,12 +1728,12 @@ def test_evolve_table_after_partition_source_name_reused(catalog: Catalog, forma
     )
     tbl.update_spec().remove_field("category").commit()
     # The column is dropped and re-added by another engine, such as Spark with Iceberg 1.11
-    readded = Schema(
+    re_added = Schema(
         NestedField(1, "id", LongType(), required=True),
         NestedField(3, "category", StringType(), required=False),
         schema_id=1,
     )
-    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=readded), SetCurrentSchemaUpdate()))
+    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=re_added), SetCurrentSchemaUpdate()))
     tbl.refresh()
 
     tbl.update_schema().union_by_name(tbl.schema()).commit()
