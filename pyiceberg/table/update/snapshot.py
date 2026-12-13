@@ -328,7 +328,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return update_snapshot_summaries(
             summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
-            previous_summary=previous_snapshot.summary if previous_snapshot is not None else None,
+            previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
     def _commit(self) -> UpdatesAndRequirements:

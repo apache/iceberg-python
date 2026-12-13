@@ -427,6 +427,33 @@ def test_merge_snapshot_summaries_empty() -> None:
     )
 
 
+def test_merge_snapshot_summaries_empty_previous_summary_writes_no_totals() -> None:
+    # A previous snapshot without a summary has no totals to build on (Java emits no total-* keys either)
+    actual = update_snapshot_summaries(
+        Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"}),
+        previous_summary={},
+    )
+    assert actual == Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"})
+
+
+def test_append_to_snapshot_without_summary_writes_no_totals(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    tbl = catalog.create_table("default.no_summary_parent", schema)
+    data = pa.table({"x": pa.array([1, 2, 3], pa.int32())}, schema=pa.schema([pa.field("x", pa.int32())]))
+    tbl.append(data)
+    assert tbl.current_snapshot().summary["total-records"] == "3"  # type: ignore
+
+    # The summary is optional in v1, so the parent snapshot may not have one
+    parent = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [parent]})
+    tbl.append(data)
+
+    summary = tbl.current_snapshot().summary  # type: ignore
+    assert summary["added-records"] == "3"  # type: ignore
+    assert not any(key.startswith("total-") for key in summary.additional_properties)  # type: ignore
+
+
 def test_merge_snapshot_summaries_new_summary() -> None:
     actual = update_snapshot_summaries(
         summary=Summary(
