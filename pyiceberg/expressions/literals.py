@@ -389,37 +389,39 @@ def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
 
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
+        if isinstance(value, float):
+            # Narrow to float32 like Java, so the value matches float32 bounds and partition values
+            value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
-        self._value32 = struct.unpack("<f", struct.pack("<f", value))[0]
 
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        other_val = other._value32 if isinstance(other, FloatLiteral) else other.value if isinstance(other, Literal) else other
-        if isinstance(other_val, float) and self._value32 == 0.0 and other_val == 0.0:
-            return copysign(1.0, self._value32) == copysign(1.0, other_val)
-        return self._value32 == other_val
+        other_val = other.value if isinstance(other, Literal) else other
+        if isinstance(other_val, float) and self.value == 0.0 and other_val == 0.0:
+            return copysign(1.0, self.value) == copysign(1.0, other_val)
+        return self.value == other_val
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
-        return self._value32 < other
+        return self.value < other
 
     def __gt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than another instance."""
-        return self._value32 > other
+        return self.value > other
 
     def __le__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than or equal to another instance."""
-        return self._value32 <= other
+        return self.value <= other
 
     def __ge__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than or equal to another instance."""
-        return self._value32 >= other
+        return self.value >= other
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
-        if self._value32 == 0.0:
-            return hash((self._value32, copysign(1.0, self._value32)))
-        return hash(self._value32)
+        if self.value == 0.0:
+            return hash((self.value, copysign(1.0, self.value)))
+        return hash(self.value)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore

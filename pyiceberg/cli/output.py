@@ -266,7 +266,33 @@ class JsonOutput(Output):
         print(schema.model_dump_json())
 
     def files(self, table: Table, history: bool) -> None:
-        pass
+        if history:
+            snapshots = table.metadata.snapshots
+        else:
+            snapshots = [current_snapshot] if (current_snapshot := table.current_snapshot()) else []
+
+        io = table.io
+        encryption_manager = table.encryption_manager
+        self._out(
+            [
+                {
+                    "snapshot_id": snapshot.snapshot_id,
+                    "schema_id": snapshot.schema_id,
+                    "manifest_list": snapshot.manifest_list,
+                    "manifests": [
+                        {
+                            "manifest_path": manifest.manifest_path,
+                            "data_files": [
+                                manifest_entry.data_file.file_path
+                                for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False)
+                            ],
+                        }
+                        for manifest in snapshot.manifests(io, encryption_manager)
+                    ],
+                }
+                for snapshot in snapshots
+            ]
+        )
 
     def spec(self, spec: PartitionSpec) -> None:
         print(spec.model_dump_json())
