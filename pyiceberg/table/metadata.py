@@ -133,11 +133,22 @@ def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetad
 
 
 def construct_refs(table_metadata: TableMetadata) -> TableMetadata:
-    """Set the main branch if missing."""
+    """Set the main branch if missing and validate snapshot references."""
     if table_metadata.current_snapshot_id is not None:
         if MAIN_BRANCH not in table_metadata.refs:
             table_metadata.refs[MAIN_BRANCH] = SnapshotRef(
                 snapshot_id=table_metadata.current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH
+            )
+
+    snapshot_ids = {snapshot.snapshot_id for snapshot in table_metadata.snapshots}
+    for name, ref in table_metadata.refs.items():
+        if ref.snapshot_id not in snapshot_ids:
+            raise ValidationError(f"Snapshot for reference {name} does not exist: {ref.snapshot_id}")
+
+    if main := table_metadata.refs.get(MAIN_BRANCH):
+        if table_metadata.current_snapshot_id != main.snapshot_id:
+            raise ValidationError(
+                f"Current snapshot ID does not match main branch ({table_metadata.current_snapshot_id} != {main.snapshot_id})"
             )
     return table_metadata
 

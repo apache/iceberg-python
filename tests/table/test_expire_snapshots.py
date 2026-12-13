@@ -83,7 +83,12 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(
+            update={
+                "snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)],
+                "refs": {"main": table_v2.metadata.refs["main"]},
+            }
+        ),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -107,9 +112,7 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     table_v2.maintenance.expire_snapshots().by_id(EXPIRE_SNAPSHOT).commit()
 
     table_v2.catalog.commit_table.assert_called_once()
-    remaining_snapshots = table_v2.metadata.snapshots
-    assert EXPIRE_SNAPSHOT not in remaining_snapshots
-    assert len(table_v2.metadata.snapshots) == 1
+    assert [snapshot.snapshot_id for snapshot in table_v2.metadata.snapshots] == [KEEP_SNAPSHOT]
 
 
 def test_expire_nonexistent_snapshot_raises(table_v2: Table) -> None:
@@ -139,6 +142,7 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
                 "main": MagicMock(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type="branch"),
                 "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
             },
+            "current_snapshot_id": HEAD_SNAPSHOT,
             "snapshots": [
                 SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
                 SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
@@ -211,7 +215,12 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(
+            update={
+                "snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)],
+                "refs": {"main": table_v2.metadata.refs["main"]},
+            }
+        ),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -252,10 +261,7 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     table_v2.maintenance.expire_snapshots().by_ids([EXPIRE_SNAPSHOT_1, EXPIRE_SNAPSHOT_2]).commit()
 
     table_v2.catalog.commit_table.assert_called_once()
-    remaining_snapshots = table_v2.metadata.snapshots
-    assert EXPIRE_SNAPSHOT_1 not in remaining_snapshots
-    assert EXPIRE_SNAPSHOT_2 not in remaining_snapshots
-    assert len(table_v2.metadata.snapshots) == 1
+    assert [snapshot.snapshot_id for snapshot in table_v2.metadata.snapshots] == [KEEP_SNAPSHOT]
 
 
 def test_thread_safety_fix() -> None:

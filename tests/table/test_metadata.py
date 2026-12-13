@@ -664,6 +664,33 @@ def test_v2_ref_creation(example_table_metadata_v2: dict[str, Any]) -> None:
     }
 
 
+@pytest.mark.parametrize("version", [1, 2, 3], ids=["v1", "v2", "v3"])
+def test_metadata_rejects_invalid_snapshot_references(version: int, request: pytest.FixtureRequest) -> None:
+    metadata = copy(request.getfixturevalue(f"example_table_metadata_v{version}"))
+    metadata["snapshots"] = [
+        {"snapshot-id": 0, "sequence-number": 0, "timestamp-ms": 1, "manifest-list": "one.avro"},
+        {"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 2, "manifest-list": "two.avro"},
+    ]
+    metadata["last-sequence-number"] = 1
+    metadata["current-snapshot-id"] = 0
+    metadata["refs"] = {"test": {"snapshot-id": 1, "type": "branch"}}
+    valid = TableMetadataUtil.parse_obj(metadata)
+    assert valid.refs["main"].snapshot_id == 0
+    assert valid.refs["test"].snapshot_id == 1
+
+    for current_snapshot_id, refs, error in [
+        (0, {"test": {"snapshot-id": 9, "type": "branch"}}, "Snapshot for reference test does not exist: 9"),
+        (0, {"test": {"snapshot-id": 9, "type": "tag"}}, "Snapshot for reference test does not exist: 9"),
+        (0, {"main": {"snapshot-id": 1, "type": "branch"}}, "Current snapshot ID does not match main branch"),
+        (None, {"main": {"snapshot-id": 0, "type": "branch"}}, "Current snapshot ID does not match main branch"),
+        (9, {}, "Snapshot for reference main does not exist: 9"),
+    ]:
+        metadata["current-snapshot-id"] = current_snapshot_id
+        metadata["refs"] = refs
+        with pytest.raises(ValidationError, match=error):
+            TableMetadataUtil.parse_obj(metadata)
+
+
 def test_metadata_v1() -> None:
     valid_v1: dict[str, Any] = {
         "format-version": 1,

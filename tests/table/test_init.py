@@ -739,6 +739,9 @@ def test_incremental_append_scan_admits_expired_from_snapshot(example_table_meta
     metadata_dict["snapshots"] = [
         snapshot for snapshot in metadata_dict["snapshots"] if snapshot["snapshot-id"] != expired_snapshot_id
     ]
+    metadata_dict["refs"] = {
+        name: ref for name, ref in metadata_dict["refs"].items() if ref["snapshot-id"] != expired_snapshot_id
+    }
     # The remaining snapshot still references the expired one as its parent.
     table = Table(
         identifier=("dummy", "test"),
