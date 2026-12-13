@@ -470,17 +470,16 @@ class _ExpressionEvaluator:
         return visit(self.bound, _ExpressionEvaluationVisitor(struct))
 
 
-def _values_equal(left: Any, right: Any) -> bool:
-    if isinstance(left, float) and isinstance(right, float) and left == 0.0 and right == 0.0:
-        return math.copysign(1.0, left) == math.copysign(1.0, right)
-    return left == right
-
-
 def _value_in_literals(value: Any, literals: set[L]) -> bool:
     if isinstance(value, float) and value == 0.0:
         if value not in literals:
             return False
-        return any(_values_equal(value, lit) for lit in literals)
+        value_sign = math.copysign(1.0, value)
+        return any(
+            (isinstance(lit, float) and lit == 0.0 and math.copysign(1.0, lit) == value_sign)
+            or (not isinstance(lit, float) and value == lit)
+            for lit in literals
+        )
     return value in literals
 
 
@@ -513,10 +512,10 @@ class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
         return term.eval(self.struct) is not None
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
-        return _values_equal(term.eval(self.struct), literal.value)
+        return term.eval(self.struct) == literal.value
 
     def visit_not_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
-        return not _values_equal(term.eval(self.struct), literal.value)
+        return term.eval(self.struct) != literal.value
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
         value = term.eval(self.struct)
@@ -1967,13 +1966,13 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
             return self.visit_false()
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
-        if _values_equal(term.eval(self.struct), literal.value):
+        if term.eval(self.struct) == literal.value:
             return self.visit_true()
         else:
             return self.visit_false()
 
     def visit_not_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
-        if not _values_equal(term.eval(self.struct), literal.value):
+        if term.eval(self.struct) != literal.value:
             return self.visit_true()
         else:
             return self.visit_false()
