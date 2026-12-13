@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import pickle
 import platform
@@ -447,6 +448,22 @@ def test_config_sets_headers(requests_mock: Mocker) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+        pytest.param({"header.authorization": f"Bearer {TEST_TOKEN}"}, f"Bearer {TEST_TOKEN}", id="lower-case-header"),
+    ],
+)
+def test_authorization_header_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    rest_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": []}, status_code=200)
+
+    RestCatalog("rest", uri=TEST_URI, **properties).list_namespaces()
+
+    assert [request.headers.get("Authorization") for request in rest_mock.request_history] == [expected_header, expected_header]
+
+
 @pytest.mark.filterwarnings(
     "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
     "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
@@ -732,6 +749,35 @@ def test_sigv4_sign_request_with_body(rest_mock: Mocker) -> None:
     assert prepared.headers["Original-Authorization"] == f"Bearer {existing_token}"
     assert isinstance(prepared.body, str)
     assert prepared.headers["x-amz-content-sha256"] == hashlib.sha256(prepared.body.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+    ],
+)
+def test_sigv4_sign_request_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "rest.sigv4-enabled": "true",
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+            **properties,
+        },
+    )
+
+    prepared = catalog._session.prepare_request(Request("GET", f"{TEST_URI}v1/config"))
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    adapter.add_headers(prepared)
+
+    assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+    assert prepared.headers.get("Original-Authorization") == expected_header
 
 
 @pytest.mark.parametrize(
@@ -1961,6 +2007,54 @@ def test_create_staged_table_with_storage_credentials(
     txn = catalog.create_table_transaction(identifier=("fokko", "fokko2"), schema=table_schema_simple)
 
     assert txn._table.io.properties["gcs.oauth2.token"] == "vended"
+
+
+def test_load_table_passes_the_remote_signing_properties_to_file_io(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    remote_signing_config = {"properties": {"key": "value"}, "headers": {"X-Custom-Header": ["a", "b"]}}
+    rest_mock.get(
+        f"{TEST_URI}v1/prefix/namespaces/fokko/tables/table",
+        json={**example_table_metadata_with_snapshot_v1_rest_json, "remote-signing-config": remote_signing_config},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
+    cases = [
+        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        # A server that does not list the signing endpoint of the table gets no endpoint property,
+        # so the signer keeps the deprecated default endpoint.
+        (endpoints, None),
+    ]
+
+    for supported_endpoints, expected_endpoint in cases:
+        rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": supported_endpoints})
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, prefix="prefix")
+        table = catalog.load_table(("fokko", "table"))
+
+        assert table.io.properties.get("rest.remote-signing.endpoint") == expected_endpoint
+        assert json.loads(table.io.properties["rest.remote-signing.config"]) == remote_signing_config
+
+
+def test_create_staged_table_passes_the_remote_signing_endpoint_to_file_io(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+    example_table_metadata_no_snapshot_v1: dict[str, Any],
+) -> None:
+    endpoints = [str(endpoint) for endpoint in [*TEST_SUPPORTED_ENDPOINTS, Capability.V1_TABLE_REMOTE_SIGN]]
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": endpoints})
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/tables",
+        json={"metadata": example_table_metadata_no_snapshot_v1, "config": {}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    txn = catalog.create_table_transaction(identifier=("fokko", "fokko2"), schema=table_schema_simple)
+
+    assert txn._table.io.properties["rest.remote-signing.endpoint"] == "v1/namespaces/fokko/tables/fokko2/sign"
+    # The response has no remote signing config, so the FileIO gets none.
+    assert "rest.remote-signing.config" not in txn._table.io.properties
 
 
 def test_create_table_409(rest_mock: Mocker, table_schema_simple: Schema) -> None:
