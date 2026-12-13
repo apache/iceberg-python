@@ -17,6 +17,8 @@
 # pylint:disable=redefined-outer-name
 import json
 import re
+import sys
+import threading
 import uuid
 from copy import copy
 from pathlib import Path
@@ -40,11 +42,13 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
+from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import ToOutputFile
 from pyiceberg.table import (
     CommitTableRequest,
+    FileScanTask,
     StagedTable,
     StaticTable,
     Table,
@@ -541,6 +545,28 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert len(scan.to_arrow()) == 0
 
 
+def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_file = DataFile.from_args(
+        file_path="s3://bucket/data.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=1,
+    )
+    tasks = [FileScanTask(data_file)]
+    scan = table_v2.scan()
+    monkeypatch.setattr(scan, "plan_files", lambda: tasks)
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # Without a residual or delete files, the record count of the file is used
+    assert scan.count() == 3
+
+    # Otherwise the file has to be read
+    tasks.append(FileScanTask(data_file, residual=EqualTo("x", 1)))
+    with pytest.raises(ModuleNotFoundError):
+        scan.count()
+
+
 def test_incremental_append_scan_default(table_v2: Table) -> None:
     scan = table_v2.incremental_append_scan()
     assert scan.row_filter == AlwaysTrue()
@@ -935,6 +961,48 @@ def test_add_column_to_deleted_map_with_struct_value(table_v2: Table) -> None:
     update.delete_column("m")
     with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: m"):
         update.add_column(("m", "b"), IntegerType())
+
+
+def test_delete_list_of_struct_with_addition(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("l", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: l"):
+        update.delete_column("l")
+
+
+def test_delete_map_with_struct_value_with_addition(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("m", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: m"):
+        update.delete_column("m")
+
+
+def test_delete_struct_with_addition_to_nested_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "c"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: a"):
+        update.delete_column("a")
+
+
+def test_delete_column_ends_on_parent_cycle_from_duplicate_ids(table_v2: Table) -> None:
+    # The duplicate id 1 makes fields 1 and 2 each other's parent
+    schema = Schema(
+        NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(1, "c", IntegerType()))))),
+        NestedField(3, "d", IntegerType()),
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "x"), IntegerType())
+    # Run in a thread, so that a regression fails the test instead of hanging it
+    thread = threading.Thread(target=update.delete_column, args=("d",), daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert 3 in update._deletes
 
 
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
@@ -1389,6 +1457,50 @@ def test_set_default_value_pending_type(table_v2: Table) -> None:
     field = update._apply().find_field("d")
     assert field.field_type == LongType()
     assert field.write_default == 2**40
+
+
+def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(
+                NestedField(2, "b", StructType(NestedField(3, "x", IntegerType(), required=True))),
+                NestedField(
+                    4,
+                    "l",
+                    ListType(5, StructType(NestedField(6, "y", IntegerType(), required=True)), element_required=False),
+                ),
+            ),
+        )
+    )
+    cases: list[tuple[str | tuple[str, ...], str | tuple[str, ...]]] = [
+        ("a", ("a", "b", "x")),
+        (("a", "b"), ("a", "b", "x")),
+        ("a", "a.b.x"),
+        ("a", ("a", "l", "element", "y")),
+        (("a", "l"), ("a", "l", "element", "y")),
+    ]
+    for deleted, target in cases:
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.delete_column(deleted)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.update_column(target, doc="d")
+        with pytest.raises(ValueError, match="Cannot rename a column that will be deleted"):
+            update.rename_column(target, "z")
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.make_column_optional(target)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.set_default_value(target, 1)
+        parent = tuple(target.split(".")) if isinstance(target, str) else target
+        with pytest.raises(ValueError, match="Cannot add to a column that will be deleted"):
+            update.add_column((*parent[:-1], "c"), IntegerType())
+
+    # a deleted descendant does not block changes to its ancestors
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.update_column(("a", "b"), doc="d")
+    assert update._apply().find_field("a.b").doc == "d"
 
 
 def test_update_map_key_fails(table_v2: Table) -> None:
@@ -3379,6 +3491,33 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
             overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_without_pyarrow(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "category", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.delete_without_pyarrow", schema=schema, partition_spec=spec)
+    table.append(pa.table({"id": [1, 2, 3, 4], "category": ["a", "a", "b", "b"]}, schema=schema_to_pyarrow(schema)))
+
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # The file of category a only holds matching rows, so it is dropped without reading it
+    table.delete(EqualTo("category", "a"))
+
+    # The file of category b also holds a row to keep, so it has to be rewritten
+    with pytest.raises(ModuleNotFoundError):
+        table.delete(EqualTo("id", 3))
+
+    assert len(table.snapshots()) == 2
+    assert [(task.file.partition, task.file.record_count) for task in table.scan().plan_files()] == [(Record("b"), 2)]
 
 
 def test_delete_files_removes_data_files(catalog: Catalog) -> None:
