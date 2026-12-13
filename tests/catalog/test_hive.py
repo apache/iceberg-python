@@ -1381,6 +1381,50 @@ def test_update_namespace_properties_rejects_removing_owner_alone(hive_database:
         catalog.update_namespace_properties("default", removals={"hive.metastore.database.owner"})
 
 
+@pytest.mark.parametrize(
+    "removals, updates",
+    [
+        ({"comment"}, {}),
+        ({"location"}, {}),
+        (set(), {"comment": ""}),
+        (set(), {"comment": "  "}),
+        (set(), {"location": ""}),
+        (set(), {"location": "  "}),
+    ],
+)
+def test_update_namespace_properties_rejects_clearing_comment_or_location(
+    hive_database: HiveDatabase, removals: set[str], updates: dict[str, str]
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="Hive cannot remove namespace properties"):
+        catalog.update_namespace_properties("default", removals=removals, updates=updates)
+
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("updates", [{"comment": "new"}, {"location": "s3://warehouse/new"}])
+@pytest.mark.parametrize("hive2_compatible", [True, False])
+def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
+    hive_database: HiveDatabase, updates: dict[str, str], hive2_compatible: bool
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": str(hive2_compatible)})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    if hive2_compatible:
+        with pytest.raises(ValueError, match="Hive 2 cannot change namespace properties"):
+            catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_not_called()
+    else:
+        catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_called_once()
+
+
 def test_update_namespace_properties_namespace_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 

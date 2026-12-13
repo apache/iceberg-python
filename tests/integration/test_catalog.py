@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 from pytest_lazy_fixtures import lf
+from thrift.Thrift import TApplicationException
 
 from pyiceberg.catalog import Catalog, MetastoreCatalog, load_catalog
 from pyiceberg.catalog.hive import HiveCatalog
@@ -518,6 +519,60 @@ def test_update_namespace_properties(test_catalog: Catalog, database_name: str) 
         else:
             assert k in update_report.removed
     assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "field, value",
+    [("description", ""), ("description", None), ("locationUri", None)],
+)
+def test_hive_keeps_blank_namespace_comment_and_location(
+    hive_catalog: HiveCatalog, database_name: str, field: str, value: str | None
+) -> None:
+    location = f"s3a://warehouse/hive/{database_name}.db"
+    hive_catalog.create_namespace(database_name, {"comment": "this is a test description", "location": location})
+
+    with hive_catalog._client as open_client:
+        database = open_client.get_database(database_name)
+        setattr(database, field, value)
+        open_client.alter_database(database_name, database)
+        database = open_client.get_database(database_name)
+
+    assert (database.description, database.locationUri) == ("this is a test description", location), (
+        f"Hive no longer keeps the namespace {field} when set to {value!r}: "
+        "revisit the check in HiveCatalog.update_namespace_properties"
+    )
+
+
+@pytest.mark.integration
+def test_hive_rejects_empty_namespace_location(hive_catalog: HiveCatalog, database_name: str) -> None:
+    hive_catalog.create_namespace(database_name, {"location": f"s3a://warehouse/hive/{database_name}.db"})
+
+    with hive_catalog._client as open_client:
+        database = open_client.get_database(database_name)
+        database.locationUri = ""
+        # If Hive starts accepting an empty location, revisit the check in HiveCatalog.update_namespace_properties.
+        with pytest.raises(TApplicationException):
+            open_client.alter_database(database_name, database)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "removals, updates",
+    [({"comment"}, {}), ({"location"}, {}), (set(), {"comment": ""}), (set(), {"location": ""})],
+)
+def test_hive_update_namespace_properties_rejects_clearing_comment_or_location(
+    hive_catalog: HiveCatalog, database_name: str, removals: set[str], updates: dict[str, str]
+) -> None:
+    hive_catalog.create_namespace(
+        database_name, {"comment": "this is a test description", "location": f"s3a://warehouse/hive/{database_name}.db"}
+    )
+    properties = hive_catalog.load_namespace_properties(database_name)
+
+    with pytest.raises(ValueError, match="Hive cannot remove namespace properties"):
+        hive_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
+
+    assert hive_catalog.load_namespace_properties(database_name) == properties
 
 
 @pytest.mark.integration
