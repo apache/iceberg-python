@@ -24,6 +24,7 @@ import threading
 import uuid
 from collections.abc import Generator
 from copy import deepcopy
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -1382,34 +1383,36 @@ def test_update_namespace_properties_rejects_removing_owner_alone(hive_database:
 
 
 @pytest.mark.parametrize(
-    "removals, updates",
+    "removals, updates, key",
     [
-        ({"comment"}, {}),
-        ({"location"}, {}),
-        (set(), {"comment": ""}),
-        (set(), {"comment": "  "}),
-        (set(), {"location": ""}),
-        (set(), {"location": "  "}),
+        ({"comment"}, {}, "comment"),
+        ({"location"}, {}, "location"),
+        (set(), {"comment": ""}, "comment"),
+        (set(), {"comment": "  "}, "comment"),
+        (set(), {"comment": None}, "comment"),
+        (set(), {"location": ""}, "location"),
+        (set(), {"location": "  "}, "location"),
+        (set(), {"location": None}, "location"),
     ],
 )
 def test_update_namespace_properties_rejects_clearing_comment_or_location(
-    hive_database: HiveDatabase, removals: set[str], updates: dict[str, str]
+    hive_database: HiveDatabase, removals: set[str], updates: dict[str, Any], key: str
 ) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.return_value = hive_database
 
-    with pytest.raises(ValueError, match="Hive cannot remove namespace properties"):
+    with pytest.raises(ValueError, match=f"^Hive cannot remove namespace properties: {key}$"):
         catalog.update_namespace_properties("default", removals=removals, updates=updates)
 
     catalog._client.__enter__().alter_database.assert_not_called()
 
 
-@pytest.mark.parametrize("updates", [{"comment": "new"}, {"location": "s3://warehouse/new"}])
+@pytest.mark.parametrize("updates, key", [({"comment": "new"}, "comment"), ({"location": "s3://warehouse/new"}, "location")])
 @pytest.mark.parametrize("hive2_compatible", [True, False])
 def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
-    hive_database: HiveDatabase, updates: dict[str, str], hive2_compatible: bool
+    hive_database: HiveDatabase, updates: dict[str, str], key: str, hive2_compatible: bool
 ) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": str(hive2_compatible)})
 
@@ -1417,7 +1420,7 @@ def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
     catalog._client.__enter__().get_database.return_value = hive_database
 
     if hive2_compatible:
-        with pytest.raises(ValueError, match="Hive 2 cannot change namespace properties"):
+        with pytest.raises(ValueError, match=f"^Hive 2 cannot change namespace properties: {key}$"):
             catalog.update_namespace_properties("default", updates=updates)
         catalog._client.__enter__().alter_database.assert_not_called()
     else:
@@ -1425,16 +1428,29 @@ def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
         catalog._client.__enter__().alter_database.assert_called_once()
 
 
-def test_update_namespace_properties_namespace_does_not_exists() -> None:
+def test_update_namespace_properties_hive2_rejects_blank_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: comment$"):
+        catalog.update_namespace_properties("default", updates={"comment": ""})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("removals", [set(), {"comment"}])
+def test_update_namespace_properties_namespace_does_not_exists(removals: set[str]) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.side_effect = NoSuchObjectException(message="does_not_exists")
 
     with pytest.raises(NoSuchNamespaceError) as exc_info:
-        catalog.update_namespace_properties(("does_not_exists",), removals=set(), updates={})
+        catalog.update_namespace_properties(("does_not_exists",), removals=removals, updates={})
 
     assert "Database does not exists: does_not_exists" in str(exc_info.value)
+    catalog._client.__enter__().alter_database.assert_not_called()
 
 
 def test_update_namespace_properties_overlap() -> None:

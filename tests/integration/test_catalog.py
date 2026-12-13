@@ -558,18 +558,23 @@ def test_hive_rejects_empty_namespace_location(hive_catalog: HiveCatalog, databa
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "removals, updates",
-    [({"comment"}, {}), ({"location"}, {}), (set(), {"comment": ""}), (set(), {"location": ""})],
+    "removals, updates, key",
+    [
+        ({"comment"}, {}, "comment"),
+        ({"location"}, {}, "location"),
+        (set(), {"comment": ""}, "comment"),
+        (set(), {"location": ""}, "location"),
+    ],
 )
 def test_hive_update_namespace_properties_rejects_clearing_comment_or_location(
-    hive_catalog: HiveCatalog, database_name: str, removals: set[str], updates: dict[str, str]
+    hive_catalog: HiveCatalog, database_name: str, removals: set[str], updates: dict[str, str], key: str
 ) -> None:
     hive_catalog.create_namespace(
         database_name, {"comment": "this is a test description", "location": f"s3a://warehouse/hive/{database_name}.db"}
     )
     properties = hive_catalog.load_namespace_properties(database_name)
 
-    with pytest.raises(ValueError, match="Hive cannot remove namespace properties"):
+    with pytest.raises(ValueError, match=f"^Hive cannot remove namespace properties: {key}$"):
         hive_catalog.update_namespace_properties(database_name, removals=removals, updates=updates)
 
     assert hive_catalog.load_namespace_properties(database_name) == properties
