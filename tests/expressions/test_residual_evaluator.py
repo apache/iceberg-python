@@ -325,3 +325,77 @@ def test_null_partition_value_only_decides_null_checks() -> None:
             residual_evaluator_of(spec=spec, expr=NotNull("x"), case_sensitive=True, schema=schema).residual_for(Record(None))
             == AlwaysFalse()
         )
+
+
+def test_residual_evaluator_identity_partition_signed_zero_in() -> None:
+    for field_type in (FloatType(), DoubleType()):
+        schema = Schema(NestedField(1, "f", field_type, required=False))
+        spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "f_part"))
+
+        pos_zero = Record(0.0)
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [-0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(pos_zero)
+            == AlwaysFalse()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [-0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(
+                pos_zero
+            )
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(pos_zero)
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(
+                pos_zero
+            )
+            == AlwaysFalse()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [-0.0, 0.0, 5.0]), case_sensitive=True, schema=schema).residual_for(
+                pos_zero
+            )
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [-0.0, 0.0, 5.0]), case_sensitive=True, schema=schema).residual_for(
+                pos_zero
+            )
+            == AlwaysFalse()
+        )
+
+        neg_zero = Record(-0.0)
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(neg_zero)
+            == AlwaysFalse()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(
+                neg_zero
+            )
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [-0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(neg_zero)
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [-0.0, 1.0]), case_sensitive=True, schema=schema).residual_for(
+                neg_zero
+            )
+            == AlwaysFalse()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=In("f", [-0.0, 0.0, 5.0]), case_sensitive=True, schema=schema).residual_for(
+                neg_zero
+            )
+            == AlwaysTrue()
+        )
+        assert (
+            residual_evaluator_of(spec=spec, expr=NotIn("f", [-0.0, 0.0, 5.0]), case_sensitive=True, schema=schema).residual_for(
+                neg_zero
+            )
+            == AlwaysFalse()
+        )

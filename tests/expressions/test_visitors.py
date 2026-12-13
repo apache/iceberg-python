@@ -72,7 +72,6 @@ from pyiceberg.expressions.visitors import (
     BindVisitor,
     BooleanExpressionVisitor,
     BoundBooleanExpressionVisitor,
-    ResidualVisitor,
     _ExpressionEvaluator,
     _ManifestEvalVisitor,
     expression_evaluator,
@@ -85,9 +84,7 @@ from pyiceberg.expressions.visitors import (
     visit_bound_predicate,
 )
 from pyiceberg.manifest import ManifestFile, PartitionFieldSummary
-from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Accessor, Schema
-from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BinaryType,
@@ -2109,57 +2106,30 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     assert resolved.literal.value == IntegerType.max + 1
 
 
-@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
-def test_expression_evaluator_signed_zero_in(field_type: PrimitiveType) -> None:
-    schema = Schema(NestedField(1, "f", field_type, required=False), schema_id=1)
+def test_expression_evaluator_signed_zero_in() -> None:
+    expr = In("f", [0.0, -0.0])
+    assert isinstance(expr, In)
+    assert len(expr.literals) == 2
 
-    pos_zero = Record(0.0)
-    assert expression_evaluator(schema, In("f", {-0.0, 1.0}), case_sensitive=True)(pos_zero) is False
-    assert expression_evaluator(schema, NotIn("f", {-0.0, 1.0}), case_sensitive=True)(pos_zero) is True
-    assert expression_evaluator(schema, In("f", {0.0, 1.0}), case_sensitive=True)(pos_zero) is True
-    assert expression_evaluator(schema, NotIn("f", {0.0, 1.0}), case_sensitive=True)(pos_zero) is False
+    for field_type in (FloatType(), DoubleType()):
+        schema = Schema(NestedField(1, "f", field_type, required=False), schema_id=1)
 
-    neg_zero = Record(-0.0)
-    assert expression_evaluator(schema, In("f", {0.0, 1.0}), case_sensitive=True)(neg_zero) is False
-    assert expression_evaluator(schema, NotIn("f", {0.0, 1.0}), case_sensitive=True)(neg_zero) is True
-    assert expression_evaluator(schema, In("f", {-0.0, 1.0}), case_sensitive=True)(neg_zero) is True
-    assert expression_evaluator(schema, NotIn("f", {-0.0, 1.0}), case_sensitive=True)(neg_zero) is False
+        pos_zero = Record(0.0)
+        assert expression_evaluator(schema, In("f", [-0.0, 1.0]), case_sensitive=True)(pos_zero) is False
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 1.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(pos_zero) is False
+        assert expression_evaluator(schema, In("f", [-0.0, 0.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 0.0]), case_sensitive=True)(pos_zero) is False
 
-    nan_val = Record(float("nan"))
-    assert expression_evaluator(schema, In("f", {0.0, 1.0}), case_sensitive=True)(nan_val) is False
-    assert expression_evaluator(schema, NotIn("f", {0.0, 1.0}), case_sensitive=True)(nan_val) is True
+        neg_zero = Record(-0.0)
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(neg_zero) is False
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, In("f", [-0.0, 1.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 1.0]), case_sensitive=True)(neg_zero) is False
+        assert expression_evaluator(schema, In("f", [-0.0, 0.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 0.0]), case_sensitive=True)(neg_zero) is False
 
-
-@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
-def test_residual_visitor_identity_partition_signed_zero(field_type: PrimitiveType) -> None:
-    schema = Schema(NestedField(1, "f", field_type, required=False), schema_id=1)
-    spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "f_part"))
-
-    pos_zero = Record(0.0)
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=In("f", {-0.0, 1.0})).eval(pos_zero) == AlwaysFalse()
-    )
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=NotIn("f", {-0.0, 1.0})).eval(pos_zero)
-        == AlwaysTrue()
-    )
-    assert ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=In("f", {0.0, 1.0})).eval(pos_zero) == AlwaysTrue()
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=NotIn("f", {0.0, 1.0})).eval(pos_zero)
-        == AlwaysFalse()
-    )
-
-    neg_zero = Record(-0.0)
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=In("f", {0.0, 1.0})).eval(neg_zero) == AlwaysFalse()
-    )
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=NotIn("f", {0.0, 1.0})).eval(neg_zero) == AlwaysTrue()
-    )
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=In("f", {-0.0, 1.0})).eval(neg_zero) == AlwaysTrue()
-    )
-    assert (
-        ResidualVisitor(schema=schema, spec=spec, case_sensitive=True, expr=NotIn("f", {-0.0, 1.0})).eval(neg_zero)
-        == AlwaysFalse()
-    )
+        nan_val = Record(float("nan"))
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(nan_val) is False
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(nan_val) is True

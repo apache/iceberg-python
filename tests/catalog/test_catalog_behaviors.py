@@ -43,7 +43,7 @@ from pyiceberg.exceptions import (
     TableAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
-from pyiceberg.expressions import NotEqualTo
+from pyiceberg.expressions import In, NotEqualTo, NotIn
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
@@ -2006,6 +2006,30 @@ def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> N
     # Each row is written once, although -0.0 and 0.0 compare equal
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3]
     assert sorted(tbl.scan(row_filter="value = 0").to_arrow()["id"].to_pylist()) == [1, 2]
+
+
+def test_delete_and_scan_in_signed_zero_identity_partitioned_table(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.signed_zero_in_not_in_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "f", DoubleType(), required=False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="f"),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    tbl.append(
+        pa.Table.from_pydict(
+            {"id": [1, 2, 3], "f": [0.0, -0.0, 5.0]},
+            schema=schema_to_pyarrow(iceberg_schema),
+        )
+    )
+
+    assert sorted(tbl.scan(row_filter=In("f", [-0.0, 0.0, 5.0])).to_arrow()["id"].to_pylist()) == [1, 2, 3]
+    tbl.delete(NotIn("f", [-0.0, 0.0, 5.0]))
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3]
 
 
 def test_append_with_partition_fields_on_one_source_column(catalog: Catalog) -> None:

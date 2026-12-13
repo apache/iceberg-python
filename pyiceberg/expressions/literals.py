@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
-from math import isfinite, isinf, isnan
+from math import copysign, isfinite, isinf, isnan
 from typing import Any, Generic
 from uuid import UUID
 
@@ -394,7 +394,10 @@ class FloatLiteral(Literal[float]):
 
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        return self._value32 == other
+        other_val = other._value32 if isinstance(other, FloatLiteral) else other.value if isinstance(other, Literal) else other
+        if isinstance(other_val, float) and self._value32 == 0.0 and other_val == 0.0:
+            return copysign(1.0, self._value32) == copysign(1.0, other_val)
+        return self._value32 == other_val
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
@@ -414,6 +417,8 @@ class FloatLiteral(Literal[float]):
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
+        if self._value32 == 0.0:
+            return hash((self._value32, copysign(1.0, self._value32)))
         return hash(self._value32)
 
     @singledispatchmethod
@@ -436,6 +441,20 @@ class FloatLiteral(Literal[float]):
 class DoubleLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         super().__init__(value, float)
+
+    def __eq__(self, other: Any) -> bool:
+        """Return the equality of two instances of the DoubleLiteral class."""
+        if not isinstance(other, Literal):
+            return False
+        if isinstance(other.value, float) and self.value == 0.0 and other.value == 0.0:
+            return copysign(1.0, self.value) == copysign(1.0, other.value)
+        return self.value == other.value
+
+    def __hash__(self) -> int:
+        """Return a hashed representation of the DoubleLiteral class."""
+        if self.value == 0.0:
+            return hash((self.value, copysign(1.0, self.value)))
+        return hash(self.value)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore

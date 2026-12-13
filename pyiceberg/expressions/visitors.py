@@ -16,7 +16,7 @@
 # under the License.
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from functools import singledispatch
 from typing import (
     Any,
@@ -470,16 +470,12 @@ class _ExpressionEvaluator:
         return visit(self.bound, _ExpressionEvaluationVisitor(struct))
 
 
-def _value_in_literals(value: Any, literals: set[L]) -> bool:
+def _value_in_literals(value: Any, literals: Collection[L]) -> bool:
     if isinstance(value, float) and value == 0.0:
         if value not in literals:
             return False
         value_sign = math.copysign(1.0, value)
-        return any(
-            (isinstance(lit, float) and lit == 0.0 and math.copysign(1.0, lit) == value_sign)
-            or (not isinstance(lit, float) and value == lit)
-            for lit in literals
-        )
+        return any(isinstance(lit, float) and lit == 0.0 and math.copysign(1.0, lit) == value_sign for lit in literals)
     return value in literals
 
 
@@ -490,6 +486,13 @@ class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
 
     def __init__(self, struct: StructProtocol):
         self.struct = struct
+
+    def visit_bound_predicate(self, predicate: BoundPredicate) -> bool:
+        if isinstance(predicate, BoundIn):
+            return _value_in_literals(predicate.term.eval(self.struct), [lit.value for lit in predicate.literals])
+        if isinstance(predicate, BoundNotIn):
+            return not _value_in_literals(predicate.term.eval(self.struct), [lit.value for lit in predicate.literals])
+        return super().visit_bound_predicate(predicate)
 
     def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
         return _value_in_literals(term.eval(self.struct), literals)
@@ -2036,6 +2039,19 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         # A NULL partition value only decides null checks; leave other predicates to the reader's NULL semantics
         if bound.as_unbound not in (IsNull, NotNull) and bound.term.eval(self.struct) is None:
             return None
+
+        if isinstance(bound, BoundIn):
+            return (
+                self.visit_true()
+                if _value_in_literals(bound.term.eval(self.struct), [lit.value for lit in bound.literals])
+                else self.visit_false()
+            )
+        if isinstance(bound, BoundNotIn):
+            return (
+                self.visit_true()
+                if not _value_in_literals(bound.term.eval(self.struct), [lit.value for lit in bound.literals])
+                else self.visit_false()
+            )
 
         return super().visit_bound_predicate(bound)
 
