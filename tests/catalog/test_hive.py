@@ -1064,26 +1064,24 @@ def test_rename_table_to_table_already_exists(hive_table: HiveTable) -> None:
     assert "Table already exists: new_tabl2e" in str(exc_info.value)
 
 
-def test_rename_table_rejects_non_iceberg_table(hive_table: HiveTable) -> None:
-    hive_only_table = copy.deepcopy(hive_table)
-    hive_only_table.parameters = {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339"}
-
-    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
-    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
-
-    catalog._client = MagicMock()
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_only_table)
-
-    with pytest.raises(NoSuchPropertyException):
-        catalog.rename_table(("default", "new_tabl2e"), ("default", "new_tabl3e"))
-
-    # Java validates the source is an Iceberg table before renaming, see HiveCatalog#renameTableOrView
-    catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
-
-
-def test_rename_table_rejects_non_iceberg_table_type(hive_table: HiveTable) -> None:
+@pytest.mark.parametrize(
+    ("table_parameters", "expected_exception"),
+    [
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339"},
+            NoSuchPropertyException,
+        ),
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339", "table_type": "hive"},
+            NoSuchIcebergTableError,
+        ),
+    ],
+)
+def test_rename_table_rejects_non_iceberg_table(
+    hive_table: HiveTable, table_parameters: dict[str, str], expected_exception: type[Exception]
+) -> None:
     non_iceberg_table = copy.deepcopy(hive_table)
-    non_iceberg_table.parameters["table_type"] = "hive"
+    non_iceberg_table.parameters = table_parameters
 
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
@@ -1091,7 +1089,7 @@ def test_rename_table_rejects_non_iceberg_table_type(hive_table: HiveTable) -> N
     catalog._client = MagicMock()
     catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=non_iceberg_table)
 
-    with pytest.raises(NoSuchIcebergTableError):
+    with pytest.raises(expected_exception):
         catalog.rename_table(("default", "hive_table"), ("default", "renamed_table"))
 
     catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
