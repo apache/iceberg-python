@@ -136,6 +136,16 @@ def test_deserialize_summary_with_properties() -> None:
     assert summary.additional_properties == {"property": "yes"}
 
 
+def test_summary_as_mapping() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3", "total-records": "3"})
+    assert list(summary) == ["operation", "added-records", "total-records"]
+    assert list(summary.keys()) == ["operation", "added-records", "total-records"]
+    assert dict(summary) == {"operation": Operation.APPEND, "added-records": "3", "total-records": "3"}
+    assert "added-records" in summary
+    assert "operation" in summary
+    assert "deleted-records" not in summary
+
+
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
     payload = (
         '{"snapshot-id": 25, "parent-snapshot-id": 19, "sequence-number": 200, "timestamp-ms": 1602638573590, '

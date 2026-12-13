@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -245,6 +245,17 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return the number of keys in the summary."""
         # Operation is required
         return 1 + len(self._additional_properties)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the keys of the summary, like a map."""
+        yield "operation"
+        yield from self._additional_properties
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether the key is in the summary."""
+        if isinstance(key, str) and key.lower() == "operation":
+            return True
+        return key in self._additional_properties
 
     @model_serializer
     def ser_model(self) -> dict[str, str]:
