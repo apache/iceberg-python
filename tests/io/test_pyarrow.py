@@ -855,6 +855,10 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         builtins.__import__ = mock_import
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
+        for algorithm in ("planar", "Planar", "PLANAR"):
+            planar_schema = Schema(NestedField(1, "location", GeographyType("OGC:CRS84", algorithm)))
+            with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
+                planar_schema.as_arrow()
     finally:
         builtins.__import__ = original_import
         sys.modules.update(saved_modules)
@@ -907,8 +911,9 @@ def test_geography_type_to_pyarrow_with_geoarrow() -> None:
 
 
 def test_geography_type_to_pyarrow_planar() -> None:
-    with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-        visit(GeographyType("OGC:CRS84", "planar"), _ConvertToArrowSchema())
+    for algorithm in ("planar", "Planar", "PLANAR"):
+        with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
+            visit(GeographyType("OGC:CRS84", algorithm), _ConvertToArrowSchema())
 
 
 def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
@@ -1300,6 +1305,42 @@ def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
         ("amt > 1.00", [2]),
     ]:
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+def test_row_filter_after_integer_promotion_with_nulls(catalog: InMemoryCatalog) -> None:
+    """Promoted integer filters preserve NULL handling across old and new files."""
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_after_integer_promotion_with_nulls"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int32()), "v": pa.array([1, None], pa.int32())}))
+    with table.update_schema() as update:
+        update.update_column("v", LongType())
+    table.append(pa.table({"id": pa.array([3, 4], pa.int32()), "v": pa.array([1, None], pa.int64())}))
+    table = catalog.load_table(identifier)
+
+    for row_filter, expected in [
+        (LessThan("v", 2), [1, 3]),
+        (LessThan("v", 2**31), [1, 3]),
+        (LessThanOrEqual("v", 2**31), [1, 3]),
+        (LessThan("v", 2**40), [1, 3]),
+        (GreaterThan("v", -(2**31) - 1), [1, 3]),
+        (GreaterThanOrEqual("v", -(2**31) - 1), [1, 3]),
+        (GreaterThan("v", -(2**40)), [1, 3]),
+        (GreaterThan("v", 2**31), []),
+        (LessThan("v", -(2**31) - 1), []),
+        (EqualTo("v", 2**31), []),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    table.delete(LessThan("v", 2**40))
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["id"].to_pylist()) == [2, 4]
 
 
 def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:

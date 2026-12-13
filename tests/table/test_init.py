@@ -18,6 +18,7 @@
 import json
 import re
 import sys
+import threading
 import uuid
 from copy import copy
 from pathlib import Path
@@ -30,6 +31,7 @@ from pytest_lazy_fixtures import lf
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.exceptions import CommitFailedException, ValidationException
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
@@ -64,6 +66,7 @@ from pyiceberg.table.snapshots import (
     Summary,
 )
 from pyiceberg.table.sorting import (
+    UNSORTED_SORT_ORDER,
     NullOrder,
     SortDirection,
     SortField,
@@ -73,6 +76,7 @@ from pyiceberg.table.statistics import BlobMetadata, PartitionStatisticsFile, St
 from pyiceberg.table.update import (
     AddEncryptionKeyUpdate,
     AddPartitionSpecUpdate,
+    AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
@@ -91,7 +95,9 @@ from pyiceberg.table.update import (
     RemoveSnapshotRefUpdate,
     RemoveSnapshotsUpdate,
     RemoveStatisticsUpdate,
+    SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
+    SetDefaultSpecUpdate,
     SetPartitionStatisticsUpdate,
     SetPropertiesUpdate,
     SetSnapshotRefUpdate,
@@ -104,6 +110,7 @@ from pyiceberg.table.update import (
 from pyiceberg.table.update.schema import UpdateSchema
 from pyiceberg.transforms import (
     BucketTransform,
+    DayTransform,
     IdentityTransform,
     VoidTransform,
 )
@@ -956,6 +963,48 @@ def test_add_column_to_deleted_map_with_struct_value(table_v2: Table) -> None:
         update.add_column(("m", "b"), IntegerType())
 
 
+def test_delete_list_of_struct_with_addition(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("l", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: l"):
+        update.delete_column("l")
+
+
+def test_delete_map_with_struct_value_with_addition(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("m", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: m"):
+        update.delete_column("m")
+
+
+def test_delete_struct_with_addition_to_nested_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "c"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: a"):
+        update.delete_column("a")
+
+
+def test_delete_column_ends_on_parent_cycle_from_duplicate_ids(table_v2: Table) -> None:
+    # The duplicate id 1 makes fields 1 and 2 each other's parent
+    schema = Schema(
+        NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(1, "c", IntegerType()))))),
+        NestedField(3, "d", IntegerType()),
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "x"), IntegerType())
+    # Run in a thread, so that a regression fails the test instead of hanging it
+    thread = threading.Thread(target=update.delete_column, args=("d",), daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert 3 in update._deletes
+
+
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.delete_column("z")
@@ -1670,6 +1719,35 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
     assert test_context.is_added_schema(2)
 
 
+def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    other_schema = Schema(
+        *existing_schema.fields,
+        NestedField(field_id=4, name="extra", field_type=LongType(), required=False),
+        schema_id=existing_schema.schema_id,
+    )
+
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
+        update_table_metadata(table_v2.metadata, (AddSchemaUpdate(schema_=other_schema),))
+
+
+def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    test_context = _TableMetadataUpdateContext()
+
+    new_metadata = _apply_table_update(
+        AddSchemaUpdate(schema_=existing_schema), base_metadata=table_v2.metadata, context=test_context
+    )
+
+    assert new_metadata == table_v2.metadata
+    assert [schema.schema_id for schema in new_metadata.schemas] == [0, 1]
+    assert new_metadata.last_column_id == table_v2.metadata.last_column_id
+    # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
+    assert test_context.is_added_schema(1)
+
+
 def test_update_metadata_table_schema(table_v2: Table) -> None:
     transaction = table_v2.transaction()
     update = transaction.update_schema()
@@ -1809,6 +1887,34 @@ def test_update_metadata_set_snapshot_ref(table_v2: Table) -> None:
     )
 
 
+def test_update_metadata_set_snapshot_ref_rejects_main_tag(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="main", type="tag", snapshot_id=3051729675574597004)
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, (update,))
+
+
+def test_manage_snapshots_create_tag_main_when_main_is_absent(table_v2: Table) -> None:
+    # Dropping the current snapshot removes main but keeps the other snapshots and refs
+    table_v2.metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[3055729675574597004]),))
+    assert "main" not in table_v2.metadata.refs
+
+    updates = table_v2.manage_snapshots().create_tag(3051729675574597004, "main")._updates
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_set_snapshot_ref_allows_other_tags(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="v1", type="tag", snapshot_id=3051729675574597004)
+
+    new_metadata = update_table_metadata(table_v2.metadata, (update,))
+
+    assert new_metadata.refs["v1"] == SnapshotRef(snapshot_id=3051729675574597004, snapshot_ref_type="tag")
+    assert new_metadata.current_snapshot_id == table_v2.metadata.current_snapshot_id
+    assert new_metadata.snapshot_log == table_v2.metadata.snapshot_log
+
+
 def test_update_remove_snapshots(table_v2: Table) -> None:
     REMOVE_SNAPSHOT = 3051729675574597004
     KEEP_SNAPSHOT = 3055729675574597004
@@ -1881,6 +1987,148 @@ def test_update_metadata_update_sort_order_invalid(table_v2: Table) -> None:
     invalid_order_id = 10
     with pytest.raises(ValueError, match=f"Sort order with id {invalid_order_id} does not exist"):
         update_table_metadata(table_v2.metadata, (SetDefaultSortOrderUpdate(sort_order_id=invalid_order_id),))
+
+
+def _schema_with_added_columns() -> Schema:
+    return Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="w", field_type=LongType(), required=False),
+        NestedField(field_id=5, name="l", field_type=ListType(element_id=6, element_type=IntegerType()), required=False),
+        schema_id=2,
+    )
+
+
+@pytest.mark.parametrize(
+    "spec, error",
+    [
+        (
+            PartitionSpec(PartitionField(source_id=99, field_id=1001, transform=IdentityTransform(), name="u"), spec_id=1),
+            "Cannot find source column for partition field",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=1, field_id=1001, transform=DayTransform(), name="x_day"), spec_id=1),
+            "Invalid source field x with type long for transform: day",
+        ),
+    ],
+)
+def test_update_metadata_add_partition_spec_invalid(table_v2: Table, spec: PartitionSpec, error: str) -> None:
+    with pytest.raises(IcebergValidationError, match=error):
+        update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=spec),))
+
+
+@pytest.mark.parametrize(
+    "set_current_schema_first, source_id, error",
+    [
+        (True, 4, None),
+        (True, 5, "Cannot partition by non-primitive source field"),
+        (False, 4, "Cannot find source column for partition field"),
+    ],
+)
+def test_update_metadata_add_partition_spec_uses_current_schema(
+    table_v2: Table, set_current_schema_first: bool, source_id: int, error: str | None
+) -> None:
+    spec = PartitionSpec(PartitionField(source_id=source_id, field_id=1001, transform=IdentityTransform(), name="p"), spec_id=1)
+    schema_updates: tuple[TableUpdate, ...] = (
+        AddSchemaUpdate(schema_=_schema_with_added_columns()),
+        SetCurrentSchemaUpdate(schema_id=-1),
+    )
+    spec_update = AddPartitionSpecUpdate(spec=spec)
+    updates = schema_updates + (spec_update,) if set_current_schema_first else (schema_updates[0], spec_update, schema_updates[1])
+
+    if error is None:
+        assert update_table_metadata(table_v2.metadata, updates).partition_specs[-1] == spec
+    else:
+        with pytest.raises(IcebergValidationError, match=error):
+            update_table_metadata(table_v2.metadata, updates)
+
+
+@pytest.mark.parametrize(
+    "sort_order, error",
+    [
+        (
+            SortOrder(SortField(source_id=99, transform=IdentityTransform()), order_id=4),
+            "Cannot find source column for sort field",
+        ),
+        (
+            SortOrder(SortField(source_id=1, transform=DayTransform()), order_id=4),
+            "Invalid source field x with type long for transform: day",
+        ),
+    ],
+)
+def test_update_metadata_add_sort_order_invalid(table_v2: Table, sort_order: SortOrder, error: str) -> None:
+    with pytest.raises(IcebergValidationError, match=error):
+        update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=sort_order),))
+
+
+@pytest.mark.parametrize(
+    "set_current_schema_first, source_id, error",
+    [
+        (True, 4, None),
+        (True, 5, "Cannot sort by non-primitive source field"),
+        (False, 4, "Cannot find source column for sort field"),
+    ],
+)
+def test_update_metadata_add_sort_order_uses_current_schema(
+    table_v2: Table, set_current_schema_first: bool, source_id: int, error: str | None
+) -> None:
+    sort_order = SortOrder(SortField(source_id=source_id, transform=IdentityTransform()), order_id=4)
+    schema_updates: tuple[TableUpdate, ...] = (
+        AddSchemaUpdate(schema_=_schema_with_added_columns()),
+        SetCurrentSchemaUpdate(schema_id=-1),
+    )
+    sort_order_update = AddSortOrderUpdate(sort_order=sort_order)
+    updates = (
+        schema_updates + (sort_order_update,)
+        if set_current_schema_first
+        else (schema_updates[0], sort_order_update, schema_updates[1])
+    )
+
+    if error is None:
+        assert update_table_metadata(table_v2.metadata, updates).sort_orders[-1] == sort_order
+    else:
+        with pytest.raises(IcebergValidationError, match=error):
+            update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_re_adding_existing_partition_spec_is_not_checked_again(table_v2: Table) -> None:
+    # The existing spec is identity(x), and x is dropped from the current schema before the spec is re-added
+    existing_spec = table_v2.metadata.spec()
+    schema_without_x = Schema(
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddPartitionSpecUpdate(spec=PartitionSpec(spec_id=1)),
+        SetDefaultSpecUpdate(spec_id=-1),
+        AddSchemaUpdate(schema_=schema_without_x),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddPartitionSpecUpdate(spec=existing_spec),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_re_adding_existing_sort_order_is_not_checked_again(table_v2: Table) -> None:
+    # The existing sort order sorts by y and bucket(z), and z is dropped from the current schema before it is re-added
+    existing_sort_order = table_v2.metadata.sort_order_by_id(3)
+    assert existing_sort_order is not None
+    schema_without_z = Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER),
+        SetDefaultSortOrderUpdate(sort_order_id=UNSORTED_SORT_ORDER.order_id),
+        AddSchemaUpdate(schema_=schema_without_z),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddSortOrderUpdate(sort_order=existing_sort_order),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
 
 
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:

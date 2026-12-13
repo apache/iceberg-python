@@ -69,6 +69,7 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    StructType,
     TimestampType,
 )
 
@@ -1320,6 +1321,37 @@ def test_strict_some_nulls(strict_data_file_schema: Schema, strict_data_file_2: 
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, EqualTo("some_nulls", "bbb")).eval(strict_data_file_3)
     assert not should_read, "Should not match: equal on some nulls column"
+
+
+def test_strict_metrics_evaluator_nested_struct_field() -> None:
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "x", IntegerType(), required=False)), required=False),
+    )
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={3: 2},
+        null_value_counts={3: 0},
+        nan_value_counts=None,
+        lower_bounds={3: to_bytes(IntegerType(), 1)},
+        upper_bounds={3: to_bytes(IntegerType(), 1)},
+    )
+
+    for predicate in [
+        GreaterThan("s.x", 0),
+        GreaterThanOrEqual("s.x", 1),
+        LessThan("s.x", 2),
+        LessThanOrEqual("s.x", 1),
+        EqualTo("s.x", 1),
+        NotEqualTo("s.x", 0),
+        In("s.x", {1, 2}),
+        NotIn("s.x", {0, 2}),
+    ]:
+        assert _StrictMetricsEvaluator(schema, predicate).eval(data_file) == ROWS_MUST_MATCH
 
 
 def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> None:

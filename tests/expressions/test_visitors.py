@@ -94,6 +94,7 @@ from pyiceberg.types import (
     FloatType,
     IcebergType,
     IntegerType,
+    LongType,
     NestedField,
     PrimitiveType,
     StringType,
@@ -2090,3 +2091,16 @@ def test_resolve_missing_columns_keeps_present_predicates_bound_to_table_types()
     resolved = resolve_missing_columns(bound_expr, file_schema)
     assert resolved == bound_expr.left
     assert isinstance(resolved, BoundGreaterThan)
+
+
+def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
+    """A predicate on a column promoted from integer to long keeps a literal outside the integer range."""
+    table_schema = Schema(NestedField(field_id=1, name="v", field_type=LongType(), required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="v", field_type=IntegerType(), required=False))
+
+    bound_expr = visit(LessThan("v", IntegerType.max + 1), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundLessThan)
+    assert resolved.term.ref().field.field_type == LongType()
+    assert resolved.literal.value == IntegerType.max + 1
