@@ -1599,6 +1599,25 @@ def test_create_hive_client_failure() -> None:
         assert mock_hive_client.call_count == 2
 
 
+@pytest.mark.parametrize(
+    ("ugi", "expected"),
+    [
+        ("alice", ("alice", [])),
+        ("alice:staff", ("alice", ["staff"])),
+        ("alice:staff:dev", ("alice", ["staff", "dev"])),
+        ("alice:", ("alice", [])),
+        ("alice::dev", ("alice", ["dev"])),
+    ],
+)
+def test_hive_client_set_ugi_with_group_names(ugi: str, expected: tuple[str, list[str]]) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_called_once_with(*expected)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")
 def test_create_hive_client_with_kerberos(
     kerberized_hive_metastore_fake_url: str,
