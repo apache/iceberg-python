@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import datetime
+import json
 import os
 import uuid
 from pathlib import PosixPath
@@ -22,6 +23,7 @@ from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 from click.testing import CliRunner
 from pytest_mock import MockFixture
@@ -844,6 +846,49 @@ def test_json_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
 
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "schema", "default.doesnotexist"])
+    assert result.exit_code == 1
+    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
+
+
+def test_json_files(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    table = catalog.create_table(identifier=TEST_TABLE_IDENTIFIER, schema=TEST_TABLE_SCHEMA)
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["--output=json", "files", "default.my_table"])
+    assert result.exit_code == 0
+    assert json.loads(result.output) == []
+
+    arrow_table = pa.Table.from_pylist([{"x": 1, "y": 2, "z": 3}], schema=table.schema().as_arrow())
+    table.append(arrow_table)
+    first_snapshot = table.current_snapshot()
+    table.append(arrow_table)
+    current_snapshot = table.current_snapshot()
+    assert first_snapshot is not None and current_snapshot is not None
+    data_files = {task.file.file_path for task in table.scan().plan_files()}
+    assert len(data_files) == 2
+
+    result = runner.invoke(run, ["--output=json", "files", "default.my_table"])
+    assert result.exit_code == 0
+    snapshots = json.loads(result.output)
+    assert [(s["snapshot_id"], s["schema_id"], s["manifest_list"]) for s in snapshots] == [
+        (current_snapshot.snapshot_id, current_snapshot.schema_id, current_snapshot.manifest_list)
+    ]
+    assert len(snapshots[0]["manifests"]) == 2
+    assert {path for manifest in snapshots[0]["manifests"] for path in manifest["data_files"]} == data_files
+
+    result = runner.invoke(run, ["--output=json", "files", "--history", "default.my_table"])
+    assert result.exit_code == 0
+    snapshots = json.loads(result.output)
+    assert [s["snapshot_id"] for s in snapshots] == [first_snapshot.snapshot_id, current_snapshot.snapshot_id]
+    assert [len(manifest["data_files"]) for manifest in snapshots[0]["manifests"]] == [1]
+
+
+def test_json_files_does_not_exists(catalog: InMemoryCatalog) -> None:
+    # pylint: disable=unused-argument
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["--output=json", "files", "default.doesnotexist"])
     assert result.exit_code == 1
     assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
 

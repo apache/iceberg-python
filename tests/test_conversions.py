@@ -684,6 +684,11 @@ def test_json_single_deserialization_with_nano_precision(
     assert conversions.from_json(primitive_type, json_val) == expected
 
 
+def test_json_float_is_read_as_float32() -> None:
+    assert conversions.from_json(FloatType(), 22.27) == 22.270000457763672
+    assert conversions.from_json(DoubleType(), 22.27) == 22.27
+
+
 def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:
     with pytest.raises(ValueError, match=r"offset must be \+00:00"):
         conversions.from_json(TimestamptzNanoType(), "2007-12-03T10:15:30+01:00")
