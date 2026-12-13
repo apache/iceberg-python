@@ -1736,7 +1736,10 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             lower = _from_byte_buffer(field.field_type, lower_bytes)
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
-            if lower != literal.value or upper != literal.value:
+            # Use signed-zero-aware equality: Python treats 0.0 == -0.0, but a
+            # single-literal In is rewritten to EqualTo, and PyArrow distinguishes them.
+            literal_set = {literal.value}
+            if not _in_literal_set(lower, literal_set) or not _in_literal_set(upper, literal_set):
                 return ROWS_MIGHT_NOT_MATCH
             else:
                 return ROWS_MUST_MATCH
