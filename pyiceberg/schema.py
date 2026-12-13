@@ -1530,10 +1530,12 @@ def prune_columns(schema: Schema, selected: set[int], select_full_types: bool = 
         The pruned schema.
     """
     result = visit(schema.as_struct(), _PruneColumnsVisitor(selected, select_full_types))
+    pruned = result or StructType()
+    retained_field_ids = index_by_id(pruned)
     return Schema(
-        *(result or StructType()).fields,
+        *pruned.fields,
         schema_id=schema.schema_id,
-        identifier_field_ids=list(selected.intersection(schema.identifier_field_ids)),
+        identifier_field_ids=[field_id for field_id in schema.identifier_field_ids if field_id in retained_field_ids],
     )
 
 
