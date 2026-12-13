@@ -2167,7 +2167,7 @@ class StaticTable(Table):
             lines = stream.read().decode("utf-8").splitlines()
 
         content = lines[0] if lines else ""
-        if content.endswith(".metadata.json"):
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
             return f"{metadata_dir}/v{content}.metadata.json"

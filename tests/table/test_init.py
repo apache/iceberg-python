@@ -856,6 +856,19 @@ def test_static_table_version_hint_same_as_table(
         assert static_table.metadata == table_v2.metadata
 
 
+def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    metadata_location = metadata_dir / f"{uuid.uuid4()}.metadata.json.gz"
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text(metadata_location.name, encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == str(metadata_location)
+    assert static_table.metadata == table_v2.metadata
+
+
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
     # Fails on Windows if the locations are built with os.path.join
     table_root = f"file://{tmp_path}"
