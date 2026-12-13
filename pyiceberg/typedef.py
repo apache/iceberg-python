@@ -24,6 +24,7 @@ from datetime import date, datetime, time
 from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Generic,
     Literal,
@@ -39,7 +40,7 @@ from typing import (
 )
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, RootModel
+from pydantic import BaseModel, BeforeValidator, ConfigDict, RootModel
 
 if TYPE_CHECKING:
     from pyiceberg.expressions.literals import Literal as IcebergLiteral
@@ -117,6 +118,18 @@ class StructProtocol(Protocol):  # pragma: no cover
         """Assign a value to a StructProtocol."""
 
 
+class ArrowStreamExportable(Protocol):  # pragma: no cover
+    """Any object implementing the Arrow PyCapsule stream interface.
+
+    Covers pa.Table, pa.RecordBatchReader, and third-party producers
+    (polars, arro3, nanoarrow, ...) without depending on any of them.
+    """
+
+    @abstractmethod
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        """Export the object as an Arrow C stream PyCapsule."""
+
+
 class IcebergBaseModel(BaseModel):
     """
     This class extends the Pydantic BaseModel to set default values by overriding them.
@@ -161,6 +174,15 @@ T = TypeVar("T")
 S = TypeVar("S")
 
 
+def _empty_if_none(factory: Callable[[], Any]) -> BeforeValidator:
+    return BeforeValidator(lambda v: factory() if v is None else v)
+
+
+# A JSON null is read as an empty list / map, like Java's `hasNonNull`
+NullableList = Annotated[list[T], _empty_if_none(list)]
+NullableProperties = Annotated[Properties, _empty_if_none(dict)]
+
+
 class IcebergRootModel(RootModel[T], Generic[T]):
     """
     This class extends the Pydantic BaseModel to set default values by overriding them.
@@ -196,7 +218,9 @@ class Record(StructProtocol):
         field_names = {field.name for field in struct.fields}
         if unknown_fields := arguments.keys() - field_names:
             raise TypeError(f"Unexpected {cls.__name__} fields: {', '.join(sorted(unknown_fields))}")
-        return cls(*[arguments[field.name] if field.name in arguments else field.initial_default for field in struct.fields])
+        return cls(
+            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields]
+        )
 
     def __init__(self, *data: Any) -> None:
         self._data = list(data)

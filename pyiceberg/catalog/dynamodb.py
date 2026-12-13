@@ -91,6 +91,7 @@ DYNAMODB_NAMESPACE_GSI = "namespace-identifier"
 DYNAMODB_PAY_PER_REQUEST = "PAY_PER_REQUEST"
 
 DYNAMODB_TABLE_NAME = "table-name"
+DYNAMODB_TABLE_NAME_JAVA = "dynamodb.table-name"
 DYNAMODB_TABLE_NAME_DEFAULT = "iceberg"
 
 PROPERTY_KEY_PREFIX = "p."
@@ -140,7 +141,10 @@ class DynamoDbCatalog(MetastoreCatalog):
                 )
             self.dynamodb = session.client(DYNAMODB_CLIENT)
 
-        self.dynamodb_table_name = self.properties.get(DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_DEFAULT)
+        self.dynamodb_table_name = (
+            get_first_property_value(self.properties, DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_JAVA)
+            or DYNAMODB_TABLE_NAME_DEFAULT
+        )
         self._ensure_catalog_table_exists_or_create()
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
