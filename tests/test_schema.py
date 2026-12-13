@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import Callable
 from textwrap import dedent
 from typing import Any
 
@@ -1419,6 +1420,73 @@ def test_update_column_allows_non_spec_promotions(table_v2: Table) -> None:
     current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(15), required=False))
     with pytest.raises(ValidationError, match=r"^Cannot change column type: aCol: fixed\[15\] -> uuid$"):
         UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+
+
+@pytest.mark.parametrize(
+    "current_type, new_type, current_default, new_default",
+    [
+        (StringType(), BinaryType(), "2024", b"2024"),
+        (StringType(), BinaryType(), "abc", b"abc"),
+        (StringType(), BinaryType(), "\u00e9", b"\xc3\xa9"),
+        (BinaryType(), StringType(), b"hi", "hi"),
+    ],
+)
+def test_update_column_keeps_default_value_between_string_and_binary(
+    table_v3: Table, current_type: IcebergType, new_type: IcebergType, current_default: Any, new_default: Any
+) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1,
+            name="aCol",
+            field_type=current_type,
+            required=False,
+            initial_default=current_default,
+            write_default=current_default,
+        )
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", new_type)._apply()
+
+    field = applied.find_field("aCol")
+    assert field.field_type == new_type
+    assert field.initial_default == new_default
+    assert field.write_default == new_default
+
+
+@pytest.mark.parametrize(
+    "pending_update",
+    [
+        lambda update: update.rename_column("aCol", "bCol"),
+        lambda update: update.update_column("aCol", doc="a doc"),
+        lambda update: update.make_column_optional("aCol"),
+    ],
+    ids=["rename", "doc", "optional"],
+)
+def test_update_column_keeps_default_value_after_pending_update(
+    table_v3: Table, pending_update: Callable[[UpdateSchema], UpdateSchema]
+) -> None:
+    current_schema = Schema(
+        NestedField(field_id=1, name="aCol", field_type=StringType(), required=True, initial_default="ab", write_default="ab")
+    )
+
+    update = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema)
+    applied = pending_update(update).update_column("aCol", BinaryType())._apply()
+
+    field = applied.find_field(1)
+    assert field.field_type == BinaryType()
+    assert field.initial_default == b"ab"
+    assert field.write_default == b"ab"
+
+
+def test_update_column_rejects_binary_default_that_is_not_utf8(table_v3: Table) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1, name="aCol", field_type=BinaryType(), required=False, initial_default=b"\xff", write_default=b"\xff"
+        )
+    )
+
+    with pytest.raises(ValueError, match="is not valid UTF-8"):
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", StringType())
 
 
 # decimal(P,S) Fixed-point decimal; precision P, scale S -> Scale is fixed [1],
