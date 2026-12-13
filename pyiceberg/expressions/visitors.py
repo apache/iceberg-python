@@ -556,6 +556,13 @@ def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
     return from_bytes(field_type, val)
 
 
+def _in_literal_set(value: Any, literals: set[Any]) -> bool:
+    """Check set membership, treating -0.0 and 0.0 as different values like PyArrow's is_in does."""
+    if isinstance(value, float) and value == 0.0:
+        return any(lit == 0.0 and math.copysign(1.0, lit) == math.copysign(1.0, value) for lit in literals)
+    return value in literals
+
+
 class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
     partition_fields: list[PartitionFieldSummary]
     partition_filter: BooleanExpression
@@ -1783,12 +1790,12 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if lower_bytes is not None and upper_bytes is not None:
             # similar to the implementation in eq, first check if the lower bound is in the set
             lower = _from_byte_buffer(field.field_type, lower_bytes)
-            if lower not in literals:
+            if not _in_literal_set(lower, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
             # check if the upper bound is in the set
             upper = _from_byte_buffer(field.field_type, upper_bytes)
-            if upper not in literals:
+            if not _in_literal_set(upper, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
             # finally check if the lower bound and the upper bound are equal
