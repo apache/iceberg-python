@@ -299,7 +299,7 @@ def test_create_namespace_if_not_exists(test_catalog: Catalog, database_name: st
     assert (database_name,) in test_catalog.list_namespaces()
 
 
-def test_create_namespace_with_comment_and_location(test_catalog: Catalog, database_name: str) -> None:
+def test_create_namespace_with_comment_and_location(test_catalog: Catalog, glue: boto3.client, database_name: str) -> None:
     test_location = get_s3_path(get_bucket_name(), database_name)
     test_properties = {
         "comment": "this is a test description",
@@ -311,6 +311,7 @@ def test_create_namespace_with_comment_and_location(test_catalog: Catalog, datab
     properties = test_catalog.load_namespace_properties(database_name)
     assert properties["comment"] == "this is a test description"
     assert properties["location"] == test_location
+    assert glue.get_database(Name=database_name)["Database"]["Description"] == "this is a test description"
 
 
 def test_list_namespaces(test_catalog: Catalog, database_list: list[str]) -> None:
@@ -363,7 +364,7 @@ def test_load_default_namespace_properties(test_catalog: Catalog, glue: boto3.cl
     assert listed_properties == {}
 
 
-def test_update_namespace_properties(test_catalog: Catalog, database_name: str) -> None:
+def test_update_namespace_properties(test_catalog: Catalog, glue: boto3.client, database_name: str) -> None:
     warehouse_location = get_s3_path(get_bucket_name())
     test_properties = {
         "comment": "this is a test description",
@@ -384,6 +385,7 @@ def test_update_namespace_properties(test_catalog: Catalog, database_name: str) 
         else:
             assert k in update_report.removed
     assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert glue.get_database(Name=database_name)["Database"]["Description"] == "updated test description"
 
 
 def test_commit_table_update_schema(

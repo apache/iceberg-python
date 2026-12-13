@@ -473,9 +473,14 @@ class NestedField(IcebergType):
         super().__init__(**data)
         self._initial_default_value = None
         if self.initial_default is not None:
-            from pyiceberg.expressions.literals import literal
+            from pyiceberg.expressions.literals import TimestampNanoLiteral, literal
 
-            self._initial_default_value = literal(self.initial_default).to(self.field_type).value
+            default_literal = (
+                TimestampNanoLiteral(self.initial_default)
+                if isinstance(self.field_type, (TimestampNanoType, TimestamptzNanoType))
+                else literal(self.initial_default)
+            )
+            self._initial_default_value = default_literal.to(self.field_type).value
 
     @property
     def initial_default_value(self) -> Any:

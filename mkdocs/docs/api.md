@@ -150,10 +150,11 @@ catalog.create_table(
     schema=schema,
     partition_spec=partition_spec,
     sort_order=sort_order,
+    properties={"comment": "Bid prices per symbol"},
 )
 ```
 
-When the table is created, all IDs in the schema are re-assigned to ensure uniqueness.
+When the table is created, all IDs in the schema are re-assigned to ensure uniqueness. The `comment` property sets the table's description, which engines such as Spark and Trino read as the table comment, and the same property describes a namespace.
 
 To create a table using a pyarrow schema:
 
@@ -450,7 +451,7 @@ import polars as pl
 tbl.append(pl.DataFrame({"city": ["Groningen"], "lat": [53.21917], "long": [6.56667]}))
 ```
 
-Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one. A streamed batch is never split, so a dataframe that exports one large batch is written as one file.
+Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one.
 
 The stream's schema must match the table's, including nullability. Polars exports every column as optional, so a Polars dataframe cannot be written to a table with required fields.
 
@@ -1209,6 +1210,33 @@ assert tbl.name_mapping() is not None
 assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 ```
 
+## Delete Files
+
+Data files can be removed from the current snapshot by path without rewriting the remaining files. Every path must reference a live data file in the target branch.
+
+| Parameter               | Required? | Type           | Description                                                             |
+| ----------------------- | --------- | -------------- | ----------------------------------------------------------------------- |
+| `file_paths`            | ✔️      | List[str]      | The full paths of the data files to remove                              |
+| `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
+| `branch`                |           | str            | Branch to remove the files from. Defaults to `main`                     |
+
+### Removing files by path
+
+```python
+# Assume an existing Iceberg table object `tbl`
+
+file_paths = [
+    "s3a://warehouse/default/existing-1.parquet",
+]
+
+tbl.delete_files(file_paths=file_paths)
+
+# The files are no longer part of the current snapshot and their rows are not scanned
+```
+
+!!! note "Concurrent changes"
+    A concurrent append is retried against the new snapshot with the same files. If a listed file was removed concurrently, the commit fails with a `ValidationException`; reload the table and retry.
+
 ## Schema evolution
 
 PyIceberg supports full schema evolution through the Python API. It takes care of setting the field-IDs and makes sure that only non-breaking changes are done (can be overridden).
@@ -1541,6 +1569,20 @@ Remove an existing branch:
 table.manage_snapshots().remove_branch("dev").commit()
 ```
 
+#### Scanning a branch or tag
+
+Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
+
+```python
+# Scan the latest snapshot of the dev branch
+table.scan().use_ref("dev").to_arrow()
+
+# Scan the snapshot a tag points to
+table.scan().use_ref("v1.0.0").to_arrow()
+```
+
+Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
+
 #### Fast-forwarding a branch
 
 Fast-forward the `main` branch to the `audit-branch` branch:
@@ -1630,8 +1672,7 @@ table.append(new_rows, branch="audit")
 
 # 2. AUDIT — scan the audit branch and run whatever validation your data-quality contract requires.
 #    Nothing on `main` has changed yet, so readers of `main` still see the pre-write state.
-audit_snapshot_id = table.refs()["audit"].snapshot_id
-audit_data = table.scan(snapshot_id=audit_snapshot_id).to_arrow()
+audit_data = table.scan().use_ref("audit").to_arrow()
 
 assert audit_data.num_rows > 0, "audit branch is empty"
 assert pc.all(pc.greater(audit_data["amount"], 0)).as_py(), \

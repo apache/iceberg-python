@@ -347,6 +347,10 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
     for file in files_to_delete:
         try:
             io.delete(file)
+        except FileNotFoundError:
+            # The file is already gone, for example because a REST catalog server removed it
+            # during the commit. The desired end state is reached, so don't warn about it.
+            logger.debug(f"{file_type.capitalize()} file {file} was already deleted")
         except OSError:
             logger.warning(f"Failed to delete {file_type} file {file}", exc_info=logger.isEnabledFor(logging.DEBUG))
 

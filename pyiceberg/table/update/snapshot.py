@@ -515,7 +515,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         isolation_level = table.metadata.isolation_level(self._isolation_operation)
         conflict_detection_filter = self._predicate if self._predicate != AlwaysFalse() else None
 
-        if isolation_level == IsolationLevel.SERIALIZABLE:
+        if isolation_level == IsolationLevel.SERIALIZABLE and self._conflicts_with_added_data_files():
             _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive)
 
         if self._predicate != AlwaysFalse():
@@ -532,6 +532,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         if self._deleted_data_files:
             _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
             _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this operation."""
+        return True
 
     def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
         project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
@@ -579,6 +583,27 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
     # Reused across retries so the delete is not replanned against a newer head.
     _planned_delete_files: set[DataFile] | None = None
 
+    # The exact files requested by a path-based delete. Unlike a predicate delete, these files
+    # must all be present even when the operation is retried against a newer snapshot.
+    _explicit_delete_files: set[DataFile] | None
+
+    def __init__(
+        self,
+        operation: Operation,
+        transaction: Transaction,
+        io: FileIO,
+        commit_uuid: uuid.UUID | None = None,
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+        explicit_delete_files: set[DataFile] | None = None,
+    ) -> None:
+        super().__init__(operation, transaction, io, commit_uuid, snapshot_properties, branch)
+        self._explicit_delete_files = set(explicit_delete_files) if explicit_delete_files is not None else None
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this path-based delete."""
+        return self._explicit_delete_files is None
+
     def _commit(self) -> UpdatesAndRequirements:
         # Only produce a commit when there is something to delete
         if self.files_affected:
@@ -621,6 +646,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         total_deleted_entries = []
         partial_rewrites_needed = False
         self._deleted_data_files = set()
+        explicit_files = self._explicit_delete_files
 
         # Determine the snapshot to read manifests from for deletion
         # Should be the current tip of the _target_branch
@@ -630,7 +656,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             if snapshot:  # Ensure snapshot is found
                 for manifest_file in snapshot.manifests(io=self._io):
                     if manifest_file.content == ManifestContent.DATA:
-                        if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
+                        if explicit_files is None and not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                             # If the manifest isn't relevant, we can just keep it in the manifest-list
                             existing_manifests.append(manifest_file)
                         else:
@@ -638,12 +664,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                             deleted_entries = []
                             existing_entries = []
                             for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
-                                # On the first plan the predicate decides which files are dropped. On a
-                                # retry the planned set is frozen, so a file is dropped only if it was
-                                # planned for deletion originally. This keeps concurrently added files
-                                # (which the writer never saw) from being dropped when the delete is
-                                # replanned against a newer head under snapshot isolation.
-                                if self._planned_delete_files is not None:
+                                # An explicit delete drops exactly the requested files. A predicate
+                                # delete uses the planned set on retries, so a file is dropped only
+                                # if it was planned originally and concurrently added files survive.
+                                if explicit_files is not None:
+                                    should_delete = entry.data_file in explicit_files
+                                elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
                                 else:
                                     should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
@@ -656,7 +682,8 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
                                     if (
-                                        self._planned_delete_files is None
+                                        explicit_files is None
+                                        and self._planned_delete_files is None
                                         and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
                                     ):
                                         partial_rewrites_needed = True
@@ -674,6 +701,11 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 existing_manifests.append(manifest_file)
                     else:
                         existing_manifests.append(manifest_file)
+
+        if explicit_files is not None:
+            found_paths = {data_file.file_path for data_file in self._deleted_data_files}
+            if missing := {data_file.file_path for data_file in explicit_files} - found_paths:
+                raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
 
         if self._planned_delete_files is None:
             # Freeze the set of files this delete operates on so retries reuse it instead of replanning.
@@ -957,6 +989,16 @@ class UpdateSnapshot:
             io=self._io,
             branch=self._branch,
             snapshot_properties=self._snapshot_properties,
+        )
+
+    def delete_files(self, data_files: set[DataFile]) -> _DeleteFiles:
+        return _DeleteFiles(
+            operation=Operation.DELETE,
+            transaction=self._transaction,
+            io=self._io,
+            branch=self._branch,
+            snapshot_properties=self._snapshot_properties,
+            explicit_delete_files=data_files,
         )
 
 
