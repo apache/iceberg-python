@@ -309,6 +309,23 @@ def test_bind_starts_with_out_of_range_literal(table_schema_simple: Schema, expr
         expression.bind(table_schema_simple)
 
 
+def test_bind_in_out_of_range_literals() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    # Out-of-range literals are dropped, they must not match the type max/min
+    assert In("x", {2147483648, 5}).bind(schema) == BoundEqualTo(
+        BoundReference(schema.find_field(1), schema.accessor_for_field(1)), literal(5)
+    )
+    assert In("x", {-2147483649, 5}).bind(schema) == BoundEqualTo(
+        BoundReference(schema.find_field(1), schema.accessor_for_field(1)), literal(5)
+    )
+    assert NotIn("x", {2147483648, 5}).bind(schema) == BoundNotEqualTo(
+        BoundReference(schema.find_field(1), schema.accessor_for_field(1)), literal(5)
+    )
+    # All literals out of range: nothing can match an In, everything matches a NotIn
+    assert In("x", {2147483648, 2147483649}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {2147483648, -2147483649}).bind(schema) == AlwaysTrue()
+
+
 def test_bind_not_in_equal_term(table_schema_simple: Schema) -> None:
     bound = BoundNotIn(
         BoundReference(table_schema_simple.find_field(1), table_schema_simple.accessor_for_field(1)), {literal("hello")}
