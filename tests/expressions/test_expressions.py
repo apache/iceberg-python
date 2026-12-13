@@ -19,6 +19,7 @@
 import copy
 import pickle
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
 
@@ -62,8 +63,8 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, literal
-from pyiceberg.expressions.visitors import _from_byte_buffer
+from pyiceberg.expressions.literals import Literal, TimeLiteral, TimestampLiteral, literal
+from pyiceberg.expressions.visitors import _from_byte_buffer, bind
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
@@ -789,6 +790,58 @@ def test_not_json_serialization_and_deserialization() -> None:
     not_expr = Not(GreaterThan("a", 22))
     json_str = not_expr.model_dump_json()
     assert json_str == """{"type":"not","child":{"term":"a","type":"gt","value":22}}"""
+
+
+def test_time_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for micros, iso in [
+        (0, "00:00:00"),
+        (36930000000, "10:15:30"),
+        (36930123456, "10:15:30.123456"),
+        (86399999999, "23:59:59.999999"),
+    ]:
+        json_str = EqualTo("time", TimeLiteral(micros)).model_dump_json()
+        assert json_str == f'{{"term":"time","type":"eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundEqualTo)
+        assert bound.literal == TimeLiteral(micros)
+
+
+def test_timestamptz_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for value, iso in [
+        (datetime(2024, 1, 1, tzinfo=UTC), "2024-01-01T00:00:00+00:00"),
+        (datetime(2017, 8, 18, 7, 21, 1, 919234, tzinfo=timezone(timedelta(hours=-7))), "2017-08-18T14:21:01.919234+00:00"),
+    ]:
+        json_str = GreaterThanOrEqual("timestamptz", value).model_dump_json()
+        assert json_str == f'{{"term":"timestamptz","type":"gt-eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundGreaterThanOrEqual)
+        assert bound.literal == literal(value)
+
+
+def test_datetime_json_round_trip_on_timestamp_column(table_schema_with_all_types: Schema) -> None:
+    predicate = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1, tzinfo=UTC))
+
+    # Binding directly drops the zone
+    bound = bind(table_schema_with_all_types, predicate, case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert type(bound.literal) is TimestampLiteral
+    assert bound.literal.value == 1704067200000000
+
+    # The JSON keeps the +00:00 offset, which a timestamp value must not include
+    json_str = predicate.model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00+00:00"}'
+    with pytest.raises(ValueError) as exc_info:
+        bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert str(exc_info.value) == "Zone offset provided, but not expected: 2024-01-01T00:00:00+00:00"
+
+    # A naive datetime still round-trips
+    json_str = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1)).model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00"}'
+    bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert bound.literal == TimestampLiteral(1704067200000000)
 
 
 def test_always_true() -> None:

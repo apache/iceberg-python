@@ -771,6 +771,20 @@ class IdentityTransform(Transform[S, S]):
         return lambda v: v
 
 
+_INT_MIN = -(2**31)
+_LONG_MIN = -(2**63)
+
+
+def _truncate_int(value: int) -> int:
+    """Wrap a truncated int to the signed 32-bit range, matching Java overflow."""
+    return (value - _INT_MIN) % (2**32) + _INT_MIN
+
+
+def _truncate_long(value: int) -> int:
+    """Wrap a truncated long to the signed 64-bit range, matching Java overflow."""
+    return (value - _LONG_MIN) % (2**64) + _LONG_MIN
+
+
 class TruncateTransform(Transform[S, S]):
     """A transform for truncating a value to a specified width.
 
@@ -877,9 +891,10 @@ class TruncateTransform(Transform[S, S]):
 
     def transform(self, source: IcebergType) -> Callable[[S | None], S | None]:
         if isinstance(source, (IntegerType, LongType)):
+            wrap = _truncate_int if isinstance(source, IntegerType) else _truncate_long
 
             def truncate_func(v: Any) -> Any:
-                return v - v % self._width
+                return wrap(v - v % self._width)
 
         elif isinstance(source, (StringType, BinaryType)):
 
