@@ -17,6 +17,7 @@
 # pylint:disable=redefined-outer-name
 
 import datetime as dt
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import Any
@@ -153,11 +154,11 @@ class FooBoundBooleanExpressionVisitor(BoundBooleanExpressionVisitor[list[str]])
     def __init__(self) -> None:
         self.visit_history: list[str] = []
 
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> list[str]:
+    def visit_in(self, term: BoundTerm, literals: Collection[Any]) -> list[str]:
         self.visit_history.append("IN")
         return self.visit_history
 
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> list[str]:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[Any]) -> list[str]:
         self.visit_history.append("NOT_IN")
         return self.visit_history
 
