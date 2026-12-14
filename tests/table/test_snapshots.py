@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name,eval-used
+import gc
 import re
 import uuid
+import weakref
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -27,8 +29,9 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.expressions import AlwaysFalse
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -131,6 +134,16 @@ def test_deserialize_summary_with_properties() -> None:
     summary = Summary.model_validate_json("""{"operation": "append", "property": "yes"}""")
     assert summary.operation == Operation.APPEND
     assert summary.additional_properties == {"property": "yes"}
+
+
+def test_summary_as_mapping() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3", "total-records": "3"})
+    assert list(summary) == ["operation", "added-records", "total-records"]
+    assert list(summary.keys()) == ["operation", "added-records", "total-records"]
+    assert dict(summary) == {"operation": Operation.APPEND, "added-records": "3", "total-records": "3"}
+    assert "added-records" in summary
+    assert "operation" in summary
+    assert "deleted-records" not in summary
 
 
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
@@ -245,6 +258,60 @@ def test_snapshot_summary_collector(table_schema_simple: Schema) -> None:
         "added-data-files": "1",
         "added-files-size": "1234",
         "added-records": "100",
+    }
+
+
+def test_snapshot_summary_collector_dv_content_size(table_schema_simple: Schema) -> None:
+    ssc = SnapshotSummaryCollector()
+    dv = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PUFFIN,
+        record_count=5,
+        file_size_in_bytes=1000,
+        content_offset=4,
+        content_size_in_bytes=20,
+        partition=Record(),
+    )
+    ssc.add_file(dv, schema=table_schema_simple)
+    ssc.remove_file(dv, schema=table_schema_simple)
+
+    summary = ssc.build()
+    assert summary["added-files-size"] == "20"
+    assert summary["removed-files-size"] == "20"
+
+
+def test_snapshot_summary_collector_dvs(table_schema_simple: Schema) -> None:
+    ssc = SnapshotSummaryCollector()
+    pos_delete = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PARQUET,
+        record_count=3,
+        file_size_in_bytes=10,
+        partition=Record(),
+    )
+    dv = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PUFFIN,
+        record_count=5,
+        file_size_in_bytes=1000,
+        content_offset=4,
+        content_size_in_bytes=20,
+        partition=Record(),
+    )
+    ssc.add_file(pos_delete, schema=table_schema_simple)
+    ssc.add_file(dv, schema=table_schema_simple)
+    ssc.remove_file(dv, schema=table_schema_simple)
+
+    assert ssc.build() == {
+        "added-files-size": "30",
+        "removed-files-size": "20",
+        "added-delete-files": "2",
+        "removed-delete-files": "1",
+        "added-position-delete-files": "1",
+        "added-dvs": "1",
+        "removed-dvs": "1",
+        "added-position-deletes": "8",
+        "removed-position-deletes": "5",
     }
 
 
@@ -371,6 +438,33 @@ def test_merge_snapshot_summaries_empty() -> None:
             "total-equality-deletes": "0",
         },
     )
+
+
+def test_merge_snapshot_summaries_empty_previous_summary_writes_no_totals() -> None:
+    # A previous snapshot without a summary has no totals to build on (Java emits no total-* keys either)
+    actual = update_snapshot_summaries(
+        Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"}),
+        previous_summary={},
+    )
+    assert actual == Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"})
+
+
+def test_append_to_snapshot_without_summary_writes_no_totals(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    tbl = catalog.create_table("default.no_summary_parent", schema)
+    data = pa.table({"x": pa.array([1, 2, 3], pa.int32())}, schema=pa.schema([pa.field("x", pa.int32())]))
+    tbl.append(data)
+    assert tbl.current_snapshot().summary["total-records"] == "3"  # type: ignore
+
+    # The summary is optional in v1, so the parent snapshot may not have one
+    parent = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [parent]})
+    tbl.append(data)
+
+    summary = tbl.current_snapshot().summary  # type: ignore
+    assert summary["added-records"] == "3"  # type: ignore
+    assert not any(key.startswith("total-") for key in summary.additional_properties)  # type: ignore
 
 
 def test_merge_snapshot_summaries_new_summary() -> None:
@@ -704,6 +798,45 @@ def test_snapshot_producer_bounded_metadata_access(table_v2: Table) -> None:
             f"_MergeAppendFiles.__init__ made {merge_init - fast_init} extra update_table_metadata "
             "calls over its superclass; expected 1 (hoisted)"
         )
+
+
+def test_append_snapshot_producer_defaults_to_merge_append(table_v2: Table) -> None:
+    from pyiceberg.table.update.snapshot import _MergeAppendFiles
+
+    append = table_v2.transaction()._append_snapshot_producer({})
+
+    assert type(append) is _MergeAppendFiles
+
+
+def test_append_snapshot_producer_uses_fast_append_when_manifest_merge_disabled(table_v2: Table) -> None:
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    transaction = table_v2.transaction()
+    transaction.set_properties({"commit.manifest-merge.enabled": "false"})
+
+    append = transaction._append_snapshot_producer({})
+
+    assert type(append) is _FastAppendFiles
+
+
+def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(table_v2: Table) -> None:
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        producer = table_v2.transaction().update_snapshot().overwrite()
+        spec_id = table_v2.spec().spec_id
+        partition_filters = producer.partition_filters
+        assert partition_filters[spec_id] is AlwaysFalse()
+        producer._build_manifest_evaluator(spec_id)
+        producer_ref = weakref.ref(producer)
+
+        del producer
+
+        assert producer_ref() is None
+        assert partition_filters[spec_id] is AlwaysFalse()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @pytest.fixture

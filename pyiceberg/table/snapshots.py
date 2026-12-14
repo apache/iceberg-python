@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +27,7 @@ from pydantic import Field, PrivateAttr, model_serializer
 
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.io import FileIO
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestFile, _manifests
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestFile, _manifests
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 
@@ -47,6 +47,8 @@ ADDED_RECORDS = "added-records"
 DELETED_DATA_FILES = "deleted-data-files"
 DELETED_RECORDS = "deleted-records"
 ADDED_EQUALITY_DELETE_FILES = "added-equality-delete-files"
+ADDED_DVS = "added-dvs"
+REMOVED_DVS = "removed-dvs"
 REMOVED_DELETE_FILES = "removed-delete-files"
 REMOVED_EQUALITY_DELETES = "removed-equality-deletes"
 REMOVED_EQUALITY_DELETE_FILES = "removed-equality-delete-files"
@@ -96,6 +98,15 @@ class IsolationLevel(StrEnum):
     SNAPSHOT = "snapshot"
 
 
+def _content_size_in_bytes(data_file: DataFile) -> int:
+    """Return the size of the DV blob for deletion vectors, otherwise the file size."""
+    if data_file.content == DataFileContent.POSITION_DELETES and data_file.file_format == FileFormat.PUFFIN:
+        if data_file.content_size_in_bytes is None:
+            raise ValueError(f"Deletion vector is missing content_size_in_bytes: {data_file.file_path}")
+        return data_file.content_size_in_bytes
+    return data_file.file_size_in_bytes
+
+
 class UpdateMetrics:
     added_file_size: int
     removed_file_size: int
@@ -105,6 +116,8 @@ class UpdateMetrics:
     removed_eq_delete_files: int
     added_pos_delete_files: int
     removed_pos_delete_files: int
+    added_dvs: int
+    removed_dvs: int
     added_delete_files: int
     removed_delete_files: int
     added_records: int
@@ -123,6 +136,8 @@ class UpdateMetrics:
         self.removed_eq_delete_files = 0
         self.added_pos_delete_files = 0
         self.removed_pos_delete_files = 0
+        self.added_dvs = 0
+        self.removed_dvs = 0
         self.added_delete_files = 0
         self.removed_delete_files = 0
         self.added_records = 0
@@ -133,14 +148,17 @@ class UpdateMetrics:
         self.removed_eq_deletes = 0
 
     def add_file(self, data_file: DataFile) -> None:
-        self.added_file_size += data_file.file_size_in_bytes
+        self.added_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.added_data_files += 1
             self.added_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.added_delete_files += 1
-            self.added_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.added_dvs += 1
+            else:
+                self.added_pos_delete_files += 1
             self.added_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.added_delete_files += 1
@@ -150,14 +168,17 @@ class UpdateMetrics:
             raise ValueError(f"Unknown data file content: {data_file.content}")
 
     def remove_file(self, data_file: DataFile) -> None:
-        self.removed_file_size += data_file.file_size_in_bytes
+        self.removed_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.removed_data_files += 1
             self.deleted_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.removed_delete_files += 1
-            self.removed_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.removed_dvs += 1
+            else:
+                self.removed_pos_delete_files += 1
             self.removed_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.removed_delete_files += 1
@@ -178,6 +199,8 @@ class UpdateMetrics:
         set_when_positive(properties, self.removed_pos_delete_files, REMOVED_POSITION_DELETE_FILES)
         set_when_positive(properties, self.added_delete_files, ADDED_DELETE_FILES)
         set_when_positive(properties, self.removed_delete_files, REMOVED_DELETE_FILES)
+        set_when_positive(properties, self.added_dvs, ADDED_DVS)
+        set_when_positive(properties, self.removed_dvs, REMOVED_DVS)
         set_when_positive(properties, self.added_records, ADDED_RECORDS)
         set_when_positive(properties, self.deleted_records, DELETED_RECORDS)
         set_when_positive(properties, self.added_pos_deletes, ADDED_POSITION_DELETES)
@@ -222,6 +245,17 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return the number of keys in the summary."""
         # Operation is required
         return 1 + len(self._additional_properties)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the keys of the summary, like a map."""
+        yield "operation"
+        yield from self._additional_properties
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether the key is in the summary."""
+        if isinstance(key, str) and key.lower() == "operation":
+            return True
+        return key in self._additional_properties
 
     @model_serializer
     def ser_model(self) -> dict[str, str]:
@@ -372,7 +406,9 @@ def update_snapshot_summaries(summary: Summary, previous_summary: Mapping[str, s
     if summary.operation not in {Operation.APPEND, Operation.OVERWRITE, Operation.DELETE}:
         raise ValueError(f"Operation not implemented: {summary.operation}")
 
-    if not previous_summary:
+    # No previous snapshot (None) starts the totals at zero. A previous snapshot without a summary
+    # (an empty mapping) carries no totals to build on, so none are written, like Java's SnapshotProducer.
+    if previous_summary is None:
         previous_summary = {
             TOTAL_DATA_FILES: "0",
             TOTAL_DELETE_FILES: "0",
