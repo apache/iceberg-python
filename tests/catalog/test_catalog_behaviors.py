@@ -821,6 +821,38 @@ def test_concurrent_commit_table(catalog: Catalog, table_schema_nested: Schema, 
             update.add_column(path="c", field_type=IntegerType())
 
 
+def test_stale_update_spec_rejects_name_of_concurrently_added_column(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    stale_table = catalog.create_table(test_table_identifier, table_schema_simple)
+
+    with catalog.load_table(test_table_identifier).update_schema() as update:
+        update.add_column(path="bar_bucket", field_type=LongType())
+
+    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"):
+        with stale_table.update_spec() as update:
+            update.add_field("bar", BucketTransform(4), "bar_bucket")
+
+    assert catalog.load_table(test_table_identifier).spec() == UNPARTITIONED_PARTITION_SPEC
+
+
+def test_stale_update_schema_rejects_name_of_concurrently_added_partition_field(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    stale_table = catalog.create_table(test_table_identifier, table_schema_simple)
+
+    with catalog.load_table(test_table_identifier).update_spec() as update:
+        update.add_field("bar", BucketTransform(4), "bar_bucket")
+
+    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"):
+        with stale_table.update_schema() as update:
+            update.add_column(path="bar_bucket", field_type=LongType())
+
+    assert catalog.load_table(test_table_identifier).schema() == table_schema_simple
+
+
 def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema, random_table_identifier: Identifier) -> None:
     namespace = Catalog.namespace_from(random_table_identifier)
     catalog.create_namespace(namespace)
