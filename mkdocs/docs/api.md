@@ -199,6 +199,8 @@ with catalog.create_or_replace_table_transaction(identifier="docs_example.bids",
 
 A replaced table keeps its UUID and snapshot history, field IDs are reused for columns with the same name, and the given properties are merged into the existing ones. Use `replace_table_transaction` to fail with `NoSuchTableError` when the table does not exist.
 
+The replace is not retried: when a concurrent commit writes to a branch the transaction writes to, or assigns IDs the replace also assigns, the commit fails and the written files are deleted.
+
 ## Register a table
 
 To register a table using existing metadata:

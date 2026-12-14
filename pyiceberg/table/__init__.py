@@ -1497,7 +1497,9 @@ class ReplaceTableTransaction(Transaction):
             raise ValueError(f"Unsupported table format version: {format_version}")
         if base.format_version == 1 and not base.spec().is_unpartitioned():
             # TODO: support Java's v1 path, which keeps the current partition fields (as void transforms if dropped)
-            raise ValueError("Replacing a partitioned v1 table is not supported, upgrade it to format version 2 first")
+            raise ValueError(
+                "Replacing a partitioned v1 table is not supported, upgrade it to format version 2 before the replace"
+            )
         if format_version == 1 and not partition_spec.is_unpartitioned():
             raise ValueError("Partitioning a v1 table in a replace is not supported, set format-version to 2")
         schema.check_format_version_compatibility(format_version)
@@ -1567,12 +1569,12 @@ class ReplaceTableTransaction(Transaction):
     def commit_transaction(self) -> Table:
         """Commit the replacement to the catalog.
 
-        Like Java's UpdateRequirements.forReplaceTable, the main branch and current IDs are overwritten
-        regardless of concurrent changes; only the table identity and, when new IDs are assigned, the last
-        assigned IDs are asserted.
+        Like Java's UpdateRequirements.forReplaceTable, the current schema, spec and sort order are overwritten
+        regardless of concurrent changes; the table identity and, when new IDs are assigned, the last assigned IDs
+        are asserted.
 
-        Each branch written in the transaction is also asserted, so a concurrent commit to it fails the replace
-        instead of being dropped from the branch.
+        Unlike Java, each branch written in the transaction is also asserted (main, when data is written), so a
+        concurrent commit to it fails the replace instead of being dropped from the branch.
 
         Returns:
             The table with the updates applied.
