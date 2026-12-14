@@ -24,7 +24,7 @@ from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -672,6 +672,43 @@ def test_upsert_with_struct_field_as_join_key(catalog: Catalog) -> None:
         pa.lib.ArrowNotImplementedError, match="Keys of type struct<sub1: large_string not null, sub2: large_string not null>"
     ):
         _ = tbl.upsert(update_data, join_cols=["nested_type"])
+
+
+def test_create_match_filter_null_keys() -> None:
+    single = pa.table({"k": pa.array(["a", None], type=pa.string())})
+    assert create_match_filter(single, ["k"]) == Or(IsNull("k"), In("k", ["a"]))
+    assert create_match_filter(pa.table({"k": pa.array([None], type=pa.string())}), ["k"]) == IsNull("k")
+
+    composite = pa.table({"k": pa.array([None], type=pa.string()), "j": [1]})
+    assert create_match_filter(composite, ["k", "j"]) == And(IsNull("k"), EqualTo("j", 1))
+
+
+def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_null_join_keys"
+    _drop_table(catalog, identifier)
+
+    schema = pa.schema([("k", pa.string()), ("j", pa.int64()), ("v", pa.int64())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": None, "j": 2, "v": 2}], schema=schema))
+
+    def rows() -> list[dict[str, object]]:
+        return sorted(table.scan().to_arrow().to_pylist(), key=lambda r: (str(r["k"]), str(r["j"])))
+
+    # single join column: the null key matches and is updated
+    result = table.upsert(pa.Table.from_pylist([{"k": None, "j": 2, "v": 9}], schema=schema), join_cols=["k"])
+    assert (result.rows_updated, result.rows_inserted) == (1, 0)
+
+    # composite key with a null part: unchanged row is skipped, new key is inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": "b", "j": None, "v": 3}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (0, 1)
+    assert rows() == [
+        {"k": None, "j": 2, "v": 9},
+        {"k": "a", "j": None, "v": 1},
+        {"k": "b", "j": None, "v": 3},
+    ]
 
 
 def test_upsert_with_nulls(catalog: Catalog) -> None:
