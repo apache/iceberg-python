@@ -225,17 +225,28 @@ def test_validate_deleted_data_files_raises_on_conflict(
     oldest_snapshot = table.snapshots()[0]
     newest_snapshot = cast(Snapshot, table.current_snapshot())
 
-    class DummyEntry:
-        snapshot_id = 123
+    entries = [
+        ManifestEntry.from_args(
+            status=ManifestEntryStatus.DELETED,
+            snapshot_id=123,
+            data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
+        )
+        for name in ("a", "b")
+    ]
 
-    with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter([DummyEntry()])):
-        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
+    with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter(entries)):
+        with pytest.raises(ValidationException) as exc_info:
             _validate_deleted_data_files(
                 table=table,
                 starting_snapshot=newest_snapshot,
-                data_filter=None,
+                data_filter=EqualTo("x", 1),
                 parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
+
+    assert str(exc_info.value) == (
+        f"Found conflicting deleted files that can contain records matching {EqualTo('x', 1)}: "
+        "['s3://bucket/a.parquet', 's3://bucket/b.parquet']"
+    )
 
 
 def test_validate_data_files_exist_raises_on_conflict_in_nan_partition(
@@ -384,17 +395,28 @@ def test_validate_added_data_files_raises_on_conflict(
     oldest_snapshot = table.snapshots()[0]
     newest_snapshot = cast(Snapshot, table.current_snapshot())
 
-    class DummyEntry:
-        snapshot_id = 123
+    entries = [
+        ManifestEntry.from_args(
+            status=ManifestEntryStatus.ADDED,
+            snapshot_id=123,
+            data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
+        )
+        for name in ("a", "b")
+    ]
 
-    with patch("pyiceberg.table.update.validate._added_data_files", return_value=iter([DummyEntry()])):
-        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
+    with patch("pyiceberg.table.update.validate._added_data_files", return_value=iter(entries)):
+        with pytest.raises(ValidationException) as exc_info:
             _validate_added_data_files(
                 table=table,
                 starting_snapshot=newest_snapshot,
-                data_filter=None,
+                data_filter=EqualTo("x", 1),
                 parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
+
+    assert str(exc_info.value) == (
+        f"Found conflicting files that can contain records matching {EqualTo('x', 1)}: "
+        "['s3://bucket/a.parquet', 's3://bucket/b.parquet']"
+    )
 
 
 @pytest.mark.parametrize("operation", [Operation.APPEND, Operation.REPLACE])

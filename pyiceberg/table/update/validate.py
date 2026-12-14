@@ -200,15 +200,14 @@ def _validate_deleted_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_snapshots: set[int] = set()
-    conflicting_entries = False
-    for entry in _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive):
-        conflicting_entries = True
-        if entry.snapshot_id is not None:
-            conflicting_snapshots.add(entry.snapshot_id)
-
-    if conflicting_entries:
-        raise ValidationException(f"Deleted data files were found matching the filter for snapshots {conflicting_snapshots}!")
+    conflicting_paths = [
+        entry.data_file.file_path
+        for entry in _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
+    ]
+    if conflicting_paths:
+        raise ValidationException(
+            f"Found conflicting deleted files that can contain records matching {data_filter}: {conflicting_paths}"
+        )
 
 
 def _validate_data_files_exist(
@@ -347,15 +346,12 @@ def _validate_added_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_snapshots: set[int] = set()
-    conflicting_entries = False
-    for entry in _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive):
-        conflicting_entries = True
-        if entry.snapshot_id is not None:
-            conflicting_snapshots.add(entry.snapshot_id)
-
-    if conflicting_entries:
-        raise ValidationException(f"Added data files were found matching the filter for snapshots {conflicting_snapshots}!")
+    conflicting_paths = [
+        entry.data_file.file_path
+        for entry in _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
+    ]
+    if conflicting_paths:
+        raise ValidationException(f"Found conflicting files that can contain records matching {data_filter}: {conflicting_paths}")
 
 
 def _validate_no_new_delete_files(
