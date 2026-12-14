@@ -33,7 +33,7 @@ from pyiceberg.table import Table, UpsertResult
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.upsert_util import create_match_filter, get_rows_to_update
 from pyiceberg.transforms import DayTransform
-from pyiceberg.types import IntegerType, NestedField, StringType, StructType, TimestampType
+from pyiceberg.types import IntegerType, LongType, NestedField, StringType, StructType, TimestampType
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -196,6 +196,85 @@ def test_merge_scenario_skip_upd_row(catalog: Catalog) -> None:
     expected_inserted = 1
 
     assert_upsert_result(res, expected_updated, expected_inserted)
+
+
+def test_merge_after_adding_a_column(catalog: Catalog) -> None:
+    identifier = "default.test_merge_after_adding_a_column"
+    _drop_table(catalog, identifier)
+
+    df = pa.table({"order_id": [1, 2], "order_type": ["A", "B"]})
+    table = catalog.create_table(identifier, df.schema)
+    table.append(df)
+
+    with table.update_schema() as update:
+        update.add_column("ping", StringType())
+
+    table = catalog.load_table(identifier)
+
+    source_df = pa.table({"order_id": [1], "order_type": ["A"], "ping": ["pong"]})
+    res = table.upsert(df=source_df, join_cols=["order_id"], when_matched_update_all=True)
+
+    assert_upsert_result(res, 1, 0)
+
+
+def test_merge_after_renaming_a_column(catalog: Catalog) -> None:
+    identifier = "default.test_merge_after_renaming_a_column"
+    _drop_table(catalog, identifier)
+
+    df = pa.table({"order_id": [1], "value": ["old"]})
+    table = catalog.create_table(identifier, df.schema)
+    table.append(df)
+
+    with table.update_schema() as update:
+        update.rename_column("value", "renamed")
+
+    table = catalog.load_table(identifier)
+    source_df = pa.table({"order_id": [1], "renamed": pa.array([None], pa.string())})
+    res = table.upsert(df=source_df, join_cols=["order_id"], when_matched_update_all=True)
+
+    assert_upsert_result(res, 1, 0)
+    assert catalog.load_table(identifier).scan().to_arrow()["renamed"].to_pylist() == [None]
+
+
+def test_merge_after_adding_a_struct_child(catalog: Catalog) -> None:
+    identifier = "default.test_merge_after_adding_a_struct_child"
+    _drop_table(catalog, identifier)
+
+    schema = Schema(
+        NestedField(1, "order_id", LongType()),
+        NestedField(2, "details", StructType(NestedField(3, "x", LongType()))),
+    )
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.table({"order_id": [1], "details": pa.array([{"x": 1}], type=pa.struct([("x", pa.int64())]))}))
+
+    with table.update_schema() as update:
+        update.add_column(("details", "y"), StringType())
+
+    table = catalog.load_table(identifier)
+    details_type = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    unchanged = pa.table({"order_id": [1], "details": pa.array([{"x": 1, "y": None}], type=details_type)})
+    res = table.upsert(df=unchanged, join_cols=["order_id"], when_matched_update_all=True)
+    assert_upsert_result(res, 0, 0)
+
+    changed = pa.table({"order_id": [1], "details": pa.array([{"x": 2, "y": "new"}], type=details_type)})
+    res = table.upsert(df=changed, join_cols=["order_id"], when_matched_update_all=True)
+    assert_upsert_result(res, 1, 0)
+    assert catalog.load_table(identifier).scan().to_arrow()["details"].to_pylist() == [{"x": 2, "y": "new"}]
+
+
+def test_merge_float32_update_of_wider_column(catalog: Catalog) -> None:
+    identifier = "default.test_merge_float32_update_of_wider_column"
+    _drop_table(catalog, identifier)
+
+    df = pa.table({"order_id": [1], "order_value": pa.array([16777217], type=pa.float64())})
+    table = catalog.create_table(identifier, df.schema)
+    table.append(df)
+
+    source_df = pa.table({"order_id": [1], "order_value": pa.array([16777216], type=pa.float32())})
+    res = table.upsert(df=source_df, join_cols=["order_id"], when_matched_update_all=True)
+
+    assert_upsert_result(res, 1, 0)
+    assert catalog.load_table(identifier).scan().to_arrow()["order_value"].to_pylist() == [16777216.0]
 
 
 def test_merge_scenario_date_as_key(catalog: Catalog) -> None:
@@ -955,3 +1034,88 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_get_rows_to_update_aligns_columns_by_name() -> None:
+    source = pa.table({"value": [20], "pk": [2]})
+    target = pa.table({"pk": [2], "value": [10]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"value": [20], "pk": [2]}
+
+
+def test_get_rows_to_update_adds_source_columns_missing_from_target() -> None:
+    source = pa.table({"pk": [1], "value": [10], "ping": ["pong"]})
+    target = pa.table({"pk": [1], "value": [10]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": [10], "ping": ["pong"]}
+
+
+def test_get_rows_to_update_promotes_columns_before_comparing() -> None:
+    source = pa.table({"pk": [1], "value": pa.array([16777216], type=pa.float32())})
+    target = pa.table({"pk": [1], "value": pa.array([16777217], type=pa.float64())})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": [16777216.0]}
+
+
+def test_get_rows_to_update_promotes_join_key_types() -> None:
+    source = pa.table({"pk": pa.array([1], type=pa.int32()), "value": ["new"]})
+    target = pa.table({"pk": pa.array([1], type=pa.int64()), "value": ["old"]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "value": ["new"]}
+
+
+def test_get_rows_to_update_raises_when_source_misses_a_column() -> None:
+    source = pa.table({"pk": [1], "name": ["Alice"]})
+    target = pa.table({"pk": [1], "name": ["Alice"], "city": ["SP"]})
+
+    with pytest.raises(ValueError, match="Source is missing columns present in the table: city"):
+        get_rows_to_update(source, target, ["pk"])
+
+
+def test_get_rows_to_update_matches_renamed_columns_by_field_id() -> None:
+    table_schema = Schema(NestedField(1, "pk", LongType()), NestedField(2, "renamed", StringType()))
+    target = pa.Table.from_arrays(
+        [pa.array([1]), pa.array(["old"], type=pa.large_string())],
+        schema=pa.schema(
+            [
+                pa.field("pk", pa.int64(), metadata={b"PARQUET:field_id": b"1"}),
+                pa.field("v", pa.large_string(), metadata={b"PARQUET:field_id": b"2"}),
+            ]
+        ),
+    )
+    source = pa.table({"pk": [1], "renamed": pa.array([None], pa.string())})
+
+    assert get_rows_to_update(source, target, ["pk"], table_schema).to_pydict() == {"pk": [1], "renamed": [None]}
+
+
+def test_get_rows_to_update_handles_timezone_aliases() -> None:
+    source = pa.table({"pk": [1], "ts": pa.array([1], type=pa.timestamp("us", tz="+00:00"))})
+    target = pa.table({"pk": [1], "ts": pa.array([1], type=pa.timestamp("us", tz="UTC"))})
+
+    assert get_rows_to_update(source, target, ["pk"]).num_rows == 0
+
+
+def test_get_rows_to_update_handles_dictionary_columns() -> None:
+    source = pa.table({"pk": [1], "value": pa.array(["a"]).dictionary_encode()})
+    target = pa.table({"pk": [1], "value": ["a"]})
+
+    assert get_rows_to_update(source, target, ["pk"]).num_rows == 0
+
+
+def test_get_rows_to_update_keeps_stored_timestamp_precision() -> None:
+    source = pa.table({"pk": [1], "ts": pa.array([datetime(2000, 1, 1)], type=pa.timestamp("ns"))})
+    target = pa.table({"pk": [1], "ts": pa.array([datetime(2500, 1, 1)], type=pa.timestamp("us"))})
+
+    assert get_rows_to_update(source, target, ["pk"]).num_rows == 1
+
+
+def test_get_rows_to_update_ignores_an_added_struct_child() -> None:
+    source = pa.table({"pk": [1], "value": pa.array([{"a": 1}], type=pa.struct([("a", pa.int64())]))})
+    target = pa.table(
+        {
+            "pk": [1],
+            "value": pa.array([{"a": 1, "b": None}], type=pa.struct([("a", pa.int64()), ("b", pa.string())])),
+        }
+    )
+
+    assert get_rows_to_update(source, target, ["pk"]).num_rows == 0
