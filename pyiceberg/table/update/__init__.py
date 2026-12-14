@@ -413,9 +413,9 @@ def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMeta
 
     existing_schema = base_metadata.schema_by_id(update.schema_.schema_id)
     if existing_schema is not None:
-        # Only raise in case of a discrepancy
+        # Only raise in case of a discrepancy, for example when a concurrent commit took the ID
         if existing_schema != update.schema_:
-            raise ValueError(f"Schema with id {existing_schema.schema_id} already exists: {existing_schema}")
+            raise CommitFailedException(f"Schema with id {existing_schema.schema_id} already exists: {existing_schema}")
 
         # The schema is already there, so there is nothing to add. The update is still recorded so that a
         # following SetCurrentSchemaUpdate(-1) resolves to it.
@@ -456,7 +456,7 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
     for spec in base_metadata.partition_specs:
         # Only raise in case of a discrepancy
         if spec.spec_id == update.spec.spec_id and spec != update.spec:
-            raise ValueError(f"Partition spec with id {spec.spec_id} already exists: {spec}")
+            raise CommitFailedException(f"Partition spec with id {spec.spec_id} already exists: {spec}")
 
     # As in Java, a spec that already exists is neither checked nor added again. The update is still
     # recorded so that a following SetDefaultSpecUpdate(-1) resolves to it.
@@ -683,7 +683,7 @@ def _(update: AddSortOrderUpdate, base_metadata: TableMetadata, context: _TableM
     for sort in base_metadata.sort_orders:
         # Only raise in case of a discrepancy
         if sort.order_id == update.sort_order.order_id and sort != update.sort_order:
-            raise ValueError(f"Sort-order with id {sort.order_id} already exists: {sort}")
+            raise CommitFailedException(f"Sort-order with id {sort.order_id} already exists: {sort}")
 
     # As in Java, a sort order that already exists is neither checked nor added again. The update is
     # still recorded so that a following SetDefaultSortOrderUpdate(-1) resolves to it.

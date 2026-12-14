@@ -1430,7 +1430,8 @@ class _SetFreshIDsReusingBase(_SetFreshIDs):
         counter = itertools.count(last_column_id + 1)
         super().__init__(lambda: next(counter))
         self._names = index_name_by_id(schema)
-        self._base_ids = index_by_name(base_schema)
+        # Only full names: a short name such as `items.x` for `items.element.x` could give two fields the same ID
+        self._base_ids = {name: field_id for field_id, name in index_name_by_id(base_schema).items()}
 
     def _get_and_increment(self, current_id: int) -> int:
         name = self._names[current_id]

@@ -1919,6 +1919,20 @@ def test_lost_response_on_the_final_retry_keeps_the_landed_snapshot(catalog: Cat
     _assert_single_readable_snapshot(catalog, "default.lost_response_final_retry", [{"x": 1}, {"x": 2}, {"x": 3}])
 
 
+def test_lost_response_on_replace_table_keeps_the_landed_snapshot(catalog: Catalog) -> None:
+    """A replace that lands but reports failure succeeds and keeps its files."""
+    catalog.create_namespace("default")
+    catalog.create_table("default.lost_response_replace", schema=_test_schema())
+
+    import pyarrow as pa
+
+    with _commit_outcomes(catalog, "lost"):
+        with catalog.create_or_replace_table_transaction("default.lost_response_replace", _test_schema()) as txn:
+            txn.append(pa.table({"x": [1, 2, 3]}))
+
+    _assert_single_readable_snapshot(catalog, "default.lost_response_replace", [{"x": 1}, {"x": 2}, {"x": 3}])
+
+
 def test_lost_response_on_overwrite_of_an_empty_table_keeps_the_landed_snapshot(catalog: Catalog) -> None:
     """A producer that stages no snapshot must not make the landed-attempt check fail."""
     catalog.create_namespace("default")

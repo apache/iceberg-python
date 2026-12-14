@@ -2734,3 +2734,37 @@ def test_append_record_batch_reader_multifile(
 
     df = spark.table(identifier)
     assert df.count() == expected_rows
+
+
+@pytest.mark.integration
+def test_create_or_replace_table(spark: SparkSession, session_catalog: Catalog) -> None:
+    identifier = "default.test_create_or_replace_table"
+    try:
+        session_catalog.drop_table(identifier)
+    except NoSuchTableError:
+        pass
+    old = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
+    new = pa.table({"id": pa.array([3], pa.int64()), "score": pa.array([0.5])})
+
+    with session_catalog.create_or_replace_table_transaction(identifier, old.schema) as txn:
+        txn.append(old)
+    table = session_catalog.load_table(identifier)
+    old_snapshot_id = table.metadata.current_snapshot_id
+
+    # The REST server rejects the replace after a concurrent column add, and leaves the table unchanged
+    txn = session_catalog.create_or_replace_table_transaction(identifier, new.schema)
+    txn.append(new)
+    session_catalog.load_table(identifier).update_schema().add_column("extra", StringType()).commit()
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+    assert spark.table(identifier).count() == 2
+
+    with session_catalog.create_or_replace_table_transaction(identifier, new.schema) as txn:
+        txn.append(new)
+
+    replaced = session_catalog.load_table(identifier)
+    assert replaced.metadata.table_uuid == table.metadata.table_uuid
+    assert [(f.name, f.field_id) for f in replaced.schema().fields] == [("id", 1), ("score", 4)]
+    assert replaced.scan().to_arrow() == new
+    assert sorted(replaced.scan(snapshot_id=old_snapshot_id).to_arrow()["id"].to_pylist()) == [1, 2]
+    assert [(row.id, row.score) for row in spark.table(identifier).collect()] == [(3, 0.5)]
