@@ -1638,6 +1638,29 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
 
 
+def test_set_properties_format_version_upgrades(table_v1: Table) -> None:
+    transaction = table_v1.transaction()
+    transaction.set_properties({"format-version": "2", "owner": "test"})
+
+    assert transaction.table_metadata.format_version == 2
+    assert transaction.table_metadata.properties["owner"] == "test"
+    assert "format-version" not in transaction.table_metadata.properties
+
+
+def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    transaction.set_properties({"format-version": "2"})
+
+    assert transaction.table_metadata == table_v2.metadata
+    assert transaction._updates == ()
+
+
+@pytest.mark.parametrize("format_version", ["2.0", "two"])
+def test_set_properties_rejects_non_integer_format_version(table_v1: Table, format_version: str) -> None:
+    with pytest.raises(ValueError, match="Could not parse table property format-version to an integer"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
     base_metadata = table_v2.metadata
 
