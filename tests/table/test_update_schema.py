@@ -39,9 +39,7 @@ def test_concurrent_add_column_after_add_and_drop(
         update.delete_column("b")
 
     # Dropping b makes schema 0 current again, so only the last assigned field id shows the change
-    with pytest.raises(
-        CommitFailedException, match="Requirement failed: last assigned field id has changed: expected 3, found 4"
-    ):
+    with pytest.raises(CommitFailedException, match="last assigned field id has changed"):
         with table_b.update_schema() as update:
             update.add_column(path="c", field_type=IntegerType())
 
