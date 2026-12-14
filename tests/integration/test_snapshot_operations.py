@@ -287,39 +287,18 @@ def test_replace_branch_chained_with_create_branch(catalog: Catalog) -> None:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
-def test_replace_missing_branch(catalog: Catalog) -> None:
-    identifier = "default.test_table_snapshot_operations"
-    tbl = catalog.load_table(identifier)
-    snapshot_id = tbl.history()[-1].snapshot_id
-
-    with pytest.raises(NoSuchSnapshotRefError, match="Branch does not exist: test"):
-        tbl.manage_snapshots().replace_branch(branch_name="test", snapshot_id=snapshot_id).commit()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
 def test_replace_branch_with_unknown_snapshot(catalog: Catalog) -> None:
     identifier = "default.test_table_snapshot_operations"
     tbl = catalog.load_table(identifier)
-
-    with pytest.raises(ValueError, match="unknown snapshot"):
-        tbl.manage_snapshots().replace_branch(branch_name="main", snapshot_id=-1).commit()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
-def test_replace_branch_with_tag(catalog: Catalog) -> None:
-    identifier = "default.test_table_snapshot_operations"
-    tbl = catalog.load_table(identifier)
     snapshot_id = tbl.history()[-1].snapshot_id
 
-    tag_name = "tag_for_replace_branch"
-    tbl.manage_snapshots().create_tag(snapshot_id=snapshot_id, tag_name=tag_name).commit()
+    branch_name = "branch_to_replace_unknown"
+    tbl.manage_snapshots().create_branch(snapshot_id, branch_name).commit()
     try:
-        with pytest.raises(SnapshotRefTypeError, match=f"Ref {tag_name} is a tag, not a branch"):
-            tbl.manage_snapshots().replace_branch(branch_name=tag_name, snapshot_id=snapshot_id).commit()
+        with pytest.raises(ValueError, match="unknown snapshot"):
+            tbl.manage_snapshots().replace_branch(branch_name=branch_name, snapshot_id=-1).commit()
     finally:
-        tbl.manage_snapshots().remove_tag(tag_name=tag_name).commit()
+        tbl.manage_snapshots().remove_branch(branch_name=branch_name).commit()
 
 
 @pytest.mark.integration

@@ -1266,11 +1266,7 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             NoSuchSnapshotRefError: If the branch does not exist.
             SnapshotRefTypeError: If the name belongs to a tag.
         """
-        # Stage pending updates so that the transaction metadata reflects earlier operations in the chain
-        self._commit_if_ref_updates_exist()
-
-        ref = self._transaction.table_metadata.refs.get(branch_name)
-        if ref is None:
+        if (ref := self._effective_refs().get(branch_name)) is None:
             raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
         if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
             raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
