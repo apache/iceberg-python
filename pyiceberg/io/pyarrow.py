@@ -2410,10 +2410,16 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 # This can be removed once this has been fixed:
                 # https://github.com/apache/arrow/issues/38809
                 # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
+                if isinstance(list_array, pa.FixedSizeListArray):
+                    array_type = pa.list_(value_array.type, list_array.type.list_size)
+                    buffers = list_array.buffers()[:1]
+                else:
+                    array_type = list_initializer(value_array.type)
+                    buffers = list_array.buffers()[:2]
                 list_array = pa.Array.from_buffers(
-                    list_initializer(value_array.type),
+                    array_type,
                     len(list_array),
-                    list_array.buffers()[:2],
+                    buffers,
                     list_array.null_count,
                     list_array.offset,
                     [value_array],
