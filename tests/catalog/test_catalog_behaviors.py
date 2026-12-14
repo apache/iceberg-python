@@ -508,7 +508,7 @@ def test_replace_v1_table_partitioning(catalog: Catalog, random_table_identifier
 
     # Also when upgrading: Java keeps the current v1 partition fields, which is not supported yet
     for properties in [{}, {TableProperties.FORMAT_VERSION: "2"}]:
-        with pytest.raises(ValueError, match="upgrade it to format version 2 first"):
+        with pytest.raises(ValueError, match="upgrade it to format version 2 before the replace"):
             catalog.replace_table_transaction(random_table_identifier, schema, partition_spec=spec, properties=properties)
 
     # An unpartitioned v1 table has nothing to keep, so it can become partitioned when upgraded to v2
