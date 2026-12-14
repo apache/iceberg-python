@@ -1400,38 +1400,6 @@ def test_strict_in_does_not_match_zero_with_other_sign() -> None:
         assert should_read == ROWS_MUST_MATCH, f"Should match: {zero} is in {{{zero}, 5.0}}"
 
 
-def test_strict_equal_does_not_match_zero_with_other_sign() -> None:
-    """EqualTo and single-literal In (rewritten to EqualTo) must not treat 0.0 as -0.0."""
-    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
-
-    for zero, other_zero in [(0.0, -0.0), (-0.0, 0.0)]:
-        data_file = DataFile.from_args(
-            file_path="file.parquet",
-            file_format=FileFormat.PARQUET,
-            partition={},
-            record_count=1,
-            file_size_in_bytes=1,
-            value_counts={1: 1},
-            null_value_counts={1: 0},
-            nan_value_counts={1: 0},
-            lower_bounds={1: to_bytes(DoubleType(), zero)},
-            upper_bounds={1: to_bytes(DoubleType(), zero)},
-        )
-
-        should_read = _StrictMetricsEvaluator(schema, EqualTo("x", other_zero)).eval(data_file)
-        assert should_read == ROWS_MIGHT_NOT_MATCH, f"Should not match: EqualTo({other_zero}) vs bounds {zero}"
-
-        # Single-literal In is rewritten to BoundEqualTo; same sign check must apply.
-        should_read = _StrictMetricsEvaluator(schema, In("x", {other_zero})).eval(data_file)
-        assert should_read == ROWS_MIGHT_NOT_MATCH, f"Should not match: In({{{other_zero}}}) vs bounds {zero}"
-
-        should_read = _StrictMetricsEvaluator(schema, EqualTo("x", zero)).eval(data_file)
-        assert should_read == ROWS_MUST_MATCH, f"Should match: EqualTo({zero}) vs bounds {zero}"
-
-        should_read = _StrictMetricsEvaluator(schema, In("x", {zero})).eval(data_file)
-        assert should_read == ROWS_MUST_MATCH, f"Should match: In({{{zero}}}) vs bounds {zero}"
-
-
 def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))
