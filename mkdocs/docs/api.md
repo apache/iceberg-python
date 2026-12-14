@@ -874,6 +874,12 @@ readable_metrics: [
 [6.0989]]
 ```
 
+To show all the table's manifest entries across all snapshots, including entries from snapshots that are no longer current:
+
+```python
+table.inspect.all_entries()
+```
+
 ### References
 
 To show a table's known snapshot references:
