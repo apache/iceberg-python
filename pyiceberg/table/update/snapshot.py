@@ -1318,27 +1318,30 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             new_name (str): the desired new name of the branch
         Returns:
             This for method chaining
-        """
-        self._commit_if_ref_updates_exist()
 
+        Raises:
+            ValueError: If the branch is main, or a ref with the new name already exists.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
         if name == MAIN_BRANCH:
             raise ValueError("Cannot rename main branch")
 
-        refs = self._transaction.table_metadata.refs
-        if name not in refs:
-            raise ValueError(f"Branch does not exist: {name}")
-
-        ref = refs[name]
+        refs = self._effective_refs()
+        if (ref := refs.get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {name}")
         if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
-            raise ValueError(f"Ref {name} is not a branch")
-
+            raise SnapshotRefTypeError(f"Ref {name} is a tag, not a branch")
         if new_name in refs:
             raise ValueError(f"Ref {new_name} already exists")
 
-        self.create_branch(ref.snapshot_id, new_name, ref.max_ref_age_ms, ref.max_snapshot_age_ms, ref.min_snapshots_to_keep)
-        self.remove_branch(name)
-
-        return self
+        return self.create_branch(
+            snapshot_id=ref.snapshot_id,
+            branch_name=new_name,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        ).remove_branch(name)
 
     def set_current_snapshot(self, snapshot_id: int | None = None, ref_name: str | None = None) -> ManageSnapshots:
         """Set the current snapshot to a specific snapshot ID or ref.

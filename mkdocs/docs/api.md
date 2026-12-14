@@ -1578,6 +1578,12 @@ Remove an existing branch:
 table.manage_snapshots().remove_branch("dev").commit()
 ```
 
+Rename an existing branch, keeping its snapshot and retention policies (`main` cannot be renamed):
+
+```python
+table.manage_snapshots().rename_branch("dev", "staging").commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
