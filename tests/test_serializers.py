@@ -63,18 +63,11 @@ def test_null_serializer_field() -> None:
     assert expected_json in dumped_json
 
 
-@pytest.mark.parametrize(
-    "location,expected_gzip",
-    [
-        ("s3://bucket/metadata/00000-abc.gz.metadata.json", True),
-        ("s3://bucket/metadata/00000-abc.metadata.json.gz", True),
-        ("s3://bucket/metadata/00000-abc.metadata.json", False),
-    ],
-)
-def test_get_compressor_gzip_names(location: str, expected_gzip: bool) -> None:
+def test_get_compressor_gzip_names() -> None:
+    assert isinstance(Compressor.get_compressor("s3://bucket/metadata/00000-abc.gz.metadata.json"), GzipCompressor)
     # Java also reads the legacy ".metadata.json.gz" name (TableMetadataParser.Codec.fromFileName)
-    compressor = Compressor.get_compressor(location)
-    assert isinstance(compressor, GzipCompressor) if expected_gzip else compressor is NOOP_COMPRESSOR
+    assert isinstance(Compressor.get_compressor("s3://bucket/metadata/00000-abc.metadata.json.gz"), GzipCompressor)
+    assert Compressor.get_compressor("s3://bucket/metadata/00000-abc.metadata.json") is NOOP_COMPRESSOR
 
 
 def test_read_legacy_gz_metadata_name(
