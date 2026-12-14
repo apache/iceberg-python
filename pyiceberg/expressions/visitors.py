@@ -1737,7 +1737,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when X < Min or Max < X because it is not in the range
         field_id = term.ref().field.field_id
 
-        # if the column has any null values, the expression does not match
+        # Null does not match != (unlike Java), keeping delete consistent with scan
         if self._can_contain_nulls(field_id):
             return ROWS_MIGHT_NOT_MATCH
 
