@@ -19,18 +19,11 @@ from __future__ import annotations
 import itertools
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from pyiceberg.conversions import from_bytes
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
-from pyiceberg.manifest import (
-    DataFile,
-    DataFileContent,
-    ManifestContent,
-    ManifestEntryStatus,
-    ManifestFile,
-    PartitionFieldSummary,
-)
+from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile, PartitionFieldSummary
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.snapshots import Snapshot, ancestors_of
 from pyiceberg.types import IcebergType, PrimitiveType
@@ -1055,17 +1048,24 @@ class InspectTable:
         fields = [
             pa.field("file_path", pa.string(), nullable=False),
             pa.field("pos", pa.int64(), nullable=False),
-            pa.field("row", cast(pa.DataType, schema_to_pyarrow(self.tbl.metadata.schema().as_struct())), nullable=True),
+            pa.field("row", schema_to_pyarrow(self.tbl.metadata.schema().as_struct()), nullable=True),
         ]
         partition_type = self.tbl.metadata.specs_struct()
         if partition_type.fields:
-            fields.append(pa.field("partition", cast(pa.DataType, schema_to_pyarrow(partition_type)), nullable=False))
+            fields.append(pa.field("partition", schema_to_pyarrow(partition_type), nullable=False))
         fields.extend(
             [
                 pa.field("spec_id", pa.int32(), nullable=False),
                 pa.field("delete_file_path", pa.string(), nullable=False),
             ]
         )
+        if self.tbl.metadata.format_version >= 3:
+            fields.extend(
+                [
+                    pa.field("content_offset", pa.int64(), nullable=True),
+                    pa.field("content_size_in_bytes", pa.int64(), nullable=True),
+                ]
+            )
         return pa.schema(fields)
 
     def _position_deletes_from_manifest(self, manifest: ManifestFile) -> pa.Table:
@@ -1087,30 +1087,35 @@ class InspectTable:
 
         spec = self.tbl.metadata.specs()[manifest.partition_spec_id]
         include_partition = "partition" in schema.names
-        records = []
-        for entry in manifest.fetch_manifest_entry(io=self.tbl.io, discard_deleted=False):
-            if entry.status == ManifestEntryStatus.DELETED:
-                continue
-
+        include_content_location = "content_offset" in schema.names
+        tables = []
+        for entry in manifest.fetch_manifest_entry(io=self.tbl.io):
             data_file = entry.data_file
             if data_file.content != DataFileContent.POSITION_DELETES:
                 continue
 
             partition = {field.name: data_file.partition[pos] for pos, field in enumerate(spec.fields)}
             for file_path, positions in _read_deletes(self.tbl.io, data_file).items():
-                for pos in positions.to_pylist():
-                    record = {
-                        "file_path": file_path,
-                        "pos": pos,
-                        "row": None,
-                        "spec_id": manifest.partition_spec_id,
-                        "delete_file_path": data_file.file_path,
-                    }
-                    if include_partition:
-                        record["partition"] = partition
-                    records.append(record)
+                num_rows = len(positions)
+                columns = {
+                    "file_path": pa.repeat(pa.scalar(file_path, pa.string()), num_rows),
+                    "pos": positions,
+                    "row": pa.nulls(num_rows, schema.field("row").type),
+                    "spec_id": pa.repeat(pa.scalar(manifest.partition_spec_id, pa.int32()), num_rows),
+                    "delete_file_path": pa.repeat(pa.scalar(data_file.file_path, pa.string()), num_rows),
+                }
+                if include_partition:
+                    columns["partition"] = pa.repeat(pa.scalar(partition, schema.field("partition").type), num_rows)
+                if include_content_location:
+                    columns["content_offset"] = pa.repeat(
+                        pa.scalar(data_file.content_offset, schema.field("content_offset").type), num_rows
+                    )
+                    columns["content_size_in_bytes"] = pa.repeat(
+                        pa.scalar(data_file.content_size_in_bytes, schema.field("content_size_in_bytes").type), num_rows
+                    )
+                tables.append(pa.Table.from_pydict(columns).select(schema.names).cast(schema))
 
-        return pa.Table.from_pylist(records, schema=schema)
+        return pa.concat_tables(tables) if tables else schema.empty_table()
 
     def position_deletes(self, snapshot_id: int | None = None) -> pa.Table:
         """Return position delete records for a snapshot as a PyArrow Table.
@@ -1125,9 +1130,11 @@ class InspectTable:
         Returns:
             pa.Table: A table with columns: ``file_path`` (string), ``pos``
                 (int64), ``row`` (struct, nullable), ``partition`` (struct,
-                only when the table is partitioned), ``spec_id`` (int32), and
-                ``delete_file_path`` (string). Returns an empty table when the
-                table has no snapshots.
+                only when the table is partitioned), ``spec_id`` (int32),
+                ``delete_file_path`` (string), and, for format version 3,
+                ``content_offset`` and ``content_size_in_bytes`` (int64,
+                nullable). Returns an empty table when the table has no
+                snapshots.
         """
         import pyarrow as pa
 
@@ -1135,12 +1142,14 @@ class InspectTable:
             return self._get_position_deletes_schema().empty_table()
 
         snapshot = self._get_snapshot(snapshot_id)
-        results = list(
-            ExecutorFactory.get_or_create().map(
+        results = [
+            result
+            for result in ExecutorFactory.get_or_create().map(
                 self._position_deletes_from_manifest,
                 snapshot.manifests(self.tbl.io, self.tbl.encryption_manager),
             )
-        )
+            if result.num_rows > 0
+        ]
         if not results:
             return self._get_position_deletes_schema().empty_table()
         return pa.concat_tables(results)

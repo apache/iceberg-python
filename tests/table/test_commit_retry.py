@@ -28,7 +28,7 @@ from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownExcept
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
-from pyiceberg.typedef import Record
+from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import DoubleType, LongType, NestedField, StringType
 
 
@@ -612,7 +612,14 @@ def test_file_overwrite_validates_concurrent_file_delete(
 
 
 def commit_partition_position_delete(
-    table: Table, partition: Record, file_path: str, pos: int, row: dict[str, Any] | None = None
+    table: Table,
+    partition: Record,
+    file_path: str,
+    pos: int,
+    row: dict[str, Any] | None = None,
+    content_offset: int | None = None,
+    content_size_in_bytes: int | None = None,
+    manifest_version: TableVersion = 2,
 ) -> None:
     """PyIceberg cannot write delete files, so commit one without path bounds, as other engines write them.
 
@@ -629,6 +636,10 @@ def commit_partition_position_delete(
     class DeleteManifestWriter(ManifestWriterV2):
         def content(self) -> ManifestContent:
             return ManifestContent.DELETES
+
+        @property
+        def version(self) -> TableVersion:
+            return manifest_version
 
         @property
         def _meta(self) -> dict[str, str]:
@@ -657,6 +668,8 @@ def commit_partition_position_delete(
         file_size_in_bytes=len(table.io.new_input(delete_path)),
         lower_bounds=bounds,
         upper_bounds=bounds,
+        content_offset=content_offset,
+        content_size_in_bytes=content_size_in_bytes,
         spec_id=table.spec().spec_id,
     )
 

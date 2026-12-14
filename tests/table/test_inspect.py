@@ -16,18 +16,18 @@
 # under the License.
 
 from pathlib import PosixPath
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.conversions import to_bytes
-from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntryStatus
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import Table
 from pyiceberg.table.inspect import InspectTable, _readable_bound
+from pyiceberg.table.metadata import TableMetadataV3
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
@@ -337,14 +337,40 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
         getattr(tbl.inspect, method)(snapshot_id=0)
 
 
+def _as_v3_table(table: Table) -> Table:
+    metadata = TableMetadataV3(**{**table.metadata.model_dump(by_alias=True), "format-version": 3})
+    return Table(
+        identifier=table.name(),
+        metadata=metadata,
+        metadata_location=table.metadata_location,
+        io=table.io,
+        catalog=table.catalog,
+    )
+
+
 def test_position_deletes_empty_table(catalog: InMemoryCatalog) -> None:
     schema = Schema(NestedField(1, "x", LongType(), required=False))
     tbl = catalog.create_table("default.position_deletes_empty", schema)
 
-    result = tbl.inspect.position_deletes()
+    for table, expected_columns in [
+        (tbl, ["file_path", "pos", "row", "spec_id", "delete_file_path"]),
+        (
+            _as_v3_table(tbl),
+            [
+                "file_path",
+                "pos",
+                "row",
+                "spec_id",
+                "delete_file_path",
+                "content_offset",
+                "content_size_in_bytes",
+            ],
+        ),
+    ]:
+        result = table.inspect.position_deletes()
 
-    assert result.num_rows == 0
-    assert result.column_names == ["file_path", "pos", "row", "spec_id", "delete_file_path"]
+        assert result.num_rows == 0
+        assert result.column_names == expected_columns
 
 
 def test_position_deletes_reads_committed_delete_files(catalog: InMemoryCatalog) -> None:
@@ -366,46 +392,28 @@ def test_position_deletes_reads_committed_delete_files(catalog: InMemoryCatalog)
     assert tbl.inspect.position_deletes(snapshot_id=appended_snapshot_id).num_rows == 0
 
 
-def test_position_deletes_reads_live_delete_files(catalog: InMemoryCatalog) -> None:
+def test_position_deletes_v3_includes_content_location(catalog: InMemoryCatalog) -> None:
     schema = Schema(NestedField(1, "x", LongType(), required=False))
-    tbl = catalog.create_table("default.position_deletes", schema)
-    delete_path = f"{tbl.location().rstrip('/')}/data/deletes.parquet"
-    delete_records = pa.table(
-        {
-            "file_path": ["s3://bucket/data/a.parquet", "s3://bucket/data/b.parquet"],
-            "pos": pa.array([1, 4], type=pa.int64()),
-        }
-    )
-    with tbl.io.new_output(delete_path).create() as output:
-        pq.write_table(delete_records, output)
-
-    data_file = DataFile.from_args(
-        content=DataFileContent.POSITION_DELETES,
-        file_path=delete_path,
-        file_format=FileFormat.PARQUET,
-        partition=Record(),
-        record_count=2,
-        file_size_in_bytes=0,
-        spec_id=tbl.metadata.default_spec_id,
-    )
-    manifest: Any = SimpleNamespace(
-        content=ManifestContent.DELETES,
-        partition_spec_id=tbl.metadata.default_spec_id,
-        fetch_manifest_entry=lambda io, discard_deleted=True: [
-            SimpleNamespace(status=ManifestEntryStatus.ADDED, data_file=data_file),
-            SimpleNamespace(status=ManifestEntryStatus.DELETED, data_file=data_file),
-        ],
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    tbl = catalog.create_table("default.position_deletes_v3", schema, partition_spec=spec)
+    tbl.append(pa.table({"x": [1, 2]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=True)])))
+    data_file_path = next(iter(tbl.scan().plan_files())).file.file_path
+    commit_partition_position_delete(
+        tbl,
+        Record(1),
+        data_file_path,
+        0,
+        content_offset=64,
+        content_size_in_bytes=128,
+        manifest_version=3,
     )
 
-    rows = sorted(
-        tbl.inspect._position_deletes_from_manifest(manifest).to_pylist(),
-        key=lambda row: (row["file_path"], row["pos"]),
-    )
+    rows = _as_v3_table(tbl).inspect.position_deletes().to_pylist()
 
-    assert [(row["file_path"], row["pos"]) for row in rows] == [
-        ("s3://bucket/data/a.parquet", 1),
-        ("s3://bucket/data/b.parquet", 4),
-    ]
-    assert all(row["row"] is None for row in rows)
-    assert {row["delete_file_path"] for row in rows} == {delete_path}
-    assert {row["spec_id"] for row in rows} == {tbl.metadata.default_spec_id}
+    assert len(rows) == 1
+    assert rows[0]["file_path"] == data_file_path
+    assert rows[0]["pos"] == 0
+    assert rows[0]["row"] is None
+    assert rows[0]["partition"] == {"x": 1}
+    assert rows[0]["content_offset"] == 64
+    assert rows[0]["content_size_in_bytes"] == 128

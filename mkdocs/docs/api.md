@@ -1131,6 +1131,48 @@ readable_metrics: [
 
 To show only data files or delete files in the current snapshot, use `table.inspect.data_files()` and `table.inspect.delete_files()` respectively.
 
+### Position deletes
+
+Inspect the position delete records in the current snapshot of the table:
+
+```python
+table.inspect.position_deletes()
+```
+
+```python
+pyarrow.Table
+file_path: string not null
+pos: int64 not null
+row: struct<city: large_string, lat: double, long: double>
+  child 0, city: large_string
+  child 1, lat: double
+  child 2, long: double
+partition: struct<city: large_string> not null
+  child 0, city: large_string
+spec_id: int32 not null
+delete_file_path: string not null
+----
+file_path: [["s3://warehouse/default/cities/data/city=Amsterdam/00000-0-80766b66-e558-4150-a5cf-85e4c609b9fe.parquet"]]
+pos: [[0]]
+row: [
+  -- is_valid:  [false]
+  -- child 0 type: large_string
+[null]
+  -- child 1 type: double
+[null]
+  -- child 2 type: double
+[null]]
+partition: [
+  -- is_valid: all not null
+  -- child 0 type: large_string
+["Amsterdam"]]
+spec_id: [[0]]
+delete_file_path: [["s3://warehouse/default/cities/data/pos-delete-bb1125f9-9f0a-4cb3-9d4a-4c6b7f7a8e21.parquet"]]
+```
+
+!!! info
+    The `row` column is always null for now. Position delete files are not required to store the deleted row, and resolving it from the data file is planned as a follow-up. The `partition` column is only present when the table is partitioned. For format version 3 tables, the schema also includes the optional `content_offset` (int64) and `content_size_in_bytes` (int64) columns after `delete_file_path`, which locate delete file content such as a deletion vector.
+
 ## Add Files
 
 Expert Iceberg users may choose to commit existing parquet files to the Iceberg table as data files, without rewriting them.
