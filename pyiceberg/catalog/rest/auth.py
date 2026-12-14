@@ -124,7 +124,9 @@ class LegacyOAuth2AuthManager(AuthManager):
         if self._credential is not None:
             self._token = self._fetch_access_token(self._credential)
 
-    def auth_header(self) -> str:
+    def auth_header(self) -> str | None:
+        if self._token is None:
+            return None
         return f"Bearer {self._token}"
 
 
@@ -251,7 +253,9 @@ class GoogleAuthManager(AuthManager):
         self._auth_request = google.auth.transport.requests.Request()
 
     def auth_header(self) -> str:
-        self.credentials.refresh(self._auth_request)
+        # Only fetch a new token when there is none yet or the current one is close to expiry
+        if not self.credentials.valid:
+            self.credentials.refresh(self._auth_request)
         return f"Bearer {self.credentials.token}"
 
 

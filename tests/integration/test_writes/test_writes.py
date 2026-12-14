@@ -792,10 +792,10 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog, arrow_
     identifier = "default.arrow_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader, got: not a df"):
+    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.overwrite("not a df")
 
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader, got: not a df"):
+    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -1572,7 +1572,7 @@ def test_merge_manifests(session_catalog: Catalog, arrow_table_with_null: pa.Tab
     tbl_a = _create_table(
         session_catalog,
         "default.merge_manifest_a",
-        {"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "1", "format-version": format_version},
+        {"commit.manifest.min-count-to-merge": "1", "format-version": format_version},
         [],
     )
     tbl_b = _create_table(
@@ -1589,7 +1589,11 @@ def test_merge_manifests(session_catalog: Catalog, arrow_table_with_null: pa.Tab
     tbl_c = _create_table(
         session_catalog,
         "default.merge_manifest_c",
-        {"commit.manifest.min-count-to-merge": "1", "format-version": format_version},
+        {
+            "commit.manifest-merge.enabled": "false",
+            "commit.manifest.min-count-to-merge": "1",
+            "format-version": format_version,
+        },
         [],
     )
 
@@ -1653,18 +1657,18 @@ def test_merge_manifests_file_content(session_catalog: Catalog, arrow_table_with
     for i in range(3):
         tbl_a_data_file = tbl_a_entries["data_file"][i]
         assert tbl_a_data_file["column_sizes"] == [
-            (1, 51),
-            (2, 80),
-            (3, 130),
-            (4, 96),
-            (5, 120),
-            (6, 96),
-            (7, 120),
-            (8, 120),
-            (9, 120),
-            (10, 96),
-            (11, 80),
-            (12, 111),
+            (1, 33),
+            (2, 68),
+            (3, 76),
+            (4, 66),
+            (5, 74),
+            (6, 66),
+            (7, 74),
+            (8, 74),
+            (9, 74),
+            (10, 66),
+            (11, 68),
+            (12, 69),
         ]
         assert tbl_a_data_file["content"] == 0
         assert tbl_a_data_file["equality_ids"] is None
@@ -1688,7 +1692,7 @@ def test_merge_manifests_file_content(session_catalog: Catalog, arrow_table_with
             (11, b"\x01"),
             (12, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
         ]
-        assert tbl_a_data_file["nan_value_counts"] == []
+        assert tbl_a_data_file["nan_value_counts"] == [(6, 0), (7, 0)]
         assert tbl_a_data_file["null_value_counts"] == [
             (1, 1),
             (2, 1),
@@ -2234,6 +2238,32 @@ def test_append_to_existing_branch(session_catalog: Catalog, arrow_table_with_nu
     main_snapshot = tbl.metadata.snapshot_by_name("main")
     assert main_snapshot is not None
     assert branch_snapshot.parent_snapshot_id == main_snapshot.snapshot_id
+
+
+@pytest.mark.integration
+def test_write_to_branch_preserves_retention(session_catalog: Catalog, arrow_table_with_null: pa.Table) -> None:
+    """Writing to a branch must not reset the retention policy it was created with."""
+    identifier = "default.test_branch_write_retention"
+    branch = "retention_branch"
+    tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, [arrow_table_with_null])
+    assert tbl.metadata.current_snapshot_id is not None
+
+    tbl.manage_snapshots().create_branch(
+        snapshot_id=tbl.metadata.current_snapshot_id,
+        branch_name=branch,
+        max_ref_age_ms=86400000,
+        max_snapshot_age_ms=3600000,
+        min_snapshots_to_keep=5,
+    ).commit()
+
+    tbl.append(arrow_table_with_null, branch=branch)
+    tbl.append(arrow_table_with_null, branch=branch)
+
+    ref = tbl.metadata.refs[branch]
+    assert ref.max_ref_age_ms == 86400000
+    assert ref.max_snapshot_age_ms == 3600000
+    assert ref.min_snapshots_to_keep == 5
+    assert tbl.metadata.refs["main"].max_ref_age_ms is None
 
 
 @pytest.mark.integration
