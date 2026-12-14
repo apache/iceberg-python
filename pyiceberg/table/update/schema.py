@@ -53,7 +53,7 @@ from pyiceberg.table.update import (
     UpdateTableMetadata,
 )
 from pyiceberg.typedef import L, TableVersion
-from pyiceberg.types import IcebergType, ListType, MapType, NestedField, PrimitiveType, StructType
+from pyiceberg.types import BinaryType, IcebergType, ListType, MapType, NestedField, PrimitiveType, StringType, StructType
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -73,6 +73,25 @@ def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
     if isinstance(default_literal, (AboveMax, BelowMin)):
         raise ValueError(f"Invalid default value: {default_value!r} is out of range for {field_type}")
     return default_literal.value
+
+
+def _promote_default_value(default_value: Any, source_type: IcebergType, target_type: IcebergType) -> Any:
+    """Convert a default value of `source_type` to `target_type` when update_column changes the column type.
+
+    promote() allows string <-> binary, where the column's bytes stay the same. A default is held as a Python str
+    for string and bytes for binary, so it has to change with the type: passing the str on as a binary default would
+    read it as hex.
+    """
+    if default_value is None or source_type == target_type:
+        return default_value
+    if isinstance(source_type, StringType) and isinstance(target_type, BinaryType):
+        return default_value.encode("utf-8")
+    if isinstance(source_type, BinaryType) and isinstance(target_type, StringType):
+        try:
+            return default_value.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Cannot change column type to string: default value {default_value!r} is not valid UTF-8") from e
+    return default_value
 
 
 class _MoveOperation(Enum):
@@ -508,24 +527,26 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # if other updates for the same field exist in one transaction:
         if updated := self._updates.get(field.field_id):
+            new_type = field_type or updated.field_type
             self._updates[field.field_id] = NestedField(
                 field_id=updated.field_id,
                 name=updated.name,
-                field_type=field_type or updated.field_type,
+                field_type=new_type,
                 doc=doc if doc is not None else updated.doc,
                 required=updated.required,
-                initial_default=updated.initial_default,
-                write_default=updated.write_default,
+                initial_default=_promote_default_value(updated.initial_default, updated.field_type, new_type),
+                write_default=_promote_default_value(updated.write_default, updated.field_type, new_type),
             )
         else:
+            new_type = field_type or field.field_type
             self._updates[field.field_id] = NestedField(
                 field_id=field.field_id,
                 name=field.name,
-                field_type=field_type or field.field_type,
+                field_type=new_type,
                 doc=doc if doc is not None else field.doc,
                 required=field.required,
-                initial_default=field.initial_default,
-                write_default=field.write_default,
+                initial_default=_promote_default_value(field.initial_default, field.field_type, new_type),
+                write_default=_promote_default_value(field.write_default, field.field_type, new_type),
             )
 
         if required is not None:
@@ -837,7 +858,7 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
                         field_type=result_type,
                         required=required,
                         doc=doc,
-                        initial_default=field.initial_default,
+                        initial_default=_promote_default_value(field.initial_default, field.field_type, result_type),
                         write_default=write_default,
                     )
                 )
