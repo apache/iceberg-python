@@ -282,7 +282,7 @@ def test_replace_table_fails_when_table_is_recreated(
         txn.commit_transaction()
 
 
-def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
+def test_replace_table_fails_on_concurrent_id_clash(
     catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
 ) -> None:
     catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
@@ -291,20 +291,23 @@ def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
 
     # A concurrent change that adds no column IDs would otherwise reuse the ID of the schema added by the replace
     txn = catalog.replace_table_transaction(random_table_identifier, new_schema)
+    txn.append(pa.Table.from_pylist([{"foo": "a", "qux": 1}], schema=schema_to_pyarrow(txn.table_metadata.schema())))
+    manifest_list = txn.table_metadata.current_snapshot().manifest_list  # type: ignore
     table.update_schema().rename_column("baz", "renamed").commit()
-    with pytest.raises(CommitFailedException):
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
         txn.commit_transaction()
+    assert not table.io.new_input(manifest_list).exists()
 
     # Renaming back restores the current schema ID, but the intermediate schema already took the new ID
     txn = catalog.replace_table_transaction(random_table_identifier, new_schema)
     table.update_schema().rename_column("renamed", "other").commit()
     table.update_schema().rename_column("other", "renamed").commit()
-    with pytest.raises(CommitFailedException):
+    with pytest.raises(ValueError, match="already exists"):
         txn.commit_transaction()
 
     txn = catalog.replace_table_transaction(random_table_identifier, table.schema(), sort_order=SortOrder(SortField(source_id=1)))
     table.update_sort_order().desc("foo", IdentityTransform()).commit()
-    with pytest.raises(CommitFailedException):
+    with pytest.raises(ValueError, match="already exists"):
         txn.commit_transaction()
 
     loaded = catalog.load_table(random_table_identifier)
@@ -322,7 +325,7 @@ def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
     new_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
     txn = catalog.replace_table_transaction(identifier, table_schema_simple, partition_spec=new_spec)
     partitioned.update_spec().remove_field("foo").commit()
-    with pytest.raises(CommitFailedException):
+    with pytest.raises(ValueError, match="already exists"):
         txn.commit_transaction()
     assert len({s.spec_id for s in catalog.load_table(identifier).metadata.partition_specs}) == 2
 
@@ -366,6 +369,73 @@ def test_replace_empty_table_removes_concurrent_first_append(catalog: Catalog, r
     txn.commit_transaction()
 
     assert catalog.load_table(random_table_identifier).current_snapshot() is None
+
+
+def test_replace_table_does_not_reuse_shared_partition_field_ids(
+    catalog: Catalog, random_table_identifier: Identifier, tmp_path: Path
+) -> None:
+    # A table upgraded from v1, whose specs were numbered by position, so both start at 1000
+    location = f"file://{tmp_path}/table"
+    metadata = {
+        "format-version": 2,
+        "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+        "location": location,
+        "last-sequence-number": 0,
+        "last-updated-ms": 1,
+        "last-column-id": 2,
+        "current-schema-id": 0,
+        "schemas": [
+            {
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "a", "required": False, "type": "long"},
+                    {"id": 2, "name": "b", "required": False, "type": "string"},
+                ],
+            }
+        ],
+        "default-spec-id": 1,
+        "partition-specs": [
+            {"spec-id": 0, "fields": [{"name": "a_bucket", "transform": "bucket[4]", "source-id": 1, "field-id": 1000}]},
+            {"spec-id": 1, "fields": [{"name": "b", "transform": "identity", "source-id": 2, "field-id": 1000}]},
+        ],
+        "last-partition-id": 1000,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+    }
+    metadata_location = tmp_path / "table" / "metadata" / "00000-9c12d441-03fe-4693-9a96-a0705ddf69c1.metadata.json"
+    metadata_location.parent.mkdir(parents=True)
+    metadata_location.write_text(json.dumps(metadata))
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    table = catalog.register_table(random_table_identifier, str(metadata_location))
+
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=BucketTransform(4), name="a_bucket"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="b"),
+    )
+    with catalog.create_or_replace_table_transaction(random_table_identifier, table.schema(), partition_spec=spec) as txn:
+        txn.append(pa.Table.from_pylist([{"a": 1, "b": "x"}], schema=schema_to_pyarrow(table.schema())))
+
+    replaced = catalog.load_table(random_table_identifier)
+    assert [f.field_id for f in replaced.spec().fields] == [1000, 1001]
+    assert replaced.scan().to_arrow().to_pylist() == [{"a": 1, "b": "x"}]
+
+
+def test_replace_table_without_new_ids_ignores_concurrent_id_assignment(
+    catalog: Catalog, random_table_identifier: Identifier, table_schema_simple: Schema
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    table = catalog.create_table(random_table_identifier, table_schema_simple)
+
+    # The replace reuses the current schema and spec, so like Java it does not assert the last assigned IDs
+    txn = catalog.replace_table_transaction(random_table_identifier, table_schema_simple)
+    table.update_spec().add_identity("foo").commit()
+    table.update_schema().add_column("extra", StringType()).commit()
+    txn.commit_transaction()
+
+    replaced = catalog.load_table(random_table_identifier)
+    assert replaced.schema() == table_schema_simple
+    assert replaced.spec().is_unpartitioned()
 
 
 def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table_identifier: Identifier) -> None:

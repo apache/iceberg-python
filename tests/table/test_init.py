@@ -2000,7 +2000,7 @@ def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) 
         schema_id=existing_schema.schema_id,
     )
 
-    with pytest.raises(CommitFailedException, match="Schema with id 1 already exists"):
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
         update_table_metadata(table_v2.metadata, (AddSchemaUpdate(schema_=other_schema),))
 
 
