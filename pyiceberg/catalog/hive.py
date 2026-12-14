@@ -186,6 +186,8 @@ class _HiveClient:
         self._kerberos_service_host = kerberos_service_host or urlparse(uri).hostname
         if ugi:
             user, *groups = ugi.split(":")
+            if not user:
+                raise ValueError(f"Invalid ugi {ugi!r}: the user name must not be empty")
             self._ugi = (user, [group for group in groups if group])
         else:
             self._ugi = None
@@ -204,7 +206,7 @@ class _HiveClient:
         protocol = TBinaryProtocol.TBinaryProtocol(self._transport)
         client = Client(protocol)
         if self._ugi:
-            client.set_ugi(self._ugi[0], self._ugi[1])
+            client.set_ugi(*self._ugi)
         return client
 
     def __enter__(self) -> Client:

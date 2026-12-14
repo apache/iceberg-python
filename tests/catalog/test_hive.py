@@ -1618,6 +1618,12 @@ def test_hive_client_set_ugi_with_group_names(ugi: str, expected: tuple[str, lis
     mock_client.return_value.set_ugi.assert_called_once_with(*expected)
 
 
+@pytest.mark.parametrize("ugi", [":staff", ":", "::dev"])
+def test_hive_client_rejects_empty_user_name(ugi: str) -> None:
+    with pytest.raises(ValueError, match="the user name must not be empty"):
+        _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")
 def test_create_hive_client_with_kerberos(
     kerberized_hive_metastore_fake_url: str,
