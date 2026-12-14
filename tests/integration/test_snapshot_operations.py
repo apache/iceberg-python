@@ -22,8 +22,9 @@ import pytest
 from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
+from pyiceberg.exceptions import NoSuchSnapshotRefError, SnapshotRefTypeError
 from pyiceberg.table import Table
-from pyiceberg.table.refs import SnapshotRef
+from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 
 
 @pytest.fixture
@@ -105,6 +106,96 @@ def test_remove_branch(catalog: Catalog) -> None:
     # now, remove the branch
     tbl.manage_snapshots().remove_branch(branch_name=branch_name).commit()
     assert tbl.metadata.refs.get(branch_name, None) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_tag(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    assert len(tbl.history()) > 2
+
+    current_snapshot_id = tbl.history()[-1].snapshot_id
+    older_snapshot_id = tbl.history()[-2].snapshot_id
+
+    tag_name = "tag_to_replace"
+    tbl.manage_snapshots().create_tag(older_snapshot_id, tag_name, 1).commit()
+    try:
+        tag = tbl.metadata.refs.get(tag_name)
+        assert tag is not None
+        assert tag.snapshot_id == older_snapshot_id
+        assert tag.snapshot_ref_type == SnapshotRefType.TAG
+        assert tag.max_ref_age_ms == 1
+
+        tbl.manage_snapshots().replace_tag(tag_name=tag_name, snapshot_id=current_snapshot_id).commit()
+
+        tag = tbl.metadata.refs.get(tag_name)
+        assert tag is not None
+        assert tag.snapshot_id == current_snapshot_id
+        assert tag.snapshot_ref_type == SnapshotRefType.TAG
+        assert tag.max_ref_age_ms == 1
+    finally:
+        tbl.manage_snapshots().remove_tag(tag_name=tag_name).commit()
+    assert tbl.metadata.refs.get(tag_name, None) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_tag_chained_with_create_tag(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+
+    current_snapshot_id = tbl.history()[-1].snapshot_id
+    older_snapshot_id = tbl.history()[-2].snapshot_id
+
+    tag_name = "tag_to_chain_replace"
+    try:
+        with tbl.manage_snapshots() as ms:
+            ms.create_tag(older_snapshot_id, tag_name).replace_tag(tag_name, current_snapshot_id)
+
+        tag = tbl.metadata.refs.get(tag_name)
+        assert tag is not None
+        assert tag.snapshot_id == current_snapshot_id
+    finally:
+        tbl.manage_snapshots().remove_tag(tag_name=tag_name).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_missing_tag(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    snapshot_id = tbl.history()[-1].snapshot_id
+
+    with pytest.raises(NoSuchSnapshotRefError, match="Tag does not exist: test"):
+        tbl.manage_snapshots().replace_tag(tag_name="test", snapshot_id=snapshot_id).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_tag_with_branch(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    snapshot_id = tbl.history()[-1].snapshot_id
+
+    with pytest.raises(SnapshotRefTypeError, match="Ref main is a branch, not a tag"):
+        tbl.manage_snapshots().replace_tag(tag_name="main", snapshot_id=snapshot_id).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_tag_with_unknown_snapshot(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    snapshot_id = tbl.history()[-1].snapshot_id
+
+    tag_name = "tag_for_unknown_snapshot"
+    tbl.manage_snapshots().create_tag(snapshot_id=snapshot_id, tag_name=tag_name).commit()
+    try:
+        with pytest.raises(ValueError, match="unknown snapshot"):
+            tbl.manage_snapshots().replace_tag(tag_name=tag_name, snapshot_id=-1).commit()
+    finally:
+        tbl.manage_snapshots().remove_tag(tag_name=tag_name).commit()
 
 
 @pytest.mark.integration
