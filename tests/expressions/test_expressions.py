@@ -1184,6 +1184,12 @@ def below_int_min() -> Literal[int]:
     return literal(IntegerType.min - 1)
 
 
+def _non_null_non_nan(schema: Schema) -> BooleanExpression:
+    field = schema.find_field(1)
+    ref = BoundReference(field, schema.accessor_for_field(1))
+    return And(BoundNotNull(ref), BoundNotNaN(ref))
+
+
 def test_above_int_bounds_equal_to(int_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]) -> None:
     assert EqualTo("a", above_int_max).bind(int_schema) is AlwaysFalse()
     assert EqualTo("a", below_int_min).bind(int_schema) is AlwaysFalse()
@@ -1195,27 +1201,27 @@ def test_above_int_bounds_not_equal_to(int_schema: Schema, above_int_max: Litera
 
 
 def test_above_int_bounds_less_than(int_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]) -> None:
-    assert LessThan("a", above_int_max).bind(int_schema) is AlwaysTrue()
+    assert LessThan("a", above_int_max).bind(int_schema) == _non_null_non_nan(int_schema)
     assert LessThan("a", below_int_min).bind(int_schema) is AlwaysFalse()
 
 
 def test_above_int_bounds_less_than_or_equal(
     int_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]
 ) -> None:
-    assert LessThanOrEqual("a", above_int_max).bind(int_schema) is AlwaysTrue()
+    assert LessThanOrEqual("a", above_int_max).bind(int_schema) == _non_null_non_nan(int_schema)
     assert LessThanOrEqual("a", below_int_min).bind(int_schema) is AlwaysFalse()
 
 
 def test_above_int_bounds_greater_than(int_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]) -> None:
     assert GreaterThan("a", above_int_max).bind(int_schema) is AlwaysFalse()
-    assert GreaterThan("a", below_int_min).bind(int_schema) is AlwaysTrue()
+    assert GreaterThan("a", below_int_min).bind(int_schema) == _non_null_non_nan(int_schema)
 
 
 def test_above_int_bounds_greater_than_or_equal(
     int_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]
 ) -> None:
     assert GreaterThanOrEqual("a", above_int_max).bind(int_schema) is AlwaysFalse()
-    assert GreaterThanOrEqual("a", below_int_min).bind(int_schema) is AlwaysTrue()
+    assert GreaterThanOrEqual("a", below_int_min).bind(int_schema) == _non_null_non_nan(int_schema)
 
 
 @pytest.fixture
@@ -1229,13 +1235,13 @@ def test_above_date_bounds_equal_to(date_schema: Schema, above_int_max: Literal[
 
 
 def test_above_date_bounds_less_than(date_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]) -> None:
-    assert LessThan("a", above_int_max).bind(date_schema) is AlwaysTrue()
+    assert LessThan("a", above_int_max).bind(date_schema) == _non_null_non_nan(date_schema)
     assert LessThan("a", below_int_min).bind(date_schema) is AlwaysFalse()
 
 
 def test_above_date_bounds_greater_than(date_schema: Schema, above_int_max: Literal[int], below_int_min: Literal[int]) -> None:
     assert GreaterThan("a", above_int_max).bind(date_schema) is AlwaysFalse()
-    assert GreaterThan("a", below_int_min).bind(date_schema) is AlwaysTrue()
+    assert GreaterThan("a", below_int_min).bind(date_schema) == _non_null_non_nan(date_schema)
 
 
 @pytest.fixture
@@ -1270,14 +1276,14 @@ def test_above_float_bounds_not_equal_to(
 def test_above_float_bounds_less_than(
     float_schema: Schema, above_float_max: Literal[float], below_float_min: Literal[float]
 ) -> None:
-    assert LessThan("a", above_float_max).bind(float_schema) is AlwaysTrue()
+    assert LessThan("a", above_float_max).bind(float_schema) == _non_null_non_nan(float_schema)
     assert LessThan("a", below_float_min).bind(float_schema) is AlwaysFalse()
 
 
 def test_above_float_bounds_less_than_or_equal(
     float_schema: Schema, above_float_max: Literal[float], below_float_min: Literal[float]
 ) -> None:
-    assert LessThanOrEqual("a", above_float_max).bind(float_schema) is AlwaysTrue()
+    assert LessThanOrEqual("a", above_float_max).bind(float_schema) == _non_null_non_nan(float_schema)
     assert LessThanOrEqual("a", below_float_min).bind(float_schema) is AlwaysFalse()
 
 
@@ -1285,14 +1291,14 @@ def test_above_float_bounds_greater_than(
     float_schema: Schema, above_float_max: Literal[float], below_float_min: Literal[float]
 ) -> None:
     assert GreaterThan("a", above_float_max).bind(float_schema) is AlwaysFalse()
-    assert GreaterThan("a", below_float_min).bind(float_schema) is AlwaysTrue()
+    assert GreaterThan("a", below_float_min).bind(float_schema) == _non_null_non_nan(float_schema)
 
 
 def test_above_float_bounds_greater_than_or_equal(
     float_schema: Schema, above_float_max: Literal[float], below_float_min: Literal[float]
 ) -> None:
     assert GreaterThanOrEqual("a", above_float_max).bind(float_schema) is AlwaysFalse()
-    assert GreaterThanOrEqual("a", below_float_min).bind(float_schema) is AlwaysTrue()
+    assert GreaterThanOrEqual("a", below_float_min).bind(float_schema) == _non_null_non_nan(float_schema)
 
 
 @pytest.fixture
@@ -1321,27 +1327,34 @@ def test_above_long_bounds_not_equal_to(long_schema: Schema, above_long_max: Lit
 
 
 def test_above_long_bounds_less_than(long_schema: Schema, above_long_max: Literal[int], below_long_min: Literal[int]) -> None:
-    assert LessThan("a", above_long_max).bind(long_schema) is AlwaysTrue()
+    assert LessThan("a", above_long_max).bind(long_schema) == _non_null_non_nan(long_schema)
     assert LessThan("a", below_long_min).bind(long_schema) is AlwaysFalse()
 
 
 def test_above_long_bounds_less_than_or_equal(
     long_schema: Schema, above_long_max: Literal[int], below_long_min: Literal[int]
 ) -> None:
-    assert LessThanOrEqual("a", above_long_max).bind(long_schema) is AlwaysTrue()
+    assert LessThanOrEqual("a", above_long_max).bind(long_schema) == _non_null_non_nan(long_schema)
     assert LessThanOrEqual("a", below_long_min).bind(long_schema) is AlwaysFalse()
 
 
 def test_above_long_bounds_greater_than(long_schema: Schema, above_long_max: Literal[int], below_long_min: Literal[int]) -> None:
     assert GreaterThan("a", above_long_max).bind(long_schema) is AlwaysFalse()
-    assert GreaterThan("a", below_long_min).bind(long_schema) is AlwaysTrue()
+    assert GreaterThan("a", below_long_min).bind(long_schema) == _non_null_non_nan(long_schema)
 
 
 def test_above_long_bounds_greater_than_or_equal(
     long_schema: Schema, above_long_max: Literal[int], below_long_min: Literal[int]
 ) -> None:
     assert GreaterThanOrEqual("a", above_long_max).bind(long_schema) is AlwaysFalse()
-    assert GreaterThanOrEqual("a", below_long_min).bind(long_schema) is AlwaysTrue()
+    assert GreaterThanOrEqual("a", below_long_min).bind(long_schema) == _non_null_non_nan(long_schema)
+
+
+def test_double_bounds_have_no_out_of_range_literal() -> None:
+    schema = Schema(NestedField(field_id=1, name="a", field_type=DoubleType(), required=False))
+    big = FloatType.max * 2  # out of range for float, still a valid double
+    assert isinstance(LessThan("a", big).bind(schema), BoundLessThan)
+    assert isinstance(GreaterThan("a", -big).bind(schema), BoundGreaterThan)
 
 
 def test_eq_bound_expression(bound_reference_str: BoundReference) -> None:
