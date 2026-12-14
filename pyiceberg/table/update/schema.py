@@ -43,6 +43,7 @@ from pyiceberg.table.name_mapping import (
 from pyiceberg.table.update import (
     AddSchemaUpdate,
     AssertCurrentSchemaId,
+    AssertLastAssignedFieldId,
     RemovePropertiesUpdate,
     SetCurrentSchemaUpdate,
     SetPropertiesUpdate,
@@ -91,6 +92,7 @@ class _Move:
 class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
     _schema: Schema
     _last_column_id: itertools.count[int]
+    _base_last_column_id: int
     _identifier_field_ids: set[int]
     _identifier_field_names: set[str]
 
@@ -122,6 +124,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             self._schema = self._transaction.table_metadata.schema()
             self._last_column_id = itertools.count(1 + self._transaction.table_metadata.last_column_id)
 
+        # Pin the base last assigned field id now, as Java does, so a held update asserts the state it was built on
+        self._base_last_column_id = self._transaction.table_metadata.last_column_id
         self._name_mapping = name_mapping
         self._identifier_field_ids = set(self._schema.identifier_field_ids)
         self._identifier_field_names = set()
@@ -663,6 +667,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             new_schema.check_format_version_compatibility(self._transaction.table_metadata.format_version)
             requirements += (AssertCurrentSchemaId(current_schema_id=self._schema.schema_id),)
             if existing_schema_id is None:
+                requirements += (AssertLastAssignedFieldId(last_assigned_field_id=self._base_last_column_id),)
                 updates += (
                     AddSchemaUpdate(schema=new_schema),
                     SetCurrentSchemaUpdate(schema_id=-1),
