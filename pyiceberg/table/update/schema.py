@@ -32,6 +32,7 @@ from pyiceberg.schema import (
     SchemaVisitor,
     SchemaWithPartnerVisitor,
     assign_fresh_schema_ids,
+    index_by_id,
     promote,
     visit,
     visit_with_partner,
@@ -324,16 +325,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # Additions are keyed by the struct they are added to, which can be nested in this column,
         # for example the element of a list or the value of a map
-        id_to_parent = self._schema._lazy_id_to_parent
-        for added_parent_id in self._adds:
-            parent_id: int | None = added_parent_id
-            # Duplicate field ids can make the parents form a cycle, so stop at an id seen before
-            seen: set[int] = set()
-            while parent_id is not None and parent_id not in seen:
-                if parent_id == field.field_id:
-                    raise ValueError(f"Cannot delete a column that has additions: {full_name}")
-                seen.add(parent_id)
-                parent_id = id_to_parent.get(parent_id)
+        if not self._adds.keys().isdisjoint({field.field_id, *index_by_id(field.field_type)}):
+            raise ValueError(f"Cannot delete a column that has additions: {full_name}")
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
 
