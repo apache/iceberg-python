@@ -1404,8 +1404,9 @@ def test_above_long_bounds_greater_than_or_equal(
 def test_double_bounds_have_no_out_of_range_literal() -> None:
     schema = Schema(NestedField(field_id=1, name="a", field_type=DoubleType(), required=False))
     big = FloatType.max * 2  # out of range for float, still a valid double
-    assert isinstance(LessThan("a", big).bind(schema), BoundLessThan)
-    assert isinstance(GreaterThan("a", -big).bind(schema), BoundGreaterThan)
+    ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    assert LessThan("a", big).bind(schema) == BoundLessThan(ref, literal(big))
+    assert GreaterThan("a", -big).bind(schema) == BoundGreaterThan(ref, literal(-big))
 
 
 def test_eq_bound_expression(bound_reference_str: BoundReference) -> None:
