@@ -352,7 +352,7 @@ def _(
         return base_metadata
 
     updates: dict[str, Any] = {"format_version": update.format_version}
-    if update.format_version >= 3 and getattr(base_metadata, "next_row_id", None) is None:
+    if update.format_version >= 3:
         updates["next_row_id"] = INITIAL_ROW_ID
     updated_metadata = base_metadata.model_copy(update=updates)
 

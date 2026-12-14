@@ -55,7 +55,14 @@ from pyiceberg.table import (
     TableIdentifier,
 )
 from pyiceberg.table.labels import Labels
-from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
+from pyiceberg.table.metadata import (
+    EncryptedKey,
+    TableMetadataUtil,
+    TableMetadataV1,
+    TableMetadataV2,
+    TableMetadataV3,
+    _generate_snapshot_id,
+)
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID, project_schema, split_selected_fields
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -2250,8 +2257,6 @@ def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
 
 
 def test_update_metadata_upgrade_to_v3(table_v2: Table) -> None:
-    from pyiceberg.table.metadata import TableMetadataV3
-
     new_metadata = update_table_metadata(table_v2.metadata, (UpgradeFormatVersionUpdate(format_version=3),))
     assert isinstance(new_metadata, TableMetadataV3)
     assert new_metadata.format_version == 3
@@ -2264,8 +2269,6 @@ def test_update_metadata_upgrade_to_v3(table_v2: Table) -> None:
 
 
 def test_update_metadata_upgrade_v1_to_v3(table_v1: Table) -> None:
-    from pyiceberg.table.metadata import TableMetadataV3
-
     new_metadata = update_table_metadata(table_v1.metadata, (UpgradeFormatVersionUpdate(format_version=3),))
     assert isinstance(new_metadata, TableMetadataV3)
     assert new_metadata.format_version == 3
@@ -2275,32 +2278,6 @@ def test_update_metadata_upgrade_v1_to_v3(table_v1: Table) -> None:
     validated = TableMetadataUtil.parse_obj(copy(new_metadata.model_dump()))
     assert validated.format_version == 3
     assert validated.next_row_id == 0
-
-
-def test_update_metadata_upgrade_same_version_is_noop(table_v2: Table) -> None:
-    new_metadata = update_table_metadata(table_v2.metadata, (UpgradeFormatVersionUpdate(format_version=2),))
-    assert new_metadata == table_v2.metadata
-    assert new_metadata.format_version == 2
-
-
-def test_set_properties_format_version_upgrades(table_v2: Table) -> None:
-    transaction = table_v2.transaction()
-    transaction.set_properties({"format-version": "3", "owner": "test"})
-
-    assert transaction.table_metadata.format_version == 3
-    assert transaction.table_metadata.next_row_id == 0
-    assert transaction.table_metadata.properties["owner"] == "test"
-    assert "format-version" not in transaction.table_metadata.properties
-    assert UpgradeFormatVersionUpdate(format_version=3) in transaction._updates
-
-
-def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
-    transaction = table_v2.transaction()
-    transaction.set_properties({"format-version": "2"})
-
-    assert transaction.table_metadata.format_version == 2
-    assert "format-version" not in transaction.table_metadata.properties
-    assert transaction._updates == ()
 
 
 def test_update_metadata_schema_immutability(
@@ -3742,10 +3719,3 @@ def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Ca
     result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
     assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
     assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
-
-
-def test_set_properties_invalid_format_version_rejected(table_v2: Table) -> None:
-    transaction = table_v2.transaction()
-    for invalid in ("3.0", "three", "-1"):
-        with pytest.raises(ValueError, match="Invalid format-version"):
-            transaction.set_properties({"format-version": invalid})

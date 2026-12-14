@@ -999,6 +999,28 @@ def test_upgrade_table_version(catalog: Catalog) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog")])
+def test_upgrade_table_with_data_to_v3(catalog: Catalog, spark: SparkSession) -> None:
+    identifier = "default.test_upgrade_table_with_data_to_v3"
+    spark.sql(f"DROP TABLE IF EXISTS {identifier}")
+    spark.sql(f"CREATE TABLE {identifier} (id int, data string) USING ICEBERG TBLPROPERTIES ('format-version'='2')")
+    spark.sql(f"INSERT INTO {identifier} VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    expected = sorted(tuple(row) for row in spark.table(identifier).collect())
+
+    with catalog.load_table(identifier).transaction() as transaction:
+        transaction.upgrade_table_version(format_version=3)
+
+    table = catalog.load_table(identifier)
+    assert table.format_version == 3
+    assert sorted((row["id"], row["data"]) for row in table.scan().to_arrow().to_pylist()) == expected
+
+    spark.sql(f"REFRESH TABLE {identifier}")
+    properties = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES {identifier}").collect()}
+    assert properties["format-version"] == "3"
+    assert sorted(tuple(row) for row in spark.table(identifier).collect()) == expected
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
 def test_sanitize_character(catalog: Catalog) -> None:
     table_test_table_sanitized_character = catalog.load_table("default.test_table_sanitized_character")
