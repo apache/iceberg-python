@@ -254,11 +254,11 @@ class BindVisitor(BooleanExpressionVisitor[BooleanExpression]):
 
 class BoundBooleanExpressionVisitor(BooleanExpressionVisitor[T], ABC):
     @abstractmethod
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> T:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> T:
         """Visit a bound In predicate."""
 
     @abstractmethod
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> T:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> T:
         """Visit a bound NotIn predicate."""
 
     @abstractmethod
@@ -354,14 +354,21 @@ def visit_bound_predicate(expr: BoundPredicate, _: BooleanExpressionVisitor[T]) 
     raise TypeError(f"Unknown predicate: {expr}")
 
 
+def _predicate_values(expr: BoundSetPredicate) -> Collection[Any]:
+    # Preserve both 0.0 and -0.0 because a Python set[float] collapses them into one entry.
+    if any(isinstance(lit.value, float) and lit.value == 0.0 for lit in expr.literals):
+        return [lit.value for lit in expr.literals]
+    return expr.value_set
+
+
 @visit_bound_predicate.register(BoundIn)
 def _(expr: BoundIn, visitor: BoundBooleanExpressionVisitor[T]) -> T:
-    return visitor.visit_in(term=expr.term, literals=expr.value_set)
+    return visitor.visit_in(term=expr.term, literals=_predicate_values(expr))
 
 
 @visit_bound_predicate.register(BoundNotIn)
 def _(expr: BoundNotIn, visitor: BoundBooleanExpressionVisitor[T]) -> T:
-    return visitor.visit_not_in(term=expr.term, literals=expr.value_set)
+    return visitor.visit_not_in(term=expr.term, literals=_predicate_values(expr))
 
 
 @visit_bound_predicate.register(BoundIsNaN)
@@ -487,17 +494,10 @@ class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
     def __init__(self, struct: StructProtocol):
         self.struct = struct
 
-    def visit_bound_predicate(self, predicate: BoundPredicate) -> bool:
-        if isinstance(predicate, BoundIn):
-            return _value_in_literals(predicate.term.eval(self.struct), [lit.value for lit in predicate.literals])
-        if isinstance(predicate, BoundNotIn):
-            return not _value_in_literals(predicate.term.eval(self.struct), [lit.value for lit in predicate.literals])
-        return super().visit_bound_predicate(predicate)
-
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         return _value_in_literals(term.eval(self.struct), literals)
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         return not _value_in_literals(term.eval(self.struct), literals)
 
     def visit_is_nan(self, term: BoundTerm) -> bool:
@@ -587,7 +587,7 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         # No partition information
         return ROWS_MIGHT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         pos = term.ref().accessor.position
         field = self.partition_fields[pos]
 
@@ -606,7 +606,7 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
 
         return ROWS_MIGHT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         # because the bounds are not necessarily a min or max value, this cannot be answered using
         # them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
         return ROWS_MIGHT_MATCH
@@ -1104,11 +1104,11 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
                     return conversion_function(literal)  # type: ignore
         return literal
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> list[tuple[str, str, Any]]:
         field = term.ref().field
         return [(term.ref().field.name, "in", self._cast_if_necessary(field.field_type, literals))]
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> list[tuple[str, str, Any]]:
         field = term.ref().field
         return [(field.name, "not in", self._cast_if_necessary(field.field_type, literals))]
 
@@ -1446,7 +1446,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field = term.ref().field
         field_id = field.field_id
 
@@ -1480,7 +1480,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         # because the bounds are not necessarily a min or max value, this cannot be answered using
         # them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
         return ROWS_MIGHT_MATCH
@@ -1786,7 +1786,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_NOT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field_id = term.ref().field.field_id
 
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
@@ -1817,7 +1817,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_NOT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field_id = term.ref().field.field_id
 
         # If metrics prove the column contains only nulls or only NaNs, no row can have
@@ -1980,13 +1980,13 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         else:
             return self.visit_false()
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
         if _value_in_literals(term.eval(self.struct), literals):
             return self.visit_true()
         else:
             return self.visit_false()
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
         if not _value_in_literals(term.eval(self.struct), literals):
             return self.visit_true()
         else:
@@ -2039,19 +2039,6 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
         # A NULL partition value only decides null checks; leave other predicates to the reader's NULL semantics
         if bound.as_unbound not in (IsNull, NotNull) and bound.term.eval(self.struct) is None:
             return None
-
-        if isinstance(bound, BoundIn):
-            return (
-                self.visit_true()
-                if _value_in_literals(bound.term.eval(self.struct), [lit.value for lit in bound.literals])
-                else self.visit_false()
-            )
-        if isinstance(bound, BoundNotIn):
-            return (
-                self.visit_true()
-                if not _value_in_literals(bound.term.eval(self.struct), [lit.value for lit in bound.literals])
-                else self.visit_false()
-            )
 
         return super().visit_bound_predicate(bound)
 

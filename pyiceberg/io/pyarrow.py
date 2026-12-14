@@ -39,7 +39,7 @@ import re
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -72,17 +72,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import (
-    AlwaysFalse,
-    AlwaysTrue,
-    BooleanExpression,
-    BoundIn,
-    BoundIsNaN,
-    BoundNotIn,
-    BoundPredicate,
-    BoundTerm,
-    Or,
-)
+from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -1008,26 +998,17 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
                 return field_ref.cast(visit(table_type, _ConvertToArrowSchema()))
         return field_ref
 
-    def visit_bound_predicate(self, predicate: BoundPredicate) -> pc.Expression:
-        if isinstance(predicate, BoundIn):
-            return self._in_expression(predicate.term, [lit.value for lit in predicate.literals])
-        if isinstance(predicate, BoundNotIn):
-            return ~self._in_expression(predicate.term, [lit.value for lit in predicate.literals])
-        return super().visit_bound_predicate(predicate)
-
-    def _in_expression(self, term: BoundTerm, literals: Iterable[Any]) -> pc.Expression:
-        literal_list = list(literals)
+    def visit_in(self, term: BoundTerm, literals: Collection[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
-            [_to_arrow_value(literal) for literal in literal_list],
-            type=_literal_arrow_type(term.ref().field.field_type, literal_list),
+            [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
         return self._get_field(term).isin(pyarrow_literals)
 
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
-        return self._in_expression(term, literals)
-
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
-        return ~self._in_expression(term, literals)
+    def visit_not_in(self, term: BoundTerm, literals: Collection[Any]) -> pc.Expression:
+        pyarrow_literals = pa.array(
+            [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
+        )
+        return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -1110,10 +1091,10 @@ class _NaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
         if term not in self.is_nan_or_not_bound_terms:
             self.nan_unmentioned_bound_terms.add(term)
 
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> None:
+    def visit_in(self, term: BoundTerm, literals: Collection[Any]) -> None:
         self._handle_nan_unmentioned(term)
 
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> None:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[Any]) -> None:
         self._handle_nan_unmentioned(term)
 
     def visit_is_nan(self, term: BoundTerm) -> None:
