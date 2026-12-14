@@ -2765,6 +2765,9 @@ class DataScan(TableScan):
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2780,10 +2783,11 @@ class DataScan(TableScan):
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
+        return res if self.limit is None else min(res, self.limit)
 
 
 IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)
