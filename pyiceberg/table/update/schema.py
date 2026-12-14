@@ -313,6 +313,12 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 parent_id = id_to_parent.get(parent_id)
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
+        if any(
+            move.field_id == field.field_id or move.other_field_id == field.field_id
+            for moves in self._moves.values()
+            for move in moves
+        ):
+            raise ValueError(f"Cannot delete a column that has moves: {full_name}")
 
         self._deletes.add(field.field_id)
 
@@ -535,7 +541,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             return added_id
 
         field = self._schema._find_field_or_none(name, self._case_sensitive)
-        return field.field_id if field is not None else None
+        return field.field_id if field is not None and not self._is_deleted(field.field_id) else None
 
     def _move(self, move: _Move) -> None:
         if parent_name := self._id_to_parent.get(move.field_id):
