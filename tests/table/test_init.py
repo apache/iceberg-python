@@ -545,6 +545,25 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert len(scan.to_arrow()) == 0
 
 
+def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.count_limit", schema=schema)
+    for start in (0, 5, 10):
+        table.append(pa.Table.from_pylist([{"id": i} for i in range(start, start + 5)], schema=schema.as_arrow()))
+
+    # Counted from the file metadata
+    for limit, expected in [(1, 1), (5, 5), (7, 7), (15, 15), (20, 15)]:
+        assert table.scan(limit=limit).count() == expected
+
+    # Counted by reading the files, as the residual filter has to be evaluated
+    assert table.scan(row_filter="id >= 3").count() == 12
+    for limit, expected in [(1, 1), (4, 4), (12, 12), (20, 12)]:
+        assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
+
+
 def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     data_file = DataFile.from_args(
         file_path="s3://bucket/data.parquet",
