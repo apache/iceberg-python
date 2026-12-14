@@ -619,6 +619,33 @@ def test_prune_columns_string_full(table_schema_nested_with_struct_key_map: Sche
     )
 
 
+def test_prune_columns_keeps_nested_identifier_field() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=10,
+            name="s",
+            field_type=StructType(
+                NestedField(field_id=11, name="x", field_type=IntegerType(), required=True),
+                NestedField(field_id=12, name="y", field_type=IntegerType(), required=False),
+            ),
+            required=True,
+        ),
+        NestedField(field_id=20, name="b", field_type=IntegerType(), required=False),
+        schema_id=1,
+        identifier_field_ids=[11],
+    )
+
+    # Selecting the struct keeps the nested identifier field, so it stays an identifier
+    assert prune_columns(schema, {10}, True).identifier_field_ids == [11]
+    assert schema.select("s").identifier_field_ids == [11]
+    # Selecting the identifier field itself also keeps it
+    assert prune_columns(schema, {11}, False).identifier_field_ids == [11]
+    # Pruning the identifier field away drops it from the identifier fields
+    assert prune_columns(schema, {20}, True).identifier_field_ids == []
+    # The struct is retained but the identifier field inside it is pruned away
+    assert prune_columns(schema, {12}, False).identifier_field_ids == []
+
+
 def test_prune_columns_list(table_schema_nested: Schema) -> None:
     assert prune_columns(table_schema_nested, {5}, False) == Schema(
         NestedField(
