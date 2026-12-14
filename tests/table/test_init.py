@@ -2484,6 +2484,27 @@ def test_update_spec_remove_and_add_same_field_reuses_id(table: Table) -> None:
     assert txn.table_metadata.last_partition_id == 1000
 
 
+def test_update_spec_remove_and_readd_same_field_keeps_field(table_v1: Table, table_v2: Table) -> None:
+    for table in [table_v1, table_v2]:
+        for name, expected_name in [("x", "x"), (None, "x"), ("x_renamed", "x_renamed")]:
+            txn = table.transaction()
+            txn.update_spec().remove_field("x").add_field("x", IdentityTransform(), name).commit()
+
+            assert txn.table_metadata.spec().fields == (
+                PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name=expected_name),
+            )
+            assert txn.table_metadata.last_partition_id == 1000
+
+
+def test_readd_removed_field_with_name_of_added_field_fails(table_v1: Table, table_v2: Table) -> None:
+    for table in [table_v1, table_v2]:
+        update = table.transaction().update_spec()
+        update.remove_field("x")
+        update.add_field("y", IdentityTransform(), "x")
+        with pytest.raises(ValueError, match="Already added partition field with name: x"):
+            update.add_field("z", IdentityTransform(), "x")
+
+
 def test_update_spec_remove_and_add_field_with_same_name(table_v1: Table, table_v2: Table) -> None:
     for table in [table_v1, table_v2]:
         txn = table.transaction()
