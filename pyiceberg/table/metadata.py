@@ -120,6 +120,18 @@ def check_sort_orders(table_metadata: TableMetadata) -> TableMetadata:
     return table_metadata
 
 
+def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetadataV3) -> TableMetadataV2 | TableMetadataV3:
+    """Check that no snapshot has a sequence number greater than last-sequence-number."""
+    for snapshot in table_metadata.snapshots:
+        sequence_number = snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER
+        if sequence_number > table_metadata.last_sequence_number:
+            raise ValidationError(
+                f"Invalid snapshot with sequence number {sequence_number} greater than last sequence number "
+                f"{table_metadata.last_sequence_number}"
+            )
+    return table_metadata
+
+
 def construct_refs(table_metadata: TableMetadata) -> TableMetadata:
     """Set the main branch if missing."""
     if table_metadata.current_snapshot_id is not None:
@@ -578,6 +590,10 @@ class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
         return check_sort_orders(self)
 
     @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
+
+    @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
@@ -620,6 +636,10 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     @model_validator(mode="after")
     def check_sort_orders(self) -> TableMetadata:
         return check_sort_orders(self)
+
+    @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
 
     @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
