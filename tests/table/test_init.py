@@ -865,7 +865,7 @@ def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Pat
     (metadata_dir / "version-hint.text").write_text(metadata_location.name, encoding="utf-8")
 
     static_table = StaticTable.from_metadata(str(tmp_path))
-    assert static_table.metadata_location == str(metadata_location)
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
     assert static_table.metadata == table_v2.metadata
 
 
