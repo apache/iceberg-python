@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from pyiceberg.exceptions import ValidationException
-from pyiceberg.expressions import EqualTo
+from pyiceberg.expressions import AlwaysTrue, EqualTo
 from pyiceberg.io import FileIO
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestFile
 from pyiceberg.table import Table
@@ -231,7 +231,7 @@ def test_validate_deleted_data_files_raises_on_conflict(
             snapshot_id=123,
             data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
         )
-        for name in ("a", "b")
+        for name in ("b", "a", "b")
     ]
 
     with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter(entries)):
@@ -239,12 +239,13 @@ def test_validate_deleted_data_files_raises_on_conflict(
             _validate_deleted_data_files(
                 table=table,
                 starting_snapshot=newest_snapshot,
-                data_filter=EqualTo("x", 1),
+                data_filter=None,
                 parent_snapshot_id=oldest_snapshot.snapshot_id,
             )
 
+    # Without a filter every record matches, as in Java; each file is named once, in order
     assert str(exc_info.value) == (
-        f"Found conflicting deleted files that can contain records matching {EqualTo('x', 1)}: "
+        f"Found conflicting deleted files that can contain records matching {AlwaysTrue()}: "
         "['s3://bucket/a.parquet', 's3://bucket/b.parquet']"
     )
 
@@ -401,7 +402,7 @@ def test_validate_added_data_files_raises_on_conflict(
             snapshot_id=123,
             data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
         )
-        for name in ("a", "b")
+        for name in ("b", "a", "b")
     ]
 
     with patch("pyiceberg.table.update.validate._added_data_files", return_value=iter(entries)):
