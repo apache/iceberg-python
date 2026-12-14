@@ -319,6 +319,16 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             for move in moves
         ):
             raise ValueError(f"Cannot delete a column that has moves: {full_name}")
+        for move_parent_id in self._moves:
+            if move_parent_id == TABLE_ROOT_ID:
+                continue
+            parent_id = move_parent_id
+            seen = set()
+            while parent_id is not None and parent_id not in seen:
+                if parent_id == field.field_id:
+                    raise ValueError(f"Cannot delete a column that has moves: {full_name}")
+                seen.add(parent_id)
+                parent_id = id_to_parent.get(parent_id)
 
         self._deletes.add(field.field_id)
 
