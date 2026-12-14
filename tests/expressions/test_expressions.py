@@ -78,6 +78,7 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimeType,
 )
 
 
@@ -805,6 +806,13 @@ def test_time_literal_json_round_trip(table_schema_with_all_types: Schema) -> No
         bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
         assert isinstance(bound, BoundEqualTo)
         assert bound.literal == TimeLiteral(micros)
+
+
+def test_time_filter_rejects_zone_offsets() -> None:
+    schema = Schema(NestedField(1, "time", TimeType()))
+    for value in ("12:00:00Z", "12:00:00+00:00", "12:00:00+02:00", "12:00:00.123456-05:00"):
+        with pytest.raises(ValueError, match="Could not convert .* into a time"):
+            EqualTo("time", value).bind(schema)
 
 
 def test_timestamptz_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
