@@ -1506,17 +1506,14 @@ class ReplaceTableTransaction(Transaction):
         existing_fields = sorted((f for s in reused_specs for f in s.fields), key=lambda f: f.field_id)
         field_ids = {(f.source_id, str(f.transform)): f.field_id for f in existing_fields}  # highest ID wins, like Java
         next_field_id = itertools.count((base.last_partition_id or PARTITION_FIELD_ID_START - 1) + 1)
-        fresh_spec = PartitionSpec(
-            *[
-                PartitionField(
-                    source_id=f.source_id,
-                    field_id=field_ids.get((f.source_id, str(f.transform))) or next(next_field_id),
-                    transform=f.transform,
-                    name=f.name,
-                )
-                for f in fresh_spec.fields
-            ]
-        )
+        reused_fields: list[PartitionField] = []
+        for f in fresh_spec.fields:
+            field_id = field_ids.get((f.source_id, str(f.transform)))
+            # Specs of a table upgraded from v1 can share IDs, so two fields could otherwise get the same one
+            if field_id is None or any(r.field_id == field_id for r in reused_fields):
+                field_id = next(next_field_id)
+            reused_fields.append(PartitionField(source_id=f.source_id, field_id=field_id, transform=f.transform, name=f.name))
+        fresh_spec = PartitionSpec(*reused_fields)
 
         # Reuse an existing schema, spec or sort order when identical, otherwise add it and make it the default
         if (schema_id := next((s.schema_id for s in base.schemas if s == fresh_schema), None)) is not None:
@@ -1558,7 +1555,8 @@ class ReplaceTableTransaction(Transaction):
         """Commit the replacement to the catalog.
 
         Like Java's UpdateRequirements.forReplaceTable, the main branch and current IDs are overwritten
-        regardless of concurrent changes; only the table identity and ID assignment are asserted.
+        regardless of concurrent changes; only the table identity and, when new IDs are assigned, the last
+        assigned IDs are asserted.
 
         Each branch written in the transaction is also asserted, so a concurrent commit to it fails the replace
         instead of being dropped from the branch.
@@ -1570,19 +1568,21 @@ class ReplaceTableTransaction(Transaction):
             raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
         if len(self._updates) > 0:
             base = self._table.metadata
-            requirements: tuple[TableRequirement, ...] = (
-                AssertTableUUID(uuid=base.table_uuid),
-                AssertLastAssignedFieldId(last_assigned_field_id=base.last_column_id),
-                AssertLastAssignedPartitionId(last_assigned_partition_id=base.last_partition_id),
-            )
+            requirements: tuple[TableRequirement, ...] = (AssertTableUUID(uuid=base.table_uuid),)
+            # Like Java, the last assigned IDs are only asserted when new ones may be assigned
+            if any(isinstance(u, AddSchemaUpdate) for u in self._updates):
+                requirements += (AssertLastAssignedFieldId(last_assigned_field_id=base.last_column_id),)
+            if any(isinstance(u, AddPartitionSpecUpdate) for u in self._updates):
+                requirements += (AssertLastAssignedPartitionId(last_assigned_partition_id=base.last_partition_id),)
             for branch in {p._target_branch for p in self._snapshot_producers if p._target_branch is not None}:
                 ref = base.refs.get(branch)
                 requirements += (AssertRefSnapshotId(ref=branch, snapshot_id=ref.snapshot_id if ref else None),)
             try:
                 try:
                     self._table._do_commit(updates=self._updates, requirements=requirements)  # pylint: disable=W0212
-                except CommitFailedException:
-                    # Same as Transaction.commit_transaction: only delete the written files when the commit did not land
+                except (CommitFailedException, ValueError):
+                    # Same as Transaction.commit_transaction: only delete the written files when the commit did not land.
+                    # A ValueError comes from a concurrent commit that took the ID of an added schema, spec or sort order
                     if not (self._snapshot_producers and self._attempt_landed()):
                         for producer in self._snapshot_producers:
                             producer._clean_all_uncommitted()
