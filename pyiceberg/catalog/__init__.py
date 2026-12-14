@@ -36,6 +36,7 @@ from typing_extensions import override
 
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
     NotInstalledError,
@@ -560,6 +561,9 @@ class Catalog(ABC):
         """
         try:
             return self.replace_table_transaction(identifier, schema, location, partition_spec, sort_order, properties)
+        except NoSuchIcebergTableError:
+            # The name is taken by a table that is not an Iceberg table, so creating it would fail at commit
+            raise
         except NoSuchTableError:
             return self.create_table_transaction(identifier, schema, location, partition_spec, sort_order, properties)
 

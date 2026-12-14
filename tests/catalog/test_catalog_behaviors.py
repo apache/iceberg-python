@@ -64,6 +64,7 @@ from pyiceberg.types import (
     LongType,
     NestedField,
     StringType,
+    StructType,
     TimestampNanoType,
     TimestampType,
     UnknownType,
@@ -292,6 +293,13 @@ def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
     with pytest.raises(CommitFailedException):
         txn.commit_transaction()
 
+    # Renaming back restores the current schema ID, but the intermediate schema already took the new ID
+    txn = catalog.replace_table_transaction(random_table_identifier, new_schema)
+    table.update_schema().rename_column("renamed", "other").commit()
+    table.update_schema().rename_column("other", "renamed").commit()
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+
     txn = catalog.replace_table_transaction(random_table_identifier, table.schema(), sort_order=SortOrder(SortField(source_id=1)))
     table.update_sort_order().desc("foo", IdentityTransform()).commit()
     with pytest.raises(CommitFailedException):
@@ -299,7 +307,63 @@ def test_replace_table_fails_on_concurrent_schema_or_sort_order_change(
 
     loaded = catalog.load_table(random_table_identifier)
     assert loaded.schema() == table.schema()
-    assert len(loaded.metadata.schemas) == 2
+    assert len(loaded.metadata.schemas) == 3
+    assert len({schema.schema_id for schema in loaded.metadata.schemas}) == 3
+
+    # Removing a partition field adds a spec without new partition field IDs
+    identifier = (random_table_identifier[0], f"{random_table_identifier[1]}_partitioned")
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="bar"),
+    )
+    partitioned = catalog.create_table(identifier, table_schema_simple, partition_spec=spec)
+    new_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"))
+    txn = catalog.replace_table_transaction(identifier, table_schema_simple, partition_spec=new_spec)
+    partitioned.update_spec().remove_field("foo").commit()
+    with pytest.raises(CommitFailedException):
+        txn.commit_transaction()
+    assert len({s.spec_id for s in catalog.load_table(identifier).metadata.partition_specs}) == 2
+
+
+def test_replace_table_does_not_reuse_short_names(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    catalog.create_table(
+        random_table_identifier, Schema(NestedField(1, "items", ListType(2, StructType(NestedField(3, "x", StringType())))))
+    )
+    # `items.x` is also a short name of `items.element.x` in the base schema
+    new_schema = Schema(
+        NestedField(
+            1,
+            "items",
+            StructType(
+                NestedField(2, "x", IntegerType()), NestedField(3, "element", StructType(NestedField(4, "x", StringType())))
+            ),
+        )
+    )
+    with catalog.create_or_replace_table_transaction(random_table_identifier, new_schema) as txn:
+        txn.append(
+            pa.Table.from_pylist(
+                [{"items": {"x": 1, "element": {"x": "a"}}}], schema=schema_to_pyarrow(txn.table_metadata.schema())
+            )
+        )
+
+    table = catalog.load_table(random_table_identifier)
+    items = table.schema().find_field("items").field_type
+    assert isinstance(items, StructType)
+    assert [(f.name, f.field_id) for f in items.fields] == [("x", 4), ("element", 2)]
+    assert table.scan().to_arrow().to_pylist() == [{"items": {"x": 1, "element": {"x": "a"}}}]
+
+
+def test_replace_empty_table_removes_concurrent_first_append(catalog: Catalog, random_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(random_table_identifier))
+    df = pa.table({"foo": ["a"]})
+    table = catalog.create_table(random_table_identifier, df.schema)
+
+    txn = catalog.replace_table_transaction(random_table_identifier, df.schema)
+    table.append(df)
+    txn.commit_transaction()
+
+    assert catalog.load_table(random_table_identifier).current_snapshot() is None
 
 
 def test_replace_table_cleans_up_on_failed_commit(catalog: Catalog, random_table_identifier: Identifier) -> None:

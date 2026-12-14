@@ -94,9 +94,6 @@ from pyiceberg.table.update import (
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
-    AssertCurrentSchemaId,
-    AssertDefaultSortOrderId,
-    AssertDefaultSpecId,
     AssertLastAssignedFieldId,
     AssertLastAssignedPartitionId,
     AssertRefSnapshotId,
@@ -1499,8 +1496,9 @@ class ReplaceTableTransaction(Transaction):
 
         if format_version > base.format_version:
             self._updates += (UpgradeFormatVersionUpdate(format_version=format_version),)
-        if MAIN_BRANCH in base.refs:
-            self._updates += (RemoveSnapshotRefUpdate(ref_name=MAIN_BRANCH),)
+        # Unlike Java, also sent when there is no main yet, so a concurrent first append does not survive the replace.
+        # Removing a missing ref is a no-op.
+        self._updates += (RemoveSnapshotRefUpdate(ref_name=MAIN_BRANCH),)
 
         # Reuse partition field IDs by (source, transform), new fields get IDs above last_partition_id. Like Java, a v1
         # table only reuses the IDs of its current spec, since its historical specs can share IDs
@@ -1562,8 +1560,6 @@ class ReplaceTableTransaction(Transaction):
         Like Java's UpdateRequirements.forReplaceTable, the main branch and current IDs are overwritten
         regardless of concurrent changes; only the table identity and ID assignment are asserted.
 
-        Unlike Java, the current schema, spec or sort order is also asserted when a new one is added: the
-        catalogs in PyIceberg keep the IDs assigned by the client, so a concurrent addition would reuse the ID.
         Each branch written in the transaction is also asserted, so a concurrent commit to it fails the replace
         instead of being dropped from the branch.
 
@@ -1579,13 +1575,6 @@ class ReplaceTableTransaction(Transaction):
                 AssertLastAssignedFieldId(last_assigned_field_id=base.last_column_id),
                 AssertLastAssignedPartitionId(last_assigned_partition_id=base.last_partition_id),
             )
-            update_types = {type(update) for update in self._updates}
-            if AddSchemaUpdate in update_types:
-                requirements += (AssertCurrentSchemaId(current_schema_id=base.current_schema_id),)
-            if AddPartitionSpecUpdate in update_types:
-                requirements += (AssertDefaultSpecId(default_spec_id=base.default_spec_id),)
-            if AddSortOrderUpdate in update_types:
-                requirements += (AssertDefaultSortOrderId(default_sort_order_id=base.default_sort_order_id),)
             for branch in {p._target_branch for p in self._snapshot_producers if p._target_branch is not None}:
                 ref = base.refs.get(branch)
                 requirements += (AssertRefSnapshotId(ref=branch, snapshot_id=ref.snapshot_id if ref else None),)
