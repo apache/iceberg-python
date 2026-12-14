@@ -1951,12 +1951,11 @@ def _task_to_record_batches(
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
-        # Row IDs are derived from the position of each row in the file, so rows must not be filtered before they are counted
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
         if positional_deletes or row_id_index is not None:
-            # Positional deletes and row IDs need every row, so nothing is pushed down
+            # Positional deletes and row IDs depend on each row's position in the file, so nothing is pushed down
             scanner_filter = None
         # Set when the scanner does not apply the whole filter, so each batch is filtered after the read
         filter_after_read = scanner_filter is not pyarrow_filter

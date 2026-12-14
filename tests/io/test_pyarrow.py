@@ -5417,6 +5417,8 @@ def test_nan_safe_filter_keeps_only_nan_safe_predicates() -> None:
     row_filter = bind(table_schema, And(IsNaN("x"), EqualTo("id", 0)), case_sensitive=True)
     assert _nan_safe_filter(row_filter) == bind(table_schema, EqualTo("id", 0), case_sensitive=True)
     assert _nan_safe_filter(bind(table_schema, IsNaN("x"), case_sensitive=True)) is AlwaysTrue()
+    row_filter = bind(table_schema, And(NotEqualTo("id", 0), NotIn("id", {1, 2})), case_sensitive=True)
+    assert _nan_safe_filter(row_filter) == row_filter
     # Or keeps its branches, so the id predicates of both branches can still prune row groups
     row_filter = bind(table_schema, Or(And(IsNaN("x"), EqualTo("id", 7)), EqualTo("id", 8)), case_sensitive=True)
     assert _nan_safe_filter(row_filter) == bind(table_schema, Or(EqualTo("id", 7), EqualTo("id", 8)), case_sensitive=True)
