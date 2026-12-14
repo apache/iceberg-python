@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -720,6 +721,45 @@ def test_integer_in_at_limit(schema_data_file: Schema, data_file: DataFile) -> N
     outside_both = {*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT + 1, INT_MIN_VALUE), INT_MAX_VALUE + 1}
     should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", outside_both)).eval(data_file)
     assert not should_read, "Should not read: no id between lower and upper bounds"
+
+
+def test_inclusive_in_reuses_evaluator_and_handles_partial_bounds(schema_data_file: Schema) -> None:
+    def _file_with_bounds(lower: int | None, upper: int | None) -> DataFile:
+        return DataFile.from_args(
+            file_path="file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=Record(),
+            record_count=10,
+            file_size_in_bytes=100,
+            value_counts={1: 10},
+            null_value_counts={1: 0},
+            lower_bounds={1: _to_byte_buffer(IntegerType(), lower)} if lower is not None else {},
+            upper_bounds={1: _to_byte_buffer(IntegerType(), upper)} if upper is not None else {},
+        )
+
+    with patch("pyiceberg.expressions.visitors.sorted", wraps=sorted, create=True) as mock_sorted:
+        evaluator = _InclusiveMetricsEvaluator(
+            schema_data_file,
+            Or(In("id", {10, 50, 90}), In("id", {200, 300})),
+        )
+        assert mock_sorted.call_count == 2, "Each In predicate should be sorted once at evaluator init"
+
+        assert not evaluator.eval(_file_with_bounds(0, 9)), "All literals above upper bound"
+        assert evaluator.eval(_file_with_bounds(10, 20)), "Matches lower bound"
+        assert not evaluator.eval(_file_with_bounds(11, 49)), "Literals straddle bounds with no overlap"
+        assert evaluator.eval(_file_with_bounds(40, 60)), "Matches interior literal"
+        assert evaluator.eval(_file_with_bounds(250, 300)), "Matches second In branch in Or"
+        assert not evaluator.eval(_file_with_bounds(301, 400)), "All literals below lower bound"
+        # Only upper bound present
+        assert not evaluator.eval(_file_with_bounds(None, 9)), "Smallest literal > upper bound"
+        assert evaluator.eval(_file_with_bounds(None, 10)), "Smallest literal == upper bound"
+        # Only lower bound present
+        assert evaluator.eval(_file_with_bounds(300, None)), "Largest literal == lower bound"
+        assert not evaluator.eval(_file_with_bounds(301, None)), "Largest literal < lower bound"
+        # Neither bound present
+        assert evaluator.eval(_file_with_bounds(None, None)), "No bounds cannot prune"
+
+        assert mock_sorted.call_count == 2, "Cached sorted literals should be reused across eval() calls"
 
 
 def test_integer_not_in(schema_data_file: Schema, data_file: DataFile) -> None:
