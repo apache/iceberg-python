@@ -235,6 +235,12 @@ def test_with_function() -> None:
     assert "Expected end of text, found 'and'" in str(exc_info)
 
 
+def test_quoted_column_escapes() -> None:
+    assert parser.parse('"a""b" = 1') == EqualTo(Reference('a"b'), literal(1))
+    assert parser.parse('"""a" = 1') == EqualTo(Reference('"a'), literal(1))
+    assert parser.parse('"C:\\dir" = 1') == EqualTo(Reference("C:\\dir"), literal(1))
+
+
 def test_nested_fields() -> None:
     assert EqualTo("foo.bar", "data") == parser.parse("foo.bar = 'data'")
     assert LessThan("location.x", DecimalLiteral(Decimal(52.00))) == parser.parse("location.x < 52.00")
@@ -250,7 +256,7 @@ def test_quoted_column_with_dots() -> None:
     with pytest.raises(ParseException) as exc_info:
         parser.parse("'foo.bar'.baz = 'data'")
 
-    assert "Expected '<=' | '<>' | '<' | '>=' | '>' | '==' | '=' | '!=', found '.'" in str(exc_info.value)
+    assert "Expected a comparison operator, found '.'" in str(exc_info.value)
 
 
 def test_quoted_column_with_spaces() -> None:

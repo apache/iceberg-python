@@ -18,7 +18,7 @@
 
 import io
 import json
-from copy import copy
+from copy import copy, deepcopy
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -1122,3 +1122,28 @@ def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas
     assert table_metadata.specs_struct() == StructType(
         NestedField(1000, "p", UnknownType(), required=False),
     )
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_greater_than_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"] + 1
+
+    with pytest.raises(ValidationError, match="Invalid snapshot with sequence number 35 greater than last sequence number 34"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_equal_to_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"]
+
+    assert TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots[-1].sequence_number == 34
+
+
+def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v1)
+    for snapshot in metadata["snapshots"]:
+        snapshot.pop("sequence-number", None)
+
+    assert len(TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots) == len(metadata["snapshots"])
