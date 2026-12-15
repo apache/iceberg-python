@@ -1530,6 +1530,87 @@ def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
     assert update._apply().find_field("a.b").doc == "d"
 
 
+def test_move_deleted_column_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType()),
+        NestedField(2, "b", IntegerType()),
+        NestedField(3, "s", StructType(NestedField(4, "x", IntegerType()), NestedField(5, "y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: a"):
+        update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot move b after missing column: a"):
+        update.move_after("b", "a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_before("a", "b")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_after("a", "b")
+
+    # Moving a column under a deleted ancestor is also rejected
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: s\.x"):
+        update.move_first(("s", "x"))
+
+    # Deleting a column referenced by a pending move is rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first(("s", "x"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: s"):
+        update.delete_column("s")
+
+    # Re-adding a deleted column with the same name allows moving the new column
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    update.add_column("a", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["a", "b", "s"]
+
+
+def test_move_deleted_column_case_insensitive_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "A", IntegerType()),
+        NestedField(2, "B", IntegerType()),
+        NestedField(3, "S", StructType(NestedField(4, "X", IntegerType()), NestedField(5, "Y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: A"):
+        update.move_first("A")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: A"):
+        update.move_before("b", "A")
+    with pytest.raises(ValueError, match="Cannot move B after missing column: a"):
+        update.move_after("B", "a")
+
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: S\.x"):
+        update.move_first(("S", "x"))
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.move_first(("s", "X"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: S"):
+        update.delete_column("S")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    update.add_column("A", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["A", "B", "S"]
+
+
 def test_update_map_key_fails(table_v2: Table) -> None:
     """Test that updating map keys is not allowed."""
     # Add a map column
