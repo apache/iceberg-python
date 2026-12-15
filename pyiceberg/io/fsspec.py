@@ -24,6 +24,7 @@ import os
 import threading
 from collections.abc import Callable
 from functools import lru_cache
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -373,6 +374,17 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
             # Set expiration 1 hour from now
             expires_on = int(time.time()) + self._DEFAULT_EXPIRY_SECONDS
             return AccessToken(self._token, expires_on)
+
+        async def close(self) -> None:
+            pass
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            pass
 
     if token := properties.get(ADLS_TOKEN):
         credential = StaticTokenCredential(token)

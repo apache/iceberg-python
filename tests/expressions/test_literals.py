@@ -150,7 +150,7 @@ def test_integer_to_double_conversion() -> None:
 def test_integer_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(IntegerType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_integer_to_date_conversion() -> None:
@@ -239,7 +239,7 @@ def test_long_to_timestamp() -> None:
 def test_long_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(LongType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_float_to_double() -> None:
@@ -255,7 +255,7 @@ def test_float_to_double() -> None:
 def test_float_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(FloatType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_double_to_float_within_bound() -> None:
@@ -281,7 +281,7 @@ def test_double_to_float_outside_bound() -> None:
 def test_double_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(DoubleType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 @pytest.mark.parametrize(
@@ -494,8 +494,8 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)  # type: ignore
-    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()  # type: ignore
+    assert 3 == abs(decimal_lit.value.as_tuple().exponent)
+    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 
 def test_string_to_boolean_literal() -> None:

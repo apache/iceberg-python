@@ -168,7 +168,7 @@ def _lock_check_wait_time(
 class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
-    _transport: TTransport
+    _transport: TTransport.TTransportBase
     _ugi: list[str] | None
     _was_opened: bool
 
@@ -188,7 +188,7 @@ class _HiveClient:
         self._transport = self._init_thrift_transport()
         self._was_opened = False
 
-    def _init_thrift_transport(self) -> TTransport:
+    def _init_thrift_transport(self) -> TTransport.TTransportBase:
         url_parts = urlparse(self._uri)
         socket = TSocket.TSocket(url_parts.hostname, url_parts.port)
         if not self._kerberos_auth:

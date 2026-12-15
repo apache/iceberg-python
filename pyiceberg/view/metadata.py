@@ -38,8 +38,8 @@ class SQLViewRepresentation(IcebergBaseModel):
     """The dialect of the SQL, e.g. `spark`, `trino`, `presto`."""
 
 
-class ViewRepresentation(IcebergBaseModel, RootModel):
-    root: SQLViewRepresentation
+class ViewRepresentation(IcebergBaseModel, RootModel[SQLViewRepresentation]):
+    pass
 
 
 class ViewVersion(IcebergBaseModel):

@@ -942,7 +942,7 @@ def _to_arrow_value(value: Any) -> Any:
     return value.bytes if isinstance(value, uuid.UUID) else value
 
 
-def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.scalar:
+def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.Scalar:
     if not isinstance(iceberg_type, PrimitiveType):
         raise ValueError(f"Expected primitive type, got: {iceberg_type}")
     return pa.scalar(value=_to_arrow_value(value), type=_literal_arrow_type(iceberg_type, [value]))
@@ -1016,7 +1016,7 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
     def visit_not_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
-        return ~pc.is_nan(ref)
+        return pc.invert(pc.is_nan(ref))
 
     def visit_is_null(self, term: BoundTerm) -> pc.Expression:
         return pc.field(self._get_field_name(term)).is_null(nan_is_null=False)
@@ -1051,7 +1051,7 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(self._starts_with_input(term), literal.value)
+        return pc.invert(pc.starts_with(self._starts_with_input(term), literal.value))
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -1220,7 +1220,8 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
-        from pyarrow.parquet.encryption import create_decryption_properties
+        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
+        from pyarrow.parquet.encryption import create_decryption_properties  # ty: ignore[missing-module-member]
     except ImportError as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
@@ -1233,7 +1234,8 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
         return None
 
     try:
-        from pyarrow.parquet.encryption import create_encryption_properties
+        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
+        from pyarrow.parquet.encryption import create_encryption_properties  # ty: ignore[missing-module-member]
     except ImportError as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
@@ -2723,7 +2725,7 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
         struct_result()
         return None
 
-    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+    def struct(self, struct: StructType, field_results: builtins.list[Callable[[], None]]) -> None:
         for field in struct.fields:
             if not self._should_continue():
                 break
@@ -3165,7 +3167,7 @@ def data_file_statistics_from_parquet_metadata(
         data_offset = row_group.column(0).data_page_offset
         dictionary_offset = row_group.column(0).dictionary_page_offset
 
-        if row_group.column(0).has_dictionary_page and dictionary_offset < data_offset:
+        if row_group.column(0).has_dictionary_page and dictionary_offset is not None and dictionary_offset < data_offset:
             split_offsets.append(dictionary_offset)
         else:
             split_offsets.append(data_offset)
@@ -3188,7 +3190,7 @@ def data_file_statistics_from_parquet_metadata(
                 try:
                     statistics = column.statistics
 
-                    if statistics.has_null_count:
+                    if statistics.has_null_count and statistics.null_count is not None:
                         null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
                         invalidate_null_counts.add(field_id)

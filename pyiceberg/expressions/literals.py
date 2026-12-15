@@ -107,7 +107,7 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
 
     @singledispatchmethod
     @abstractmethod
-    def to(self, type_var: IcebergType) -> Literal[L]: ...  # pragma: no cover
+    def to(self, type_var: IcebergType) -> Literal[Any]: ...  # pragma: no cover
 
     def __repr__(self) -> str:
         """Return the string representation of the Literal class."""
