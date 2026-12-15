@@ -16,12 +16,7 @@
 #  under the License.
 import uuid
 from time import time
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import boto3
 from typing_extensions import override
@@ -77,6 +72,11 @@ from pyiceberg.view.metadata import ViewVersion
 if TYPE_CHECKING:
     import pyarrow as pa
     from mypy_boto3_dynamodb.client import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import (
+        AttributeDefinitionTypeDef,
+        GlobalSecondaryIndexTypeDef,
+        KeySchemaElementTypeDef,
+    )
 
 
 DYNAMODB_CLIENT = "dynamodb"
@@ -827,7 +827,7 @@ def _get_update_database_item(namespace_item: dict[str, Any], updated_properties
     return _dict
 
 
-CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
+CREATE_CATALOG_ATTRIBUTE_DEFINITIONS: "list[AttributeDefinitionTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "AttributeType": "S",
@@ -838,7 +838,7 @@ CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
     },
 ]
 
-CREATE_CATALOG_KEY_SCHEMA = [
+CREATE_CATALOG_KEY_SCHEMA: "list[KeySchemaElementTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "KeyType": "HASH",
@@ -850,7 +850,7 @@ CREATE_CATALOG_KEY_SCHEMA = [
 ]
 
 
-CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES = [
+CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES: "list[GlobalSecondaryIndexTypeDef]" = [
     {
         "IndexName": DYNAMODB_NAMESPACE_GSI,
         "KeySchema": [

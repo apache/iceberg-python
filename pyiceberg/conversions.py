@@ -208,7 +208,7 @@ def _(_: PrimitiveType, value_str: str) -> bytes:
 @singledispatch
 def to_bytes(
     primitive_type: PrimitiveType, _: bool | bytes | Decimal | date | datetime | float | int | str | time | uuid.UUID
-) -> bytes:
+) -> bytes | None:
     """Convert a built-in python value to bytes.
 
     This conversion follows the serialization scheme for storing single values as individual binary values

@@ -740,8 +740,8 @@ class PartitionFieldStats:
     _type: PrimitiveType
     _contains_null: bool
     _contains_nan: bool
-    _min: Any | None
-    _max: Any | None
+    _min: Any
+    _max: Any
 
     def __init__(self, iceberg_type: PrimitiveType) -> None:
         self._type = iceberg_type
@@ -779,12 +779,14 @@ class PartitionFieldStats:
 
 
 def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partitions: list[Record]) -> list[PartitionFieldSummary]:
-    types = [field.field_type for field in spec.partition_type(schema).fields]
+    types: list[PrimitiveType] = []
+    for field in spec.partition_type(schema).fields:
+        if not isinstance(field.field_type, PrimitiveType):
+            raise ValueError(f"Expected a primitive type for the partition field, got {field.field_type}")
+        types.append(field.field_type)
     field_stats = [PartitionFieldStats(field_type) for field_type in types]
     for partition_keys in partitions:
-        for i, field_type in enumerate(types):
-            if not isinstance(field_type, PrimitiveType):
-                raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
+        for i in range(len(types)):
             partition_key = partition_keys[i]
             field_stats[i].update(partition_key)
     return [field.to_summary() for field in field_stats]
@@ -853,7 +855,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_SCHEMAS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
 
     @property
     def manifest_path(self) -> str:

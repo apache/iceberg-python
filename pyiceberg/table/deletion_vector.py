@@ -80,7 +80,7 @@ class DeletionVector:
                 bitmaps.append(EMPTY_BITMAP)
                 last_key += 1
 
-            bitmap = BitMap.deserialize(payload_view[offset:])
+            bitmap = BitMap.deserialize(bytes(payload_view[offset:]))
             # PyRoaring's __sizeof__ returns the portable serialized size.
             offset += bitmap.__sizeof__()
             bitmaps.append(bitmap)
