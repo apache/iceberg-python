@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import gzip
 import json
 import re
 import sys
@@ -828,6 +829,17 @@ def test_static_table_gz_same_as_table(table_v2: Table, metadata_location_gz: st
     assert static_table.metadata == table_v2.metadata
 
 
+def test_static_table_legacy_gz_name_same_as_table(table_v2: Table, tmp_path: Path) -> None:
+    # Java still reads the legacy "<name>.metadata.json.gz" file name
+    metadata_location = str(tmp_path / f"{uuid.uuid4()}.metadata.json.gz")
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(metadata_location)
+    assert static_table.metadata_location == metadata_location
+    assert static_table.metadata == table_v2.metadata
+
+
 def test_static_table_version_hint_same_as_table(
     table_v2: Table,
     table_location_with_version_hint_full: str,
@@ -842,6 +854,19 @@ def test_static_table_version_hint_same_as_table(
         static_table = StaticTable.from_metadata(table_location)
         assert isinstance(static_table, Table)
         assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    metadata_location = metadata_dir / f"{uuid.uuid4()}.metadata.json.gz"
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text(metadata_location.name, encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
+    assert static_table.metadata == table_v2.metadata
 
 
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
