@@ -209,6 +209,18 @@ def test_rename_branch_fails_when_source_moved_concurrently(catalog_with_warehou
         stale.manage_snapshots().rename_branch("c", "d").commit()
 
 
+def test_replace_branch_rejects_missing_and_tag(table_v2: Table) -> None:
+    table_v2.catalog = MagicMock()
+    ms = table_v2.manage_snapshots()
+
+    with pytest.raises(NoSuchSnapshotRefError, match="Branch does not exist: missing"):
+        ms.replace_branch(branch_name="missing", snapshot_id=CHILD_SNAPSHOT_ID)
+    with pytest.raises(SnapshotRefTypeError, match="Ref test is a tag, not a branch"):
+        ms.replace_branch(branch_name="test", snapshot_id=CHILD_SNAPSHOT_ID)
+
+    table_v2.catalog.commit_table.assert_not_called()
+
+
 def test_remove_then_create_same_name_in_one_chain(table_v2_main_behind: Table) -> None:
     table = table_v2_main_behind
     mock_catalog = MagicMock()
