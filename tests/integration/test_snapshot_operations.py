@@ -200,6 +200,36 @@ def test_replace_tag_with_unknown_snapshot(catalog: Catalog) -> None:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_rename_branch(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    assert len(tbl.history()) > 2
+
+    # create the branch to rename
+    name = "source"
+    snapshot_id = tbl.history()[-2].snapshot_id
+    tbl.manage_snapshots().create_branch(
+        snapshot_id=snapshot_id, branch_name=name, max_ref_age_ms=1, max_snapshot_age_ms=2, min_snapshots_to_keep=3
+    ).commit()
+    assert tbl.metadata.refs[name] == SnapshotRef(
+        snapshot_id=snapshot_id, snapshot_ref_type="branch", max_ref_age_ms=1, max_snapshot_age_ms=2, min_snapshots_to_keep=3
+    )
+
+    # rename the branch
+    new_name = "target"
+    tbl.manage_snapshots().rename_branch(name=name, new_name=new_name).commit()
+    assert tbl.metadata.refs.get(name, None) is None
+
+    # all attributes should be the same, except for the new name
+    assert tbl.metadata.refs[new_name] == SnapshotRef(
+        snapshot_id=snapshot_id, snapshot_ref_type="branch", max_ref_age_ms=1, max_snapshot_age_ms=2, min_snapshots_to_keep=3
+    )
+
+    tbl.manage_snapshots().remove_branch(branch_name=new_name).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
 def test_set_current_snapshot(catalog: Catalog) -> None:
     identifier = "default.test_table_snapshot_operations"
     tbl = catalog.load_table(identifier)

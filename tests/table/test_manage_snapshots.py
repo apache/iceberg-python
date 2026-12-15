@@ -23,6 +23,7 @@ import pytest
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import (
+    CommitFailedException,
     NoSuchSnapshotRefError,
     NotAncestorError,
     SnapshotRefTypeError,
@@ -125,6 +126,56 @@ def test_remove_ref_rejects_main_missing_and_wrong_kind(table_v2_main_behind: Ta
         ms.remove_tag("audit")
 
     table_v2_main_behind.catalog.commit_table.assert_not_called()
+
+
+def test_rename_branch_rejects_main_missing_wrong_kind_and_existing(table_v2_main_behind: Table) -> None:
+    table_v2_main_behind.catalog = MagicMock()
+    ms = table_v2_main_behind.manage_snapshots()
+
+    with pytest.raises(ValueError, match="Cannot rename main branch"):
+        ms.rename_branch("main", "renamed")
+    with pytest.raises(NoSuchSnapshotRefError, match="Branch does not exist: missing"):
+        ms.rename_branch("missing", "renamed")
+    with pytest.raises(SnapshotRefTypeError, match="Ref test is a tag, not a branch"):
+        ms.rename_branch("test", "renamed")
+    with pytest.raises(ValueError, match="Ref test already exists"):
+        ms.rename_branch("audit", "test")
+
+    table_v2_main_behind.catalog.commit_table.assert_not_called()
+
+
+def test_rename_branch_after_create_in_one_chain(table_v2: Table) -> None:
+    mock_catalog = MagicMock()
+    mock_catalog.commit_table.return_value = _mock_commit_response(table_v2)
+    table_v2.catalog = mock_catalog
+
+    table_v2.manage_snapshots().create_branch(
+        snapshot_id=PARENT_SNAPSHOT_ID, branch_name="a", max_ref_age_ms=1, max_snapshot_age_ms=2, min_snapshots_to_keep=3
+    ).rename_branch("a", "b").commit()
+
+    updates = _get_updates(mock_catalog)
+    assert [type(update) for update in updates] == [SetSnapshotRefUpdate, SetSnapshotRefUpdate, RemoveSnapshotRefUpdate]
+    assert isinstance(updates[1], SetSnapshotRefUpdate)
+    assert updates[1].ref_name == "b"
+    assert updates[1].snapshot_id == PARENT_SNAPSHOT_ID
+    assert (updates[1].max_ref_age_ms, updates[1].max_snapshot_age_ms, updates[1].min_snapshots_to_keep) == (1, 2, 3)
+
+
+def test_rename_branch_fails_when_source_moved_concurrently(catalog_with_warehouse: Catalog) -> None:
+    catalog_with_warehouse.create_namespace("rename_conflict")
+    schema = pa.schema([pa.field("id", pa.int64())])
+    tbl = catalog_with_warehouse.create_table("rename_conflict.tbl", schema=schema)
+    tbl.append(pa.table({"id": [1]}, schema=schema))
+    tbl = catalog_with_warehouse.load_table("rename_conflict.tbl")
+    snapshot_id = tbl.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    tbl.manage_snapshots().create_branch(snapshot_id=snapshot_id, branch_name="c").commit()
+
+    stale = catalog_with_warehouse.load_table("rename_conflict.tbl")
+    catalog_with_warehouse.load_table("rename_conflict.tbl").append(pa.table({"id": [2]}, schema=schema), branch="c")
+
+    with pytest.raises(CommitFailedException):
+        stale.manage_snapshots().rename_branch("c", "d").commit()
 
 
 def test_remove_then_create_same_name_in_one_chain(table_v2_main_behind: Table) -> None:
