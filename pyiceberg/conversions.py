@@ -666,7 +666,10 @@ def _(primitive_type: TimestampType, val: Any) -> datetime:
 def _(primitive_type: TimestamptzType, val: Any) -> datetime:
     """JSON ISO8601 string into Python datetime."""
     if isinstance(val, str):
-        return micros_to_timestamptz(timestamptz_to_micros(val))
+        micros = timestamptz_to_micros(val)
+        if not is_utc_timestamptz(val):
+            raise ValueError(f"Cannot parse default as a {primitive_type} value: {val}, offset must be +00:00")
+        return micros_to_timestamptz(micros)
     elif isinstance(val, int) and not isinstance(val, bool):
         return micros_to_timestamptz(val)
     elif isinstance(val, datetime):

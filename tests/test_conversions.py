@@ -689,6 +689,34 @@ def test_json_float_is_read_as_float32() -> None:
     assert conversions.from_json(DoubleType(), 22.27) == 22.27
 
 
+@pytest.mark.parametrize(
+    "json_val",
+    [
+        "2007-12-03T10:15:30+01:00",
+        "2007-12-03T10:15:30-05:00",
+        "2007-12-03T10:15:30.123456+00:30",
+    ],
+)
+def test_json_deserialization_rejects_non_utc_timestamptz_offset(json_val: str) -> None:
+    with pytest.raises(ValueError, match=r"Cannot parse default as a timestamptz value: .*, offset must be \+00:00"):
+        conversions.from_json(TimestamptzType(), json_val)
+
+
+@pytest.mark.parametrize(
+    "json_val, expected",
+    [
+        ("2007-12-03T10:15:30+00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30-00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30Z", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30z", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30+00:00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15+00:00", datetime(2007, 12, 3, 10, 15, 0, tzinfo=UTC)),
+    ],
+)
+def test_json_deserialization_accepts_utc_timestamptz_offsets(json_val: str, expected: datetime) -> None:
+    assert conversions.from_json(TimestamptzType(), json_val) == expected
+
+
 def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:
     with pytest.raises(ValueError, match=r"offset must be \+00:00"):
         conversions.from_json(TimestamptzNanoType(), "2007-12-03T10:15:30+01:00")
