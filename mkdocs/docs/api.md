@@ -1605,6 +1605,12 @@ Set the minimum number of snapshots to keep for a branch, preserving its other r
 table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
+Set the maximum age of a branch or tag, preserving its other settings:
+
+```python
+table.manage_snapshots().set_max_ref_age_ms("dev", 259200000).commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
