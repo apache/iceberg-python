@@ -325,26 +325,17 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # Additions are keyed by the struct they are added to, which can be nested in this column,
         # for example the element of a list or the value of a map
-        if not self._adds.keys().isdisjoint({field.field_id, *index_by_id(field.field_type)}):
+        descendant_ids = {field.field_id, *index_by_id(field.field_type)}
+        if not self._adds.keys().isdisjoint(descendant_ids):
             raise ValueError(f"Cannot delete a column that has additions: {full_name}")
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
-        if any(
+        if not (self._moves.keys() - {TABLE_ROOT_ID}).isdisjoint(descendant_ids) or any(
             move.field_id == field.field_id or move.other_field_id == field.field_id
             for moves in self._moves.values()
             for move in moves
         ):
             raise ValueError(f"Cannot delete a column that has moves: {full_name}")
-        for move_parent_id in self._moves:
-            if move_parent_id == TABLE_ROOT_ID:
-                continue
-            parent_id = move_parent_id
-            seen = set()
-            while parent_id is not None and parent_id not in seen:
-                if parent_id == field.field_id:
-                    raise ValueError(f"Cannot delete a column that has moves: {full_name}")
-                seen.add(parent_id)
-                parent_id = id_to_parent.get(parent_id)
 
         self._deletes.add(field.field_id)
 
