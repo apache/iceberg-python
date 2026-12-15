@@ -59,6 +59,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.metadata import TableMetadataV3
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -357,8 +358,8 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         first_row_id: int | None = None
 
-        if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = getattr(self._transaction.table_metadata, "next_row_id", None)
+        if isinstance(self._transaction.table_metadata, TableMetadataV3):
+            first_row_id = self._transaction.table_metadata.next_row_id
 
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,

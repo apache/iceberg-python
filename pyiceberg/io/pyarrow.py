@@ -3189,9 +3189,8 @@ def data_file_statistics_from_parquet_metadata(
             statistics = column.statistics
             if statistics is not None:
                 try:
-                    if statistics.has_null_count:
-                        if statistics.null_count is not None:
-                            null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
+                    if statistics.has_null_count and statistics.null_count is not None:
+                        null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
                         invalidate_null_counts.add(field_id)
 
