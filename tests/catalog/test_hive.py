@@ -1618,6 +1618,16 @@ def test_hive_client_set_ugi_with_group_names(ugi: str, expected: tuple[str, lis
     mock_client.return_value.set_ugi.assert_called_once_with(*expected)
 
 
+@pytest.mark.parametrize("ugi", [None, ""])
+def test_hive_client_without_ugi_does_not_call_set_ugi(ugi: str | None) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_not_called()
+
+
 @pytest.mark.parametrize("ugi", [":staff", ":", "::dev"])
 def test_hive_client_rejects_empty_user_name(ugi: str) -> None:
     with pytest.raises(ValueError, match="the user name must not be empty"):
