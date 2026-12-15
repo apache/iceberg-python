@@ -657,6 +657,13 @@ def test_nested_field_default_invalid_json_value(key: str, type_str: str, invali
         NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: invalid}))
 
 
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize("type_str", ["timestamptz", "timestamptz_ns"])
+def test_nested_field_timestamptz_default_rejects_non_utc_offset(key: str, type_str: str) -> None:
+    with pytest.raises(ValueError, match=r"offset must be \+00:00"):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: "2007-12-03T10:15:30+01:00"}))
+
+
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
     assert (
         repr(NestedField(1, "required_field", StringType(), required=False, initial_default=None, write_default=None))
