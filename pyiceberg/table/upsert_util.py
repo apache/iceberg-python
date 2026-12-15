@@ -16,6 +16,7 @@
 # under the License.
 import functools
 import operator
+from typing import cast
 
 import pyarrow as pa
 from pyarrow import Table as pyarrow_table
@@ -60,7 +61,7 @@ def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str
     target_keys: dict[str, pa.Array] = {}
     for col in join_cols:
         combined = pa.concat_arrays([source[col].combine_chunks(), target[col].combine_chunks()])
-        codes = pc.dictionary_encode(combined, null_encoding="encode").indices
+        codes = cast(pa.DictionaryArray, pc.dictionary_encode(combined, null_encoding="encode")).indices
         source_keys[col] = codes.slice(0, len(source))
         target_keys[col] = codes.slice(len(source))
     return pa.table(source_keys), pa.table(target_keys)
