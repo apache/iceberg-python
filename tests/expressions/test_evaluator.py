@@ -1416,6 +1416,40 @@ def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> N
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-null value is 5"
 
 
+def test_strict_in_does_not_match_zero_with_other_sign() -> None:
+    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
+
+    for zero, other_zero in [(0.0, -0.0), (-0.0, 0.0)]:
+        data_file = DataFile.from_args(
+            file_path="file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition={},
+            record_count=1,
+            file_size_in_bytes=1,
+            value_counts={1: 1},
+            null_value_counts={1: 0},
+            nan_value_counts={1: 0},
+            lower_bounds={1: to_bytes(DoubleType(), zero)},
+            upper_bounds={1: to_bytes(DoubleType(), zero)},
+        )
+
+        should_read = _StrictMetricsEvaluator(schema, In("x", {other_zero, 5.0})).eval(data_file)
+        assert should_read == ROWS_MIGHT_NOT_MATCH, f"Should not match: {zero} is not in {{{other_zero}, 5.0}}"
+
+        should_read = _StrictMetricsEvaluator(schema, In("x", {zero, 5.0})).eval(data_file)
+        assert should_read == ROWS_MUST_MATCH, f"Should match: {zero} is in {{{zero}, 5.0}}"
+
+
+def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))
+    tbl.append(pa.table({"x": pa.array([0.0], pa.float64())}))
+
+    tbl.delete(In("x", {-0.0, 5.0}))
+
+    assert tbl.scan().to_arrow()["x"].to_pylist() == [0.0]
+
+
 def test_strict_not_equal_and_not_in_with_all_nulls() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     data_file = DataFile.from_args(

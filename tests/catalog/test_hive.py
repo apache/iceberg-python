@@ -18,6 +18,7 @@
 import base64
 import copy
 import getpass
+import re
 import struct
 import sys
 import threading
@@ -62,6 +63,7 @@ from pyiceberg.catalog.hive import (
     LOCK_CHECK_MIN_WAIT_TIME_MS,
     LOCK_CHECK_RETRIES,
     HiveCatalog,
+    SchemaToHiveConverter,
     _construct_hive_storage_descriptor,
     _FailoverHiveClient,
     _HiveClient,
@@ -75,7 +77,7 @@ from pyiceberg.exceptions import (
     WaitingForLockException,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, visit
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -101,6 +103,9 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    GeographyType,
+    GeometryType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -108,7 +113,9 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -691,6 +698,17 @@ def test_create_table_with_given_location_removes_trailing_slash(
     )
 
     assert metadata.model_dump() == expected.model_dump()
+
+
+@pytest.mark.parametrize(
+    "iceberg_type",
+    [TimestampNanoType(), TimestamptzNanoType(), GeometryType(), GeographyType()],
+    ids=["timestamp_ns", "timestamptz_ns", "geometry", "geography"],
+)
+def test_schema_to_hive_unsupported_type(iceberg_type: IcebergType) -> None:
+    schema = Schema(NestedField(field_id=1, name="col", field_type=iceberg_type, required=False))
+    with pytest.raises(TypeError, match=re.escape(f"Unsupported type for Hive: {iceberg_type}")):
+        visit(schema, SchemaToHiveConverter(hive2_compatible=False))
 
 
 @patch("time.time", MagicMock(return_value=12345))

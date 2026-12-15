@@ -79,6 +79,7 @@ from pyiceberg.expressions import (
     Not,
     NotEqualTo,
     Or,
+    StartsWith,
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io import (
@@ -1366,6 +1367,51 @@ def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) ->
         ("g = 0.1", []),
     ]:
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+@pytest.mark.parametrize(
+    "file_type, file_arrow_type, table_type, table_arrow_type",
+    [
+        (StringType(), pa.string(), BinaryType(), pa.binary()),
+        (BinaryType(), pa.binary(), StringType(), pa.string()),
+    ],
+)
+def test_row_filter_after_string_binary_change(
+    catalog: InMemoryCatalog,
+    file_type: PrimitiveType,
+    file_arrow_type: pa.DataType,
+    table_type: PrimitiveType,
+    table_arrow_type: pa.DataType,
+) -> None:
+    """Filters on a column changed between string and binary also read the files written before the change."""
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_after_string_binary_change"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "s", file_type, required=False)),
+    )
+    table.append(
+        pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "s": pa.array(["abc", "abx", "xyz", None]).cast(file_arrow_type)})
+    )
+    with table.update_schema() as update:
+        update.update_column("s", table_type)
+    table.append(pa.table({"id": pa.array([5, 6], pa.int64()), "s": pa.array(["abc", "zzz"]).cast(table_arrow_type)}))
+    table = catalog.load_table(identifier)
+
+    def value(s: str) -> str | bytes:
+        return s.encode() if isinstance(table_type, BinaryType) else s
+
+    for row_filter, expected in [
+        (EqualTo("s", value("abc")), [1, 5]),
+        (In("s", [value("abc"), value("xyz")]), [1, 3, 5]),
+        (LessThan("s", value("abx")), [1, 5]),
+        (GreaterThanOrEqual("s", value("abx")), [2, 3, 6]),
+        (StartsWith("s", value("ab")), [1, 2, 5]),
+        (And(EqualTo("s", value("abc")), GreaterThan("id", 1)), [5]),
+        (IsNull("s"), [4]),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
 
 
 def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:

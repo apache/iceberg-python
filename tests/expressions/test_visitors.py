@@ -17,7 +17,9 @@
 # pylint:disable=redefined-outer-name
 
 import datetime as dt
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from threading import Event
 from typing import Any
 from unittest.mock import patch
@@ -25,6 +27,7 @@ from unittest.mock import patch
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.exceptions import ResolveError
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -85,13 +88,15 @@ from pyiceberg.expressions.visitors import (
     visit_bound_predicate,
 )
 from pyiceberg.manifest import ManifestFile, PartitionFieldSummary
-from pyiceberg.schema import Accessor, Schema
+from pyiceberg.schema import Accessor, Schema, promote
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
     DateType,
+    DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IcebergType,
     IntegerType,
@@ -102,6 +107,7 @@ from pyiceberg.types import (
     TimestampType,
     TimestamptzType,
     TimeType,
+    UUIDType,
 )
 
 
@@ -2157,3 +2163,65 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     assert isinstance(resolved, BoundLessThan)
     assert resolved.term.ref().field.field_type == LongType()
     assert resolved.literal.value == IntegerType.max + 1
+
+
+@pytest.mark.parametrize(
+    "file_type, table_type, value",
+    [
+        (StringType(), BinaryType(), b"abc"),
+        (BinaryType(), StringType(), "abc"),
+    ],
+)
+def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
+    file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
+) -> None:
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
+
+    bound_expr = visit(EqualTo("s", value), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundEqualTo)
+    assert resolved.term.ref().field.field_type == table_type
+    assert resolved.literal.value == value
+
+
+def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
+    """Every type change that promote() allows resolves a predicate against a file written before the change."""
+    values: dict[PrimitiveType, Any] = {
+        BooleanType(): True,
+        IntegerType(): 5,
+        LongType(): 5,
+        FloatType(): 1.5,
+        DoubleType(): 1.5,
+        DecimalType(9, 2): Decimal("1.50"),
+        DecimalType(18, 2): Decimal("1.50"),
+        DateType(): dt.date(2024, 1, 2),
+        TimeType(): dt.time(1, 2, 3),
+        TimestampType(): dt.datetime(2024, 1, 2, 3, 4, 5),
+        TimestamptzType(): dt.datetime(2024, 1, 2, 3, 4, 5, tzinfo=dt.UTC),
+        StringType(): "abc",
+        BinaryType(): b"abc",
+        FixedType(3): b"abc",
+        FixedType(16): b"0123456789abcdef",
+        UUIDType(): uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    }
+    changes = []
+    for file_type in values:
+        for table_type, value in values.items():
+            if file_type == table_type:
+                continue
+            try:
+                promote(file_type, table_type)
+            except ResolveError:
+                continue
+            changes.append((file_type, table_type))
+            table_schema = Schema(NestedField(field_id=1, name="c", field_type=table_type, required=False), schema_id=1)
+            file_schema = Schema(NestedField(field_id=1, name="c", field_type=file_type, required=False))
+            for predicate in (EqualTo("c", value), NotEqualTo("c", value), LessThan("c", value), In("c", [value])):
+                bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+                resolve_missing_columns(bound_expr, file_schema)
+
+    assert (StringType(), BinaryType()) in changes
+    assert (BinaryType(), StringType()) in changes
