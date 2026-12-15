@@ -22,14 +22,14 @@ from pyiceberg.exceptions import NotInstalledError
 from pyiceberg.table.puffin import PuffinBlobMetadata, PuffinFile
 
 if TYPE_CHECKING:
-    from datasketches import compact_theta_sketch
+    from datasketches import compact_theta_sketch  # ty: ignore[missing-module-member]
 
 BLOB_TYPE_APACHE_DATASKETCHES_THETA_V1 = "apache-datasketches-theta-v1"
 
 
 def _theta_sketch_from_blob(blob: PuffinBlobMetadata, payload: bytes) -> compact_theta_sketch:
     try:
-        from datasketches import compact_theta_sketch
+        from datasketches import compact_theta_sketch  # ty: ignore[missing-module-member]
     except ImportError as exc:
         raise NotInstalledError("Theta sketch support not installed: pip install 'pyiceberg[datasketches]'") from exc
 
