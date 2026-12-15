@@ -1803,7 +1803,8 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[pa.Schema | pa.DataType]):
         return pa.list_(value_field)
 
     def map(self, map_type: pa.MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
-        return pa.map_(
+        # pyarrow-stubs spells keys_sorted as key_sorted and rejects pa.Field arguments
+        return pa.map_(  # ty: ignore[no-matching-overload]
             map_type.key_field.with_type(_keep_dictionary(map_type.key_type, key_result)),
             map_type.item_field.with_type(_keep_dictionary(map_type.item_type, value_result)),
             keys_sorted=map_type.keys_sorted,
@@ -2406,11 +2407,16 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
                 if field.field_id in self._projected_missing_fields:
                     projected_value = self._projected_missing_fields[field.field_id]
-                    field_arrays.append(pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array)))
+                    # pyarrow-stubs lacks fallback overloads accepting a general DataType / Scalar
+                    field_arrays.append(
+                        pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                    )
                 elif field.initial_default is None:
-                    field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))
+                    field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
-                    field_arrays.append(pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array)))
+                    field_arrays.append(
+                        pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                    )
                 fields.append(self._construct_field(field, arrow_type))
             else:
                 raise ResolveError(f"Field is required, and could not be found in the file: {field}")
