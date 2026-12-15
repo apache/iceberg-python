@@ -359,7 +359,7 @@ def visit_bound_predicate(expr: BoundPredicate, _: BooleanExpressionVisitor[T]) 
 
 def _predicate_values(expr: BoundSetPredicate) -> Collection[Any]:
     # Preserve both 0.0 and -0.0 because a Python set[float] collapses them into one entry.
-    if any(isinstance(lit.value, float) and lit.value == 0.0 for lit in expr.literals):
+    if len(expr.value_set) < len(expr.literals):
         return [lit.value for lit in expr.literals]
     return expr.value_set
 
@@ -480,15 +480,6 @@ class _ExpressionEvaluator:
         return visit(self.bound, _ExpressionEvaluationVisitor(struct))
 
 
-def _value_in_literals(value: Any, literals: Collection[L]) -> bool:
-    if isinstance(value, float) and value == 0.0:
-        if value not in literals:
-            return False
-        value_sign = math.copysign(1.0, value)
-        return any(isinstance(lit, float) and lit == 0.0 and math.copysign(1.0, lit) == value_sign for lit in literals)
-    return value in literals
-
-
 class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
     """Evaluate a bound expression against one struct."""
 
@@ -498,10 +489,10 @@ class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
         self.struct = struct
 
     def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
-        return _value_in_literals(term.eval(self.struct), literals)
+        return _in_literal_set(term.eval(self.struct), literals)
 
     def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
-        return not _value_in_literals(term.eval(self.struct), literals)
+        return not _in_literal_set(term.eval(self.struct), literals)
 
     def visit_is_nan(self, term: BoundTerm) -> bool:
         val = term.eval(self.struct)
@@ -2042,13 +2033,13 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
             return self.visit_false()
 
     def visit_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
-        if _value_in_literals(term.eval(self.struct), literals):
+        if _in_literal_set(term.eval(self.struct), literals):
             return self.visit_true()
         else:
             return self.visit_false()
 
     def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
-        if not _value_in_literals(term.eval(self.struct), literals):
+        if not _in_literal_set(term.eval(self.struct), literals):
             return self.visit_true()
         else:
             return self.visit_false()
