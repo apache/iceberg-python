@@ -2823,9 +2823,7 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
             TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
             TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT,
         )
-        if max_inferred is None:
-            max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
-        elif max_inferred < 0:
+        if max_inferred < 0:
             logger.warning(
                 "Invalid value for %s (negative): %s, falling back to %s",
                 TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS,
@@ -3722,7 +3720,7 @@ def _dataframe_to_data_files(
 
     counter = counter or itertools.count(0)
     write_uuid = write_uuid or uuid.uuid4()
-    target_file_size: int = property_as_int(  # type: ignore  # The property is set with non-None value.
+    target_file_size: int = property_as_int(
         properties=table_metadata.properties,
         property_name=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
         default=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT,

@@ -143,7 +143,7 @@ class OAuth2TokenProvider(_TransientStateMixin):
     cert: str | tuple[str, str] | None
 
     _token: str | None
-    _expires_at: int
+    _expires_at: float
     _lock: threading.Lock
 
     # The token expiry is based on time.monotonic(), which is only meaningful within one process.
