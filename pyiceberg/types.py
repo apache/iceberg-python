@@ -454,6 +454,12 @@ class NestedField(IcebergType):
                 raise ValueError(f"Unsupported field type: '{v}'") from e
         return v
 
+    @model_validator(mode="after")
+    def check_unknown_optional(self) -> NestedField:
+        if self.required and isinstance(self.field_type, UnknownType):
+            raise ValueError(f"Cannot create required field with unknown type: {self.name}")
+        return self
+
     def __init__(
         self,
         field_id: int | None = None,
