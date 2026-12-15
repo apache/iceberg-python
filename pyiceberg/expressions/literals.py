@@ -58,13 +58,20 @@ from pyiceberg.utils.datetime import (
     datetime_to_micros,
     days_to_date,
     micros_to_days,
+    micros_to_nanos,
     micros_to_time,
     micros_to_timestamp,
     micros_to_timestamptz,
+    nanos_to_days,
+    nanos_to_micros,
     time_str_to_micros,
     time_to_micros,
     timestamp_to_micros,
+    timestamp_to_nanos,
     timestamptz_to_micros,
+    timestamptz_to_nanos,
+    to_human_timestamp_ns,
+    to_human_timestamptz_ns,
 )
 from pyiceberg.utils.decimal import decimal_to_unscaled, unscaled_to_decimal
 from pyiceberg.utils.singleton import Singleton
@@ -84,6 +91,13 @@ def _to_integral(value: Decimal, type_var: IcebergType) -> int:
     if value != value.to_integral_value():
         raise ValueError(f"Could not convert {value} into a {type_var}, value has a fractional part")
     return int(value)
+
+
+def _check_nanos_range(nanos: int, source: int | str) -> int:
+    """Reject nanoseconds that do not fit in a long, like Math.multiplyExact in Java."""
+    if not LongType.min <= nanos <= LongType.max:
+        raise ValueError(f"Could not convert {source} into a nanosecond timestamp, value is out of range")
+    return nanos
 
 
 class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
@@ -366,6 +380,12 @@ class LongLiteral(Literal[int]):
     def _(self, _: TimestamptzType) -> Literal[int]:
         return TimestamptzLiteral(self.value)
 
+    @to.register(TimestampNanoType)
+    @to.register(TimestamptzNanoType)
+    def _(self, type_var: TimestampNanoType | TimestamptzNanoType) -> Literal[int]:
+        # Assume micros, to match the timestamp case above
+        return TimestampLiteral(self.value).to(type_var)
+
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
         unscaled = Decimal(self.value)
@@ -528,6 +548,14 @@ class TimestampLiteral(Literal[int]):
     def _(self, _: TimestamptzType) -> Literal[int]:
         return TimestamptzLiteral(self.value)
 
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
@@ -552,6 +580,14 @@ class TimestamptzLiteral(TimestampLiteral):
     def _(self, _: TimestamptzType) -> Literal[int]:
         return self
 
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
@@ -560,6 +596,16 @@ class TimestamptzLiteral(TimestampLiteral):
 class TimestampNanoLiteral(Literal[int]):
     def __init__(self, value: int) -> None:
         super().__init__(value, int)
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return to_human_timestamp_ns(self.root)
+
+    def increment(self) -> Literal[int]:
+        return type(self)(self.value + 1)
+
+    def decrement(self) -> Literal[int]:
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -571,7 +617,51 @@ class TimestampNanoLiteral(Literal[int]):
 
     @to.register(TimestamptzNanoType)
     def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(self.value)
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(nanos_to_micros(self.value))
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
+        return TimestamptzLiteral(nanos_to_micros(self.value))
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(nanos_to_days(self.value))
+
+
+class TimestamptzNanoLiteral(TimestampNanoLiteral):
+    """Nanosecond timestamp literal for a timestamptz_ns value, serialized with the +00:00 offset that the spec requires."""
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return to_human_timestamptz_ns(self.root)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestamptzNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(self.value)
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
         return self
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(nanos_to_micros(self.value))
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
+        return TimestamptzLiteral(nanos_to_micros(self.value))
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(nanos_to_days(self.value))
 
 
 class DecimalLiteral(Literal[Decimal]):
@@ -699,6 +789,14 @@ class StringLiteral(Literal[str]):
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
         return TimestamptzLiteral(timestamptz_to_micros(self.value))
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(timestamp_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(timestamptz_to_nanos(self.value), self.value))
 
     @to.register(UUIDType)
     def _(self, _: UUIDType) -> Literal[UUID]:
