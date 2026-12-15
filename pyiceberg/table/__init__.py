@@ -977,6 +977,7 @@ class Transaction:
         """
         try:
             import pyarrow as pa  # noqa: F401
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -1055,7 +1056,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(expr_match_arrow, False))
 
         update_row_cnt = 0
         insert_row_cnt = 0
