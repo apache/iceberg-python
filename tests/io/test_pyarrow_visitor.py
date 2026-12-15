@@ -544,16 +544,16 @@ def test_every_unsupported_pyarrow_primitive_type_is_rejected() -> None:
             visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3))
 
 
-def test_field_docs_round_trip_through_pyarrow() -> None:
-    for doc in (None, "", "Column description"):
-        schema = Schema(NestedField(1, "col", LongType(), doc=doc))
-        metadata = {PYARROW_PARQUET_FIELD_ID_KEY: b"1"}
-        if doc is not None:
-            metadata[PYARROW_FIELD_DOC_KEY] = doc.encode()
-        arrow_schema = pa.schema([pa.field("col", pa.int64(), metadata=metadata)])
+@pytest.mark.parametrize("doc", [None, "", "Column description"])
+def test_field_docs_round_trip_through_pyarrow(doc: str | None) -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=doc))
+    metadata = {PYARROW_PARQUET_FIELD_ID_KEY: b"1"}
+    if doc is not None:
+        metadata[PYARROW_FIELD_DOC_KEY] = doc.encode()
+    arrow_schema = pa.schema([pa.field("col", pa.int64(), metadata=metadata)])
 
-        assert schema_to_pyarrow(schema).equals(arrow_schema, check_metadata=True)
-        assert pyarrow_to_schema(arrow_schema).find_field(1).doc == doc
+    assert schema_to_pyarrow(schema).equals(arrow_schema, check_metadata=True)
+    assert pyarrow_to_schema(arrow_schema).find_field(1).doc == doc
 
 
 def test_pyarrow_projection_preserves_empty_field_doc() -> None:
