@@ -613,13 +613,14 @@ from pyiceberg.expressions import EqualTo
 try:
     tbl.overwrite(df, overwrite_filter=EqualTo("city", "Paris"))
 except ValidationException:
-    # A concurrent commit conflicts with this overwrite. Reload the table and decide
-    # whether the overwrite is still valid before running it again.
-    tbl = catalog.load_table("default.cities")
+    # A concurrent commit conflicts with this overwrite. Do not run it again
+    # blindly: reload the table and check whether the overwrite is still valid.
+    raise
 except CommitFailedException:
-    # The table kept changing and the retries were exhausted. Retrying later, or
-    # raising `commit.retry.num-retries`, may help.
+    # The table kept changing and the retries were exhausted. Nothing was committed,
+    # so it is safe to run the overwrite again against the latest table state.
     tbl = catalog.load_table("default.cities")
+    tbl.overwrite(df, overwrite_filter=EqualTo("city", "Paris"))
 ```
 
 To change the retry behavior for a table, set the properties on it:
