@@ -1484,6 +1484,7 @@ class RestCatalog(Catalog):
 
         return tables
 
+    @retry(**_RETRY_ARGS)
     @override
     def load_table(self, identifier: str | Identifier) -> Table:
         self._check_endpoint(Capability.V1_LOAD_TABLE)
@@ -1497,7 +1498,6 @@ class RestCatalog(Catalog):
             table.metadata._snapshots_loader = functools.partial(self._load_all_snapshots, identifier)
         return table
 
-    @retry(**_RETRY_ARGS)
     def _load_table_response(self, identifier: str | Identifier, snapshots: str | None) -> TableResponse:
         response = self._session.get(
             self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
@@ -1510,6 +1510,7 @@ class RestCatalog(Catalog):
 
         return TableResponse.model_validate_json(response.text)
 
+    @retry(**_RETRY_ARGS)
     def _load_all_snapshots(self, identifier: str | Identifier) -> list[Snapshot]:
         return self._load_table_response(identifier, "all").metadata.snapshots
 
