@@ -175,6 +175,20 @@ def test_set_max_snapshot_age_ms_rejects_invalid_args(table_v2_main_behind: Tabl
     table_v2_main_behind.catalog.commit_table.assert_not_called()
 
 
+def test_set_min_snapshots_to_keep_rejects_invalid_args(table_v2_main_behind: Table) -> None:
+    table_v2_main_behind.catalog = MagicMock()
+    ms = table_v2_main_behind.manage_snapshots()
+
+    with pytest.raises(ValueError, match="Min snapshots to keep must be greater than 0: 0"):
+        ms.set_min_snapshots_to_keep("main", 0)
+    with pytest.raises(NoSuchSnapshotRefError, match="Branch does not exist: missing"):
+        ms.set_min_snapshots_to_keep("missing", 1)
+    with pytest.raises(SnapshotRefTypeError, match="Ref test is a tag, not a branch"):
+        ms.set_min_snapshots_to_keep("test", 1)
+
+    table_v2_main_behind.catalog.commit_table.assert_not_called()
+
+
 def test_set_max_snapshot_age_ms_preserves_other_settings(table_v2: Table) -> None:
     mock_catalog = MagicMock()
     mock_catalog.commit_table.return_value = _mock_commit_response(table_v2)
@@ -190,6 +204,23 @@ def test_set_max_snapshot_age_ms_preserves_other_settings(table_v2: Table) -> No
     assert updates[1].ref_name == "a"
     assert updates[1].snapshot_id == PARENT_SNAPSHOT_ID
     assert (updates[1].max_ref_age_ms, updates[1].max_snapshot_age_ms, updates[1].min_snapshots_to_keep) == (1, 5, 3)
+
+
+def test_set_min_snapshots_to_keep_preserves_other_settings(table_v2: Table) -> None:
+    mock_catalog = MagicMock()
+    mock_catalog.commit_table.return_value = _mock_commit_response(table_v2)
+    table_v2.catalog = mock_catalog
+
+    table_v2.manage_snapshots().create_branch(
+        snapshot_id=PARENT_SNAPSHOT_ID, branch_name="a", max_ref_age_ms=1, max_snapshot_age_ms=2, min_snapshots_to_keep=3
+    ).set_min_snapshots_to_keep("a", 5).commit()
+
+    updates = _get_updates(mock_catalog)
+    assert [type(update) for update in updates] == [SetSnapshotRefUpdate, SetSnapshotRefUpdate]
+    assert isinstance(updates[1], SetSnapshotRefUpdate)
+    assert updates[1].ref_name == "a"
+    assert updates[1].snapshot_id == PARENT_SNAPSHOT_ID
+    assert (updates[1].max_ref_age_ms, updates[1].max_snapshot_age_ms, updates[1].min_snapshots_to_keep) == (1, 2, 5)
 
 
 def test_rename_branch_fails_when_source_moved_concurrently(catalog_with_warehouse: Catalog) -> None:

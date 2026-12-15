@@ -1599,6 +1599,12 @@ Set the maximum age of snapshots to keep for a branch, preserving its other rete
 table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
 ```
 
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
