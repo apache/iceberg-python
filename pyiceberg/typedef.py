@@ -35,6 +35,7 @@ from typing import (
     runtime_checkable,
 )
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, RootModel
 
@@ -204,9 +205,35 @@ def _same_value(a: Any, b: Any) -> bool:
     return a is b or a == b or (_is_nan(a) and _is_nan(b))
 
 
+_STRUCT_POSITIONS: WeakKeyDictionary[StructType, dict[int, int]] = WeakKeyDictionary()
+
+
+def _field_id_positions(struct: StructType) -> dict[int, int]:
+    positions = _STRUCT_POSITIONS.get(struct)
+    if positions is None:
+        positions = {field.field_id: pos for pos, field in enumerate(struct.fields)}
+        _STRUCT_POSITIONS[struct] = positions
+    return positions
+
+
+def _bind_nested_struct(value: StructProtocol, field_id: int, *structs: StructType | None) -> StructProtocol:
+    if isinstance(value, Record) and value._struct is not None:
+        return value
+    from pyiceberg.types import StructType
+
+    for struct in structs:
+        if struct is not None and (pos := _field_id_positions(struct).get(field_id)) is not None:
+            if isinstance(child_type := struct.fields[pos].field_type, StructType) and child_type.fields:
+                vals = value._data if isinstance(value, Record) else (value[i] for i in range(len(child_type.fields)))
+                return Record(*vals, _struct=child_type)
+    return value
+
+
 class Record(StructProtocol):
-    __slots__ = ("_data",)
+    __slots__ = ("_data", "_struct", "_positions")
     _data: list[Any]
+    _struct: StructType | None
+    _positions: dict[int, int] | None
 
     @classmethod
     def _bind(cls, struct: StructType, **arguments: Any) -> Self:
@@ -214,11 +241,45 @@ class Record(StructProtocol):
         if unknown_fields := arguments.keys() - field_names:
             raise TypeError(f"Unexpected {cls.__name__} fields: {', '.join(sorted(unknown_fields))}")
         return cls(
-            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields]
+            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields],
+            _struct=struct,
         )
 
-    def __init__(self, *data: Any) -> None:
+    def __init__(self, *data: Any, _struct: StructType | None = None) -> None:
         self._data = list(data)
+        self._struct = None
+        self._positions = None
+        if _struct is not None:
+            self._set_struct(_struct)
+
+    def _set_struct(self, struct: StructType, positions: dict[int, int] | None = None) -> None:
+        self._struct = struct
+        self._positions = _field_id_positions(struct) if positions is None else positions
+
+    def _field_struct(self, field_id: int) -> StructType | None:
+        if self._struct is not None and self._positions is not None and (pos := self._positions.get(field_id)) is not None:
+            from pyiceberg.types import StructType
+
+            field_type = self._struct.fields[pos].field_type
+            return field_type if isinstance(field_type, StructType) else None
+        return None
+
+    def _get_field(self, field_id: int, default_pos: int, default: Any = None) -> Any:
+        if self._positions is None:
+            return self._data[default_pos]
+        pos = self._positions.get(field_id)
+        if pos is None:
+            return default
+        return self._data[pos]
+
+    def _set_field(self, field_id: int, default_pos: int, value: Any) -> None:
+        if self._positions is None:
+            self._data[default_pos] = value
+            return
+        pos = self._positions.get(field_id)
+        if pos is None:
+            raise ValueError(f"Field id {field_id} is not present in {self.__class__.__name__} schema")
+        self._data[pos] = value
 
     def __setitem__(self, pos: int, value: Any) -> None:
         """Assign a value to a Record."""

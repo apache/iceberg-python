@@ -106,3 +106,28 @@ def test_record_equality_compares_nested_records_once() -> None:
         calls = 0
         assert left != right
         assert calls <= depth, suffix
+
+
+def test_record_field_access_by_field_id_and_positional_fallback() -> None:
+    struct = StructType(
+        NestedField(20, "second", IntegerType()),
+        NestedField(10, "first", IntegerType()),
+    )
+    bound = Record._bind(struct, first=1, second=2)
+
+    assert bound._struct == struct
+    assert bound._get_field(10, 0) == 1
+    assert bound._get_field(20, 1) == 2
+    assert bound._get_field(99, 0, default="missing") == "missing"
+
+    bound._set_field(10, 0, 100)
+    assert bound._data == [2, 100]
+
+    with pytest.raises(ValueError, match="Field id 99 is not present in Record schema"):
+        bound._set_field(99, 0, 123)
+
+    positional = Record(10, 20)
+    assert positional._struct is None
+    assert positional._get_field(999, 1) == 20
+    positional._set_field(999, 0, 11)
+    assert positional._data == [11, 20]
