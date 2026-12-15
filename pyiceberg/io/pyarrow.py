@@ -51,6 +51,7 @@ from typing import (
     Generic,
     TypeVar,
     cast,
+    overload,
 )
 from urllib.parse import urlparse
 
@@ -761,12 +762,30 @@ class PyArrowFileIO(FileIO):
             raise  # pragma: no cover - If some other kind of OSError, raise the raw error
 
 
+@overload
+def schema_to_pyarrow(
+    schema: Schema,
+    metadata: dict[bytes, bytes] = EMPTY_DICT,
+    include_field_ids: bool = True,
+    file_format: FileFormat = FileFormat.PARQUET,
+) -> pa.Schema: ...
+
+
+@overload
+def schema_to_pyarrow(
+    schema: IcebergType,
+    metadata: dict[bytes, bytes] = EMPTY_DICT,
+    include_field_ids: bool = True,
+    file_format: FileFormat = FileFormat.PARQUET,
+) -> pa.DataType: ...
+
+
 def schema_to_pyarrow(
     schema: Schema | IcebergType,
     metadata: dict[bytes, bytes] = EMPTY_DICT,
     include_field_ids: bool = True,
     file_format: FileFormat = FileFormat.PARQUET,
-) -> pa.Schema:
+) -> pa.Schema | pa.DataType:
     return visit(schema, _ConvertToArrowSchema(metadata, include_field_ids, file_format))
 
 
@@ -1787,7 +1806,7 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[pa.Schema | pa.DataType]):
         return pa.map_(
             map_type.key_field.with_type(_keep_dictionary(map_type.key_type, key_result)),
             map_type.item_field.with_type(_keep_dictionary(map_type.item_type, value_result)),
-            keys_sorted=map_type.keys_sorted,
+            map_type.keys_sorted,
         )
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
@@ -2387,11 +2406,11 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
                 if field.field_id in self._projected_missing_fields:
                     projected_value = self._projected_missing_fields[field.field_id]
-                    field_arrays.append(pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array)))
+                    field_arrays.append(pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array)))  # ty: ignore[no-matching-overload]
                 elif field.initial_default is None:
-                    field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))
+                    field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
-                    field_arrays.append(pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array)))
+                    field_arrays.append(pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array)))  # ty: ignore[no-matching-overload]
                 fields.append(self._construct_field(field, arrow_type))
             else:
                 raise ResolveError(f"Field is required, and could not be found in the file: {field}")
