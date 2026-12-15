@@ -251,32 +251,30 @@ def test_partition_from_path_unparsable_value() -> None:
     assert spec.partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
 
 
-def test_partition_from_path_bucket_transform() -> None:
+def test_partition_from_path_bucket_transform_unsupported() -> None:
     schema = Schema(NestedField(field_id=1, name="int", field_type=IntegerType(), required=True))
     spec = PartitionSpec(
         PartitionField(source_id=1, field_id=1000, transform=BucketTransform(num_buckets=3), name="int_bucket"), spec_id=0
     )
 
-    assert spec.partition_from_path("s3://bucket/table/data/int_bucket=1/00000-0.parquet", schema) == Record(1)
+    assert spec.partition_from_path("s3://bucket/table/data/int_bucket=1/00000-0.parquet", schema) is None
 
 
-def test_partition_from_path_truncate_transform() -> None:
+def test_partition_from_path_truncate_transform_unsupported() -> None:
     schema = Schema(NestedField(field_id=1, name="str", field_type=StringType(), required=False))
     spec = PartitionSpec(
         PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(width=3), name="str_trunc"), spec_id=0
     )
 
-    assert spec.partition_from_path("s3://bucket/table/data/str_trunc=abc/00000-0.parquet", schema) == Record("abc")
+    assert spec.partition_from_path("s3://bucket/table/data/str_trunc=abc/00000-0.parquet", schema) is None
 
 
-def test_partition_from_path_truncate_binary_transform_unsupported() -> None:
+def test_partition_from_path_identity_binary_unsupported() -> None:
     schema = Schema(NestedField(field_id=1, name="bin", field_type=BinaryType(), required=False))
-    spec = PartitionSpec(
-        PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(width=3), name="bin_trunc"), spec_id=0
-    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="bin"), spec_id=0)
 
     # base64-encoded path value, not decodable back to bytes
-    assert spec.partition_from_path("s3://bucket/table/data/bin_trunc=YWJj/00000-0.parquet", schema) is None
+    assert spec.partition_from_path("s3://bucket/table/data/bin=YWJj/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_time_transform_unsupported() -> None:
@@ -299,6 +297,9 @@ def test_partition_from_path_url_encoded_value() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
 
     assert spec.partition_from_path("s3://bucket/table/data/foo=a%2Bb/00000-0.parquet", schema) == Record("a+b")
+    # only %XX is unescaped, like Spark's partition discovery
+    assert spec.partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a+b")
+    assert spec.partition_from_path("s3://bucket/table/data/foo=a%20b/00000-0.parquet", schema) == Record("a b")
 
 
 def test_partition_type(table_schema_simple: Schema) -> None:

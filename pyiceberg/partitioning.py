@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from functools import cached_property, singledispatch
 from typing import Annotated, Any, Generic, TypeVar
-from urllib.parse import quote_plus, unquote_plus
+from urllib.parse import quote_plus, unquote
 
 from pydantic import (
     BeforeValidator,
@@ -40,7 +40,6 @@ from pyiceberg.transforms import (
     HourTransform,
     IdentityTransform,
     MonthTransform,
-    TimeTransform,
     Transform,
     TruncateTransform,
     UnknownTransform,
@@ -265,10 +264,9 @@ class PartitionSpec(IcebergBaseModel):
     def partition_from_path(self, location: str, schema: Schema) -> Record | None:
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
 
-        Supports identity, bucket, and truncate (non-binary) transforms, since their
-        to_human_string output is parseable back into the transform's result value.
-        Returns None for unsupported transforms or a non-Hive-style path, so the
-        caller can fall back to another inference strategy.
+        Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
+        Returns None otherwise or for a non-Hive-style path, so the caller can fall back
+        to another inference strategy.
         """
         from pyiceberg.conversions import partition_to_py
 
@@ -276,13 +274,12 @@ class PartitionSpec(IcebergBaseModel):
             return None
 
         for field in self.fields:
-            if isinstance(field.transform, (TimeTransform, VoidTransform, UnknownTransform)):
+            if not isinstance(field.transform, IdentityTransform):
                 return None
-            if isinstance(field.transform, TruncateTransform):
-                source_field = schema.find_field(field.source_id)
-                if isinstance(source_field.field_type, (FixedType, BinaryType)):
-                    # base64-encoded in the path, not decodable back to bytes
-                    return None
+            source_field = schema.find_field(field.source_id)
+            if isinstance(source_field.field_type, (FixedType, BinaryType)):
+                # base64-encoded in the path, not decodable back to bytes
+                return None
 
         segments = [segment for segment in location.split("/") if segment]
 
@@ -302,11 +299,11 @@ class PartitionSpec(IcebergBaseModel):
         values = []
         for partition_field, segment, field_type in zip(self.fields, partition_segments, field_types, strict=True):
             key, _, raw_value = segment.partition("=")
-            key = unquote_plus(key)
+            key = unquote(key)
             if key.lower() != partition_field.name.lower():
                 return None
 
-            value_str = unquote_plus(raw_value)
+            value_str = unquote(raw_value)
             try:
                 value = partition_to_py(field_type.field_type, value_str) if value_str else None
             except (ValueError, ArithmeticError):
