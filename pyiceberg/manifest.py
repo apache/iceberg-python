@@ -1121,7 +1121,7 @@ def _resolve_partition(partition: Record, partition_type: StructType) -> None:
         if isinstance(field.field_type, BinaryType) and isinstance(value, str):
             partition[pos] = value.encode("utf-8")
         elif isinstance(field.field_type, StringType) and isinstance(value, bytes):
-            partition[pos] = value.decode("utf-8")
+            partition[pos] = value.decode("utf-8", errors="surrogateescape")
         elif isinstance(field.field_type, UUIDType) and isinstance(value, bytes):
             partition[pos] = uuid.UUID(bytes=value)
 

@@ -1459,6 +1459,26 @@ def test_identity_partition_filter_after_type_change(
         assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
 
 
+def test_scan_after_binary_partition_with_invalid_utf8_changes_to_string(catalog: InMemoryCatalog) -> None:
+    """A binary partition value that is not valid UTF-8 does not break scans after the column changes to string."""
+    catalog.create_namespace("default")
+    identifier = "default.test_scan_after_binary_partition_with_invalid_utf8_changes_to_string"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "v", BinaryType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="v")),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "v": pa.array([b"\xff\xfe\x00ab", b"abx"], pa.binary())}))
+    with table.update_schema() as update:
+        update.update_column("v", StringType())
+    table = catalog.load_table(identifier)
+
+    assert table.scan().count() == 2
+    assert sorted(table.scan(selected_fields=("id",)).to_arrow()["id"].to_pylist()) == [1, 2]
+    assert table.scan(row_filter=EqualTo("id", 1), selected_fields=("id",)).to_arrow()["id"].to_pylist() == [1]
+    assert table.scan(row_filter=NotEqualTo("v", "abx")).count() == 1
+
+
 def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
     """A uuid table filters a file written as fixed(16) without a mismatched comparison kernel."""
     from pyiceberg.expressions.visitors import bind, resolve_missing_columns
