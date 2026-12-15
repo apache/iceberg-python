@@ -1533,6 +1533,24 @@ def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker)
     assert requests_mock.last_request.json()["properties"] == {"key": "value"}
 
 
+def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "ssl": {"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},
+        }
+    )
+
+    signer(_head_request())
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
     requests_mock.post(
         f"{TEST_URI}/v1/aws/s3/sign",
