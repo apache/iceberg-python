@@ -465,42 +465,66 @@ def test_timestamptz_literal() -> None:
     assert type(literal(utc.replace(tzinfo=None))) is TimestampLiteral
 
 
-def test_timestamp_nano_literal() -> None:
+@pytest.mark.parametrize(
+    "lit, literal_class, expected_json",
+    [
+        (
+            literal("2017-08-18T14:21:01.919234567").to(TimestampNanoType()),
+            TimestampNanoLiteral,
+            '"2017-08-18T14:21:01.919234567"',
+        ),
+        (
+            literal("2017-08-18T07:21:01.919234567-07:00").to(TimestamptzNanoType()),
+            TimestamptzNanoLiteral,
+            '"2017-08-18T14:21:01.919234567+00:00"',
+        ),
+    ],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_timestamp_nano_literal(lit: Literal[int], literal_class: type[Literal[int]], expected_json: str) -> None:
     nanos = 1503066061919234567
-    ts = literal("2017-08-18T14:21:01.919234567").to(TimestampNanoType())
-    tstz = literal("2017-08-18T07:21:01.919234567-07:00").to(TimestamptzNanoType())
+    assert type(lit) is literal_class
+    assert lit.value == nanos
+    assert lit.model_dump_json() == expected_json
 
-    assert type(ts) is TimestampNanoLiteral
-    assert ts.value == nanos
-    assert ts.model_dump_json() == '"2017-08-18T14:21:01.919234567"'
-    assert type(tstz) is TimestamptzNanoLiteral
-    assert tstz.value == nanos
-    assert tstz.model_dump_json() == '"2017-08-18T14:21:01.919234567+00:00"'
+    assert type(lit.to(TimestampNanoType())) is TimestampNanoLiteral
+    assert type(lit.to(TimestamptzNanoType())) is TimestamptzNanoLiteral
+    assert lit.to(TimestampNanoType()).value == lit.to(TimestamptzNanoType()).value == nanos
+    assert type(lit.to(TimestampType())) is TimestampLiteral
+    assert type(lit.to(TimestamptzType())) is TimestamptzLiteral
+    assert lit.to(TimestampType()).value == lit.to(TimestamptzType()).value == 1503066061919234
+    assert lit.to(DateType()) == literal(datetime.date(2017, 8, 18))
+    assert type(lit.increment()) is type(lit.decrement()) is literal_class
+    assert (lit.decrement().value, lit.increment().value) == (nanos - 1, nanos + 1)
 
-    for lit in (ts, tstz):
-        assert type(lit.to(TimestampNanoType())) is TimestampNanoLiteral
-        assert type(lit.to(TimestamptzNanoType())) is TimestamptzNanoLiteral
-        assert lit.to(TimestampNanoType()).value == lit.to(TimestamptzNanoType()).value == nanos
-        assert type(lit.to(TimestampType())) is TimestampLiteral
-        assert type(lit.to(TimestamptzType())) is TimestamptzLiteral
-        assert lit.to(TimestampType()).value == lit.to(TimestamptzType()).value == 1503066061919234
-        assert lit.to(DateType()) == literal(datetime.date(2017, 8, 18))
-        assert type(lit.increment()) is type(lit.decrement()) is type(lit)
-        assert (lit.decrement().value, lit.increment().value) == (nanos - 1, nanos + 1)
 
-    # One nanosecond before the epoch rounds down
+def test_timestamp_nano_literal_before_epoch_rounds_down() -> None:
     assert TimestampNanoLiteral(-1).to(TimestampType()).value == -1
     assert TimestampNanoLiteral(-1).to(DateType()).value == -1
 
 
-def test_micros_to_timestamp_nano_literal() -> None:
-    micros = 1503066061919234
-    utc = datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)
-    # A long is assumed to be in microseconds, like for timestamp
-    for lit in (literal(micros), TimestampLiteral(micros), TimestamptzLiteral(micros), literal(utc)):
-        assert type(lit.to(TimestampNanoType())) is TimestampNanoLiteral
-        assert type(lit.to(TimestamptzNanoType())) is TimestamptzNanoLiteral
-        assert lit.to(TimestampNanoType()).value == lit.to(TimestamptzNanoType()).value == micros * 1000
+@pytest.mark.parametrize(
+    "lit",
+    [
+        # A long is assumed to be in microseconds, like for timestamp
+        literal(1503066061919234),
+        TimestampLiteral(1503066061919234),
+        TimestamptzLiteral(1503066061919234),
+        literal(datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)),
+    ],
+    ids=["long", "timestamp", "timestamptz", "datetime"],
+)
+@pytest.mark.parametrize(
+    "target_type, literal_class",
+    [(TimestampNanoType(), TimestampNanoLiteral), (TimestamptzNanoType(), TimestamptzNanoLiteral)],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_micros_to_timestamp_nano_literal(
+    lit: Literal[int], target_type: PrimitiveType, literal_class: type[Literal[int]]
+) -> None:
+    converted = lit.to(target_type)
+    assert type(converted) is literal_class
+    assert converted.value == 1503066061919234000
 
 
 def test_timestamp_nano_literal_out_of_range() -> None:
