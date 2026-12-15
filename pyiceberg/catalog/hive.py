@@ -848,7 +848,7 @@ class HiveCatalog(MetastoreCatalog):
             return [
                 (database_name, table.tableName)
                 for table in self._fetch_hive_tables(open_client, database_name)
-                if table.parameters.get(TABLE_TYPE, "").lower() == ICEBERG
+                if table.parameters is not None and table.parameters.get(TABLE_TYPE, "").lower() == ICEBERG
             ]
 
     @override

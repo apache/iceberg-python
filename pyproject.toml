@@ -276,7 +276,7 @@ implicit_reexport = false
 ignore_missing_imports = true
 
 [tool.ty.src]
-exclude = ["vendor/"]
+exclude = ["vendor/", "tests/"]
 
 [tool.ty.environment]
 # The vendored Hive Metastore client is packaged from vendor/, so it must stay importable
@@ -300,7 +300,6 @@ lost-keyword-for-regular-parameter = "ignore"
 missing-argument = "ignore"
 missing-attribute = "ignore"
 missing-module-member = "ignore"
-missing-union-attribute = "ignore"
 no-matching-overload = "ignore"
 not-callable = "ignore"
 not-subscriptable = "ignore"

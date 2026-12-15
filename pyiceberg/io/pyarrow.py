@@ -3180,12 +3180,12 @@ def data_file_statistics_from_parquet_metadata(
 
             value_counts[field_id] = value_counts.get(field_id, 0) + column.num_values
 
-            if column.is_stats_set:
+            statistics = column.statistics
+            if statistics is not None:
                 try:
-                    statistics = column.statistics
-
                     if statistics.has_null_count:
-                        null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
+                        if statistics.null_count is not None:
+                            null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
                         invalidate_null_counts.add(field_id)
 

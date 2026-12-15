@@ -1243,7 +1243,14 @@ def index_by_name(schema_or_type: Schema | IcebergType) -> dict[str, int]:
     Returns:
         Dict[str, int]: An index of field names to field IDs.
     """
-    if len(schema_or_type.fields) > 0:
+    if isinstance(schema_or_type, Schema):
+        fields = schema_or_type.fields
+    elif isinstance(schema_or_type, StructType):
+        fields = schema_or_type.fields
+    else:
+        fields = ()
+
+    if len(fields) > 0:
         indexer = _IndexByName()
         visit(schema_or_type, indexer)
         return indexer.by_name()

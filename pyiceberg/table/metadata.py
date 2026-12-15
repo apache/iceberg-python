@@ -369,7 +369,9 @@ class TableMetadataCommonFields(IcebergBaseModel):
         return None
 
     def next_sequence_number(self) -> int:
-        return self.last_sequence_number + 1 if self.format_version > 1 else INITIAL_SEQUENCE_NUMBER
+        if isinstance(self, (TableMetadataV2, TableMetadataV3)):
+            return self.last_sequence_number + 1
+        return INITIAL_SEQUENCE_NUMBER
 
     def sort_order(self) -> SortOrder:
         """Get the current sort order for this table, or UNSORTED_SORT_ORDER if there is no sort order."""
@@ -388,7 +390,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
         # Snapshot field `sequence-number` should not be written for v1 metadata
-        if self.format_version == 1:
+        if isinstance(self, TableMetadataV1):
             return [snapshot.model_copy(update={"sequence_number": None}) for snapshot in snapshots]
         return snapshots
 

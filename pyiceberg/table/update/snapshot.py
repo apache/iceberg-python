@@ -357,7 +357,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         first_row_id: int | None = None
 
         if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = self._transaction.table_metadata.next_row_id
+            first_row_id = getattr(self._transaction.table_metadata, "next_row_id", None)
 
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,
