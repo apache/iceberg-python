@@ -1382,6 +1382,27 @@ def test_commit_append_table_snapshot_properties(
 
 
 @mock_aws
+def test_commit_table_without_get_database_permission(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier=identifier, schema=table_schema_simple)
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    # A writer that may call GetTable and UpdateTable, but not GetDatabase
+    access_denied = test_catalog.glue.exceptions.AccessDeniedException(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Not authorized to perform: glue:GetDatabase"}}, "GetDatabase"
+    )
+    with mock.patch.object(test_catalog.glue, "get_database", side_effect=access_denied) as get_database:
+        test_catalog.load_table(identifier).append(df)
+
+    get_database.assert_not_called()
+    assert test_catalog.load_table(identifier).scan().to_arrow() == df
+
+
+@mock_aws
 def test_commit_overwrite_table_snapshot_properties(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
 ) -> None:
