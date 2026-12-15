@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import itertools
+import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ from pyiceberg.conversions import from_bytes
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile, PartitionFieldSummary
 from pyiceberg.partitioning import PartitionSpec
-from pyiceberg.table.snapshots import Snapshot, ancestors_of
+from pyiceberg.table.snapshots import MetadataLogEntry, Snapshot, ancestors_of
 from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.singleton import _convert_to_hashable_type
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pyiceberg.table import Table
+
+logger = logging.getLogger(__name__)
 
 ALWAYS_TRUE = AlwaysTrue()
 
@@ -645,21 +648,67 @@ class InspectTable:
         """
         return self._generate_manifests_table(self.tbl.current_snapshot())
 
-    def metadata_log_entries(self) -> pa.Table:
+    def _load_table_properties(self, metadata_file: str) -> dict[str, str] | None:
+        """Load table properties from a historical metadata file.
+
+        Returns None and logs a warning if the metadata file no longer exists.
+        """
+        # Import lazily to break a circular import: serializers imports table metadata, which initializes the table package.
+        from pyiceberg.serializers import FromInputFile
+
+        try:
+            return FromInputFile.table_metadata(self.tbl.io.new_input(metadata_file)).properties
+        except FileNotFoundError:
+            logger.warning("Metadata file %s was not found, setting properties to null", metadata_file, exc_info=True)
+            return None
+
+    def _load_metadata_log_properties(self, metadata_log_entries: list[MetadataLogEntry]) -> dict[str, dict[str, str] | None]:
+        """Load table properties for metadata log entries, reusing current metadata."""
+        current_metadata_location = self.tbl.metadata_location
+        properties_by_metadata_file: dict[str, dict[str, str] | None] = {current_metadata_location: self.tbl.metadata.properties}
+
+        historical_files = list(
+            dict.fromkeys(
+                entry.metadata_file for entry in metadata_log_entries if entry.metadata_file != current_metadata_location
+            )
+        )
+        if historical_files:
+            executor = ExecutorFactory.get_or_create()
+            for metadata_file, properties in zip(
+                historical_files,
+                executor.map(self._load_table_properties, historical_files),
+                strict=True,
+            ):
+                properties_by_metadata_file[metadata_file] = properties
+
+        return properties_by_metadata_file
+
+    def metadata_log_entries(
+        self,
+        selected_fields: tuple[str, ...] = ("*",),
+        case_sensitive: bool = True,
+    ) -> pa.Table:
         """Return the metadata log of the table as a PyArrow Table.
 
         Each row corresponds to a metadata file that was previously current,
         plus the current metadata file appended as the final row.
 
+        Omitting ``properties`` from ``selected_fields`` avoids reading
+        historical metadata files.
+
+        Args:
+            selected_fields: Column names to include in the returned table.
+                Defaults to ``("*",)`` to include all columns.
+            case_sensitive: Whether column name matching is case-sensitive.
+
         Returns:
             pa.Table: A table with columns: ``timestamp`` (timestamp[ms]),
                 ``file`` (string), ``latest_snapshot_id`` (int64, nullable),
-                ``latest_schema_id`` (int32, nullable), and
-                ``latest_sequence_number`` (int64, nullable).
+                ``latest_schema_id`` (int32, nullable),
+                ``latest_sequence_number`` (int64, nullable), and
+                ``properties`` (map<string, string>, nullable).
         """
         import pyarrow as pa
-
-        from pyiceberg.table.snapshots import MetadataLogEntry
 
         table_schema = pa.schema(
             [
@@ -668,8 +717,29 @@ class InspectTable:
                 pa.field("latest_snapshot_id", pa.int64(), nullable=True),
                 pa.field("latest_schema_id", pa.int32(), nullable=True),
                 pa.field("latest_sequence_number", pa.int64(), nullable=True),
+                pa.field("properties", pa.map_(pa.string(), pa.string()), nullable=True),
             ]
         )
+
+        if "*" in selected_fields:
+            projected_schema = table_schema
+        else:
+            fields_by_key = {field.name if case_sensitive else field.name.lower(): field.name for field in table_schema}
+            selected_names: set[str] = set()
+            for name in selected_fields:
+                key = name if case_sensitive else name.lower()
+                if key not in fields_by_key:
+                    raise ValueError(f"Could not find column: {name!r}")
+                selected_names.add(fields_by_key[key])
+            projected_schema = pa.schema([field for field in table_schema if field.name in selected_names])
+
+        # similar to MetadataLogEntriesTable in Java
+        # https://github.com/apache/iceberg/blob/8a70fe0ff5f241aec8856f8091c77fdce35ad256/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java#L62-L66
+        metadata_log_entries = self.tbl.metadata.metadata_log + [
+            MetadataLogEntry(metadata_file=self.tbl.metadata_location, timestamp_ms=self.tbl.metadata.last_updated_ms)
+        ]
+        should_load_properties = "properties" in projected_schema.names
+        properties_by_metadata_file = self._load_metadata_log_properties(metadata_log_entries) if should_load_properties else {}
 
         def metadata_log_entry_to_row(metadata_entry: MetadataLogEntry) -> dict[str, Any]:
             latest_snapshot = self.tbl.snapshot_as_of_timestamp(metadata_entry.timestamp_ms)
@@ -679,17 +749,12 @@ class InspectTable:
                 "latest_snapshot_id": latest_snapshot.snapshot_id if latest_snapshot else None,
                 "latest_schema_id": latest_snapshot.schema_id if latest_snapshot else None,
                 "latest_sequence_number": latest_snapshot.sequence_number if latest_snapshot else None,
+                "properties": properties_by_metadata_file.get(metadata_entry.metadata_file),
             }
-
-        # similar to MetadataLogEntriesTable in Java
-        # https://github.com/apache/iceberg/blob/8a70fe0ff5f241aec8856f8091c77fdce35ad256/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java#L62-L66
-        metadata_log_entries = self.tbl.metadata.metadata_log + [
-            MetadataLogEntry(metadata_file=self.tbl.metadata_location, timestamp_ms=self.tbl.metadata.last_updated_ms)
-        ]
 
         return pa.Table.from_pylist(
             [metadata_log_entry_to_row(entry) for entry in metadata_log_entries],
-            schema=table_schema,
+            schema=projected_schema,
         )
 
     def history(self) -> pa.Table:

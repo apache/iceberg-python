@@ -15,6 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import PosixPath
 from typing import Any
 
@@ -22,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -30,6 +35,7 @@ from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
+from pyiceberg.utils.concurrent import ExecutorFactory
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -332,3 +338,214 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
     assert getattr(tbl.inspect, method)().num_rows == 0
     with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
         getattr(tbl.inspect, method)(snapshot_id=0)
+
+
+class _DelegatingFileIO(FileIO):
+    """Delegating FileIO test double that records input reads and supports an optional hook."""
+
+    def __init__(self, delegate: FileIO, on_new_input: Callable[[str], None] | None = None) -> None:
+        super().__init__(delegate.properties)
+        self._delegate = delegate
+        self._on_new_input = on_new_input
+        self.read_locations: list[str] = []
+
+    def new_input(self, location: str) -> InputFile:
+        self.read_locations.append(location)
+        if self._on_new_input is not None:
+            self._on_new_input(location)
+        return self._delegate.new_input(location)
+
+    def new_output(self, location: str) -> OutputFile:
+        return self._delegate.new_output(location)
+
+    def delete(self, location: str | InputFile | OutputFile) -> None:
+        self._delegate.delete(location)
+
+
+def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metadata(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_properties", schema, properties={"key1": "value1"})
+    initial_properties = dict(tbl.metadata.properties)
+
+    with tbl.transaction() as tx:
+        tx.set_properties({"key2": "value2"})
+    updated_properties = dict(tbl.metadata.properties)
+
+    with tbl.transaction() as tx:
+        tx.remove_properties("key1")
+    final_properties = dict(tbl.metadata.properties)
+
+    recording_io = _DelegatingFileIO(tbl.io)
+    tbl.io = recording_io
+
+    result = tbl.inspect.metadata_log_entries()
+
+    assert result.column_names == [
+        "timestamp",
+        "file",
+        "latest_snapshot_id",
+        "latest_schema_id",
+        "latest_sequence_number",
+        "properties",
+    ]
+    assert result.schema.field("properties").type == pa.map_(pa.string(), pa.string())
+    assert result.schema.field("properties").nullable is True
+
+    rows = result.to_pylist()
+    expected_files = [entry.metadata_file for entry in tbl.metadata.metadata_log] + [tbl.metadata_location]
+    assert [row["file"] for row in rows] == expected_files
+    assert [dict(row["properties"]) for row in rows] == [initial_properties, updated_properties, final_properties]
+    assert sorted(recording_io.read_locations) == sorted(entry.metadata_file for entry in tbl.metadata.metadata_log)
+    assert tbl.metadata_location not in recording_io.read_locations
+
+
+def test_inspect_metadata_log_entries_missing_historical_file_returns_null(
+    catalog: InMemoryCatalog, caplog: pytest.LogCaptureFixture
+) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_missing_file", schema, properties={"key": "old"})
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "new"})
+
+    previous_file = tbl.metadata.metadata_log[0].metadata_file
+    tbl.io.delete(previous_file)
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.table.inspect"):
+        rows = tbl.inspect.metadata_log_entries().to_pylist()
+
+    assert len(rows) == 2
+    assert rows[0]["file"] == previous_file
+    assert rows[0]["properties"] is None
+    assert rows[1]["file"] == tbl.metadata_location
+    assert dict(rows[1]["properties"]) == tbl.metadata.properties
+    assert any(previous_file in record.message for record in caplog.records)
+
+
+def test_inspect_metadata_log_entries_propagates_read_failure(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_read_failure", schema, properties={"key": "old"})
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "new"})
+
+    previous_file = tbl.metadata.metadata_log[0].metadata_file
+
+    def fail_on_previous(location: str) -> None:
+        if location == previous_file:
+            raise PermissionError(f"Access denied: {location}")
+
+    tbl.io = _DelegatingFileIO(tbl.io, on_new_input=fail_on_previous)
+
+    with pytest.raises(PermissionError, match="Access denied"):
+        tbl.inspect.metadata_log_entries()
+
+
+def test_inspect_metadata_log_entries_preserves_order_with_out_of_order_parallel_reads(
+    catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_parallel_order", schema, properties={"key": "v1"})
+    v1_properties = dict(tbl.metadata.properties)
+
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "v2"})
+    v2_properties = dict(tbl.metadata.properties)
+
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "v3"})
+    v3_properties = dict(tbl.metadata.properties)
+
+    assert len(tbl.metadata.metadata_log) == 2
+    second_completed = threading.Event()
+    submitted_tasks = 0
+
+    class _OutOfOrderExecutor(ThreadPoolExecutor):
+        def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+            nonlocal submitted_tasks
+            task_index = submitted_tasks
+            submitted_tasks += 1
+
+            def _run() -> Any:
+                if task_index == 0:
+                    assert second_completed.wait(timeout=10.0)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    if task_index == 1:
+                        second_completed.set()
+
+            return super().submit(_run)
+
+    with _OutOfOrderExecutor(max_workers=2) as executor:
+        monkeypatch.setattr(ExecutorFactory, "get_or_create", lambda: executor)
+        rows = tbl.inspect.metadata_log_entries().to_pylist()
+
+    assert submitted_tasks == 2
+    assert [(row["file"], dict(row["properties"])) for row in rows] == [
+        (tbl.metadata.metadata_log[0].metadata_file, v1_properties),
+        (tbl.metadata.metadata_log[1].metadata_file, v2_properties),
+        (tbl.metadata_location, v3_properties),
+    ]
+
+
+def test_inspect_metadata_log_entries_gzip_compressed_metadata(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table(
+        "default.metadata_log_gzip",
+        schema,
+        properties={"write.metadata.compression-codec": "gzip", "key": "v1"},
+    )
+    v1_properties = dict(tbl.metadata.properties)
+
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "v2"})
+    v2_properties = dict(tbl.metadata.properties)
+
+    assert tbl.metadata.metadata_log[0].metadata_file.endswith(".gz.metadata.json")
+
+    rows = tbl.inspect.metadata_log_entries().to_pylist()
+    assert [dict(row["properties"]) for row in rows] == [v1_properties, v2_properties]
+
+
+def test_inspect_metadata_log_entries_skips_historical_reads_when_properties_not_selected(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_skip_properties", schema, properties={"key": "old"})
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "new"})
+
+    recording_io = _DelegatingFileIO(tbl.io)
+    tbl.io = recording_io
+
+    expected_files = [tbl.metadata.metadata_log[0].metadata_file, tbl.metadata_location]
+
+    file_only = tbl.inspect.metadata_log_entries(selected_fields=("file",))
+    assert file_only.column_names == ["file"]
+    assert file_only.column("file").to_pylist() == expected_files
+    assert recording_io.read_locations == []
+
+    # Returned columns follow canonical schema order regardless of selected_fields order
+    ts_and_file = tbl.inspect.metadata_log_entries(selected_fields=("file", "timestamp"))
+    assert ts_and_file.column_names == ["timestamp", "file"]
+    assert ts_and_file.column("file").to_pylist() == expected_files
+    assert recording_io.read_locations == []
+
+
+def test_inspect_metadata_log_entries_selected_fields_case_sensitivity_and_unknown_column(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_selected_fields_case", schema, properties={"key": "old"})
+    initial_properties = dict(tbl.metadata.properties)
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "new"})
+    updated_properties = dict(tbl.metadata.properties)
+
+    case_insensitive = tbl.inspect.metadata_log_entries(selected_fields=("FILE", "PROPERTIES"), case_sensitive=False)
+    assert case_insensitive.column_names == ["file", "properties"]
+    assert [dict(props) for props in case_insensitive.column("properties").to_pylist()] == [
+        initial_properties,
+        updated_properties,
+    ]
+
+    with pytest.raises(ValueError, match="Could not find column: 'FILE'"):
+        tbl.inspect.metadata_log_entries(selected_fields=("FILE",), case_sensitive=True)
+
+    with pytest.raises(ValueError, match="Could not find column: 'nonexistent'"):
+        tbl.inspect.metadata_log_entries(selected_fields=("nonexistent",))
