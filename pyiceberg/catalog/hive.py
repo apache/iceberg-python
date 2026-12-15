@@ -168,7 +168,7 @@ def _lock_check_wait_time(
 class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
-    _transport: TTransport
+    _transport: TTransport.TTransportBase
     _ugi: list[str] | None
     _was_opened: bool
 
@@ -188,7 +188,7 @@ class _HiveClient:
         self._transport = self._init_thrift_transport()
         self._was_opened = False
 
-    def _init_thrift_transport(self) -> TTransport:
+    def _init_thrift_transport(self) -> TTransport.TTransportBase:
         url_parts = urlparse(self._uri)
         socket = TSocket.TSocket(url_parts.hostname, url_parts.port)
         if not self._kerberos_auth:
@@ -207,14 +207,41 @@ class _HiveClient:
         """Make sure the transport is initialized and open."""
         if self._was_opened:
             self._transport = self._init_thrift_transport()
-        self._transport.open()
         self._was_opened = True
+        self._transport.open()
         return self._client()
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
         """Close transport if it was opened."""
         if self._transport.isOpen():
             self._transport.close()
+
+
+class _FailoverHiveClient:
+    """Helper class to fall back to the next metastore when one can't be reached."""
+
+    _clients: list[_HiveClient]
+    _open_client: _HiveClient
+
+    def __init__(self, clients: list[_HiveClient]):
+        self._clients = clients
+
+    def __enter__(self) -> Client:
+        """Open the transport of the first metastore that can be reached."""
+        for client in self._clients[:-1]:
+            try:
+                open_client = client.__enter__()
+            except TTransport.TTransportException:
+                client.__exit__(None, None, None)
+                continue
+            self._open_client = client
+            return open_client
+        self._open_client = self._clients[-1]
+        return self._open_client.__enter__()
+
+    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+        """Close the transport that was opened."""
+        self._open_client.__exit__(exctype, excinst, exctb)
 
 
 def _construct_hive_storage_descriptor(schema: Schema, location: str | None, hive2_compatible: bool = False) -> StorageDescriptor:
@@ -324,12 +351,15 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
         elif self.hive2_compatible and isinstance(primitive, TimestamptzType):
             # Hive2 doesn't support timestamp with local time zone
             return "timestamp"
+        elif (hive_type := HIVE_PRIMITIVE_TYPES.get(type(primitive))) is None:
+            # Java's HiveSchemaUtil also rejects the types Hive cannot represent
+            raise TypeError(f"Unsupported type for Hive: {primitive}")
         else:
-            return HIVE_PRIMITIVE_TYPES[type(primitive)]
+            return hive_type
 
 
 class HiveCatalog(MetastoreCatalog):
-    _client: _HiveClient
+    _client: _HiveClient | _FailoverHiveClient
 
     def __init__(self, name: str, **properties: str):
         super().__init__(name, **properties)
@@ -349,19 +379,25 @@ class HiveCatalog(MetastoreCatalog):
         )
 
     @staticmethod
-    def _create_hive_client(properties: dict[str, str]) -> _HiveClient:
+    def _create_hive_client(properties: dict[str, str]) -> _HiveClient | _FailoverHiveClient:
+        clients = []
         last_exception = None
         for uri in properties[URI].split(","):
             try:
-                return _HiveClient(
+                hive_client = _HiveClient(
                     uri,
                     properties.get("ugi"),
                     property_as_bool(properties, HIVE_KERBEROS_AUTH, HIVE_KERBEROS_AUTH_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_NAME, HIVE_KERBEROS_SERVICE_NAME_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_HOST),
                 )
+                clients.append(hive_client)
             except BaseException as e:
                 last_exception = e
+        if len(clients) > 1:
+            return _FailoverHiveClient(clients)
+        if clients:
+            return clients[0]
         if last_exception is not None:
             raise last_exception
         else:

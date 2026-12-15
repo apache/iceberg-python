@@ -32,6 +32,7 @@ from pyiceberg.schema import (
     SchemaVisitor,
     SchemaWithPartnerVisitor,
     assign_fresh_schema_ids,
+    index_by_id,
     promote,
     visit,
     visit_with_partner,
@@ -43,6 +44,7 @@ from pyiceberg.table.name_mapping import (
 from pyiceberg.table.update import (
     AddSchemaUpdate,
     AssertCurrentSchemaId,
+    AssertLastAssignedFieldId,
     RemovePropertiesUpdate,
     SetCurrentSchemaUpdate,
     SetPropertiesUpdate,
@@ -52,7 +54,7 @@ from pyiceberg.table.update import (
     UpdateTableMetadata,
 )
 from pyiceberg.typedef import L, TableVersion
-from pyiceberg.types import IcebergType, ListType, MapType, NestedField, PrimitiveType, StructType
+from pyiceberg.types import BinaryType, IcebergType, ListType, MapType, NestedField, PrimitiveType, StringType, StructType
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -74,6 +76,25 @@ def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
     return default_literal.value
 
 
+def _promote_default_value(default_value: Any, source_type: IcebergType, target_type: IcebergType) -> Any:
+    """Convert a default value of `source_type` to `target_type` when update_column changes the column type.
+
+    promote() allows string <-> binary, where the column's bytes stay the same. A default is held as a Python str
+    for string and bytes for binary, so it has to change with the type: passing the str on as a binary default would
+    read it as hex.
+    """
+    if default_value is None or source_type == target_type:
+        return default_value
+    if isinstance(source_type, StringType) and isinstance(target_type, BinaryType):
+        return default_value.encode("utf-8")
+    if isinstance(source_type, BinaryType) and isinstance(target_type, StringType):
+        try:
+            return default_value.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Cannot change column type to string: default value {default_value!r} is not valid UTF-8") from e
+    return default_value
+
+
 class _MoveOperation(Enum):
     First = 1
     Before = 2
@@ -91,6 +112,7 @@ class _Move:
 class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
     _schema: Schema
     _last_column_id: itertools.count[int]
+    _base_last_column_id: int
     _identifier_field_ids: set[int]
     _identifier_field_names: set[str]
 
@@ -122,6 +144,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             self._schema = self._transaction.table_metadata.schema()
             self._last_column_id = itertools.count(1 + self._transaction.table_metadata.last_column_id)
 
+        # Pin the base last assigned field id now, as Java does, so a held update asserts the state it was built on
+        self._base_last_column_id = self._transaction.table_metadata.last_column_id
         self._name_mapping = name_mapping
         self._identifier_field_ids = set(self._schema.identifier_field_ids)
         self._identifier_field_names = set()
@@ -231,7 +255,6 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if len(parent) > 0:
             parent_field = self._schema.find_field(parent_full_path, self._case_sensitive)
             parent_type = parent_field.field_type
-            deleted_parent_ids = {parent_field.field_id}
             if isinstance(parent_type, MapType):
                 parent_field = parent_type.value_field
             elif isinstance(parent_type, ListType):
@@ -241,14 +264,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValueError(f"Cannot add column '{name}' to non-struct type: {parent_full_path}")
 
             parent_id = parent_field.field_id
-            deleted_parent_ids.add(parent_id)
 
-            if not deleted_parent_ids.isdisjoint(self._deletes):
+            if self._is_deleted(parent_id):
                 raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
-
-            for depth in range(1, len(parent)):
-                if self._schema.find_field(".".join(parent[:depth]), self._case_sensitive).field_id in self._deletes:
-                    raise ValueError(f"Cannot add to a column that will be deleted: {parent_full_path}")
 
         existing_field = self._schema._find_field_or_none(full_name, self._case_sensitive)
 
@@ -305,10 +323,19 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         field = self._schema.find_field(full_name, case_sensitive=self._case_sensitive)
 
-        if field.field_id in self._adds:
+        # Additions are keyed by the struct they are added to, which can be nested in this column,
+        # for example the element of a list or the value of a map
+        descendant_ids = {field.field_id, *index_by_id(field.field_type)}
+        if not self._adds.keys().isdisjoint(descendant_ids):
             raise ValueError(f"Cannot delete a column that has additions: {full_name}")
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
+        if not (self._moves.keys() - {TABLE_ROOT_ID}).isdisjoint(descendant_ids) or any(
+            move.field_id == field.field_id or move.other_field_id == field.field_id
+            for moves in self._moves.values()
+            for move in moves
+        ):
+            raise ValueError(f"Cannot delete a column that has moves: {full_name}")
 
         self._deletes.add(field.field_id)
 
@@ -340,7 +367,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         path_from = ".".join(path_from) if isinstance(path_from, tuple) else path_from
         field_from = self._schema.find_field(path_from, self._case_sensitive)
 
-        if field_from.field_id in self._deletes:
+        if self._is_deleted(field_from.field_id):
             raise ValueError(f"Cannot rename a column that will be deleted: {path_from}")
 
         if updated := self._updates.get(field_from.field_id):
@@ -387,6 +414,17 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             except ValueError:
                 self._identifier_field_names.add(field_name)
 
+    def _is_deleted(self, field_id: int) -> bool:
+        # A field is also deleted when a column that contains it is deleted
+        seen: set[int] = set()
+        current: int | None = field_id
+        while current is not None and current not in seen:
+            if current in self._deletes:
+                return True
+            seen.add(current)
+            current = self._schema._lazy_id_to_parent.get(current)
+        return False
+
     def _set_column_requirement(self, path: str | tuple[str, ...], required: bool) -> None:
         path = (path,) if isinstance(path, str) else path
         name = ".".join(path)
@@ -402,7 +440,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if not self._allow_incompatible_changes and required:
             raise ValueError(f"Cannot change column nullability: {name}: optional -> required")
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
         self._updates[field.field_id] = NestedField(
@@ -420,6 +458,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         name = ".".join(path)
 
         field = self._schema.find_field(name, self._case_sensitive)
+        # Compare against a pending update of the same column, if any
+        field = self._updates.get(field.field_id, field)
 
         if default_value is not None:
             default_value = _to_default_value(default_value, field.field_type)
@@ -431,29 +471,18 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if not self._allow_incompatible_changes and field.required and default_value is None:
             raise ValueError("Cannot change change default-value of a required column to None")
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
-        if updated := self._updates.get(field.field_id):
-            self._updates[field.field_id] = NestedField(
-                field_id=updated.field_id,
-                name=updated.name,
-                field_type=updated.field_type,
-                doc=updated.doc,
-                required=updated.required,
-                initial_default=updated.initial_default,
-                write_default=default_value,
-            )
-        else:
-            self._updates[field.field_id] = NestedField(
-                field_id=field.field_id,
-                name=field.name,
-                field_type=field.field_type,
-                doc=field.doc,
-                required=field.required,
-                initial_default=field.initial_default,
-                write_default=default_value,
-            )
+        self._updates[field.field_id] = NestedField(
+            field_id=field.field_id,
+            name=field.name,
+            field_type=field.field_type,
+            doc=field.doc,
+            required=field.required,
+            initial_default=field.initial_default,
+            write_default=default_value,
+        )
 
     def update_column(
         self,
@@ -481,7 +510,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         field = self._schema.find_field(full_name, self._case_sensitive)
 
-        if field.field_id in self._deletes:
+        if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {full_name}")
 
         if field_type is not None:
@@ -498,24 +527,26 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         # if other updates for the same field exist in one transaction:
         if updated := self._updates.get(field.field_id):
+            new_type = field_type or updated.field_type
             self._updates[field.field_id] = NestedField(
                 field_id=updated.field_id,
                 name=updated.name,
-                field_type=field_type or updated.field_type,
+                field_type=new_type,
                 doc=doc if doc is not None else updated.doc,
                 required=updated.required,
-                initial_default=updated.initial_default,
-                write_default=updated.write_default,
+                initial_default=_promote_default_value(updated.initial_default, updated.field_type, new_type),
+                write_default=_promote_default_value(updated.write_default, updated.field_type, new_type),
             )
         else:
+            new_type = field_type or field.field_type
             self._updates[field.field_id] = NestedField(
                 field_id=field.field_id,
                 name=field.name,
-                field_type=field_type or field.field_type,
+                field_type=new_type,
                 doc=doc if doc is not None else field.doc,
                 required=field.required,
-                initial_default=field.initial_default,
-                write_default=field.write_default,
+                initial_default=_promote_default_value(field.initial_default, field.field_type, new_type),
+                write_default=_promote_default_value(field.write_default, field.field_type, new_type),
             )
 
         if required is not None:
@@ -529,7 +560,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             return added_id
 
         field = self._schema._find_field_or_none(name, self._case_sensitive)
-        return field.field_id if field is not None else None
+        return field.field_id if field is not None and not self._is_deleted(field.field_id) else None
 
     def _move(self, move: _Move) -> None:
         if parent_name := self._id_to_parent.get(move.field_id):
@@ -657,6 +688,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             new_schema.check_format_version_compatibility(self._transaction.table_metadata.format_version)
             requirements += (AssertCurrentSchemaId(current_schema_id=self._schema.schema_id),)
             if existing_schema_id is None:
+                requirements += (AssertLastAssignedFieldId(last_assigned_field_id=self._base_last_column_id),)
                 updates += (
                     AddSchemaUpdate(schema=new_schema),
                     SetCurrentSchemaUpdate(schema_id=-1),
@@ -826,7 +858,7 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
                         field_type=result_type,
                         required=required,
                         doc=doc,
-                        initial_default=field.initial_default,
+                        initial_default=_promote_default_value(field.initial_default, field.field_type, result_type),
                         write_default=write_default,
                     )
                 )

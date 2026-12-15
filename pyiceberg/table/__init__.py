@@ -847,8 +847,6 @@ class Transaction:
             case_sensitive: A bool determine if the provided `delete_filter` is case-sensitive
             branch: Branch Reference to run the delete operation
         """
-        from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
-
         if (
             self.table_metadata.properties.get(TableProperties.DELETE_MODE, TableProperties.DELETE_MODE_DEFAULT)
             == TableProperties.DELETE_MODE_MERGE_ON_READ
@@ -865,6 +863,8 @@ class Transaction:
 
         # Check if there are any files that require an actual rewrite of a data file
         if delete_snapshot.rewrites_needed is True:
+            from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
+
             bound_delete_filter = bind(self.table_metadata.schema(), delete_filter, case_sensitive)
             preserve_row_filter = _expression_to_complementary_pyarrow(bound_delete_filter, self.table_metadata.schema())
 
@@ -984,6 +984,7 @@ class Transaction:
         """
         try:
             import pyarrow as pa  # noqa: F401
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -1062,7 +1063,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(expr_match_arrow, False))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -2170,8 +2172,10 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
+        content = lines[0] if lines else ""
         if content.endswith(".metadata.json"):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
@@ -2768,14 +2772,15 @@ class DataScan(TableScan):
         return reader.__arrow_c_stream__(requested_schema)
 
     def count(self) -> int:
-        from pyiceberg.io.pyarrow import ArrowScan
-
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
         # every task is a FileScanTask
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2783,16 +2788,19 @@ class DataScan(TableScan):
                 # Every File has a metadata stat that stores the file record count
                 res += task.file.record_count
             else:
+                from pyiceberg.io.pyarrow import ArrowScan
+
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
+        return res if self.limit is None else min(res, self.limit)
 
 
 IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)

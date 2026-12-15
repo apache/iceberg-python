@@ -905,18 +905,17 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[pa.DataType]):
 
         When geoarrow-types is available, returns a GeoArrow WKB extension type
         with CRS and edge type metadata. Otherwise, falls back to large_binary which stores WKB bytes.
+        Planar geography is rejected in all cases.
         """
+        # GeoArrow accepts planar edges, but they describe geometry, not Iceberg geography.
+        if geography_type.algorithm.lower() == "planar":
+            raise ValueError("The planar algorithm is not supported for geography types")
+
         try:
             import geoarrow.types as ga
             from geoarrow.types.type_pyarrow import register_extension_types
 
             register_extension_types()
-
-            # Other unsupported values are validated by ga.wkb(); however, this is a valid value
-            # that if passed to ga.wkb() will result in the value being interpreted as geometry
-            # instead of geography.
-            if geography_type.algorithm == "planar":
-                raise ValueError("The planar algorithm is not supported for geography types")
 
             crs = None if geography_type.crs.lower() == "srid:0" else geography_type.crs
             return ga.wkb(crs=crs, edge_type=geography_type.algorithm).to_pyarrow()
@@ -943,7 +942,7 @@ def _to_arrow_value(value: Any) -> Any:
     return value.bytes if isinstance(value, uuid.UUID) else value
 
 
-def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.scalar:
+def _convert_scalar(value: Any, iceberg_type: IcebergType) -> pa.Scalar:
     if not isinstance(iceberg_type, PrimitiveType):
         raise ValueError(f"Expected primitive type, got: {iceberg_type}")
     return pa.scalar(value=_to_arrow_value(value), type=_literal_arrow_type(iceberg_type, [value]))
@@ -1017,7 +1016,7 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
     def visit_not_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
-        return ~pc.is_nan(ref)
+        return pc.invert(pc.is_nan(ref))
 
     def visit_is_null(self, term: BoundTerm) -> pc.Expression:
         return pc.field(self._get_field_name(term)).is_null(nan_is_null=False)
@@ -1052,7 +1051,7 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.starts_with(self._starts_with_input(term), literal.value)
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return ~pc.starts_with(self._starts_with_input(term), literal.value)
+        return pc.invert(pc.starts_with(self._starts_with_input(term), literal.value))
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -1221,7 +1220,8 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
-        from pyarrow.parquet.encryption import create_decryption_properties
+        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
+        from pyarrow.parquet.encryption import create_decryption_properties  # ty: ignore[missing-module-member]
     except ImportError as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
@@ -1234,7 +1234,8 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
         return None
 
     try:
-        from pyarrow.parquet.encryption import create_encryption_properties
+        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
+        from pyarrow.parquet.encryption import create_encryption_properties  # ty: ignore[missing-module-member]
     except ImportError as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
@@ -1895,8 +1896,7 @@ def _task_to_record_batches(
         pyarrow_filter = None
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
-            # so float to double and decimal precision promotions compare in the table's type. Arrow compares the
-            # file's type with the wider literal.
+            # so integer to long, float to double, and decimal precision promotions compare in the table's type.
             file_row_filter = resolve_missing_columns(
                 bound_row_filter, file_schema, case_sensitive=case_sensitive, projected_field_values=projected_missing_fields
             )
@@ -2412,10 +2412,16 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 # This can be removed once this has been fixed:
                 # https://github.com/apache/arrow/issues/38809
                 # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
+                if isinstance(list_array, pa.FixedSizeListArray):
+                    array_type = pa.list_(value_array.type, list_array.type.list_size)
+                    buffers = list_array.buffers()[:1]
+                else:
+                    array_type = list_initializer(value_array.type)
+                    buffers = list_array.buffers()[:2]
                 list_array = pa.Array.from_buffers(
-                    list_initializer(value_array.type),
+                    array_type,
                     len(list_array),
-                    list_array.buffers()[:2],
+                    buffers,
                     list_array.null_count,
                     list_array.offset,
                     [value_array],
@@ -2719,7 +2725,7 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
         struct_result()
         return None
 
-    def struct(self, struct: StructType, field_results: list[Callable[[], None]]) -> None:
+    def struct(self, struct: StructType, field_results: builtins.list[Callable[[], None]]) -> None:
         for field in struct.fields:
             if not self._should_continue():
                 break
@@ -3161,7 +3167,7 @@ def data_file_statistics_from_parquet_metadata(
         data_offset = row_group.column(0).data_page_offset
         dictionary_offset = row_group.column(0).dictionary_page_offset
 
-        if row_group.column(0).has_dictionary_page and dictionary_offset < data_offset:
+        if row_group.column(0).has_dictionary_page and dictionary_offset is not None and dictionary_offset < data_offset:
             split_offsets.append(dictionary_offset)
         else:
             split_offsets.append(data_offset)

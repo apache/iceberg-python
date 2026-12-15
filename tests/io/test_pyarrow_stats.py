@@ -44,7 +44,7 @@ from pyiceberg.avro import (
     STRUCT_INT32,
     STRUCT_INT64,
 )
-from pyiceberg.expressions import IsNull
+from pyiceberg.expressions import EqualTo, GreaterThan, IsNull
 from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
 from pyiceberg.io.pyarrow import (
     MetricModeTypes,
@@ -67,6 +67,7 @@ from pyiceberg.table.metadata import (
 )
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     BooleanType,
     FloatType,
     IntegerType,
@@ -977,6 +978,32 @@ def test_read_missing_statistics() -> None:
     assert datafile.upper_bounds[string_col_idx].decode() == "zzzzzzzzzzzzzzz{"
     assert len(datafile.null_value_counts) == 1
     assert datafile.null_value_counts[string_col_idx] == 1
+
+
+def test_truncated_binary_upper_bound_drops_trailing_max_bytes() -> None:
+    schema = Schema(NestedField(1, "bin_col", BinaryType(), required=False))
+    table = pa.Table.from_pydict(
+        {"bin_col": [b"\x00\x01\x02", b"\x01\xff\x02"]},
+        schema=schema_to_pyarrow(schema),
+    )
+    metadata_collector: list[Any] = []
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+            writer.write_table(table)
+
+    properties = {TableProperties.DEFAULT_WRITE_METRICS_MODE: "truncate(2)"}
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, properties),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    assert datafile.lower_bounds == {1: b"\x00\x01"}
+    assert datafile.upper_bounds == {1: b"\x02"}
+    assert _InclusiveMetricsEvaluator(schema, EqualTo("bin_col", b"\x01\xff\x02")).eval(datafile) is True
+    assert _InclusiveMetricsEvaluator(schema, EqualTo("bin_col", b"\x02\x00")).eval(datafile) is False
+    assert _InclusiveMetricsEvaluator(schema, GreaterThan("bin_col", b"\x02")).eval(datafile) is False
 
 
 # This is commented out for now because write_to_dataset drops the partition

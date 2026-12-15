@@ -18,6 +18,7 @@
 import base64
 import copy
 import getpass
+import re
 import struct
 import sys
 import threading
@@ -62,7 +63,9 @@ from pyiceberg.catalog.hive import (
     LOCK_CHECK_MIN_WAIT_TIME_MS,
     LOCK_CHECK_RETRIES,
     HiveCatalog,
+    SchemaToHiveConverter,
     _construct_hive_storage_descriptor,
+    _FailoverHiveClient,
     _HiveClient,
 )
 from pyiceberg.exceptions import (
@@ -74,7 +77,7 @@ from pyiceberg.exceptions import (
     WaitingForLockException,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, visit
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -100,6 +103,9 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    GeographyType,
+    GeometryType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -107,7 +113,9 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -690,6 +698,17 @@ def test_create_table_with_given_location_removes_trailing_slash(
     )
 
     assert metadata.model_dump() == expected.model_dump()
+
+
+@pytest.mark.parametrize(
+    "iceberg_type",
+    [TimestampNanoType(), TimestamptzNanoType(), GeometryType(), GeographyType()],
+    ids=["timestamp_ns", "timestamptz_ns", "geometry", "geography"],
+)
+def test_schema_to_hive_unsupported_type(iceberg_type: IcebergType) -> None:
+    schema = Schema(NestedField(field_id=1, name="col", field_type=iceberg_type, required=False))
+    with pytest.raises(TypeError, match=re.escape(f"Unsupported type for Hive: {iceberg_type}")):
+        visit(schema, SchemaToHiveConverter(hive2_compatible=False))
 
 
 @patch("time.time", MagicMock(return_value=12345))
@@ -1590,6 +1609,27 @@ def test_create_hive_client_multiple_uris() -> None:
         assert client is not None
 
 
+@pytest.mark.parametrize("reachable_first", [True, False])
+def test_create_hive_client_multiple_uris_skips_unreachable_uri(reachable_first: bool) -> None:
+    # Port 0 means pick any available port.
+    reachable = thrift.transport.TSocket.TServerSocket(port=0)
+    reachable.listen()
+    unreachable = thrift.transport.TSocket.TServerSocket(port=0)
+    unreachable.listen()
+    uris = [
+        f"thrift://localhost:{reachable.handle.getsockname()[1]}",
+        f"thrift://localhost:{unreachable.handle.getsockname()[1]}",
+    ]
+    unreachable.close()
+    properties = {"uri": ",".join(uris if reachable_first else reversed(uris))}
+
+    try:
+        with HiveCatalog._create_hive_client(properties):
+            pass
+    finally:
+        reachable.close()
+
+
 def test_create_hive_client_failure() -> None:
     properties = {"uri": "thrift://localhost:10000,thrift://localhost:10001", "ugi": "user"}
 
@@ -1674,6 +1714,44 @@ def test_kerberized_client_uses_fresh_transport_on_reuse(
             second_transport_id = id(client._transport)
 
         assert first_transport_id != second_transport_id
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")
+def test_kerberized_client_falls_back_after_failed_handshake(
+    kerberized_hive_metastore_fake_url: str,
+) -> None:
+    server = SaslServer(
+        # Port 0 means pick any available port.
+        socket=thrift.transport.TSocket.TServerSocket(port=0),
+        # Always return a message with status 4 (ERROR).
+        response=struct.pack(">BI", 4, 0),
+    )
+    server.start()
+    client = HiveCatalog._create_hive_client(
+        {"uri": f"thrift://localhost:{server.port},{kerberized_hive_metastore_fake_url}", HIVE_KERBEROS_AUTH: "true"}
+    )
+    assert isinstance(client, _FailoverHiveClient)
+    with (
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientStep",
+            return_value=None,
+        ),
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientResponse",
+            return_value=base64.b64encode(b"Some Response"),
+        ),
+        patch(
+            "puresasl.mechanisms.GSSAPIMechanism.complete",
+            return_value=True,
+        ),
+    ):
+        try:
+            for _ in range(2):
+                with client:
+                    pass
+            assert not client._clients[0]._transport.isOpen()
+        finally:
+            server.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")

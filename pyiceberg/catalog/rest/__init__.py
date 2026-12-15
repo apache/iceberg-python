@@ -40,7 +40,14 @@ from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
 from pyiceberg.catalog import TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
-from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
+from pyiceberg.catalog.rest.auth import (
+    AUTH_MANAGER,
+    AuthManager,
+    AuthManagerAdapter,
+    AuthManagerFactory,
+    LegacyOAuth2AuthManager,
+    OAuth2AuthManager,
+)
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
@@ -652,6 +659,10 @@ class RestCatalog(Catalog):
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
+            if isinstance(self._auth_manager, OAuth2AuthManager):
+                # The token request is not sent through the session, so it needs the SSL settings explicitly
+                self._auth_manager.token_provider.verify = session.verify
+                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -850,7 +861,12 @@ class RestCatalog(Catalog):
         retries = 0
 
         while True:
-            response = self._fetch_planning_result(identifier, plan_id)
+            try:
+                response = self._fetch_planning_result(identifier, plan_id)
+            except Exception:
+                # Release the plan, which may still be running on the server.
+                self._cancel_planning(identifier, plan_id)
+                raise
 
             if isinstance(response, PlanCompleted):
                 return response
@@ -914,15 +930,22 @@ class RestCatalog(Catalog):
         if isinstance(response, PlanCancelled):
             raise RuntimeError("Received status: cancelled")
 
+        # The _fetch_planning_result response has no plan-id, so keep the one from the submit response.
+        plan_id = response.plan_id
         if isinstance(response, PlanSubmitted):
-            if not response.plan_id:
+            if not plan_id:
                 raise ValueError("Async scan planning submitted without plan-id")
-            response = self._poll_until_completed(identifier, response.plan_id)
+            response = self._poll_until_completed(identifier, plan_id)
 
         if not isinstance(response, PlanCompleted):
             raise RuntimeError(f"Invalid planStatus for response: {type(response).__name__}")
 
-        tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        try:
+            tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        finally:
+            # Release the plan on the server after the tasks are fetched or the fetch fails, as Java does.
+            if plan_id:
+                self._cancel_planning(identifier, plan_id)
         return PlannedScanResult(
             tasks=tasks,
             storage_credentials=response.storage_credentials,

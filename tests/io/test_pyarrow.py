@@ -79,6 +79,7 @@ from pyiceberg.expressions import (
     Not,
     NotEqualTo,
     Or,
+    StartsWith,
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io import (
@@ -855,6 +856,10 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         builtins.__import__ = mock_import
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
+        for algorithm in ("planar", "Planar", "PLANAR"):
+            planar_schema = Schema(NestedField(1, "location", GeographyType("OGC:CRS84", algorithm)))
+            with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
+                planar_schema.as_arrow()
     finally:
         builtins.__import__ = original_import
         sys.modules.update(saved_modules)
@@ -907,8 +912,9 @@ def test_geography_type_to_pyarrow_with_geoarrow() -> None:
 
 
 def test_geography_type_to_pyarrow_planar() -> None:
-    with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-        visit(GeographyType("OGC:CRS84", "planar"), _ConvertToArrowSchema())
+    for algorithm in ("planar", "Planar", "PLANAR"):
+        with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
+            visit(GeographyType("OGC:CRS84", algorithm), _ConvertToArrowSchema())
 
 
 def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
@@ -1302,6 +1308,42 @@ def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
 
 
+def test_row_filter_after_integer_promotion_with_nulls(catalog: InMemoryCatalog) -> None:
+    """Promoted integer filters preserve NULL handling across old and new files."""
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_after_integer_promotion_with_nulls"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "v", IntegerType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": pa.array([1, 2], pa.int32()), "v": pa.array([1, None], pa.int32())}))
+    with table.update_schema() as update:
+        update.update_column("v", LongType())
+    table.append(pa.table({"id": pa.array([3, 4], pa.int32()), "v": pa.array([1, None], pa.int64())}))
+    table = catalog.load_table(identifier)
+
+    for row_filter, expected in [
+        (LessThan("v", 2), [1, 3]),
+        (LessThan("v", 2**31), [1, 3]),
+        (LessThanOrEqual("v", 2**31), [1, 3]),
+        (LessThan("v", 2**40), [1, 3]),
+        (GreaterThan("v", -(2**31) - 1), [1, 3]),
+        (GreaterThanOrEqual("v", -(2**31) - 1), [1, 3]),
+        (GreaterThan("v", -(2**40)), [1, 3]),
+        (GreaterThan("v", 2**31), []),
+        (LessThan("v", -(2**31) - 1), []),
+        (EqualTo("v", 2**31), []),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    table.delete(LessThan("v", 2**40))
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["id"].to_pylist()) == [2, 4]
+
+
 def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) -> None:
     """Filters keep the table's types after the promoted column is also renamed."""
     catalog.create_namespace("default")
@@ -1325,6 +1367,51 @@ def test_row_filter_after_type_promotion_and_rename(catalog: InMemoryCatalog) ->
         ("g = 0.1", []),
     ]:
         assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+
+
+@pytest.mark.parametrize(
+    "file_type, file_arrow_type, table_type, table_arrow_type",
+    [
+        (StringType(), pa.string(), BinaryType(), pa.binary()),
+        (BinaryType(), pa.binary(), StringType(), pa.string()),
+    ],
+)
+def test_row_filter_after_string_binary_change(
+    catalog: InMemoryCatalog,
+    file_type: PrimitiveType,
+    file_arrow_type: pa.DataType,
+    table_type: PrimitiveType,
+    table_arrow_type: pa.DataType,
+) -> None:
+    """Filters on a column changed between string and binary also read the files written before the change."""
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_after_string_binary_change"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "s", file_type, required=False)),
+    )
+    table.append(
+        pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "s": pa.array(["abc", "abx", "xyz", None]).cast(file_arrow_type)})
+    )
+    with table.update_schema() as update:
+        update.update_column("s", table_type)
+    table.append(pa.table({"id": pa.array([5, 6], pa.int64()), "s": pa.array(["abc", "zzz"]).cast(table_arrow_type)}))
+    table = catalog.load_table(identifier)
+
+    def value(s: str) -> str | bytes:
+        return s.encode() if isinstance(table_type, BinaryType) else s
+
+    for row_filter, expected in [
+        (EqualTo("s", value("abc")), [1, 5]),
+        (In("s", [value("abc"), value("xyz")]), [1, 3, 5]),
+        (LessThan("s", value("abx")), [1, 5]),
+        (GreaterThanOrEqual("s", value("abx")), [2, 3, 6]),
+        (StartsWith("s", value("ab")), [1, 2, 5]),
+        (And(EqualTo("s", value("abc")), GreaterThan("id", 1)), [5]),
+        (IsNull("s"), [4]),
+    ]:
+        assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
 
 
 def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
@@ -5137,6 +5224,53 @@ def test__to_requested_schema_time_ns_without_downcast_raises_exception() -> Non
         _to_requested_schema(requested_schema, file_schema, batch, downcast_ns_timestamp_to_us=False, include_field_ids=False)
 
     assert "Unsupported schema projection from time64[ns] to time64[us]" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("offset,length", [(0, 4), (1, 2)], ids=["full", "sliced"])
+def test__to_requested_schema_fixed_size_list_of_structs(offset: int, length: int) -> None:
+    file_schema = Schema(
+        NestedField(1, "items", ListType(2, StructType(NestedField(3, "x", IntegerType())), element_required=False))
+    )
+    requested_schema = Schema(
+        NestedField(
+            1,
+            "items",
+            ListType(
+                2,
+                StructType(NestedField(4, "added", StringType()), NestedField(3, "renamed", LongType())),
+                element_required=False,
+            ),
+        )
+    )
+    array = pa.array(
+        [[{"x": 1}, {"x": 2}], None, [{"x": 3}, None], [{"x": 4}, {"x": 5}]],
+        type=pa.list_(pa.struct([pa.field("x", pa.int32())]), 2),
+    )
+    batch = pa.record_batch([array], names=["items"]).slice(offset, length)
+
+    result = _to_requested_schema(requested_schema, file_schema, batch)
+
+    assert (
+        result.to_pylist()
+        == [
+            {"items": [{"added": None, "renamed": 1}, {"added": None, "renamed": 2}]},
+            {"items": None},
+            {"items": [{"added": None, "renamed": 3}, None]},
+            {"items": [{"added": None, "renamed": 4}, {"added": None, "renamed": 5}]},
+        ][offset : offset + length]
+    )
+    assert result.schema.field("items").type.value_type.field("renamed").type == pa.int64()
+
+
+def test_append_fixed_size_list_of_structs(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "items", ListType(2, StructType(NestedField(3, "x", IntegerType())), element_required=False)))
+    tbl = catalog.create_table("default.fixed_size_structs", schema)
+    data = pa.table({"items": pa.array([[{"x": 1}, {"x": 2}], None], type=pa.list_(pa.struct([pa.field("x", pa.int32())]), 2))})
+
+    tbl.append(data)
+
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
 def test__to_requested_schema_null_map_of_structs() -> None:

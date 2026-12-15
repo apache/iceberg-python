@@ -1534,13 +1534,23 @@ def prune_columns(schema: Schema, selected: set[int], select_full_types: bool = 
         select_full_types: Return the full struct when a subset is recorded
 
     Returns:
-        The pruned schema.
+        The pruned schema. Identifier fields that are pruned away are dropped
+        from ``identifier_field_ids``, so the pruned schema may no longer
+        identify rows.
     """
     result = visit(schema.as_struct(), _PruneColumnsVisitor(selected, select_full_types))
+    pruned = result or StructType()
+    if schema.identifier_field_ids:
+        retained_field_ids = index_by_id(pruned)
+        identifier_field_ids = list(
+            dict.fromkeys(field_id for field_id in schema.identifier_field_ids if field_id in retained_field_ids)
+        )
+    else:
+        identifier_field_ids = []
     return Schema(
-        *(result or StructType()).fields,
+        *pruned.fields,
         schema_id=schema.schema_id,
-        identifier_field_ids=list(selected.intersection(schema.identifier_field_ids)),
+        identifier_field_ids=identifier_field_ids,
     )
 
 

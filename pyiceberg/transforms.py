@@ -413,7 +413,7 @@ class TimeTransform(Transform[S, int], Generic[S], Singleton):
     def granularity(self) -> TimeResolution: ...
 
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
-        return self.granularity <= other.granularity if hasattr(other, "granularity") else False
+        return isinstance(other, TimeTransform) and self.granularity <= other.granularity
 
     def result_type(self, source: IcebergType) -> IntegerType:
         return IntegerType()
@@ -983,6 +983,16 @@ def _(_type: IcebergType, value: int) -> str:
 @_int_to_human_string.register(TimestamptzType)
 def _(_type: IcebergType, value: int) -> str:
     return datetime.to_human_timestamptz(value)
+
+
+@_int_to_human_string.register(TimestampNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamp_ns(value)
+
+
+@_int_to_human_string.register(TimestamptzNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamptz_ns(value)
 
 
 class UnknownTransform(Transform[S, T]):
