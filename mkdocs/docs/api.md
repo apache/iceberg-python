@@ -1584,6 +1584,12 @@ Rename an existing branch, keeping its snapshot and retention policies (`main` c
 table.manage_snapshots().rename_branch("dev", "staging").commit()
 ```
 
+Set the maximum age of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
