@@ -35,7 +35,6 @@ from pyiceberg.table.metadata import (
     EncryptedKey,
     TableMetadata,
     TableMetadataUtil,
-    TableMetadataV1,
     TableMetadataV2,
     TableMetadataV3,
     _check_properties_format_version_compatibility,
