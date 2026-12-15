@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
+import weakref
 from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
@@ -328,7 +329,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return update_snapshot_summaries(
             summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
-            previous_summary=previous_snapshot.summary if previous_snapshot is not None else None,
+            previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
     def _commit(self) -> UpdatesAndRequirements:
@@ -515,7 +516,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         isolation_level = table.metadata.isolation_level(self._isolation_operation)
         conflict_detection_filter = self._predicate if self._predicate != AlwaysFalse() else None
 
-        if isolation_level == IsolationLevel.SERIALIZABLE:
+        if isolation_level == IsolationLevel.SERIALIZABLE and self._conflicts_with_added_data_files():
             _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive)
 
         if self._predicate != AlwaysFalse():
@@ -533,13 +534,19 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
             _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
 
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this operation."""
+        return True
+
     def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
         project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
         return project(self._predicate)
 
     @cached_property
     def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+        """Cache partition projections by spec ID with a weak reference to the producer."""
+        producer = weakref.proxy(self)
+        return KeyDefaultDict(lambda spec_id: producer._build_partition_projection(spec_id))
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
@@ -578,6 +585,27 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
     # The set of data files this delete was planned to drop, frozen at first plan.
     # Reused across retries so the delete is not replanned against a newer head.
     _planned_delete_files: set[DataFile] | None = None
+
+    # The exact files requested by a path-based delete. Unlike a predicate delete, these files
+    # must all be present even when the operation is retried against a newer snapshot.
+    _explicit_delete_files: set[DataFile] | None
+
+    def __init__(
+        self,
+        operation: Operation,
+        transaction: Transaction,
+        io: FileIO,
+        commit_uuid: uuid.UUID | None = None,
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+        explicit_delete_files: set[DataFile] | None = None,
+    ) -> None:
+        super().__init__(operation, transaction, io, commit_uuid, snapshot_properties, branch)
+        self._explicit_delete_files = set(explicit_delete_files) if explicit_delete_files is not None else None
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this path-based delete."""
+        return self._explicit_delete_files is None
 
     def _commit(self) -> UpdatesAndRequirements:
         # Only produce a commit when there is something to delete
@@ -621,6 +649,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         total_deleted_entries = []
         partial_rewrites_needed = False
         self._deleted_data_files = set()
+        explicit_files = self._explicit_delete_files
 
         # Determine the snapshot to read manifests from for deletion
         # Should be the current tip of the _target_branch
@@ -630,7 +659,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             if snapshot:  # Ensure snapshot is found
                 for manifest_file in snapshot.manifests(io=self._io):
                     if manifest_file.content == ManifestContent.DATA:
-                        if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
+                        if explicit_files is None and not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                             # If the manifest isn't relevant, we can just keep it in the manifest-list
                             existing_manifests.append(manifest_file)
                         else:
@@ -638,12 +667,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                             deleted_entries = []
                             existing_entries = []
                             for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
-                                # On the first plan the predicate decides which files are dropped. On a
-                                # retry the planned set is frozen, so a file is dropped only if it was
-                                # planned for deletion originally. This keeps concurrently added files
-                                # (which the writer never saw) from being dropped when the delete is
-                                # replanned against a newer head under snapshot isolation.
-                                if self._planned_delete_files is not None:
+                                # An explicit delete drops exactly the requested files. A predicate
+                                # delete uses the planned set on retries, so a file is dropped only
+                                # if it was planned originally and concurrently added files survive.
+                                if explicit_files is not None:
+                                    should_delete = entry.data_file in explicit_files
+                                elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
                                 else:
                                     should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
@@ -656,7 +685,8 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
                                     if (
-                                        self._planned_delete_files is None
+                                        explicit_files is None
+                                        and self._planned_delete_files is None
                                         and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
                                     ):
                                         partial_rewrites_needed = True
@@ -674,6 +704,11 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 existing_manifests.append(manifest_file)
                     else:
                         existing_manifests.append(manifest_file)
+
+        if explicit_files is not None:
+            found_paths = {data_file.file_path for data_file in self._deleted_data_files}
+            if missing := {data_file.file_path for data_file in explicit_files} - found_paths:
+                raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
 
         if self._planned_delete_files is None:
             # Freeze the set of files this delete operates on so retries reuse it instead of replanning.
@@ -959,6 +994,16 @@ class UpdateSnapshot:
             snapshot_properties=self._snapshot_properties,
         )
 
+    def delete_files(self, data_files: set[DataFile]) -> _DeleteFiles:
+        return _DeleteFiles(
+            operation=Operation.DELETE,
+            transaction=self._transaction,
+            io=self._io,
+            branch=self._branch,
+            snapshot_properties=self._snapshot_properties,
+            explicit_delete_files=data_files,
+        )
+
 
 class _ManifestMergeManager(Generic[U]):
     _target_size_bytes: int
@@ -1168,6 +1213,42 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
         return self._remove_ref_snapshot(ref_name=tag_name)
 
+    def replace_tag(self, tag_name: str, snapshot_id: int) -> ManageSnapshots:
+        """
+        Replace the tag with the given name to point to the specified snapshot.
+
+        The tag max ref age is preserved.
+
+        Args:
+            tag_name (str): Tag to replace
+            snapshot_id (int): new snapshot id for the given tag
+
+        Returns:
+            This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the tag does not exist.
+            SnapshotRefTypeError: If the name belongs to a branch.
+        """
+        # Stage pending updates so that the transaction metadata reflects earlier operations in the chain
+        self._commit_if_ref_updates_exist()
+
+        ref = self._transaction.table_metadata.refs.get(tag_name)
+        if ref is None:
+            raise NoSuchSnapshotRefError(f"Tag does not exist: {tag_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.TAG:
+            raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=snapshot_id,
+            ref_name=tag_name,
+            type=SnapshotRefType.TAG,
+            max_ref_age_ms=ref.max_ref_age_ms,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
     def create_branch(
         self,
         snapshot_id: int,
@@ -1227,6 +1308,76 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
             raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
         return self._remove_ref_snapshot(ref_name=branch_name)
+
+    def rename_branch(self, name: str, new_name: str) -> ManageSnapshots:
+        """
+        Rename a branch.
+
+        Args:
+            name (str): name of branch to rename
+            new_name (str): the desired new name of the branch
+        Returns:
+            This for method chaining
+
+        Raises:
+            ValueError: If the branch is main, or a ref with the new name already exists.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if name == MAIN_BRANCH:
+            raise ValueError("Cannot rename main branch")
+
+        refs = self._effective_refs()
+        if (ref := refs.get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {name} is a tag, not a branch")
+        if new_name in refs:
+            raise ValueError(f"Ref {new_name} already exists")
+
+        return self.create_branch(
+            snapshot_id=ref.snapshot_id,
+            branch_name=new_name,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        ).remove_branch(name)
+
+    def set_max_snapshot_age_ms(self, branch_name: str, max_snapshot_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of snapshots to keep for a branch.
+
+        Other branch settings are preserved.
+
+        Args:
+            branch_name: Branch to update.
+            max_snapshot_age_ms: Maximum snapshot age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_snapshot_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if max_snapshot_age_ms <= 0:
+            raise ValueError(f"Max snapshot age must be greater than 0 ms: {max_snapshot_age_ms}")
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
 
     def set_current_snapshot(self, snapshot_id: int | None = None, ref_name: str | None = None) -> ManageSnapshots:
         """Set the current snapshot to a specific snapshot ID or ref.

@@ -44,6 +44,7 @@ from hive_metastore.ttypes import (
     LockType,
     MetaException,
     NoSuchObjectException,
+    PrincipalType,
     SerDeInfo,
     StorageDescriptor,
     UnlockRequest,
@@ -113,7 +114,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
-from pyiceberg.utils.properties import property_as_bool, property_as_float
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -123,6 +124,9 @@ if TYPE_CHECKING:
 
 COMMENT = "comment"
 OWNER = "owner"
+HIVE_METASTORE_TABLE_OWNER = "hive.metastore.table.owner"
+HIVE_METASTORE_DATABASE_OWNER = "hive.metastore.database.owner"
+HIVE_METASTORE_DATABASE_OWNER_TYPE = "hive.metastore.database.owner-type"
 
 # If set to true, HiveCatalog will operate in Hive2 compatibility mode
 HIVE2_COMPATIBLE = "hive.hive2-compatible"
@@ -164,7 +168,7 @@ def _lock_check_wait_time(
 class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
-    _transport: TTransport
+    _transport: TTransport.TTransportBase
     _ugi: list[str] | None
     _was_opened: bool
 
@@ -184,7 +188,7 @@ class _HiveClient:
         self._transport = self._init_thrift_transport()
         self._was_opened = False
 
-    def _init_thrift_transport(self) -> TTransport:
+    def _init_thrift_transport(self) -> TTransport.TTransportBase:
         url_parts = urlparse(self._uri)
         socket = TSocket.TSocket(url_parts.hostname, url_parts.port)
         if not self._kerberos_auth:
@@ -203,14 +207,41 @@ class _HiveClient:
         """Make sure the transport is initialized and open."""
         if self._was_opened:
             self._transport = self._init_thrift_transport()
-        self._transport.open()
         self._was_opened = True
+        self._transport.open()
         return self._client()
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
         """Close transport if it was opened."""
         if self._transport.isOpen():
             self._transport.close()
+
+
+class _FailoverHiveClient:
+    """Helper class to fall back to the next metastore when one can't be reached."""
+
+    _clients: list[_HiveClient]
+    _open_client: _HiveClient
+
+    def __init__(self, clients: list[_HiveClient]):
+        self._clients = clients
+
+    def __enter__(self) -> Client:
+        """Open the transport of the first metastore that can be reached."""
+        for client in self._clients[:-1]:
+            try:
+                open_client = client.__enter__()
+            except TTransport.TTransportException:
+                client.__exit__(None, None, None)
+                continue
+            self._open_client = client
+            return open_client
+        self._open_client = self._clients[-1]
+        return self._open_client.__enter__()
+
+    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+        """Close the transport that was opened."""
+        self._open_client.__exit__(exctype, excinst, exctb)
 
 
 def _construct_hive_storage_descriptor(schema: Schema, location: str | None, hive2_compatible: bool = False) -> StorageDescriptor:
@@ -243,6 +274,8 @@ def _construct_parameters(
 
     if metadata_properties:
         for key, value in metadata_properties.items():
+            if key.lower() == HIVE_METASTORE_TABLE_OWNER:
+                continue
             if key not in properties:
                 properties[key] = str(value)
 
@@ -250,12 +283,22 @@ def _construct_parameters(
 
 
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
+    if HIVE_METASTORE_DATABASE_OWNER_TYPE in properties and HIVE_METASTORE_DATABASE_OWNER not in properties:
+        raise ValueError(f"{HIVE_METASTORE_DATABASE_OWNER_TYPE} requires {HIVE_METASTORE_DATABASE_OWNER}")
+
     params = {}
     for key, value in properties.items():
         if key == COMMENT:
             database.description = value
         elif key == LOCATION:
             database.locationUri = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER:
+            database.ownerName = value
+        elif key == HIVE_METASTORE_DATABASE_OWNER_TYPE:
+            try:
+                database.ownerType = PrincipalType._NAMES_TO_VALUES[str(value)]
+            except KeyError as e:
+                raise ValueError(f"Invalid {HIVE_METASTORE_DATABASE_OWNER_TYPE}: {value}") from e
         else:
             params[key] = value
     database.parameters = params
@@ -308,12 +351,15 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
         elif self.hive2_compatible and isinstance(primitive, TimestamptzType):
             # Hive2 doesn't support timestamp with local time zone
             return "timestamp"
+        elif (hive_type := HIVE_PRIMITIVE_TYPES.get(type(primitive))) is None:
+            # Java's HiveSchemaUtil also rejects the types Hive cannot represent
+            raise TypeError(f"Unsupported type for Hive: {primitive}")
         else:
-            return HIVE_PRIMITIVE_TYPES[type(primitive)]
+            return hive_type
 
 
 class HiveCatalog(MetastoreCatalog):
-    _client: _HiveClient
+    _client: _HiveClient | _FailoverHiveClient
 
     def __init__(self, name: str, **properties: str):
         super().__init__(name, **properties)
@@ -333,19 +379,25 @@ class HiveCatalog(MetastoreCatalog):
         )
 
     @staticmethod
-    def _create_hive_client(properties: dict[str, str]) -> _HiveClient:
+    def _create_hive_client(properties: dict[str, str]) -> _HiveClient | _FailoverHiveClient:
+        clients = []
         last_exception = None
         for uri in properties[URI].split(","):
             try:
-                return _HiveClient(
+                hive_client = _HiveClient(
                     uri,
                     properties.get("ugi"),
                     property_as_bool(properties, HIVE_KERBEROS_AUTH, HIVE_KERBEROS_AUTH_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_NAME, HIVE_KERBEROS_SERVICE_NAME_DEFAULT),
                     properties.get(HIVE_KERBEROS_SERVICE_HOST),
                 )
+                clients.append(hive_client)
             except BaseException as e:
                 last_exception = e
+        if len(clients) > 1:
+            return _FailoverHiveClient(clients)
+        if clients:
+            return clients[0]
         if last_exception is not None:
             raise last_exception
         else:
@@ -388,7 +440,7 @@ class HiveCatalog(MetastoreCatalog):
         return HiveTable(
             dbName=database_name,
             tableName=table_name,
-            owner=table.properties[OWNER] if table.properties and OWNER in table.properties else getpass.getuser(),
+            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or getpass.getuser(),
             createTime=current_time_millis // 1000,
             lastAccessTime=current_time_millis // 1000,
             sd=_construct_hive_storage_descriptor(
@@ -870,6 +922,10 @@ class HiveCatalog(MetastoreCatalog):
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
+                if database.ownerName is not None:
+                    properties[HIVE_METASTORE_DATABASE_OWNER] = database.ownerName
+                    if database.ownerType is not None:
+                        properties[HIVE_METASTORE_DATABASE_OWNER_TYPE] = PrincipalType._VALUES_TO_NAMES[database.ownerType]
                 return properties
         except NoSuchObjectException as e:
             raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
@@ -900,13 +956,29 @@ class HiveCatalog(MetastoreCatalog):
 
             removed: set[str] = set()
             updated: set[str] = set()
+            owner_keys = {HIVE_METASTORE_DATABASE_OWNER, HIVE_METASTORE_DATABASE_OWNER_TYPE}
 
             if removals:
+                if removals & owner_keys and not owner_keys <= removals:
+                    raise ValueError(
+                        f"Removing {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key in removals:
                     if key in parameters:
                         parameters.pop(key)
                         removed.add(key)
+                if HIVE_METASTORE_DATABASE_OWNER in removals:
+                    # Java resets the owner to the current user, see HiveCatalog#convertToDatabase
+                    database.ownerName = getpass.getuser()
+                    database.ownerType = PrincipalType.USER
+                    removed.update(owner_keys)
             if updates:
+                if updates.keys() & owner_keys and not owner_keys <= updates.keys():
+                    raise ValueError(
+                        f"Setting {HIVE_METASTORE_DATABASE_OWNER} and {HIVE_METASTORE_DATABASE_OWNER_TYPE} "
+                        "has to be performed together or not at all"
+                    )
                 for key, value in updates.items():
                     parameters[key] = value
                     updated.add(key)

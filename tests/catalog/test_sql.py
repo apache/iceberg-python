@@ -457,6 +457,70 @@ def test_invalid_schema_version_raises(warehouse: Path) -> None:
             schema_version="invalid",
         )
 
+    with pytest.raises(ValueError, match="Invalid schema_version"):
+        SqlCatalog(
+            name="test",
+            engine=None,
+            uri="sqlite:///:memory:",
+            warehouse=f"file://{warehouse}",
+            **{"jdbc.schema-version": "V2"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("properties", "expect_tables"),
+    [
+        ({"jdbc.init-catalog-tables": "false"}, False),
+        ({"init_catalog_tables": "false", "jdbc.init-catalog-tables": "true"}, False),
+        ({"jdbc.init-catalog-tables": "true"}, True),
+        ({"init_catalog_tables": "true", "jdbc.init-catalog-tables": "false"}, True),
+    ],
+)
+def test_java_jdbc_init_catalog_tables_property(
+    alchemy_engine: Engine,
+    catalog_name: str,
+    catalog_uri: str,
+    properties: dict[str, str],
+    expect_tables: bool,
+) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    catalog = SqlCatalog(name=catalog_name, engine=None, uri=catalog_uri, **properties)
+    if expect_tables:
+        confirm_all_tables_exist(catalog)
+    else:
+        confirm_no_tables_exist(alchemy_engine)
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_version"),
+    [
+        ({"schema_version": "v0", "jdbc.schema-version": "V1"}, "v0"),
+        ({"jdbc.schema-version": "V0"}, "v0"),
+        ({"jdbc.schema-version": "V1"}, "v1"),
+        ({"schema_version": "v1", "jdbc.schema-version": "V0"}, "v1"),
+    ],
+)
+def test_java_jdbc_schema_version_property(
+    tmp_path: Path,
+    warehouse: Path,
+    properties: dict[str, str],
+    expected_version: str,
+) -> None:
+    uri = f"sqlite:///{tmp_path.as_posix()}/test-jdbc-schema-version.db"
+    engine = _create_v0_db(uri)
+    assert "iceberg_type" not in get_columns(engine)
+
+    catalog = SqlCatalog(
+        name="test",
+        engine=None,
+        uri=uri,
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.init-catalog-tables": "false", **properties},
+    )
+    assert catalog._schema_version == expected_version
+    assert ("iceberg_type" in get_columns(catalog.engine)) == (expected_version == "v1")
+
 
 def test_list_tables_works_on_v0_schema(warehouse: Path) -> None:
     """list_tables should work on V0 schemas without iceberg_type column."""

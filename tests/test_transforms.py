@@ -417,6 +417,9 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
+        (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
+        (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
         (LongType(), -1234567890000, "-1234567890000"),
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
@@ -463,6 +466,21 @@ def test_identity_method(type_var: PrimitiveType) -> None:
 def test_truncate_integer(type_var: PrimitiveType, input_var: int, expected: int) -> None:
     trunc = TruncateTransform(10)  # type: ignore
     assert trunc.transform(type_var)(input_var) == expected
+
+
+@pytest.mark.parametrize(
+    "type_var,input_var,expected",
+    [
+        (IntegerType(), -(2**31), 2147483296),
+        (IntegerType(), -(2**31) + 100, 2147483296),
+        (IntegerType(), -(2**31) + 1000, -2147483000),
+        (LongType(), -(2**63), 9223372036854775616),
+        (LongType(), -(2**63) + 100, 9223372036854775616),
+        (LongType(), -(2**63) + 1000, -9223372036854775000),
+    ],
+)
+def test_truncate_integer_overflow(type_var: PrimitiveType, input_var: int, expected: int) -> None:
+    assert TruncateTransform(1000).transform(type_var)(input_var) == expected  # type: ignore
 
 
 @pytest.mark.parametrize(
@@ -1042,6 +1060,27 @@ def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) ->
             Decimal("19.24"),
             Decimal("18.14999999999999857891452847979962825775146484374"),
         },
+    )
+
+
+def test_projection_truncate_int_overflow_equal(bound_reference_int: BoundReference) -> None:
+    value = literal(-(2**31)).to(IntegerType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_int, literal=value)) == EqualTo(
+        term="name", literal=2147483296
+    )
+
+
+def test_projection_truncate_int_overflow_in(bound_reference_int: BoundReference) -> None:
+    literals = {literal(-(2**31)).to(IntegerType()), literal(5).to(IntegerType())}
+    assert TruncateTransform(1000).project("name", BoundIn(term=bound_reference_int, literals=literals)) == In(
+        term="name", literals={2147483296, 0}
+    )
+
+
+def test_projection_truncate_long_overflow_equal(bound_reference_long: BoundReference) -> None:
+    value = literal(-(2**63)).to(LongType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_long, literal=value)) == EqualTo(
+        term="name", literal=9223372036854775616
     )
 
 
