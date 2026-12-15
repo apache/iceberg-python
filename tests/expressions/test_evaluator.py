@@ -980,9 +980,8 @@ def test_inclusive_metrics_evaluator_in_out_of_range_at_integer_bound() -> None:
     assert _InclusiveMetricsEvaluator(schema, In("x", {2147483647, 2147483648})).eval(data_file)
     assert _InclusiveMetricsEvaluator(schema, Not(In("x", {2147483648, 2147483649}))).eval(data_file)
 
-    
-    def test_inclusive_metrics_evaluator_in_
-    (schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
+
+def test_inclusive_metrics_evaluator_in_above_limit(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
     below_seven = {float(i) for i in range(-IN_PREDICATE_LIMIT, 1)}
     above_twenty_two = {float(i) for i in range(30, 30 + IN_PREDICATE_LIMIT + 1)}
 
