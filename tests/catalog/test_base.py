@@ -42,7 +42,8 @@ def catalog(tmp_path: PosixPath) -> Generator[Catalog, None, None]:
 
 
 def test_load_catalog_in_memory() -> None:
-    assert load_catalog("catalog", type="in-memory")
+    with load_catalog("catalog", type="in-memory") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
 
 
 def test_load_catalog_impl_not_full_path() -> None:
@@ -65,10 +66,9 @@ def test_load_catalog_impl_from_config(mocker: MockerFixture) -> None:
         return_value={"py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog", "test.key": "test.value"},
     )
 
-    catalog = load_catalog("catalog")
-
-    assert isinstance(catalog, InMemoryCatalog)
-    assert catalog.properties["test.key"] == "test.value"
+    with load_catalog("catalog") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
+        assert catalog.properties["test.key"] == "test.value"
 
 
 def test_load_catalog_has_type_and_impl() -> None:
