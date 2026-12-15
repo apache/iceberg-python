@@ -1070,6 +1070,22 @@ def test_rename_table_from_self_identifier(hive_table: HiveTable) -> None:
     )
 
 
+def test_rename_table_to_non_iceberg_table_already_exists(hive_table: HiveTable) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
+        message="new table default.new_table already exists"
+    )
+
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        catalog.rename_table(("default", "some_table"), ("default", "New_Table"))
+
+    assert "Table already exists: New_Table" in str(exc_info.value)
+
+
 def test_rename_table_from_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
@@ -1111,21 +1127,6 @@ def test_rename_table_to_table_already_exists(hive_table: HiveTable) -> None:
         catalog.rename_table(("default", "some_table"), ("default", "new_tabl2e"))
 
     assert "Table already exists: new_tabl2e" in str(exc_info.value)
-
-
-def test_rename_table_to_non_iceberg_table_already_exists() -> None:
-    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
-    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
-
-    catalog._client = MagicMock()
-    catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
-        message="new table default.new_table already exists"
-    )
-
-    with pytest.raises(TableAlreadyExistsError) as exc_info:
-        catalog.rename_table(("default", "some_table"), ("default", "New_Table"))
-
-    assert "Table already exists: New_Table" in str(exc_info.value)
 
 
 def test_drop_database_does_not_empty() -> None:
