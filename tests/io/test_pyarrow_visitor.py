@@ -543,6 +543,34 @@ def test_every_unsupported_pyarrow_primitive_type_is_rejected() -> None:
             visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3))
 
 
+def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
+    """Every primitive Iceberg type maps to the expected Arrow type and back."""
+    cases: list[tuple[IcebergType, pa.DataType]] = [
+        (BooleanType(), pa.bool_()),
+        (IntegerType(), pa.int32()),
+        (LongType(), pa.int64()),
+        (FloatType(), pa.float32()),
+        (DoubleType(), pa.float64()),
+        (DecimalType(38, 9), pa.decimal128(38, 9)),
+        (DateType(), pa.date32()),
+        (TimeType(), pa.time64("us")),
+        (TimestampType(), pa.timestamp("us")),
+        (TimestampNanoType(), pa.timestamp("ns")),
+        (TimestamptzType(), pa.timestamp("us", tz="UTC")),
+        (TimestamptzNanoType(), pa.timestamp("ns", tz="UTC")),
+        (StringType(), pa.large_string()),
+        (UUIDType(), pa.uuid()),
+        (UnknownType(), pa.null()),
+        (BinaryType(), pa.large_binary()),
+        (FixedType(16), pa.binary(16)),
+    ]
+
+    for iceberg_type, expected in cases:
+        pyarrow_type = visit(iceberg_type, _ConvertToArrowSchema())
+        assert pyarrow_type == expected, iceberg_type
+        assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
+
+
 def test_unsigned_input_maps_to_a_signed_type_that_holds_every_value() -> None:
     """In data that a user provides, uint32 maps to long and uint64 is rejected."""
     cases: list[tuple[pa.DataType, IcebergType]] = [
@@ -578,34 +606,6 @@ def test_unsigned_input_maps_to_a_signed_type_that_holds_every_value() -> None:
     for pyarrow_type in (pa.list_(pa.uint64()), pa.map_(pa.string(), pa.uint64()), pa.struct([pa.field("u", pa.uint64())])):
         with pytest.raises(UnsupportedPyArrowTypeException, match="has an unsupported type: .*uint64"):
             visit_pyarrow(pa.schema([pa.field("x", pyarrow_type)]), _ConvertInputToIcebergWithoutIDs())
-
-
-def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
-    """Every primitive Iceberg type maps to the expected Arrow type and back."""
-    cases: list[tuple[IcebergType, pa.DataType]] = [
-        (BooleanType(), pa.bool_()),
-        (IntegerType(), pa.int32()),
-        (LongType(), pa.int64()),
-        (FloatType(), pa.float32()),
-        (DoubleType(), pa.float64()),
-        (DecimalType(38, 9), pa.decimal128(38, 9)),
-        (DateType(), pa.date32()),
-        (TimeType(), pa.time64("us")),
-        (TimestampType(), pa.timestamp("us")),
-        (TimestampNanoType(), pa.timestamp("ns")),
-        (TimestamptzType(), pa.timestamp("us", tz="UTC")),
-        (TimestamptzNanoType(), pa.timestamp("ns", tz="UTC")),
-        (StringType(), pa.large_string()),
-        (UUIDType(), pa.uuid()),
-        (UnknownType(), pa.null()),
-        (BinaryType(), pa.large_binary()),
-        (FixedType(16), pa.binary(16)),
-    ]
-
-    for iceberg_type, expected in cases:
-        pyarrow_type = visit(iceberg_type, _ConvertToArrowSchema())
-        assert pyarrow_type == expected, iceberg_type
-        assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
 
 
 def test_round_schema_conversion_simple(table_schema_simple: Schema) -> None:
