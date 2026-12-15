@@ -806,7 +806,7 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
         return pa.schema(list(struct_result), metadata=cast(dict[bytes | str, bytes | str], self._metadata))
 
     def struct(self, _: StructType, field_results: builtins.list[pa.DataType]) -> pa.DataType:
-        return pa.struct(cast(builtins.list[pa.Field], field_results))
+        return pa.struct(cast(Iterable[pa.Field], field_results))
 
     def field(self, field: NestedField, field_result: pa.DataType) -> pa.Field:
         metadata = {}

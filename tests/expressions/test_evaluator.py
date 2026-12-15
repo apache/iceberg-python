@@ -81,7 +81,9 @@ INT_MAX_VALUE = 79
 def _to_byte_buffer(field_type: IcebergType, val: Any) -> bytes:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
-    return to_bytes(field_type, val)
+    result = to_bytes(field_type, val)
+    assert result is not None
+    return result
 
 
 INT_MIN = _to_byte_buffer(IntegerType(), INT_MIN_VALUE)
@@ -121,7 +123,7 @@ def _single_value_metrics_file(
     lower_bounds: Mapping[int, bytes] | None = None,
     upper_bounds: Mapping[int, bytes] | None = None,
 ) -> DataFile:
-    value_bytes = to_bytes(LongType(), value)
+    value_bytes = _to_byte_buffer(LongType(), value)
     return DataFile.from_args(
         file_path=f"file-{value}.parquet",
         file_format=FileFormat.PARQUET,
@@ -1750,7 +1752,7 @@ def test_inclusive_metrics_evaluator_concurrent_calls_do_not_share_file_metrics(
     release_first_read = Event()
     matching_file = _single_value_metrics_file(
         10,
-        upper_bounds=BlockingBounds(to_bytes(LongType(), 10), first_read, release_first_read),
+        upper_bounds=BlockingBounds(_to_byte_buffer(LongType(), 10), first_read, release_first_read),
     )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1773,7 +1775,7 @@ def test_strict_metrics_evaluator_concurrent_calls_do_not_share_file_metrics() -
     release_first_read = Event()
     matching_file = _single_value_metrics_file(
         10,
-        lower_bounds=BlockingBounds(to_bytes(LongType(), 10), first_read, release_first_read),
+        lower_bounds=BlockingBounds(_to_byte_buffer(LongType(), 10), first_read, release_first_read),
     )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
