@@ -79,7 +79,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             raise ValueError("legacy-current-snapshot-id must be enabled to work with BigQuery.")
 
         if credentials_file and credentials_info_str:
-            raise ValueError("Cannot specify both `gcp.bigquery.credentials-file` and `gcp.bigquery.credentials-info`")
+            raise ValueError(f"Cannot specify both `{GCP_CREDENTIALS_FILE}` and `{GCP_CREDENTIALS_INFO}`")
 
         gcp_credentials = None
         if credentials_file:
