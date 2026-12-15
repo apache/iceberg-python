@@ -322,7 +322,7 @@ class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Iceberg
     def after_map_value(self, value: NestedField, value_partner: P | None) -> None:
         self.current_path.pop()
 
-    def schema(self, schema: Schema, schema_partner: MappedField | None, struct_result: StructType) -> IcebergType:
+    def schema(self, schema: Schema, schema_partner: MappedField | None, struct_result: StructType) -> Schema:
         return Schema(*struct_result.fields, schema_id=schema.schema_id)
 
     def struct(

@@ -1031,17 +1031,17 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
-        return pc.is_nan(ref)
+        return cast(pc.Expression, pc.is_nan(ref))
 
     def visit_not_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
-        return pc.invert(pc.is_nan(ref))
+        return cast(pc.Expression, pc.invert(pc.is_nan(ref)))
 
     def visit_is_null(self, term: BoundTerm) -> pc.Expression:
         return pc.field(self._get_field_name(term)).is_null(nan_is_null=False)
 
     def visit_not_null(self, term: BoundTerm) -> pc.Expression:
-        return pc.field(self._get_field_name(term)).is_valid()
+        return cast(pc.Expression, pc.field(self._get_field_name(term)).is_valid())
 
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
         return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
@@ -1067,10 +1067,10 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return pc.field(self._get_field_name(term)).cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
 
     def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.starts_with(self._starts_with_input(term), literal.value)
+        return cast(pc.Expression, pc.starts_with(self._starts_with_input(term), literal.value))
 
     def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return pc.invert(pc.starts_with(self._starts_with_input(term), literal.value))
+        return cast(pc.Expression, pc.invert(pc.starts_with(self._starts_with_input(term), literal.value)))
 
     def visit_true(self) -> pc.Expression:
         return pc.scalar(True)
@@ -1309,7 +1309,7 @@ def _combine_positional_deletes(positional_deletes: list[pa.ChunkedArray], start
     result = pc.filter(full_range, pc.invert(pc.is_in(full_range, value_set=all_chunks)))
 
     # Subtract the start_index from each element in the result
-    return pc.subtract(result, pa.scalar(start_index))
+    return cast(pa.Array, pc.subtract(result, pa.scalar(start_index)))
 
 
 def pyarrow_to_schema(
@@ -3865,7 +3865,7 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     if value is None:
         return pc.field(partition_field_name).is_null()
     elif isinstance(value, float) and math.isnan(value):
-        return pc.is_nan(pc.field(partition_field_name))
+        return cast(pc.Expression, pc.is_nan(pc.field(partition_field_name)))
     elif isinstance(value, float) and value == 0.0:
         # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
         field = pc.field(partition_field_name)
@@ -3873,7 +3873,7 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     return pc.field(partition_field_name) == value
 
 
-def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: tuple[str, ...]) -> pa.Array:
+def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: tuple[str, ...]) -> pa.ChunkedArray:
     """Get a field from an Arrow table, supporting both top-level fields and nested field paths.
 
     Args:

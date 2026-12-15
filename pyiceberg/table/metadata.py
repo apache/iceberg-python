@@ -442,7 +442,7 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
         return cleanup_snapshot_id(data)
 
     @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadataV1:
+    def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
     @model_validator(mode="before")
