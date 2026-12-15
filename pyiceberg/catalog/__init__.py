@@ -467,6 +467,9 @@ class Catalog(ABC):
 
         Returns:
             CreateTableTransaction: createTableTransaction instance.
+
+        Raises:
+            TableAlreadyExistsError: If a table with the name already exists.
         """
 
     def create_table_if_not_exists(
@@ -999,6 +1002,8 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
         )
