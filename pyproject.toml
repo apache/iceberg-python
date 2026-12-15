@@ -293,7 +293,6 @@ invalid-argument-type = "ignore"
 invalid-assignment = "ignore"
 invalid-explicit-return = "ignore"
 lost-keyword-for-regular-parameter = "ignore"
-missing-attribute = "ignore"
 missing-union-attribute = "ignore"
 no-matching-overload = "ignore"
 

@@ -29,9 +29,12 @@ def deprecated(deprecated_in: str, removed_in: str, help_message: str | None = N
         help_message = f" {help_message}."
 
     def decorator(func: Callable):  # type: ignore
+        # Not every callable has a __name__, so the type checker can't assume one
+        func_name = getattr(func, "__name__", repr(func))
+
         @functools.wraps(func)
         def new_func(*args: Any, **kwargs: Any) -> Any:
-            message = f"Call to {func.__name__}, deprecated in {deprecated_in}, will be removed in {removed_in}.{help_message}"
+            message = f"Call to {func_name}, deprecated in {deprecated_in}, will be removed in {removed_in}.{help_message}"
 
             _deprecation_warning(message)
 

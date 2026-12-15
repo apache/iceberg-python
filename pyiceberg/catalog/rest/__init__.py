@@ -1242,9 +1242,9 @@ class RestCatalog(Catalog):
         # Reactive token refresh is atypical - we should proactively refresh tokens in a separate thread
         # instead of retrying on Auth Exceptions. Keeping refresh behavior for the LegacyOAuth2AuthManager
         # for backward compatibility
-        auth_manager = self._session.auth.auth_manager  # type: ignore[union-attr]
-        if isinstance(auth_manager, LegacyOAuth2AuthManager):
-            auth_manager._refresh_token()
+        auth = self._session.auth
+        if isinstance(auth, AuthManagerAdapter) and isinstance(auth.auth_manager, LegacyOAuth2AuthManager):
+            auth.auth_manager._refresh_token()
 
     def _config_headers(self, session: Session) -> None:
         header_properties = get_header_properties(self.properties)

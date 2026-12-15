@@ -957,7 +957,7 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
         fields = struct.fields
         partner_struct = self._find_field_type(partner_id)
 
-        if not partner_struct.is_struct:
+        if not isinstance(partner_struct, StructType):
             raise ValueError(f"Expected a struct, got: {partner_struct}")
 
         for pos, missing in enumerate(missing_positions):
@@ -1063,7 +1063,7 @@ class PartnerIdByNameAccessor(PartnerAccessor[int]):
                 struct = self.partner_schema.as_struct()
             else:
                 struct = self.partner_schema.find_field(partner_field_id).field_type
-                if not struct.is_struct:
+                if not isinstance(struct, StructType):
                     raise ValueError(f"Expected StructType: {struct}")
 
             if field := struct.field_by_name(name=field_name, case_sensitive=self.case_sensitive):
