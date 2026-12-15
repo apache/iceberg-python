@@ -2488,7 +2488,7 @@ UNIFIED_AWS_SESSION_PROPERTIES = {
 
 
 @pytest.fixture(name="_bucket_initialize")
-def fixture_s3_bucket(_s3) -> None:  # type: ignore
+def fixture_s3_bucket(_s3: Any) -> None:
     _s3.create_bucket(Bucket=BUCKET_NAME)
 
 
