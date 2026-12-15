@@ -807,7 +807,7 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[pa.DataType]):
 
     def field(self, field: NestedField, field_result: pa.DataType) -> pa.Field:
         metadata = {}
-        if field.doc:
+        if field.doc is not None:
             metadata[PYARROW_FIELD_DOC_KEY] = field.doc
         if self._include_field_ids:
             # Add field ID based on file format
@@ -1595,9 +1595,9 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
 
     def field(self, field: pa.Field, field_result: IcebergType) -> NestedField:
         field_id = self._field_id(field)
-        field_doc = doc_str.decode() if (field.metadata and (doc_str := field.metadata.get(PYARROW_FIELD_DOC_KEY))) else None
-        field_type = field_result
-        return NestedField(field_id, field.name, field_type, required=not field.nullable, doc=field_doc)
+        doc_bytes = (field.metadata or {}).get(PYARROW_FIELD_DOC_KEY)
+        field_doc = doc_bytes.decode() if doc_bytes is not None else None
+        return NestedField(field_id, field.name, field_result, required=not field.nullable, doc=field_doc)
 
     def list(self, list_type: pa.ListType, element_result: IcebergType) -> ListType:
         element_field = list_type.value_field
@@ -2374,7 +2374,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
 
     def _construct_field(self, field: NestedField, arrow_type: pa.DataType) -> pa.Field:
         metadata: dict[bytes, bytes] = {}
-        if field.doc:
+        if field.doc is not None:
             metadata[PYARROW_FIELD_DOC_KEY] = field.doc.encode()
         if self._format_model is not None:
             self._format_model.add_field_metadata(field, metadata, self._include_field_ids)
