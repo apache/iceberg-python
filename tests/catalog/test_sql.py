@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
 import pytest
 from sqlalchemy import Engine, create_engine, event, inspect, text
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import ArgumentError, DBAPIError, IntegrityError, ProgrammingError
 
 from pyiceberg.catalog import load_catalog
 from pyiceberg.catalog.sql import (
@@ -234,6 +235,74 @@ def test_creation_when_all_tables_exists(alchemy_engine: Engine, catalog_name: s
 
     catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
     confirm_all_tables_exist(catalog)
+
+
+@contextmanager
+def before_catalog_table_create(listener: Callable[..., None]) -> Generator[None, None, None]:
+    tables = SqlCatalogBaseTable.metadata.sorted_tables
+    for table in tables:
+        event.listen(table, "before_create", listener)
+    try:
+        yield
+    finally:
+        for table in tables:
+            event.remove(table, "before_create", listener)
+
+
+def create_tables_elsewhere_once(catalog_uri: str, error_class: type[DBAPIError] | None = None) -> Callable[..., None]:
+    """Create the catalog tables through another engine the first time a table is about to be created.
+
+    This is what another process opening the same new catalog does between the existence check and
+    CREATE TABLE. With error_class, the CREATE TABLE then fails with that error instead of the one
+    SQLite raises.
+    """
+    created = False
+
+    def listener(*args: object, **kwargs: object) -> None:
+        nonlocal created
+        if not created:
+            created = True
+            SqlCatalogBaseTable.metadata.create_all(bind=create_engine(catalog_uri))
+            if error_class is not None:
+                raise error_class("CREATE TABLE", None, Exception("table already exists"))
+
+    return listener
+
+
+def test_creation_when_tables_are_created_concurrently(alchemy_engine: Engine, catalog_name: str, catalog_uri: str) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    # SQLite rejects the CREATE TABLE with an OperationalError.
+    with before_catalog_table_create(create_tables_elsewhere_once(catalog_uri)):
+        catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
+
+    confirm_all_tables_exist(catalog)
+
+
+def test_creation_when_tables_are_created_concurrently_with_postgres_errors(
+    alchemy_engine: Engine, catalog_name: str, catalog_uri: str
+) -> None:
+    # Postgres reports the same race as DuplicateTable (ProgrammingError) or as a unique violation
+    # on pg_type (IntegrityError).
+    for error_class in (ProgrammingError, IntegrityError):
+        confirm_no_tables_exist(alchemy_engine)
+
+        with before_catalog_table_create(create_tables_elsewhere_once(catalog_uri, error_class)):
+            catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
+
+        confirm_all_tables_exist(catalog)
+
+
+def test_creation_raises_when_create_table_fails_and_table_does_not_exist(
+    alchemy_engine: Engine, catalog_name: str, catalog_uri: str
+) -> None:
+    confirm_no_tables_exist(alchemy_engine)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise ProgrammingError("CREATE TABLE", None, Exception("permission denied for schema public"))
+
+    with before_catalog_table_create(fail), pytest.raises(ProgrammingError, match="permission denied"):
+        load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
 
 
 class TestSqlCatalogClose:

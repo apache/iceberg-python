@@ -31,6 +31,7 @@ from sqlalchemy import (
     delete,
     func,
     insert,
+    inspect,
     select,
     text,
     union,
@@ -213,7 +214,13 @@ class SqlCatalog(MetastoreCatalog):
                 self._schema_version = "v0"
 
     def create_tables(self) -> None:
-        SqlCatalogBaseTable.metadata.create_all(self.engine)
+        for table in SqlCatalogBaseTable.metadata.sorted_tables:
+            try:
+                table.create(self.engine, checkfirst=True)
+            except (OperationalError, ProgrammingError, IntegrityError):
+                # The table may have been created concurrently by another process, as in Java's JdbcCatalog.
+                if not inspect(self.engine).has_table(table.name):
+                    raise
 
     def destroy_tables(self) -> None:
         SqlCatalogBaseTable.metadata.drop_all(self.engine)
