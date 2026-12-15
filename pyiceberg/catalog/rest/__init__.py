@@ -23,11 +23,12 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypedDict,
 )
 from urllib.parse import quote, unquote
 
@@ -387,7 +388,14 @@ def _user_agent() -> str:
     return f"pyiceberg/{__version__} ({platform.python_implementation().lower()} {platform.python_version()})"
 
 
-_RETRY_ARGS = {
+class _RetryArgs(TypedDict):
+    retry: retry_if_exception_type
+    stop: stop_after_attempt
+    before_sleep: Callable[[RetryCallState], None]
+    reraise: bool
+
+
+_RETRY_ARGS: _RetryArgs = {
     "retry": retry_if_exception_type((AuthorizationExpiredError, UnauthorizedError)),
     "stop": stop_after_attempt(2),
     "before_sleep": _retry_hook,
