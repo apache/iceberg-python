@@ -29,7 +29,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
 from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, LongType, NestedField, StringType
+from pyiceberg.types import BinaryType, DoubleType, LongType, NestedField, PrimitiveType, StringType
 
 
 def test_isolation_level_enum() -> None:
@@ -606,6 +606,66 @@ def test_file_overwrite_validates_concurrent_file_delete(
             replacing_transaction.commit_transaction()
     else:
         replacing_transaction.commit_transaction()
+
+    result = catalog.load_table(identifier).scan().to_arrow()
+    assert sorted(result["value"].to_pylist()) == expected_values
+
+
+@pytest.mark.parametrize("concurrent_delete", [False, True])
+@pytest.mark.parametrize(
+    "file_type, file_value, table_type, table_value",
+    [(StringType(), "a", BinaryType(), b"a"), (BinaryType(), b"a", StringType(), "a")],
+)
+def test_file_overwrite_after_partition_column_type_change(
+    catalog: Catalog,
+    file_type: PrimitiveType,
+    file_value: Any,
+    table_type: PrimitiveType,
+    table_value: Any,
+    concurrent_delete: bool,
+) -> None:
+    """A file written before the partition column changed type can be replaced, and a concurrent delete for it is found."""
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", file_type, required=False),
+        NestedField(2, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"))
+    identifier = "default.file_overwrite_after_type_change"
+    table = catalog.create_table(identifier, schema=schema, partition_spec=spec)
+    table.append(pa.table({"category": pa.array([file_value] * 2, schema_to_pyarrow(file_type)), "value": [0, 1]}))
+    with table.update_schema() as update:
+        update.update_column("category", table_type)
+
+    table = catalog.load_table(identifier)
+    file_to_replace = next(task.file for task in table.scan().plan_files())
+    replacement_file = list(
+        _dataframe_to_data_files(
+            table_metadata=table.metadata,
+            df=pa.table({"category": pa.array([table_value], schema_to_pyarrow(table_type)), "value": [2]}),
+            io=table.io,
+            write_uuid=uuid.uuid4(),
+        )
+    )[0]
+    transaction = table.transaction()
+    with transaction.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_to_replace)
+        overwrite.append_data_file(replacement_file)
+
+    if concurrent_delete:
+        commit_partition_position_delete(catalog.load_table(identifier), Record(table_value), file_to_replace.file_path, 0)
+        with pytest.raises(ValidationException, match="found new delete for replace data file"):
+            transaction.commit_transaction()
+        expected_values = [1]
+    else:
+        transaction.commit_transaction()
+        expected_values = [2]
 
     result = catalog.load_table(identifier).scan().to_arrow()
     assert sorted(result["value"].to_pylist()) == expected_values

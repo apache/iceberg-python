@@ -116,7 +116,7 @@ from pyiceberg.typedef import (
     Record,
     TableVersion,
 )
-from pyiceberg.types import strtobool
+from pyiceberg.types import StructType, strtobool
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.properties import property_as_bool, property_as_int
@@ -2545,6 +2545,7 @@ def _open_manifest(
     manifest: ManifestFile,
     partition_filter: Callable[[DataFile], bool],
     metrics_evaluator: Callable[[DataFile], bool],
+    partition_type: StructType | None = None,
 ) -> list[ManifestEntry]:
     """Open a manifest file and return matching manifest entries.
 
@@ -2552,7 +2553,10 @@ def _open_manifest(
         A list of ManifestEntry that matches the provided filters.
     """
     return manifest.fetch_manifest_entry(
-        io, discard_deleted=True, entry_filter=lambda e: partition_filter(e.data_file) and metrics_evaluator(e.data_file)
+        io,
+        discard_deleted=True,
+        entry_filter=lambda e: partition_filter(e.data_file) and metrics_evaluator(e.data_file),
+        partition_type=partition_type,
     )
 
 
@@ -3065,6 +3069,9 @@ class ManifestGroupPlanner:
         # this filter depends on the partition spec used to write the manifest file
 
         partition_evaluators: dict[int, Callable[[DataFile], bool]] = KeyDefaultDict(self._build_partition_evaluator)
+        partition_types: dict[int, StructType] = KeyDefaultDict(
+            lambda spec_id: self.table_metadata.specs()[spec_id].partition_type(self.table_metadata.schema())
+        )
         metrics_evaluator = self._build_metrics_evaluator()
 
         min_sequence_number = _min_sequence_number(manifests)
@@ -3080,6 +3087,7 @@ class ManifestGroupPlanner:
                     metrics_evaluator
                     if manifest.content == ManifestContent.DATA or not self._ignore_residuals
                     else lambda _: True,
+                    partition_types[manifest.partition_spec_id],
                 )
                 for manifest in manifests
                 if self._check_sequence_number(min_sequence_number, manifest)
