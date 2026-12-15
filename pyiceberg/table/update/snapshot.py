@@ -551,9 +551,15 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
 
-    def delete_by_predicate(self, predicate: BooleanExpression, case_sensitive: bool = True) -> None:
+    def delete_by_predicate(
+        self,
+        predicate: BooleanExpression,
+        case_sensitive: bool = True,
+        preserve_existing_rows: bool = False,
+    ) -> None:
         self._predicate = Or(self._predicate, predicate)
         self._case_sensitive = case_sensitive
+        self._preserve_existing_rows = preserve_existing_rows
 
     def _build_delete_files_partition_predicate(self) -> None:
         """Build BooleanExpression based on deleted data files partitions."""
@@ -585,6 +591,8 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
     # The set of data files this delete was planned to drop, frozen at first plan.
     # Reused across retries so the delete is not replanned against a newer head.
     _planned_delete_files: set[DataFile] | None = None
+    # When the caller rewrites rows itself, no file may be dropped on metadata alone.
+    _preserve_existing_rows = False
 
     # The exact files requested by a path-based delete. Unlike a predicate delete, these files
     # must all be present even when the operation is retried against a newer snapshot.
@@ -670,8 +678,11 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 # An explicit delete drops exactly the requested files. A predicate
                                 # delete uses the planned set on retries, so a file is dropped only
                                 # if it was planned originally and concurrently added files survive.
+                                # When the caller rewrites the rows itself, nothing is dropped here.
                                 if explicit_files is not None:
                                     should_delete = entry.data_file in explicit_files
+                                elif self._preserve_existing_rows:
+                                    should_delete = False
                                 elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
                                 else:

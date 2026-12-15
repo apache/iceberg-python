@@ -14,38 +14,42 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import functools
-import operator
-
 import pyarrow as pa
 from pyarrow import Table as pyarrow_table
 from pyarrow import compute as pc
 
 from pyiceberg.expressions import (
-    AlwaysFalse,
+    And,
     BooleanExpression,
-    EqualTo,
     In,
-    Or,
 )
 
 
 def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpression:
+    """Return a flat filter that matches the keys in the table.
+
+    A composite key becomes one ``In`` per key column. This can match rows whose key tuple is not
+    present, so callers that need an exact match must follow up with :func:`exclude_keys`.
+    """
     unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
 
     if len(join_cols) == 1:
-        return In(join_cols[0], unique_keys[0].to_pylist())
-    else:
-        filters = [
-            functools.reduce(operator.and_, [EqualTo(col, row[col]) for col in join_cols]) for row in unique_keys.to_pylist()
-        ]
+        return In(join_cols[0], unique_keys[join_cols[0]].to_pylist())
 
-        if len(filters) == 0:
-            return AlwaysFalse()
-        elif len(filters) == 1:
-            return filters[0]
-        else:
-            return Or(*filters)
+    return And(*(In(col, unique_keys[col].to_pylist()) for col in join_cols))
+
+
+def exclude_keys(table: pa.Table, keys: pa.Table, join_cols: list[str]) -> pa.Table:
+    """Return the rows of the table whose key tuple is not present in the given keys."""
+    index_column = "__iceberg_upsert_index"
+    if index_column in join_cols:
+        raise ValueError(f"{index_column} is reserved for joining DataFrames, and cannot be used as a column name")
+
+    table_keys = table.select(join_cols)
+    indexed = table_keys.append_column(index_column, pa.array(range(len(table)), type=pa.int64()))
+    remaining = indexed.join(keys.select(join_cols).cast(table_keys.schema), keys=join_cols, join_type="left anti")
+
+    return table.take(remaining.sort_by(index_column)[index_column])
 
 
 def has_duplicate_rows(df: pyarrow_table, join_cols: list[str]) -> bool:
