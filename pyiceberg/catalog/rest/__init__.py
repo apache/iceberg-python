@@ -16,6 +16,7 @@
 #  under the License.
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import platform
@@ -119,6 +120,7 @@ from pyiceberg.table import (
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import TableMetadata
+from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder, assign_fresh_sort_order_ids
 from pyiceberg.table.update import (
     TableRequirement,
@@ -1482,27 +1484,34 @@ class RestCatalog(Catalog):
 
         return tables
 
-    @retry(**_RETRY_ARGS)
     @override
     def load_table(self, identifier: str | Identifier) -> Table:
         self._check_endpoint(Capability.V1_LOAD_TABLE)
-        params = {}
-        if mode := self.properties.get(SNAPSHOT_LOADING_MODE):
-            if mode in {"all", "refs"}:
-                params["snapshots"] = mode
-            else:
-                raise ValueError("Invalid snapshot-loading-mode: {}")
+        mode = self.properties.get(SNAPSHOT_LOADING_MODE)
+        if mode is not None and mode not in {"all", "refs"}:
+            raise ValueError("Invalid snapshot-loading-mode: {}")
 
+        table = self._response_to_table(self.identifier_to_tuple(identifier), self._load_table_response(identifier, mode))
+        if mode == "refs":
+            # Like Java, load the snapshots that the refs response leaves out on first use.
+            table.metadata._snapshots_loader = functools.partial(self._load_all_snapshots, identifier)
+        return table
+
+    @retry(**_RETRY_ARGS)
+    def _load_table_response(self, identifier: str | Identifier, snapshots: str | None) -> TableResponse:
         response = self._session.get(
-            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)), params=params
+            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
+            params={"snapshots": snapshots} if snapshots else {},
         )
         try:
             response.raise_for_status()
         except HTTPError as exc:
             _handle_non_200_response(exc, {404: NoSuchTableError})
 
-        table_response = TableResponse.model_validate_json(response.text)
-        return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
+        return TableResponse.model_validate_json(response.text)
+
+    def _load_all_snapshots(self, identifier: str | Identifier) -> list[Snapshot]:
+        return self._load_table_response(identifier, "all").metadata.snapshots
 
     @retry(**_RETRY_ARGS)
     def _load_credentials(
