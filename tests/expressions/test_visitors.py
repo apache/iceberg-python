@@ -17,14 +17,18 @@
 # pylint:disable=redefined-outer-name
 
 import datetime as dt
+import uuid
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.exceptions import ResolveError
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -85,13 +89,15 @@ from pyiceberg.expressions.visitors import (
     visit_bound_predicate,
 )
 from pyiceberg.manifest import ManifestFile, PartitionFieldSummary
-from pyiceberg.schema import Accessor, Schema
+from pyiceberg.schema import Accessor, Schema, promote
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
     DateType,
+    DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IcebergType,
     IntegerType,
@@ -102,6 +108,7 @@ from pyiceberg.types import (
     TimestampType,
     TimestamptzType,
     TimeType,
+    UUIDType,
 )
 
 
@@ -1396,9 +1403,40 @@ def test_integer_in_above_limit(schema: Schema, manifest: ManifestFile) -> None:
     )
 
     outside_both = [*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE), INT_MAX_VALUE + 1]
-    assert _ManifestEvalVisitor(schema, In(Reference("id"), outside_both), case_sensitive=True).eval(manifest), (
-        "Should read: id range covers bounds"
+    assert not _ManifestEvalVisitor(schema, In(Reference("id"), outside_both), case_sensitive=True).eval(manifest), (
+        "Should not read: no id between lower and upper bounds"
     )
+
+
+def test_manifest_eval_in_reuses_sorted_literals_and_handles_missing_upper_bound(schema: Schema) -> None:
+    def _id_manifest(lower: int | None, upper: int | None) -> ManifestFile:
+        return _to_manifest_file(
+            PartitionFieldSummary.from_args(
+                contains_null=False,
+                contains_nan=False,
+                lower_bound=to_bytes(IntegerType(), lower) if lower is not None else None,
+                upper_bound=to_bytes(IntegerType(), upper) if upper is not None else None,
+            )
+        )
+
+    with patch("pyiceberg.expressions.visitors.sorted", wraps=sorted, create=True) as mock_sorted:
+        evaluator = _ManifestEvalVisitor(
+            schema,
+            Or(In(Reference("id"), {10, 50, 90}), In(Reference("id"), {200, 300})),
+            case_sensitive=True,
+        )
+        assert mock_sorted.call_count == 2, "Each In predicate should be sorted once at evaluator init"
+
+        assert not evaluator.eval(_id_manifest(0, 9)), "All literals above upper bound"
+        assert evaluator.eval(_id_manifest(10, 20)), "Matches lower bound"
+        assert not evaluator.eval(_id_manifest(11, 49)), "Literals straddle bounds with no overlap"
+        assert evaluator.eval(_id_manifest(40, 60)), "Matches interior literal"
+        assert evaluator.eval(_id_manifest(250, 300)), "Matches second In branch in Or"
+        assert not evaluator.eval(_id_manifest(301, 400)), "All literals below lower bound"
+        assert evaluator.eval(_id_manifest(90, None)), "Missing upper bound with literal >= lower bound"
+        assert not evaluator.eval(_id_manifest(301, None)), "Missing upper bound with all literals < lower bound"
+
+        assert mock_sorted.call_count == 2, "Cached sorted literals should be reused across eval() calls"
 
 
 def test_integer_not_in(schema: Schema, manifest: ManifestFile) -> None:
@@ -2126,6 +2164,68 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     assert isinstance(resolved, BoundLessThan)
     assert resolved.term.ref().field.field_type == LongType()
     assert resolved.literal.value == IntegerType.max + 1
+
+
+@pytest.mark.parametrize(
+    "file_type, table_type, value",
+    [
+        (StringType(), BinaryType(), b"abc"),
+        (BinaryType(), StringType(), "abc"),
+    ],
+)
+def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
+    file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
+) -> None:
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
+
+    bound_expr = visit(EqualTo("s", value), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundEqualTo)
+    assert resolved.term.ref().field.field_type == table_type
+    assert resolved.literal.value == value
+
+
+def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
+    """Every type change that promote() allows resolves a predicate against a file written before the change."""
+    values: dict[PrimitiveType, Any] = {
+        BooleanType(): True,
+        IntegerType(): 5,
+        LongType(): 5,
+        FloatType(): 1.5,
+        DoubleType(): 1.5,
+        DecimalType(9, 2): Decimal("1.50"),
+        DecimalType(18, 2): Decimal("1.50"),
+        DateType(): dt.date(2024, 1, 2),
+        TimeType(): dt.time(1, 2, 3),
+        TimestampType(): dt.datetime(2024, 1, 2, 3, 4, 5),
+        TimestamptzType(): dt.datetime(2024, 1, 2, 3, 4, 5, tzinfo=dt.UTC),
+        StringType(): "abc",
+        BinaryType(): b"abc",
+        FixedType(3): b"abc",
+        FixedType(16): b"0123456789abcdef",
+        UUIDType(): uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    }
+    changes = []
+    for file_type in values:
+        for table_type, value in values.items():
+            if file_type == table_type:
+                continue
+            try:
+                promote(file_type, table_type)
+            except ResolveError:
+                continue
+            changes.append((file_type, table_type))
+            table_schema = Schema(NestedField(field_id=1, name="c", field_type=table_type, required=False), schema_id=1)
+            file_schema = Schema(NestedField(field_id=1, name="c", field_type=file_type, required=False))
+            for predicate in (EqualTo("c", value), NotEqualTo("c", value), LessThan("c", value), In("c", [value])):
+                bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+                resolve_missing_columns(bound_expr, file_schema)
+
+    assert (StringType(), BinaryType()) in changes
+    assert (BinaryType(), StringType()) in changes
 
 
 def test_expression_evaluator_signed_zero_in() -> None:

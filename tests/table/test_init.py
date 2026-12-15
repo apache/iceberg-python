@@ -846,6 +846,31 @@ def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path)
         assert static_table.metadata == table_v2.metadata
 
 
+@pytest.mark.parametrize(
+    "version_hint_content,metadata_file",
+    [
+        ("3\n", "v3.metadata.json"),
+        ("3\r\n", "v3.metadata.json"),
+        ("3\nignored second line\n", "v3.metadata.json"),
+        ("v3.metadata.json\n", "v3.metadata.json"),
+        ("some-uuid\n", "some-uuid.metadata.json"),
+    ],
+)
+def test_static_table_version_hint_trailing_newline(
+    table_v2: Table, tmp_path: Path, version_hint_content: str, metadata_file: str
+) -> None:
+    table_root = f"file://{tmp_path}"
+    file_io = load_file_io(location=table_root)
+    metadata_location = f"{table_root}/metadata/{metadata_file}"
+    ToOutputFile.table_metadata(table_v2.metadata, file_io.new_output(metadata_location), overwrite=True)
+    with file_io.new_output(f"{table_root}/metadata/version-hint.text").create(overwrite=True) as f:
+        f.write(version_hint_content.encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(table_root)
+    assert static_table.metadata_location == metadata_location
+    assert static_table.metadata == table_v2.metadata
+
+
 def test_static_table_io_does_not_exist(metadata_location: str) -> None:
     with pytest.raises(ValueError):
         StaticTable.from_metadata(metadata_location, {PY_IO_IMPL: "pyiceberg.does.not.exist.FileIO"})
@@ -2173,6 +2198,59 @@ def test_update_metadata_re_adding_existing_sort_order_is_not_checked_again(tabl
     )
 
     assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_re_adding_existing_partition_spec_does_not_duplicate_it(table_v2: Table) -> None:
+    existing_spec = table_v2.metadata.spec()
+    new_spec = PartitionSpec(spec_id=1)
+
+    added = update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=new_spec),))
+    re_added = update_table_metadata(added, (AddPartitionSpecUpdate(spec=new_spec), AddPartitionSpecUpdate(spec=existing_spec)))
+
+    assert [spec.spec_id for spec in added.partition_specs] == [0, 1]
+    assert re_added.model_copy(update={"last_updated_ms": added.last_updated_ms}) == added
+
+
+def test_update_metadata_re_adding_existing_partition_spec_can_be_set_as_default(table_v2: Table) -> None:
+    new_spec = PartitionSpec(spec_id=1)
+    added = update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=new_spec),))
+
+    # Spec 1 already exists, so adding it again must still let "the last added spec" resolve to it
+    updated = update_table_metadata(added, (AddPartitionSpecUpdate(spec=new_spec), SetDefaultSpecUpdate(spec_id=-1)))
+
+    assert updated.default_spec_id == 1
+    assert [spec.spec_id for spec in updated.partition_specs] == [0, 1]
+
+
+def test_update_metadata_re_adding_existing_sort_order_does_not_duplicate_it(table_v2: Table) -> None:
+    existing_sort_order = table_v2.metadata.sort_order_by_id(3)
+    assert existing_sort_order is not None
+    new_sort_order = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+
+    added = update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=new_sort_order),))
+    re_added = update_table_metadata(
+        added, (AddSortOrderUpdate(sort_order=new_sort_order), AddSortOrderUpdate(sort_order=existing_sort_order))
+    )
+
+    assert [sort_order.order_id for sort_order in added.sort_orders] == [
+        table_order.order_id for table_order in table_v2.metadata.sort_orders
+    ] + [4]
+    assert re_added.model_copy(update={"last_updated_ms": added.last_updated_ms}) == added
+
+
+def test_update_metadata_re_adding_existing_sort_order_can_be_set_as_default(table_v2: Table) -> None:
+    new_sort_order = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+    added = update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=new_sort_order),))
+
+    # Order 4 already exists, so adding it again must still let "the last added order" resolve to it
+    updated = update_table_metadata(
+        added, (AddSortOrderUpdate(sort_order=new_sort_order), SetDefaultSortOrderUpdate(sort_order_id=-1))
+    )
+
+    assert updated.default_sort_order_id == 4
+    assert [sort_order.order_id for sort_order in updated.sort_orders] == [
+        sort_order.order_id for sort_order in added.sort_orders
+    ]
 
 
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
