@@ -51,6 +51,7 @@ from typing import (
     Generic,
     TypeVar,
     cast,
+    overload,
 )
 from urllib.parse import urlparse
 
@@ -761,12 +762,30 @@ class PyArrowFileIO(FileIO):
             raise  # pragma: no cover - If some other kind of OSError, raise the raw error
 
 
+@overload
+def schema_to_pyarrow(
+    schema: Schema,
+    metadata: dict[bytes, bytes] = EMPTY_DICT,
+    include_field_ids: bool = True,
+    file_format: FileFormat = FileFormat.PARQUET,
+) -> pa.Schema: ...
+
+
+@overload
+def schema_to_pyarrow(
+    schema: IcebergType,
+    metadata: dict[bytes, bytes] = EMPTY_DICT,
+    include_field_ids: bool = True,
+    file_format: FileFormat = FileFormat.PARQUET,
+) -> pa.DataType: ...
+
+
 def schema_to_pyarrow(
     schema: Schema | IcebergType,
     metadata: dict[bytes, bytes] = EMPTY_DICT,
     include_field_ids: bool = True,
     file_format: FileFormat = FileFormat.PARQUET,
-) -> pa.Schema:
+) -> pa.Schema | pa.DataType:
     return visit(schema, _ConvertToArrowSchema(metadata, include_field_ids, file_format))
 
 
@@ -788,7 +807,7 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[pa.DataType]):
 
     def field(self, field: NestedField, field_result: pa.DataType) -> pa.Field:
         metadata = {}
-        if field.doc:
+        if field.doc is not None:
             metadata[PYARROW_FIELD_DOC_KEY] = field.doc
         if self._include_field_ids:
             # Add field ID based on file format
@@ -1258,7 +1277,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
         table = table.unify_dictionaries()
         return {
             file.as_py(): table.filter(pc.field("file_path") == file).column("pos")
-            for file in table.column("file_path").chunks[0].dictionary
+            for file in cast(pa.DictionaryArray, table.column("file_path").chunks[0]).dictionary
         }
     elif data_file.file_format == FileFormat.ORC:
         with io.new_input(data_file.file_path).open() as fi:
@@ -1576,9 +1595,9 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
 
     def field(self, field: pa.Field, field_result: IcebergType) -> NestedField:
         field_id = self._field_id(field)
-        field_doc = doc_str.decode() if (field.metadata and (doc_str := field.metadata.get(PYARROW_FIELD_DOC_KEY))) else None
-        field_type = field_result
-        return NestedField(field_id, field.name, field_type, required=not field.nullable, doc=field_doc)
+        doc_bytes = (field.metadata or {}).get(PYARROW_FIELD_DOC_KEY)
+        field_doc = doc_bytes.decode() if doc_bytes is not None else None
+        return NestedField(field_id, field.name, field_result, required=not field.nullable, doc=field_doc)
 
     def list(self, list_type: pa.ListType, element_result: IcebergType) -> ListType:
         element_field = list_type.value_field
@@ -2355,7 +2374,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
 
     def _construct_field(self, field: NestedField, arrow_type: pa.DataType) -> pa.Field:
         metadata: dict[bytes, bytes] = {}
-        if field.doc:
+        if field.doc is not None:
             metadata[PYARROW_FIELD_DOC_KEY] = field.doc.encode()
         if self._format_model is not None:
             self._format_model.add_field_metadata(field, metadata, self._include_field_ids)
@@ -3027,7 +3046,7 @@ class _ArrowVisibleValuesAccessor(ArrowAccessor):
             return None
         # flatten has no kernel for maps, so the map is read as a list of its entries
         entries_type = pa.list_(pa.struct([partner_map.type.key_field, partner_map.type.item_field]))
-        return partner_map.cast(entries_type).flatten()
+        return cast(pa.ListArray, partner_map.cast(entries_type)).flatten()
 
 
 class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
@@ -3186,11 +3205,12 @@ def data_file_statistics_from_parquet_metadata(
 
             value_counts[field_id] = value_counts.get(field_id, 0) + column.num_values
 
-            if column.is_stats_set:
+            statistics = column.statistics
+            if statistics is not None:
                 try:
-                    statistics = column.statistics
-
-                    if statistics.has_null_count and statistics.null_count is not None:
+                    # pyarrow-stubs 20.x does not declare Statistics.has_null_count
+                    has_null_count: bool = statistics.has_null_count  # ty: ignore[missing-attribute]
+                    if has_null_count and statistics.null_count is not None:
                         null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
                         invalidate_null_counts.add(field_id)
@@ -3199,7 +3219,7 @@ def data_file_statistics_from_parquet_metadata(
                         continue
 
                     if not statistics.has_min_max:
-                        if not (statistics.has_null_count and statistics.null_count == column.num_values):
+                        if not (has_null_count and statistics.null_count == column.num_values):
                             without_bounds.add(field_id)
                         continue
 
@@ -3539,17 +3559,17 @@ def _check_pyarrow_schema_compatible(
         name_mapping = requested_schema.name_mapping
 
     try:
-        provided_schema = pyarrow_to_schema(
+        iceberg_schema = pyarrow_to_schema(
             provided_schema,
             name_mapping=name_mapping,
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
             format_version=format_version,
         )
     except ValueError as e:
-        provided_schema = _pyarrow_to_schema_without_ids(
+        schema_without_ids = _pyarrow_to_schema_without_ids(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
-        additional_names = set(provided_schema._name_to_id.keys()) - set(requested_schema._name_to_id.keys())
+        additional_names = set(schema_without_ids._name_to_id.keys()) - set(requested_schema._name_to_id.keys())
         if not additional_names:
             # The table has every file column, so keep the original error, such as a column the name mapping lacks
             raise
@@ -3557,8 +3577,8 @@ def _check_pyarrow_schema_compatible(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."
         ) from e
-    _check_schema_compatible(requested_schema, provided_schema)
-    return provided_schema
+    _check_schema_compatible(requested_schema, iceberg_schema)
+    return iceberg_schema
 
 
 def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_paths: Iterator[str]) -> Iterator[DataFile]:

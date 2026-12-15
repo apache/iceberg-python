@@ -21,10 +21,12 @@ import logging
 from typing import (
     TYPE_CHECKING,
     Any,
+    cast,
 )
 
 from sqlalchemy import (
     ColumnElement,
+    CursorResult,
     Engine,
     String,
     create_engine,
@@ -404,7 +406,7 @@ class SqlCatalog(MetastoreCatalog):
                 )
                 if type_filter is not None:
                     stmt = stmt.where(type_filter)
-                res = session.execute(stmt)
+                res = cast(CursorResult[Any], session.execute(stmt))
                 if res.rowcount < 1:
                     raise NoSuchTableError(f"Table does not exist: {namespace}.{table_name}")
             else:
@@ -465,7 +467,7 @@ class SqlCatalog(MetastoreCatalog):
                     )
                     if type_filter is not None:
                         stmt = stmt.where(type_filter)
-                    result = session.execute(stmt)
+                    result = cast(CursorResult[Any], session.execute(stmt))
                     if result.rowcount < 1:
                         raise NoSuchTableError(f"Table does not exist: {from_table_name}")
                 else:
@@ -547,7 +549,7 @@ class SqlCatalog(MetastoreCatalog):
                             previous_metadata_location=current_table.metadata_location,
                         )
                     )
-                    result = session.execute(stmt)
+                    result = cast(CursorResult[Any], session.execute(stmt))
                     if result.rowcount < 1:
                         raise CommitFailedException(f"Table has been updated by another process: {namespace}.{table_name}")
                 else:
