@@ -46,20 +46,21 @@ Options:
   --help                          Show this message and exit.
 
 Commands:
-  create      Operation to create a namespace.
-  describe    Describe a namespace, a table, or a view.
-  drop        Operations to drop a namespace or table.
-  files       List all the files of the table.
-  list        List tables or namespaces.
-  list-refs   List all the refs in the provided table.
-  list-views  List all views in a namespace.
-  location    Return the location of the table.
-  properties  Properties on tables/namespaces.
-  rename      Rename a table.
-  schema      Get the schema of the table.
-  spec        Return the partition spec of the table.
-  uuid        Return the UUID of the table.
-  version     Print the installed pyiceberg package version.
+  create            Operation to create a namespace.
+  describe          Describe a namespace, a table, or a view.
+  drop              Operations to drop a namespace or table.
+  expire-snapshots  Expire snapshots on a table.
+  files             List all the files of the table.
+  list              List tables or namespaces.
+  list-refs         List all the refs in the provided table.
+  list-views        List all views in a namespace.
+  location          Return the location of the table.
+  properties        Properties on tables/namespaces.
+  rename            Rename a table.
+  schema            Get the schema of the table.
+  spec              Return the partition spec of the table.
+  uuid              Return the UUID of the table.
+  version           Print the installed pyiceberg package version.
 ```
 
 This example assumes that you have a default catalog set. If you want to load another catalog, for example, the rest example above. Then you need to set `--catalog rest`.
@@ -280,4 +281,19 @@ Properties           comment  Taxi trip distances
 
 ➜  pyiceberg drop view nyc.taxi_trips
 Dropped view: nyc.taxi_trips
+```
+
+## Expire snapshots
+
+Expire snapshots from table metadata by snapshot ID, by timestamp, or both (underlying data files are not deleted). `--older-than` skips branch heads and tagged snapshots; passing a protected snapshot ID to `--snapshot-id` raises an error.
+
+```sh
+➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207000
+Expired snapshots on nyc.taxis
+
+➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 1111111111111111111 --snapshot-id 2222222222222222222
+Expired snapshots on nyc.taxis
+
+➜  pyiceberg expire-snapshots nyc.taxis --older-than 2024-01-01T00:00:00Z
+Expired snapshots on nyc.taxis
 ```
