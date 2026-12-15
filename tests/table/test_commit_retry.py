@@ -1802,6 +1802,7 @@ def _assert_single_readable_snapshot(catalog: Catalog, identifier: str, expected
     assert len(table.snapshots()) == 1
     snapshot = table.current_snapshot()
     assert snapshot is not None
+    assert snapshot.manifest_list is not None
     assert table.io.new_input(snapshot.manifest_list).exists()
     assert table.scan().to_arrow().to_pylist() == expected
 

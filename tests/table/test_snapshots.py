@@ -30,9 +30,19 @@ from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.expressions import AlwaysFalse
+from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
-from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
-from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.manifest import (
+    DataFile,
+    DataFileContent,
+    FileFormat,
+    ManifestContent,
+    ManifestEntry,
+    ManifestEntryStatus,
+    ManifestFile,
+    write_manifest,
+)
+from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.snapshots import (
@@ -194,6 +204,92 @@ def test_snapshot_with_properties_repr(snapshot_with_properties: Snapshot) -> No
         "manifest_list='s3:/a/b/c.avro', summary=Summary(Operation.APPEND, **{'foo': 'bar'}), schema_id=3)"
     )
     assert snapshot_with_properties == eval(repr(snapshot_with_properties))
+
+
+def test_deserialize_snapshot_with_v1_manifests() -> None:
+    payload = (
+        '{"snapshot-id": 25, "timestamp-ms": 1602638573590, '
+        '"manifests": ["s3:/a/b/1.avro", "s3:/a/b/2.avro"], "summary": {"operation": "append"}}'
+    )
+    snapshot = Snapshot.model_validate_json(payload)
+    assert snapshot.manifest_list is None
+    assert snapshot.v1_manifests == ["s3:/a/b/1.avro", "s3:/a/b/2.avro"]
+
+
+def test_serialize_snapshot_with_v1_manifests_keeps_the_manifests_array() -> None:
+    snapshot = Snapshot(
+        snapshot_id=25,
+        timestamp_ms=1602638573590,
+        summary=Summary(Operation.APPEND),
+        v1_manifests=["s3:/a/b/1.avro"],
+    )
+    assert snapshot.model_dump_json(by_alias=True) == (
+        '{"snapshot-id":25,"sequence-number":0,"timestamp-ms":1602638573590,'
+        '"manifests":["s3:/a/b/1.avro"],"summary":{"operation":"append"}}'
+    )
+
+
+def test_manifests_of_snapshot_with_v1_manifests() -> None:
+    snapshot = Snapshot(
+        snapshot_id=25,
+        timestamp_ms=1602638573590,
+        summary=Summary(Operation.APPEND),
+        v1_manifests=["s3:/a/b/1.avro", "s3:/a/b/2.avro"],
+    )
+    manifests = snapshot.manifests(io=load_file_io({}, "s3:/a/b"))
+    assert [manifest.manifest_path for manifest in manifests] == ["s3:/a/b/1.avro", "s3:/a/b/2.avro"]
+    for manifest in manifests:
+        assert manifest.content == ManifestContent.DATA
+        assert manifest.partition_spec_id == 0
+        assert manifest.added_snapshot_id == 25
+        assert manifest.has_added_files()
+        assert manifest.has_existing_files()
+
+
+def test_manifests_of_snapshot_without_manifests_raises() -> None:
+    snapshot = Snapshot(snapshot_id=25, timestamp_ms=1602638573590, summary=Summary(Operation.APPEND))
+    with pytest.raises(ValueError, match="neither a manifest list nor the embedded v1 manifests"):
+        snapshot.manifests(io=load_file_io({}, "s3:/a/b"))
+
+
+def test_fetch_entries_of_v1_manifest(tmp_path: Path) -> None:
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    io = load_file_io({}, str(tmp_path))
+    with write_manifest(
+        format_version=1,
+        spec=UNPARTITIONED_PARTITION_SPEC,
+        schema=schema,
+        output_file=io.new_output(str(tmp_path / "manifest.avro")),
+        snapshot_id=25,
+        avro_compression="snappy",
+    ) as writer:
+        writer.add_entry(
+            ManifestEntry.from_args(
+                status=ManifestEntryStatus.ADDED,
+                snapshot_id=25,
+                sequence_number=None,
+                file_sequence_number=None,
+                data_file=DataFile.from_args(
+                    content=DataFileContent.DATA,
+                    file_path=str(tmp_path / "data.parquet"),
+                    file_format=FileFormat.PARQUET,
+                    partition=Record(),
+                    record_count=1,
+                    file_size_in_bytes=16,
+                ),
+            )
+        )
+
+    snapshot = Snapshot(
+        snapshot_id=25,
+        timestamp_ms=1602638573590,
+        summary=Summary(Operation.APPEND),
+        v1_manifests=[str(tmp_path / "manifest.avro")],
+    )
+    manifests = snapshot.manifests(io=io)
+    entries = manifests[0].fetch_manifest_entry(io=io, discard_deleted=True)
+    assert len(entries) == 1
+    assert entries[0].data_file.file_path == str(tmp_path / "data.parquet")
 
 
 @pytest.fixture

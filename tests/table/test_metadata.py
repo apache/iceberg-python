@@ -1176,6 +1176,18 @@ def test_snapshot_sequence_number_equal_to_last_sequence_number(example_fixture:
     assert TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots[-1].sequence_number == 34
 
 
+def test_v1_snapshots_with_embedded_manifests(example_table_metadata_with_snapshot_v1: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_with_snapshot_v1)
+    for snapshot in metadata["snapshots"]:
+        # Legacy v1 writers stored the manifest paths instead of a manifest list
+        snapshot["manifests"] = ["s3://warehouse/database/table/metadata/manifest-1.avro"]
+        snapshot.pop("manifest-list", None)
+
+    parsed = TableMetadataUtil.parse_raw(json.dumps(metadata))
+    assert parsed.snapshots[0].manifest_list is None
+    assert parsed.snapshots[0].v1_manifests == ["s3://warehouse/database/table/metadata/manifest-1.avro"]
+
+
 def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[str, Any]) -> None:
     metadata = deepcopy(example_table_metadata_v1)
     for snapshot in metadata["snapshots"]:

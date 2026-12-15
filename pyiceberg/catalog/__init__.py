@@ -1043,7 +1043,8 @@ class MetastoreCatalog(Catalog, ABC):
         manifests_to_delete: list[ManifestFile] = []
         for snapshot in metadata.snapshots:
             manifests_to_delete += snapshot.manifests(io, encryption_manager)
-            manifest_lists_to_delete.add(snapshot.manifest_list)
+            if snapshot.manifest_list is not None:
+                manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
         prev_metadata_files = {log.metadata_file for log in metadata.metadata_log}

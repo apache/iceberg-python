@@ -2194,6 +2194,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
     current_snapshot = tbl.current_snapshot()
     assert current_snapshot is not None
 
+    assert current_snapshot.manifest_list is not None
     with tbl.io.new_input(current_snapshot.manifest_list).open() as f:
         reader = fastavro.reader(f)
         assert reader.codec == "deflate"
@@ -2206,6 +2207,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
     current_snapshot = tbl.current_snapshot()
     assert current_snapshot is not None
 
+    assert current_snapshot.manifest_list is not None
     with tbl.io.new_input(current_snapshot.manifest_list).open() as f:
         reader = fastavro.reader(f)
         assert reader.codec == "null"

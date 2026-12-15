@@ -27,7 +27,7 @@ from pydantic import Field, PrivateAttr, model_serializer
 
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.io import FileIO
-from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestFile, _manifests
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile, _manifests
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 
@@ -287,7 +287,14 @@ class Snapshot(IcebergBaseModel):
     parent_snapshot_id: int | None = Field(alias="parent-snapshot-id", default=None)
     sequence_number: int | None = Field(alias="sequence-number", default=INITIAL_SEQUENCE_NUMBER)
     timestamp_ms: int = Field(alias="timestamp-ms", default_factory=lambda: int(time.time() * 1000))
-    manifest_list: str = Field(alias="manifest-list", description="Location of the snapshot's manifest list file")
+    manifest_list: str | None = Field(
+        alias="manifest-list", default=None, description="Location of the snapshot's manifest list file"
+    )
+    v1_manifests: list[str] | None = Field(
+        alias="manifests",
+        default=None,
+        description="Locations of the manifest files, as written by legacy v1 snapshots without a manifest list",
+    )
     summary: Summary | None = Field(default=None)
     schema_id: int | None = Field(alias="schema-id", default=None)
     first_row_id: int | None = Field(
@@ -315,7 +322,8 @@ class Snapshot(IcebergBaseModel):
             f"parent_snapshot_id={self.parent_snapshot_id}",
             f"sequence_number={self.sequence_number}",
             f"timestamp_ms={self.timestamp_ms}",
-            f"manifest_list='{self.manifest_list}'",
+            f"manifest_list='{self.manifest_list}'" if self.manifest_list is not None else None,
+            f"manifests={self.v1_manifests}" if self.v1_manifests is not None else None,
             f"summary={repr(self.summary)}" if self.summary else None,
             f"schema_id={self.schema_id}" if self.schema_id is not None else None,
             f"first_row_id={self.first_row_id}" if self.first_row_id is not None else None,
@@ -331,7 +339,31 @@ class Snapshot(IcebergBaseModel):
         Args:
             io: Reads the manifest list.
             encryption_manager: Decrypts the manifest list, required when the snapshot has a `key-id`.
+
+        Raises:
+            ValueError: If the snapshot has neither a manifest list nor the embedded v1 manifests.
         """
+        if self.manifest_list is None:
+            # Legacy v1 snapshots store the manifest paths in a "manifests" array instead of a manifest list,
+            # like Java's SnapshotParser falls back to.
+            if self.v1_manifests is None:
+                raise ValueError(
+                    f"Snapshot {self.snapshot_id} has neither a manifest list nor the embedded v1 manifests, "
+                    "so its data files cannot be located"
+                )
+            return [
+                ManifestFile.from_args(
+                    manifest_path=location,
+                    manifest_length=0,
+                    partition_spec_id=0,
+                    content=ManifestContent.DATA,
+                    sequence_number=0,
+                    min_sequence_number=0,
+                    added_snapshot_id=self.snapshot_id,
+                )
+                for location in self.v1_manifests
+            ]
+
         key_metadata: StandardKeyMetadata | None = None
         if self.key_id is not None:
             if encryption_manager is None:

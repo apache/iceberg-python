@@ -1275,6 +1275,7 @@ def test_transaction_writes_manifests_to_staged_metadata_path(
 
     snapshot = table.current_snapshot()
     assert snapshot is not None
+    assert snapshot.manifest_list is not None
     assert snapshot.manifest_list.startswith(metadata_path)
     assert all(manifest.manifest_path.startswith(metadata_path) for manifest in snapshot.manifests(table.io))
     assert table.metadata_location.startswith(metadata_path)
