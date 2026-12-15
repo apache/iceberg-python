@@ -60,7 +60,7 @@ from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
     from pyiceberg.table import Transaction
 
@@ -936,7 +936,7 @@ class AssertRefSnapshotId(ValidatableTableRequirement):
     snapshot_id: int | None = Field(default=None, alias="snapshot-id")
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         partial_result = handler(self)
         # Ensure "snapshot-id" is always present, even if value is None
         return {**partial_result, "snapshot-id": self.snapshot_id}

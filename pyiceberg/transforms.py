@@ -413,7 +413,7 @@ class TimeTransform(Transform[S, int], Generic[S], Singleton):
     def granularity(self) -> TimeResolution: ...
 
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
-        return self.granularity <= other.granularity if hasattr(other, "granularity") else False
+        return isinstance(other, TimeTransform) and self.granularity <= other.granularity
 
     def result_type(self, source: IcebergType) -> IntegerType:
         return IntegerType()

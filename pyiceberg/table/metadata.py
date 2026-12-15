@@ -50,7 +50,7 @@ from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import datetime_to_millis
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
 CURRENT_SNAPSHOT_ID = "current-snapshot-id"
 CURRENT_SCHEMA_ID = "current-schema-id"
@@ -660,7 +660,7 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     """An optional list of encryption keys used for table encryption."""
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Set custom serializer to leave out `encryption-keys` when it is empty."""
         serialized: dict[str, Any] = handler(self)
         if not self.encryption_keys:
