@@ -352,19 +352,19 @@ class AuthManagerAdapter(AuthBase):
         """
         self.auth_manager = auth_manager
 
-    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+    def __call__(self, r: PreparedRequest) -> PreparedRequest:
         """
         Modify the outgoing request to include the Authorization header.
 
         Args:
-            request (requests.PreparedRequest): The HTTP request being prepared.
+            r (requests.PreparedRequest): The HTTP request being prepared.
 
         Returns:
             requests.PreparedRequest: The modified request with Authorization header.
         """
         if auth_header := self.auth_manager.auth_header():
-            request.headers["Authorization"] = auth_header
-        return request
+            r.headers["Authorization"] = auth_header
+        return r
 
 
 class AuthManagerFactory:
