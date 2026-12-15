@@ -356,13 +356,13 @@ def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
     if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
         return None
 
-    max_total_bytes: int = property_as_int(  # type: ignore[assignment]
+    max_total_bytes: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT
     )
-    max_content_length: int = property_as_int(  # type: ignore[assignment]
+    max_content_length: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT
     )
-    expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
+    expiration_interval_ms: int = property_as_int(
         properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
     )
     cache: TTLCache[str, bytes] = TTLCache(

@@ -823,7 +823,7 @@ def test_geometry_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
     finally:
@@ -853,7 +853,7 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
         for algorithm in ("planar", "Planar", "PLANAR"):

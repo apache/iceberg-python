@@ -88,6 +88,12 @@ def test_serialize_summary() -> None:
     assert Summary(Operation.APPEND).model_dump_json() == """{"operation":"append"}"""
 
 
+def test_summary_set_operation() -> None:
+    summary = Summary(Operation.APPEND)
+    summary["operation"] = "delete"
+    assert summary.operation == Operation.DELETE
+
+
 def test_serialize_summary_with_properties() -> None:
     summary = Summary(Operation.APPEND, property="yes")
     assert summary.model_dump_json() == """{"operation":"append","property":"yes"}"""
