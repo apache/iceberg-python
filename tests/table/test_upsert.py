@@ -704,9 +704,17 @@ def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
         join_cols=["k", "j"],
     )
     assert (result.rows_updated, result.rows_inserted) == (0, 1)
+
+    # a new null key next to a matched key must still be inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 4}, {"k": None, "j": None, "v": 5}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
     assert rows() == [
         {"k": None, "j": 2, "v": 9},
-        {"k": "a", "j": None, "v": 1},
+        {"k": None, "j": None, "v": 5},
+        {"k": "a", "j": None, "v": 4},
         {"k": "b", "j": None, "v": 3},
     ]
 
