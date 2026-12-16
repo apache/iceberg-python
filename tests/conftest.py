@@ -138,11 +138,11 @@ def _isolate_pyiceberg_config() -> None:
     Without this, tests will attempt to resolve a local ~/.pyiceberg.yaml while running pytest.
     This replaces the global catalog config once at session start with an env-only config.
     """
-    import pyiceberg.catalog as _catalog_module
-    from pyiceberg.utils.config import Config
+    from pyiceberg.utils.config import Config, get_env_config
 
+    get_env_config.cache_clear()
     with mock.patch.object(Config, "_from_configuration_files", return_value=None):
-        _catalog_module._ENV_CONFIG = Config()
+        _ = get_env_config().config
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

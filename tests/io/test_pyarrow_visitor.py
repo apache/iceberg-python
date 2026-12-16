@@ -25,6 +25,7 @@ import pytest
 from pyiceberg.catalog import Catalog
 from pyiceberg.expressions import (
     And,
+    BooleanExpression,
     BoundEqualTo,
     BoundGreaterThan,
     BoundIsNaN,
@@ -1029,7 +1030,7 @@ def bound_greater_than_float_field(bound_reference_float: BoundReference) -> Bou
 
 
 @pytest.fixture
-def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BoundIsNaN:
+def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BooleanExpression:
     return BoundIsNaN(bound_reference_float)
 
 
@@ -1039,12 +1040,14 @@ def bound_eq_double_field(bound_reference_double: BoundReference) -> BoundEqualT
 
 
 @pytest.fixture
-def bound_is_null_double_field(bound_reference_double: BoundReference) -> BoundIsNull:
+def bound_is_null_double_field(bound_reference_double: BoundReference) -> BooleanExpression:
     return BoundIsNull(bound_reference_double)
 
 
 def test_collect_nan_unmentioned_terms(
-    bound_eq_str_field: BoundEqualTo, bound_is_nan_float_field: BoundIsNaN, bound_is_null_double_field: BoundIsNull
+    bound_eq_str_field: BoundEqualTo,
+    bound_is_nan_float_field: BooleanExpression,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(And(bound_eq_str_field, bound_is_nan_float_field), bound_is_null_double_field), Not(bound_is_nan_float_field)
@@ -1061,9 +1064,9 @@ def test_collect_nan_unmentioned_terms(
 def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     """Test a single term appears multiple places in the expression tree"""
     bound_expr = And(
@@ -1086,9 +1089,9 @@ def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term
 def test_expression_to_complementary_pyarrow(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(

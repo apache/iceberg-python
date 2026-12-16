@@ -33,6 +33,7 @@ from typing import (
     Any,
     Self,
     TypedDict,
+    cast,
 )
 from urllib.parse import quote, unquote
 
@@ -619,18 +620,19 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float, float] | tuple[float, None] = None,
+        timeout: None | float | tuple[float | None, float | None] = None,
         verify: bool | str = True,
         cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
+        resolved_timeout = cast(float | tuple[float, float] | tuple[float, None] | None, timeout)
         if self._idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
-            return super().send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies)
+            return super().send(request, stream=stream, timeout=resolved_timeout, verify=verify, cert=cert, proxies=proxies)
         token = _IDEMPOTENCY_KEY_DEADLINE.set(time.monotonic() + self._idempotency_key_lifetime.total_seconds())
         try:
-            return super().send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies)
+            return super().send(request, stream=stream, timeout=resolved_timeout, verify=verify, cert=cert, proxies=proxies)
         finally:
             _IDEMPOTENCY_KEY_DEADLINE.reset(token)
 
