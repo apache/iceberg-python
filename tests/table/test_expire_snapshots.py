@@ -86,8 +86,10 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     EXPIRE_SNAPSHOT = 3051729675574597004
     KEEP_SNAPSHOT = 3055729675574597004
 
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -188,8 +190,10 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     EXPIRE_SNAPSHOT_2 = 3051729675574597005
     KEEP_SNAPSHOT = 3055729675574597004
 
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -358,8 +362,10 @@ def test_expire_snapshots_asserts_ref_snapshot_id_requirements(table_v2: Table) 
     EXPIRE_SNAPSHOT = 3051729675574597004
     KEEP_SNAPSHOT = 3055729675574597004
 
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
