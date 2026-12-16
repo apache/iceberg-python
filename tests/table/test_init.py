@@ -24,6 +24,7 @@ import warnings
 from copy import copy
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -55,6 +56,7 @@ from pyiceberg.table import (
     Table,
     TableIdentifier,
     TableProperties,
+    Transaction,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -105,6 +107,7 @@ from pyiceberg.table.update import (
     SetSnapshotRefUpdate,
     SetStatisticsUpdate,
     TableUpdate,
+    UpgradeFormatVersionUpdate,
     _apply_table_update,
     _TableMetadataUpdateContext,
     update_table_metadata,
@@ -1794,6 +1797,25 @@ def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
 def test_set_properties_rejects_non_integer_format_version(table_v1: Table, format_version: str) -> None:
     with pytest.raises(ValueError, match="Could not parse table property format-version to an integer"):
         table_v1.transaction().set_properties({"format-version": format_version})
+
+
+@pytest.mark.parametrize("format_version", ["", None])
+def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None) -> None:
+    with pytest.raises(ValueError, match="Invalid table property format-version"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+def test_set_properties_format_version_commits_once(table_v1: Table) -> None:
+    transaction = Transaction(table_v1, autocommit=True)
+
+    with mock.patch.object(Transaction, "commit_transaction") as commit:
+        transaction.set_properties({"format-version": "2", "owner": "test"})
+
+    commit.assert_called_once()
+    assert transaction._updates == (
+        UpgradeFormatVersionUpdate(format_version=2),
+        SetPropertiesUpdate(updates={"owner": "test"}),
+    )
 
 
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
