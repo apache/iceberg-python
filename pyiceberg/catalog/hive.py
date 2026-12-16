@@ -944,6 +944,7 @@ class HiveCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If comment or location is removed or set to a blank value, or changed with hive.hive2-compatible.
         """
         self._check_for_overlap(updates=updates, removals=removals)
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
@@ -953,6 +954,22 @@ class HiveCatalog(MetastoreCatalog):
                 parameters = database.parameters
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
+
+            # Hive ignores a blank comment and rejects a blank location on alter_database, and Hive 2 ignores any change to them.
+            # Remove these checks once a Hive release can clear or change them.
+            fixed_keys = (COMMENT, LOCATION)
+            current = {COMMENT: database.description, LOCATION: database.locationUri}
+            if self._hive2_compatible and (
+                changed := [key for key in fixed_keys if key in updates and updates[key] != current[key]]
+            ):
+                raise ValueError(f"Hive 2 cannot change namespace properties: {', '.join(changed)}")
+            if cleared := [
+                key
+                for key in fixed_keys
+                if key in (removals or set())
+                or (key in updates and (not isinstance(updates[key], str) or not updates[key].strip()))
+            ]:
+                raise ValueError(f"Hive cannot remove namespace properties: {', '.join(cleared)}")
 
             removed: set[str] = set()
             updated: set[str] = set()
