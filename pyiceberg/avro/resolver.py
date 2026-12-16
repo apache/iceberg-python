@@ -17,7 +17,6 @@
 # pylint: disable=arguments-renamed,unused-argument
 from collections.abc import Callable
 from enum import Enum
-from functools import lru_cache
 
 from pyiceberg.avro.decoder import BinaryDecoder
 from pyiceberg.avro.reader import (
@@ -145,11 +144,7 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
         return struct_result
 
     def struct(self, struct: StructType, field_results: list[Writer]) -> Writer:
-        return StructWriter(
-            tuple((pos, result) for pos, result in enumerate(field_results)),
-            record_struct=struct,
-            file_struct=struct,
-        )
+        return StructWriter(tuple((pos, result) for pos, result in enumerate(field_results)))
 
     def field(self, field: NestedField, field_result: Writer) -> Writer:
         return field_result if field.required else OptionWriter(field_result)
@@ -238,22 +233,7 @@ def resolve_writer(
     """
     if record_schema == file_schema:
         return construct_writer(file_schema)
-    root_struct = (
-        record_schema.as_struct()
-        if isinstance(record_schema, Schema)
-        else record_schema
-        if isinstance(record_schema, StructType)
-        else None
-    )
-    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(root_struct), SchemaPartnerAccessor())  # type: ignore
-
-
-@lru_cache(maxsize=128)
-def _resolve_struct_writer(record_struct: StructType, file_struct: StructType) -> StructWriter:
-    writer = resolve_writer(record_struct, file_struct)
-    if not isinstance(writer, StructWriter):
-        raise ResolveError(f"Expected StructWriter for {record_struct}, got {writer}")
-    return writer
+    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())  # type: ignore
 
 
 def resolve_reader(
@@ -296,21 +276,12 @@ class EnumReader(Reader):
 
 
 class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
-    _root_record_struct: StructType | None
-
-    def __init__(self, root_record_struct: StructType | None = None) -> None:
-        self._root_record_struct = root_record_struct
-
     def schema(self, file_schema: Schema, record_schema: IcebergType | None, result: Writer) -> Writer:
         return result
 
     def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: list[Writer]) -> Writer:
-        if record_struct is None:
-            return construct_writer(file_schema)
         if not isinstance(record_struct, StructType):
             raise ResolveError(f"File/write schema are not aligned for struct, got {record_struct}")
-        if len(record_struct.fields) == 0 and len(file_schema.fields) > 0 and record_struct != self._root_record_struct:
-            return construct_writer(file_schema)
 
         record_struct_positions: dict[int, int] = {field.field_id: pos for pos, field in enumerate(record_struct.fields)}
         results: list[tuple[int | None, Writer]] = []
@@ -328,7 +299,7 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
             else:
                 results.append((None, writer))
 
-        return StructWriter(field_writers=tuple(results), record_struct=record_struct, file_struct=file_schema)
+        return StructWriter(field_writers=tuple(results))
 
     def field(self, file_field: NestedField, record_type: IcebergType | None, field_writer: Writer) -> Writer:
         return field_writer if file_field.required else OptionWriter(field_writer)

@@ -24,23 +24,17 @@ to decouple the writing implementation from the schema.
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Sized
 from dataclasses import dataclass
 from dataclasses import field as dataclassfield
 from typing import (
-    TYPE_CHECKING,
     Any,
 )
 from uuid import UUID
 
 from pyiceberg.avro.encoder import BinaryEncoder
-from pyiceberg.exceptions import ResolveError
 from pyiceberg.typedef import Record
 from pyiceberg.utils.decimal import decimal_required_bytes, decimal_to_bytes
 from pyiceberg.utils.singleton import Singleton
-
-if TYPE_CHECKING:
-    from pyiceberg.types import StructType
 
 
 @dataclass(frozen=True)
@@ -190,35 +184,15 @@ class OptionWriter(Writer):
 @dataclass(frozen=True)
 class StructWriter(Writer):
     field_writers: tuple[tuple[int | None, Writer], ...] = dataclassfield()
-    record_struct: StructType | None = None
-    file_struct: StructType | None = None
 
     def write(self, encoder: BinaryEncoder, val: Record) -> None:
-        field_writers = self.field_writers
-        if isinstance(val, Record) and val._struct is not None and self.file_struct is not None:
-            if len(val._data) != len(val._struct.fields):
-                raise ResolveError(f"Record has {len(val._data)} fields, expected {len(val._struct.fields)} for {val._struct}")
-            if val._struct != self.record_struct:
-                from pyiceberg.avro.resolver import _resolve_struct_writer
-
-                field_writers = _resolve_struct_writer(val._struct, self.file_struct).field_writers
-        elif isinstance(val, Sized):
-            required_pos = max((pos for pos, _ in field_writers if pos is not None), default=-1)
-            if len(val) <= required_pos:
-                raise ResolveError(f"Record has {len(val)} fields, expected at least {required_pos + 1}")
-        for pos, writer in field_writers:
+        for pos, writer in self.field_writers:
             # When pos is None, then it is a default value
             writer.write(encoder, val[pos] if pos is not None else None)
 
     def __eq__(self, other: Any) -> bool:
         """Implement the equality operator for this object."""
-        return (
-            self.field_writers == other.field_writers
-            and self.record_struct == other.record_struct
-            and self.file_struct == other.file_struct
-            if isinstance(other, StructWriter)
-            else False
-        )
+        return self.field_writers == other.field_writers if isinstance(other, StructWriter) else False
 
     def __repr__(self) -> str:
         """Return string representation of this object."""
@@ -226,7 +200,7 @@ class StructWriter(Writer):
 
     def __hash__(self) -> int:
         """Return the hash of the writer as hash of this object."""
-        return hash((self.field_writers, self.record_struct, self.file_struct))
+        return hash(self.field_writers)
 
 
 @dataclass(frozen=True)

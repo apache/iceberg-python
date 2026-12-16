@@ -37,7 +37,7 @@ from typing import (
 from uuid import UUID
 
 from pyiceberg.avro.decoder import BinaryDecoder
-from pyiceberg.typedef import Record, StructProtocol, _field_id_positions
+from pyiceberg.typedef import StructProtocol
 from pyiceberg.types import StructType
 from pyiceberg.utils.decimal import bytes_to_decimal, decimal_required_bytes
 from pyiceberg.utils.lazydict import LazyDict
@@ -315,12 +315,10 @@ class StructReader(Reader):
         "_field_reader_functions",
         "_hash",
         "_max_pos",
-        "_positions",
     )
     field_readers: tuple[tuple[int | None, Reader], ...]
     create_struct: Callable[..., StructProtocol]
     struct: StructType
-    _positions: dict[int, int]
     field_reader_functions = tuple[tuple[str | None, int, Callable[[BinaryDecoder], Any] | None], ...]
 
     def __init__(
@@ -347,9 +345,8 @@ class StructReader(Reader):
                 reading_callbacks.append((None, field.skip))
 
         self._field_reader_functions = tuple(reading_callbacks)
-        self._hash = hash((self._field_reader_functions, self.struct))
+        self._hash = hash(self._field_reader_functions)
         self._max_pos = 1 + max_pos
-        self._positions = _field_id_positions(struct)
 
     def read(self, decoder: BinaryDecoder) -> StructProtocol:
         # TODO: Implement struct-reuse
@@ -360,8 +357,6 @@ class StructReader(Reader):
             else:
                 field_reader(decoder)
 
-        if isinstance(struct, Record):
-            struct._set_struct(self.struct, self._positions)
         return struct
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -371,9 +366,7 @@ class StructReader(Reader):
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the StructReader class."""
         return (
-            self.field_readers == other.field_readers
-            and self.create_struct == other.create_struct
-            and self.struct == other.struct
+            self.field_readers == other.field_readers and self.create_struct == other.create_struct
             if isinstance(other, StructReader)
             else False
         )

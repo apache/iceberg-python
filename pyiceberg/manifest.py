@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from copy import copy
 from enum import Enum, StrEnum
 from io import BytesIO
@@ -41,7 +41,7 @@ from pyiceberg.exceptions import ValidationError
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.typedef import Record, StructProtocol, TableVersion, _bind_nested_struct
+from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
@@ -497,100 +497,114 @@ def data_file_with_partition(partition_type: StructType, format_version: TableVe
     )
 
 
+def _validate_version_fields(
+    cls_name: str,
+    format_version: TableVersion,
+    structs: dict[int, StructType],
+    arguments: dict[str, Any],
+) -> None:
+    version_fields = {f.name for f in structs[format_version].fields}
+    v3_fields = {f.name for f in structs[DEFAULT_READ_VERSION].fields}
+    if bad := sorted(k for k, v in arguments.items() if k in v3_fields and k not in version_fields and v is not None):
+        raise ValueError(f"Unsupported {cls_name} fields for format version {format_version}: {', '.join(bad)}")
+
+
 class DataFile(Record):
     @classmethod
     def from_args(
         cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, *, spec_id: int | None = None, **arguments: Any
     ) -> DataFile:
-        struct = DATA_FILE_TYPE[_table_format_version]
-        data_file = super()._bind(struct, **arguments)
+        _validate_version_fields(cls.__name__, _table_format_version, DATA_FILE_TYPE, arguments)
+        if _table_format_version == 1:
+            arguments.pop("block_size_in_bytes", None)
+        data_file = super()._bind(DATA_FILE_TYPE[DEFAULT_READ_VERSION], **arguments)
         if spec_id is not None:
             data_file.spec_id = spec_id
         return data_file
 
     @property
     def content(self) -> DataFileContent:
-        return self._get_field(134, 0, DataFileContent.DATA)
+        return self._data[0]
 
     @property
     def file_path(self) -> str:
-        return self._get_field(100, 1)
+        return self._data[1]
 
     @property
     def file_format(self) -> FileFormat:
-        return self._get_field(101, 2)
+        return self._data[2]
 
     @property
     def partition(self) -> Record:
-        return self._get_field(102, 3)
+        return self._data[3]
 
     @property
     def record_count(self) -> int:
-        return self._get_field(103, 4)
+        return self._data[4]
 
     @property
     def file_size_in_bytes(self) -> int:
-        return self._get_field(104, 5)
+        return self._data[5]
 
     @property
     def column_sizes(self) -> dict[int, int]:
-        return self._get_field(108, 6)
+        return self._data[6]
 
     @property
     def value_counts(self) -> dict[int, int]:
-        return self._get_field(109, 7)
+        return self._data[7]
 
     @property
     def null_value_counts(self) -> dict[int, int]:
-        return self._get_field(110, 8)
+        return self._data[8]
 
     @property
     def nan_value_counts(self) -> dict[int, int]:
-        return self._get_field(137, 9)
+        return self._data[9]
 
     @property
     def lower_bounds(self) -> dict[int, bytes]:
-        return self._get_field(125, 10)
+        return self._data[10]
 
     @property
     def upper_bounds(self) -> dict[int, bytes]:
-        return self._get_field(128, 11)
+        return self._data[11]
 
     @property
     def key_metadata(self) -> bytes | None:
-        return self._get_field(131, 12)
+        return self._data[12]
 
     @property
     def split_offsets(self) -> list[int] | None:
-        return self._get_field(132, 13)
+        return self._data[13]
 
     @property
     def equality_ids(self) -> list[int] | None:
-        return self._get_field(135, 14)
+        return self._data[14]
 
     @property
     def sort_order_id(self) -> int | None:
-        return self._get_field(140, 15)
+        return self._data[15]
 
     @property
     def first_row_id(self) -> int | None:
-        return self._get_field(142, 16)
+        return self._data[16]
 
     @first_row_id.setter
     def first_row_id(self, value: int | None) -> None:
-        self._set_field(142, 16, value)
+        self._data[16] = value
 
     @property
     def referenced_data_file(self) -> str | None:
-        return self._get_field(143, 17)
+        return self._data[17]
 
     @property
     def content_offset(self) -> int | None:
-        return self._get_field(144, 18)
+        return self._data[18]
 
     @property
     def content_size_in_bytes(self) -> int | None:
-        return self._get_field(145, 19)
+        return self._data[19]
 
     # Spec ID should not be stored in the file
     _spec_id: int
@@ -659,47 +673,48 @@ def manifest_entry_schema_with_data_file(format_version: TableVersion, data_file
 class ManifestEntry(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestEntry:
-        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[_table_format_version])
+        _validate_version_fields(cls.__name__, _table_format_version, MANIFEST_ENTRY_SCHEMAS_STRUCT, arguments)
+        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[DEFAULT_READ_VERSION])
 
     @property
     def status(self) -> ManifestEntryStatus:
-        return self._get_field(0, 0)
+        return self._data[0]
 
     @status.setter
     def status(self, value: ManifestEntryStatus) -> None:
-        self._set_field(0, 0, value)
+        self._data[0] = value
 
     @property
     def snapshot_id(self) -> int | None:
-        return self._get_field(1, 1)
+        return self._data[1]
 
     @snapshot_id.setter
     def snapshot_id(self, value: int) -> None:
-        self._set_field(1, 1, value)
+        self._data[1] = value
 
     @property
     def sequence_number(self) -> int | None:
-        return self._get_field(3, 2)
+        return self._data[2]
 
     @sequence_number.setter
     def sequence_number(self, value: int) -> None:
-        self._set_field(3, 2, value)
+        self._data[2] = value
 
     @property
     def file_sequence_number(self) -> int | None:
-        return self._get_field(4, 3)
+        return self._data[3]
 
     @file_sequence_number.setter
     def file_sequence_number(self, value: int) -> None:
-        self._set_field(4, 3, value)
+        self._data[3] = value
 
     @property
     def data_file(self) -> DataFile:
-        return self._get_field(2, 4)
+        return self._data[4]
 
     @data_file.setter
     def data_file(self, value: DataFile) -> None:
-        self._set_field(2, 4, value)
+        self._data[4] = value
 
     def is_live(self) -> bool:
         """Return whether the entry is live (added or existing) in the snapshot."""
@@ -721,19 +736,19 @@ class PartitionFieldSummary(Record):
 
     @property
     def contains_null(self) -> bool:
-        return self._get_field(509, 0)
+        return self._data[0]
 
     @property
     def contains_nan(self) -> bool | None:
-        return self._get_field(518, 1)
+        return self._data[1]
 
     @property
     def lower_bound(self) -> bytes | None:
-        return self._get_field(510, 2)
+        return self._data[2]
 
     @property
     def upper_bound(self) -> bytes | None:
-        return self._get_field(511, 3)
+        return self._data[3]
 
 
 class PartitionFieldStats:
@@ -756,7 +771,6 @@ class PartitionFieldStats:
             self._contains_nan,
             to_bytes(self._type, self._min) if self._min is not None else None,
             to_bytes(self._type, self._max) if self._max is not None else None,
-            _struct=PARTITION_FIELD_SUMMARY_TYPE,
         )
 
     def update(self, value: Any) -> None:
@@ -779,20 +793,15 @@ class PartitionFieldStats:
                         self._max = value
 
 
-def construct_partition_summaries(
-    spec: PartitionSpec, schema: Schema, partitions: Sequence[StructProtocol]
-) -> list[PartitionFieldSummary]:
-    partition_fields = spec.partition_type(schema).fields
-    field_stats: list[PartitionFieldStats] = []
-    for field in partition_fields:
-        if not isinstance(field.field_type, PrimitiveType):
-            raise ValueError(f"Expected a primitive type for the partition field, got {field.field_type}")
-        field_stats.append(PartitionFieldStats(field.field_type))
+def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partitions: list[Record]) -> list[PartitionFieldSummary]:
+    types = [field.field_type for field in spec.partition_type(schema).fields]
+    field_stats = [PartitionFieldStats(field_type) for field_type in types]
     for partition_keys in partitions:
-        for i, field in enumerate(partition_fields):
-            field_stats[i].update(
-                partition_keys._get_field(field.field_id, i) if isinstance(partition_keys, Record) else partition_keys[i]
-            )
+        for i, field_type in enumerate(types):
+            if not isinstance(field_type, PrimitiveType):
+                raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
+            partition_key = partition_keys[i]
+            field_stats[i].update(partition_key)
     return [field.to_summary() for field in field_stats]
 
 
@@ -859,79 +868,80 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
+        _validate_version_fields(cls.__name__, _table_format_version, MANIFEST_LIST_FILE_STRUCTS, arguments)
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION])
 
     @property
     def manifest_path(self) -> str:
-        return self._get_field(500, 0)
+        return self._data[0]
 
     @property
     def manifest_length(self) -> int:
-        return self._get_field(501, 1)
+        return self._data[1]
 
     @property
     def partition_spec_id(self) -> int:
-        return self._get_field(502, 2)
+        return self._data[2]
 
     @property
     def content(self) -> ManifestContent:
-        return self._get_field(517, 3, ManifestContent.DATA)
+        return self._data[3]
 
     @property
     def sequence_number(self) -> int:
-        return self._get_field(515, 4, 0)
+        return self._data[4]
 
     @sequence_number.setter
     def sequence_number(self, value: int) -> None:
-        self._set_field(515, 4, value)
+        self._data[4] = value
 
     @property
     def min_sequence_number(self) -> int:
-        return self._get_field(516, 5, 0)
+        return self._data[5]
 
     @min_sequence_number.setter
     def min_sequence_number(self, value: int) -> None:
-        self._set_field(516, 5, value)
+        self._data[5] = value
 
     @property
     def added_snapshot_id(self) -> int | None:
-        return self._get_field(503, 6)
+        return self._data[6]
 
     @property
     def added_files_count(self) -> int | None:
-        return self._get_field(504, 7)
+        return self._data[7]
 
     @property
     def existing_files_count(self) -> int | None:
-        return self._get_field(505, 8)
+        return self._data[8]
 
     @property
     def deleted_files_count(self) -> int | None:
-        return self._get_field(506, 9)
+        return self._data[9]
 
     @property
     def added_rows_count(self) -> int | None:
-        return self._get_field(512, 10)
+        return self._data[10]
 
     @property
     def existing_rows_count(self) -> int | None:
-        return self._get_field(513, 11)
+        return self._data[11]
 
     @property
     def deleted_rows_count(self) -> int | None:
-        return self._get_field(514, 12)
+        return self._data[12]
 
     @property
     def partitions(self) -> list[PartitionFieldSummary] | None:
-        return self._get_field(507, 13)
+        return self._data[13]
 
     @property
     def key_metadata(self) -> bytes | None:
-        return self._get_field(519, 14)
+        return self._data[14]
 
     @property
     def first_row_id(self) -> int | None:
-        return self._get_field(520, 15)
+        return self._data[15]
 
     def has_added_files(self) -> bool:
         return self.added_files_count is None or self.added_files_count > 0
@@ -1162,7 +1172,7 @@ class ManifestWriter(ABC):
     _deleted_files: int
     _deleted_rows: int
     _min_sequence_number: int | None
-    _partitions: list[StructProtocol]
+    _partitions: list[Record]
     _compression: AvroCompressionCodec
 
     def __init__(
@@ -1287,17 +1297,16 @@ class ManifestWriter(ABC):
         else:
             raise ValueError(f"Unknown entry: {entry.status}")
 
-        prepared = self.prepare_entry(entry)
-        if (
-            prepared.is_live()
-            and prepared.sequence_number is not None
-            and (self._min_sequence_number is None or prepared.sequence_number < self._min_sequence_number)
-        ):
-            self._min_sequence_number = prepared.sequence_number
+        self._partitions.append(entry.data_file.partition)
 
-        self._writer.write_block([prepared])
-        df_struct = prepared.data_file._struct if isinstance(prepared.data_file, Record) else None
-        self._partitions.append(_bind_nested_struct(prepared.data_file.partition, 102, df_struct, prepared._field_struct(2)))
+        if (
+            entry.is_live()
+            and entry.sequence_number is not None
+            and (self._min_sequence_number is None or entry.sequence_number < self._min_sequence_number)
+        ):
+            self._min_sequence_number = entry.sequence_number
+
+        self._writer.write_block([self.prepare_entry(entry)])
         return self
 
     def add(self, entry: ManifestEntry) -> ManifestWriter:
