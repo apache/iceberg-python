@@ -563,6 +563,15 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Older readers only know the deprecated fields, so write the current schema and partition spec to them, like Java
+    @field_serializer("schema_")
+    def serialize_schema(self, _: Schema) -> Schema:
+        return self.schema()
+
+    @field_serializer("partition_spec")
+    def serialize_partition_spec(self, _: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [field.model_dump() for field in self.spec().fields]
+
 
 class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     """Represents version 2 of the Table Metadata.
