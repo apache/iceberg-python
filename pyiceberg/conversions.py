@@ -30,6 +30,7 @@ Note:
 """
 
 import codecs
+import math
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
@@ -716,15 +717,18 @@ def _(primitive_type: TimestamptzNanoType, val: Any) -> int:
 @from_json.register(FloatType)
 def _(primitive_type: FloatType, val: Any) -> float:
     """JSON float deserializes into a Python float, rounded to float32."""
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
-    return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(val))[0]
+    try:
+        return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(val))[0]
+    except OverflowError as e:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
 
 
 @from_json.register(DoubleType)
 def _(primitive_type: DoubleType, val: Any) -> float:
     """JSON float deserializes into a Python float."""
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     return float(val)
 

@@ -706,6 +706,19 @@ def test_nested_field_integer_default_range() -> None:
                     NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
+def test_nested_field_floating_default_rejects_non_finite() -> None:
+    for field_type, invalid_values in [
+        (FloatType(), [1e39, float("inf"), float("-inf"), float("nan")]),
+        (DoubleType(), [float("inf"), float("-inf"), float("nan")]),
+    ]:
+        for key in ["initial-default", "write-default"]:
+            for invalid in invalid_values:
+                with pytest.raises(
+                    ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}")
+                ):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
+
+
 def test_serialization_nestedfield() -> None:
     expected = '{"id":1,"name":"required_field","type":"string","required":true,"doc":"this is a doc"}'
     actual = NestedField(1, "required_field", StringType(), True, "this is a doc").model_dump_json()
