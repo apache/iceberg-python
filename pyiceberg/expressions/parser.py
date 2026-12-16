@@ -266,15 +266,15 @@ def _(result: ParseResults) -> BooleanExpression:
     return expr
 
 
-def handle_not(result: ParseResults) -> Not:
+def handle_not(result: ParseResults) -> BooleanExpression:
     return Not(result[0][0])
 
 
-def handle_and(result: ParseResults) -> And:
+def handle_and(result: ParseResults) -> BooleanExpression:
     return And(*result[0])
 
 
-def handle_or(result: ParseResults) -> Or:
+def handle_or(result: ParseResults) -> BooleanExpression:
     return Or(*result[0])
 
 
