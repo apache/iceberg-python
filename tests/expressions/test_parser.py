@@ -241,6 +241,16 @@ def test_quoted_column_escapes() -> None:
     assert parser.parse('"C:\\dir" = 1') == EqualTo(Reference("C:\\dir"), literal(1))
 
 
+def test_string_literal_escapes() -> None:
+    assert parser.parse("path = 'C:\\dir'") == EqualTo("path", "C:\\dir")
+    assert parser.parse("path = 'C:\\dir\\'") == EqualTo("path", "C:\\dir\\")
+    assert parser.parse("path = 'it''s'") == EqualTo("path", "it's")
+    assert parser.parse("path = 'a\\\\b'") == EqualTo("path", "a\\\\b")
+
+    with pytest.raises(ParseException):
+        parser.parse("path = 'a\\'b'")
+
+
 def test_nested_fields() -> None:
     assert EqualTo("foo.bar", "data") == parser.parse("foo.bar = 'data'")
     assert LessThan("location.x", DecimalLiteral(Decimal(52.00))) == parser.parse("location.x < 52.00")
