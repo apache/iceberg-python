@@ -304,6 +304,28 @@ def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any
         Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
 
 
+def test_list_type_rejects_required_unknown_element() -> None:
+    for element in (UnknownType(), "unknown"):
+        with pytest.raises(ValueError, match="Cannot create required field with unknown type: element"):
+            ListType(element_id=2, element=element, element_required=True)  # type: ignore
+        with pytest.raises(ValueError, match="Cannot create required field with unknown type: element"):
+            ListType.model_validate({"element-id": 2, "element": element, "element-required": True})
+
+    assert ListType(element_id=2, element=UnknownType(), element_required=False).element_required is False
+
+
+def test_map_type_rejects_unknown_key_and_required_unknown_value() -> None:
+    # Map keys are always required.
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type: key"):
+        MapType(key_id=2, key_type=UnknownType(), value_id=3, value_type=StringType(), value_required=False)
+
+    for value in (UnknownType(), "unknown"):
+        with pytest.raises(ValueError, match="Cannot create required field with unknown type: value"):
+            MapType(key_id=2, key_type=StringType(), value_id=3, value_type=value, value_required=True)  # type: ignore
+
+    assert MapType(key_id=2, key_type=StringType(), value_id=3, value_type=UnknownType(), value_required=False)
+
+
 def test_nested_field_complex_type_as_str_unsupported() -> None:
     unsupported_types = ["list", "map", "struct"]
     for type_str in unsupported_types:

@@ -645,6 +645,12 @@ class ListType(IcebergType):
         super().__init__(**data)
         self._hash = hash(data.values())
 
+    @model_validator(mode="after")
+    def check_unknown_element(self) -> ListType:
+        if self.element_required and isinstance(self.element_type, UnknownType):
+            raise ValueError("Cannot create required field with unknown type: element")
+        return self
+
     @cached_property
     def element_field(self) -> NestedField:
         return NestedField(
@@ -703,6 +709,15 @@ class MapType(IcebergType):
         data["value-required"] = data["value-required"] if "value-required" in data else value_required
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
+
+    @model_validator(mode="after")
+    def check_unknown_key_and_value(self) -> MapType:
+        # Map keys are always required.
+        if isinstance(self.key_type, UnknownType):
+            raise ValueError("Cannot create required field with unknown type: key")
+        if self.value_required and isinstance(self.value_type, UnknownType):
+            raise ValueError("Cannot create required field with unknown type: value")
+        return self
 
     @cached_property
     def key_field(self) -> NestedField:
