@@ -35,6 +35,8 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io.pyarrow import (
+    PYARROW_FIELD_DOC_KEY,
+    PYARROW_PARQUET_FIELD_ID_KEY,
     UnsupportedPyArrowTypeException,
     _ConvertToArrowSchema,
     _ConvertToIceberg,
@@ -42,9 +44,10 @@ from pyiceberg.io.pyarrow import (
     _expression_to_complementary_pyarrow,
     _geoarrow_crs_to_iceberg,
     _HasIds,
-    _NullNaNUnmentionedTermsCollector,
+    _NaNUnmentionedTermsCollector,
     _pyarrow_schema_ensure_large_types,
     _pyarrow_schema_ensure_small_types,
+    _to_requested_schema,
     pyarrow_to_schema,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -541,6 +544,27 @@ def test_every_unsupported_pyarrow_primitive_type_is_rejected() -> None:
             visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3))
 
 
+@pytest.mark.parametrize("doc", [None, "", "Column description"])
+def test_field_docs_round_trip_through_pyarrow(doc: str | None) -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=doc))
+    metadata = {PYARROW_PARQUET_FIELD_ID_KEY: b"1"}
+    if doc is not None:
+        metadata[PYARROW_FIELD_DOC_KEY] = doc.encode()
+    arrow_schema = pa.schema([pa.field("col", pa.int64(), metadata=metadata)])
+
+    assert schema_to_pyarrow(schema).equals(arrow_schema, check_metadata=True)
+    assert pyarrow_to_schema(arrow_schema).find_field(1).doc == doc
+
+
+def test_pyarrow_projection_preserves_empty_field_doc() -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=""))
+    batch = pa.record_batch([[1]], names=["col"])
+
+    projected = _to_requested_schema(schema, schema, batch)
+
+    assert projected.schema.field("col").metadata == {PYARROW_FIELD_DOC_KEY: b""}
+
+
 def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
     """Every primitive Iceberg type maps to the expected Arrow type and back."""
     cases: list[tuple[IcebergType, pa.DataType]] = [
@@ -1019,29 +1043,22 @@ def bound_is_null_double_field(bound_reference_double: BoundReference) -> BoundI
     return BoundIsNull(bound_reference_double)
 
 
-def test_collect_null_nan_unmentioned_terms(
+def test_collect_nan_unmentioned_terms(
     bound_eq_str_field: BoundEqualTo, bound_is_nan_float_field: BoundIsNaN, bound_is_null_double_field: BoundIsNull
 ) -> None:
     bound_expr = And(
         Or(And(bound_eq_str_field, bound_is_nan_float_field), bound_is_null_double_field), Not(bound_is_nan_float_field)
     )
-    collector = _NullNaNUnmentionedTermsCollector()
+    collector = _NaNUnmentionedTermsCollector()
     collector.collect(bound_expr)
-    assert {t.ref().field.name for t in collector.null_unmentioned_bound_terms} == {
-        "float_field",
-        "string_field",
-    }
+    # double_field only appears in is_null, which already decides its NaN rows
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
-    }
-    assert {t.ref().field.name for t in collector.is_null_or_not_bound_terms} == {
-        "double_field",
     }
     assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
 
 
-def test_collect_null_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
+def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
     bound_is_nan_float_field: BoundIsNaN,
@@ -1057,17 +1074,10 @@ def test_collect_null_nan_unmentioned_terms_with_multiple_predicates_on_the_same
         ),
         Not(bound_is_null_double_field),
     )
-    collector = _NullNaNUnmentionedTermsCollector()
+    collector = _NaNUnmentionedTermsCollector()
     collector.collect(bound_expr)
-    assert {t.ref().field.name for t in collector.null_unmentioned_bound_terms} == {
-        "float_field",
-        "string_field",
-    }
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
-    }
-    assert {t.ref().field.name for t in collector.is_null_or_not_bound_terms} == {
         "double_field",
     }
     assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
@@ -1089,13 +1099,16 @@ def test_expression_to_complementary_pyarrow(
         Not(bound_is_null_double_field),
     )
     result = _expression_to_complementary_pyarrow(bound_expr)
-    # Notice an isNan predicate on a str column is automatically converted to always false and removed from Or
-    # and thus will not appear in the pc.expr.
-    expected_repr = (
-        '<pyarrow.compute.Expression (((invert(((((string_field == "hello") and (float_field > 100)) '
-        "or ((is_nan(float_field) and (double_field == 0)) or (float_field > 100))) "
-        "and invert(is_null(double_field, {nan_is_null=false})))) "
-        "or is_null(float_field, {nan_is_null=false})) "
-        "or is_null(string_field, {nan_is_null=false})) or is_nan(double_field))>"
+    table = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5], type=pa.int32()),
+            "string_field": pa.array(["hello", "hello", "x", "x", None], type=pa.string()),
+            "float_field": pa.array([200.0, 50.0, float("nan"), 200.0, None], type=pa.float32()),
+            "double_field": pa.array([1.0, 1.0, 0.0, None, 1.0], type=pa.float64()),
+        }
     )
-    assert repr(result) == expected_repr
+    # The complement keeps exactly the rows where bound_expr is not true:
+    # 1 matches (float_field > 100), 3 matches (is_nan(float_field) and double_field == 0),
+    # 2 does not match, 4 does not match because double_field is null,
+    # and 5 evaluates to null because string_field and float_field are null.
+    assert table.filter(result)["id"].to_pylist() == [2, 4, 5]

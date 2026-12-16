@@ -16,6 +16,7 @@
 # under the License.
 import functools
 import operator
+from typing import cast
 
 import pyarrow as pa
 from pyarrow import Table as pyarrow_table
@@ -26,26 +27,44 @@ from pyiceberg.expressions import (
     BooleanExpression,
     EqualTo,
     In,
+    IsNull,
     Or,
 )
 
 
 def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpression:
     unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
+    filters: list[BooleanExpression]
 
     if len(join_cols) == 1:
-        return In(join_cols[0], unique_keys[0].to_pylist())
+        values = unique_keys[0].to_pylist()
+        filters = [IsNull(join_cols[0])] if None in values else []
+        if non_null_values := [v for v in values if v is not None]:
+            filters.append(In(join_cols[0], non_null_values))
     else:
         filters = [
-            functools.reduce(operator.and_, [EqualTo(col, row[col]) for col in join_cols]) for row in unique_keys.to_pylist()
+            functools.reduce(operator.and_, [IsNull(col) if row[col] is None else EqualTo(col, row[col]) for col in join_cols])
+            for row in unique_keys.to_pylist()
         ]
 
-        if len(filters) == 0:
-            return AlwaysFalse()
-        elif len(filters) == 1:
-            return filters[0]
-        else:
-            return Or(*filters)
+    if len(filters) == 0:
+        return AlwaysFalse()
+    elif len(filters) == 1:
+        return filters[0]
+    else:
+        return Or(*filters)
+
+
+def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str]) -> tuple[pa.Table, pa.Table]:
+    """Replace the key columns by integer codes, so that a join matches null keys with each other."""
+    source_keys: dict[str, pa.Array] = {}
+    target_keys: dict[str, pa.Array] = {}
+    for col in join_cols:
+        combined = pa.concat_arrays([source[col].combine_chunks(), target[col].combine_chunks()])
+        codes = cast(pa.DictionaryArray, pc.dictionary_encode(combined, null_encoding="encode")).indices
+        source_keys[col] = codes.slice(0, len(source))
+        target_keys[col] = codes.slice(len(source))
+    return pa.table(source_keys), pa.table(target_keys)
 
 
 def has_duplicate_rows(df: pyarrow_table, join_cols: list[str]) -> bool:
@@ -69,7 +88,7 @@ def _values_differ(
         )
 
     both_null = pc.and_(pc.is_null(source_values), pc.is_null(target_values))
-    return pc.invert(pc.or_(equal, both_null))
+    return cast(pa.Array | pa.ChunkedArray, pc.invert(pc.or_(equal, both_null)))
 
 
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
@@ -107,14 +126,13 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     # Step 1: Prepare source index with join keys and a marker index
     # Cast to target table schema, so we can do the join
     # See: https://github.com/apache/arrow/issues/37542
-    source_index = (
-        source_table.cast(target_table.schema)
-        .select(join_cols_set)
-        .append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
+    source_keys, target_keys = _null_safe_join_keys(
+        source_table.cast(target_table.schema).select(join_cols_set), target_table.select(join_cols_set), list(join_cols_set)
     )
+    source_index = source_keys.append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
 
     # Step 2: Prepare target index with join keys and a marker
-    target_index = target_table.select(join_cols_set).append_column(TARGET_INDEX_COLUMN_NAME, pa.array(range(len(target_table))))
+    target_index = target_keys.append_column(TARGET_INDEX_COLUMN_NAME, pa.array(range(len(target_table))))
 
     # Step 3: Perform an inner join to find which rows from source exist in target
     matching_indices = source_index.join(target_index, keys=list(join_cols_set), join_type="inner")
@@ -129,7 +147,7 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
             source_table.column(key).take(source_indices),
             target_table.column(key).take(target_indices),
         )
-        changed = column_changed if changed is None else pc.or_(changed, column_changed)
+        changed = column_changed if changed is None else cast(pa.Array | pa.ChunkedArray, pc.or_(changed, column_changed))
 
     # Step 5: Take rows from source table using the indices and cast to target schema
     if changed is not None and pc.any(changed).as_py():

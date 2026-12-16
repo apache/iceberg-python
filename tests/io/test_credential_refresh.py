@@ -18,17 +18,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import pickle
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from unittest import mock
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from botocore import UNSIGNED
+from botocore.awsrequest import AWSRequest
 from fsspec.implementations.memory import MemoryFile, MemoryFileSystem
 from pyarrow.fs import FSSpecHandler, PyFileSystem
 from requests_mock import Mocker
@@ -41,6 +44,7 @@ from pyiceberg.io import (
     FSSPEC_FILE_IO,
     PY_IO_IMPL,
     S3_ALLOW_DELAYED_OPEN,
+    S3_PROXY_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
     S3_SIGNER,
     FileIO,
@@ -193,6 +197,7 @@ def _load_table(
     enabled: bool = True,
     auth: Properties | None = None,
     catalog_properties: Properties | None = None,
+    remote_signing_config: dict[str, Any] | None = None,
 ) -> Table:
     requests_mock.get(
         CATALOG_URI + "v1/config",
@@ -205,6 +210,9 @@ def _load_table(
                 str(Capability.V1_UPDATE_TABLE),
                 str(Capability.V1_LOAD_CREDENTIALS),
                 str(Capability.V1_SUBMIT_TABLE_SCAN_PLAN),
+                str(Capability.V1_FETCH_TABLE_SCAN_PLAN),
+                str(Capability.V1_CANCEL_TABLE_SCAN_PLAN),
+                str(Capability.V1_TABLE_REMOTE_SIGN),
             ],
         },
     )
@@ -215,6 +223,7 @@ def _load_table(
             "metadata": {**metadata, "location": f"{backend.scheme}://warehouse/"},
             "config": config or {},
             "storage-credentials": [credential.model_dump() for credential in credentials],
+            "remote-signing-config": remote_signing_config,
         },
     )
     properties: Properties = {
@@ -333,6 +342,54 @@ def test_rotated_credentials_replace_optional_backend_properties(
         assert kwargs["client_kwargs"].get("endpoint_url") is None
     else:
         assert kwargs.get("endpoint_url") is None
+
+
+@pytest.mark.parametrize("backend", [("s3", FSSPEC_FILE_IO)], indirect=True)
+def test_table_remote_signer_keeps_endpoint_and_config_after_refresh(
+    backend: _Backend, clock: _Clock, requests_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]
+) -> None:
+    table = _load_table(
+        backend,
+        requests_mock,
+        example_table_metadata_with_snapshot_v1,
+        [backend.credential(clock)],
+        config={S3_SIGNER: "S3V4RestSigner"},
+        remote_signing_config={"headers": {"X-Sign-Context": ["table"]}, "properties": {"scope": "table"}},
+    )
+    with table.io.new_output(backend.location).create() as output_stream:
+        output_stream.write(b"content")
+
+    clock.now += 30
+    backend.storage.token = "rotated"
+    requests_mock.get(
+        TABLE_URI + "/credentials",
+        json={"storage-credentials": [backend.credential(clock, "rotated").model_dump()]},
+    )
+    restored = pickle.loads(pickle.dumps(table.io))
+    with restored.new_input(backend.location).open() as input_stream:
+        assert input_stream.read() == b"content"
+
+    uri = "https://warehouse.example/data/file"
+    signer = requests_mock.post(TABLE_URI + "/sign", json={"uri": uri, "headers": {"Authorization": ["signed"]}})
+    request = AWSRequest(method="GET", url=uri)
+    request.context["client_region"] = "us-east-1"
+    session = backend.storage.constructions[-1]["session"]
+    asyncio.run(
+        session.get_component("event_emitter").emit(
+            "before-sign.s3",
+            request=request,
+            signing_name="s3",
+            region_name="us-east-1",
+            signature_version=UNSIGNED,
+            request_signer=None,
+            operation_name="GetObject",
+        )
+    )
+
+    assert request.headers["Authorization"] == "signed"
+    assert signer.last_request is not None
+    assert signer.last_request.headers["X-Sign-Context"] == "table"
+    assert signer.last_request.json()["properties"] == {"scope": "table"}
 
 
 @pytest.mark.parametrize("backend", [("s3", FSSPEC_FILE_IO)], indirect=True)
@@ -499,13 +556,47 @@ def test_gcsfs_preserves_caller_owned_credentials_and_anonymous_mode(requests_mo
     assert requests_mock.call_count == 0
 
 
-@pytest.mark.parametrize("plan_id", [None, "Plan /?&=+#"])
+@pytest.mark.parametrize("backend", [("s3", ARROW_FILE_IO), ("s3", FSSPEC_FILE_IO)], indirect=True)
+def test_s3_java_proxy_setting_survives_credential_refresh(
+    backend: _Backend, clock: _Clock, requests_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]
+) -> None:
+    proxy = "http://proxy.example"
+    table = _load_table(
+        backend,
+        requests_mock,
+        example_table_metadata_with_snapshot_v1,
+        [backend.credential(clock)],
+        config={S3_PROXY_ENDPOINT: proxy},
+    )
+    with table.io.new_output(backend.location).create() as output_stream:
+        output_stream.write(b"content")
+
+    clock.now += 30
+    backend.storage.token = "rotated"
+    requests_mock.get(
+        TABLE_URI + "/credentials",
+        json={"storage-credentials": [backend.credential(clock, "rotated").model_dump()]},
+    )
+    with table.io.new_input(backend.location).open() as input_stream:
+        assert input_stream.read() == b"content"
+
+    for kwargs in backend.storage.constructions:
+        if backend.implementation == ARROW_FILE_IO:
+            assert kwargs["proxy_options"] == proxy
+        else:
+            assert kwargs["config_kwargs"]["proxies"] == {"http": proxy, "https": proxy}
+
+
+@pytest.mark.parametrize(
+    ("plan_id", "async_plan"), [(None, False), ("Plan /?&=+#", False), ("Plan /?&=+#", True)], ids=["no-id", "sync", "async"]
+)
 def test_scan_scoped_io_keeps_refresh_and_backend_configuration(
     backend: _Backend,
     clock: _Clock,
     requests_mock: Mocker,
     example_table_metadata_with_snapshot_v1: dict[str, Any],
     plan_id: str | None,
+    async_plan: bool,
 ) -> None:
     endpoint_key = "s3.endpoint" if backend.scheme == "s3" else "gcs.service.host"
     table = _load_table(
@@ -515,30 +606,39 @@ def test_scan_scoped_io_keeps_refresh_and_backend_configuration(
         [backend.credential(clock)],
         config={"scan-planning-mode": "server", endpoint_key: "http://storage.example"},
     )
-    requests_mock.post(
-        TABLE_URI + "/plan",
-        json={
-            "status": "completed",
-            **({"plan-id": plan_id} if plan_id is not None else {}),
-            "file-scan-tasks": [
-                {
-                    "data-file": {
-                        "spec-id": 0,
-                        "content": "data",
-                        "file-path": backend.location,
-                        "file-format": "parquet",
-                        "file-size-in-bytes": 1,
-                        "record-count": 1,
-                    }
+    plan_response = {
+        "status": "completed",
+        "file-scan-tasks": [
+            {
+                "data-file": {
+                    "spec-id": 0,
+                    "content": "data",
+                    "file-path": backend.location,
+                    "file-format": "parquet",
+                    "file-size-in-bytes": 1,
+                    "record-count": 1,
                 }
-            ],
-            "delete-files": [],
-            "plan-tasks": [],
-            "storage-credentials": [backend.credential(clock, "plan").model_dump()],
-        },
-    )
+            }
+        ],
+        "delete-files": [],
+        "plan-tasks": [],
+        "storage-credentials": [backend.credential(clock, "plan").model_dump()],
+    }
+    cancel = None
+    if plan_id is not None:
+        plan_uri = f"{TABLE_URI}/plan/{quote(plan_id, safe='')}"
+        cancel = requests_mock.delete(plan_uri, status_code=204)
+        if async_plan:
+            requests_mock.post(TABLE_URI + "/plan", json={"status": "submitted", "plan-id": plan_id})
+            requests_mock.get(plan_uri, json=plan_response)
+        else:
+            requests_mock.post(TABLE_URI + "/plan", json={**plan_response, "plan-id": plan_id})
+    else:
+        requests_mock.post(TABLE_URI + "/plan", json=plan_response)
     scan = table.scan()
     tasks = list(scan.plan_files())
+    if cancel is not None:
+        assert cancel.call_count == 1
     backend.storage.token = "plan"
     with scan.io.new_output(tasks[0].file.file_path).create() as output_stream:
         output_stream.write(b"scan scoped access")
