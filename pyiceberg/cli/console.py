@@ -571,12 +571,11 @@ def expire_snapshots(
     catalog, output = _catalog_and_output(ctx)
     table = catalog.load_table(identifier)
 
-    expire = table.maintenance.expire_snapshots()
-    if snapshot_ids:
-        expire = expire.by_ids([*snapshot_ids])
-    if older_than is not None:
-        expire = expire.older_than(older_than)
-    expire.commit()
+    with table.maintenance.expire_snapshots() as expire:
+        if snapshot_ids:
+            expire.by_ids([*snapshot_ids])
+        if older_than is not None:
+            expire.older_than(older_than)
 
     output.text(f"Expired snapshots on {identifier}")
 
