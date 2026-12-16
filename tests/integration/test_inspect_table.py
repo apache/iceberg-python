@@ -323,7 +323,7 @@ def test_inspect_entries(
     # Generate a DELETE entry
     tbl.overwrite(arrow_table_with_null)
 
-    def check_pyiceberg_df_equals_spark_df(df: pa.Table, spark_df: DataFrame) -> None:
+    def check_pyiceberg_df_equals_spark_df(df: pa.Table, spark_df: DataFrame, *, sort_rows: bool = False) -> None:
         assert df.column_names == [
             "status",
             "snapshot_id",
@@ -343,6 +343,15 @@ def test_inspect_entries(
 
         lhs = df.to_pandas()
         rhs = spark_df.toPandas()
+
+        if sort_rows:
+            # Row order is not guaranteed on either side
+            lhs["_sort_file_path"] = lhs["data_file"].map(lambda data_file: data_file["file_path"])
+            rhs["_sort_file_path"] = rhs["data_file"].map(lambda data_file: data_file["file_path"])
+            sort_columns = ["snapshot_id", "status", "_sort_file_path"]
+            lhs = lhs.sort_values(by=sort_columns).drop(columns="_sort_file_path").reset_index(drop=True)
+            rhs = rhs.sort_values(by=sort_columns).drop(columns="_sort_file_path").reset_index(drop=True)
+
         assert len(lhs) == len(rhs)
 
         for column in df.column_names:
@@ -401,6 +410,10 @@ def test_inspect_entries(
         df = tbl.inspect.entries(snapshot_id=snapshot.snapshot_id)
         spark_df = spark.sql(f"SELECT * FROM {identifier}.entries VERSION AS OF {snapshot.snapshot_id}")
         check_pyiceberg_df_equals_spark_df(df, spark_df)
+
+    df = tbl.inspect.all_entries()
+    spark_df = spark.table(f"{identifier}.all_entries")
+    check_pyiceberg_df_equals_spark_df(df, spark_df, sort_rows=True)
 
 
 @pytest.mark.integration
