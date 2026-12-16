@@ -24,7 +24,6 @@ import threading
 import uuid
 from collections.abc import Generator
 from copy import deepcopy
-from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -1396,7 +1395,7 @@ def test_update_namespace_properties_rejects_removing_owner_alone(hive_database:
     ],
 )
 def test_update_namespace_properties_rejects_clearing_comment_or_location(
-    hive_database: HiveDatabase, removals: set[str], updates: dict[str, Any], key: str
+    hive_database: HiveDatabase, removals: set[str], updates: dict[str, str | None], key: str
 ) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
