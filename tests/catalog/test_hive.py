@@ -17,6 +17,8 @@
 # pylint: disable=protected-access,redefined-outer-name
 import base64
 import copy
+import getpass
+import re
 import struct
 import sys
 import threading
@@ -40,6 +42,7 @@ from hive_metastore.ttypes import (
     LockState,
     MetaException,
     NoSuchObjectException,
+    PrincipalType,
     SerDeInfo,
     SkewedInfo,
     StorageDescriptor,
@@ -55,10 +58,14 @@ from pyiceberg.catalog.hive import (
     HIVE_KERBEROS_SERVICE_HOST,
     HIVE_KERBEROS_SERVICE_NAME,
     LOCK_CHECK_MAX_WAIT_TIME,
+    LOCK_CHECK_MAX_WAIT_TIME_MS,
     LOCK_CHECK_MIN_WAIT_TIME,
+    LOCK_CHECK_MIN_WAIT_TIME_MS,
     LOCK_CHECK_RETRIES,
     HiveCatalog,
+    SchemaToHiveConverter,
     _construct_hive_storage_descriptor,
+    _FailoverHiveClient,
     _HiveClient,
 )
 from pyiceberg.exceptions import (
@@ -70,7 +77,7 @@ from pyiceberg.exceptions import (
     WaitingForLockException,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, visit
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -96,6 +103,9 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    GeographyType,
+    GeometryType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -103,7 +113,9 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -284,6 +296,48 @@ def test_check_number_of_namespaces(table_schema_simple: Schema) -> None:
 
     with pytest.raises(ValueError):
         catalog.create_table("table", schema=table_schema_simple)
+
+
+@patch("time.time", MagicMock(return_value=12345))
+def test_create_table_uses_java_owner_property(
+    table_schema_with_all_types: Schema, hive_database: HiveDatabase, hive_table: HiveTable
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_table.return_value = None
+    catalog._client.__enter__().get_table.return_value = hive_table
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    catalog.create_table(
+        ("default", "table"), schema=table_schema_with_all_types, properties={"hive.metastore.table.owner": "javaberg"}
+    )
+
+    called_hive_table: HiveTable = catalog._client.__enter__().create_table.call_args[0][0]
+    assert called_hive_table.owner == "javaberg"
+    assert "hive.metastore.table.owner" not in called_hive_table.parameters
+
+
+@patch("time.time", MagicMock(return_value=12345))
+def test_create_table_prefers_native_owner_property(
+    table_schema_with_all_types: Schema, hive_database: HiveDatabase, hive_table: HiveTable
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_table.return_value = None
+    catalog._client.__enter__().get_table.return_value = hive_table
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    catalog.create_table(
+        ("default", "table"),
+        schema=table_schema_with_all_types,
+        properties={"owner": "native", "hive.metastore.table.owner": "javaberg"},
+    )
+
+    called_hive_table: HiveTable = catalog._client.__enter__().create_table.call_args[0][0]
+    assert called_hive_table.owner == "native"
+    assert "hive.metastore.table.owner" not in called_hive_table.parameters
 
 
 @pytest.mark.parametrize("hive2_compatible", [True, False])
@@ -644,6 +698,17 @@ def test_create_table_with_given_location_removes_trailing_slash(
     )
 
     assert metadata.model_dump() == expected.model_dump()
+
+
+@pytest.mark.parametrize(
+    "iceberg_type",
+    [TimestampNanoType(), TimestamptzNanoType(), GeometryType(), GeographyType()],
+    ids=["timestamp_ns", "timestamptz_ns", "geometry", "geography"],
+)
+def test_schema_to_hive_unsupported_type(iceberg_type: IcebergType) -> None:
+    schema = Schema(NestedField(field_id=1, name="col", field_type=iceberg_type, required=False))
+    with pytest.raises(TypeError, match=re.escape(f"Unsupported type for Hive: {iceberg_type}")):
+        visit(schema, SchemaToHiveConverter(hive2_compatible=False))
 
 
 @patch("time.time", MagicMock(return_value=12345))
@@ -1053,6 +1118,7 @@ def test_list_tables(hive_table: HiveTable) -> None:
     tbl3 = deepcopy(hive_table)
     tbl3.tableName = "table3"
     tbl3.dbName = "database"
+    assert tbl3.parameters is not None
     tbl3.parameters["table_type"] = "non_iceberg"
     tbl4 = deepcopy(hive_table)
     tbl4.tableName = "table4"
@@ -1152,6 +1218,51 @@ def test_create_database() -> None:
     )
 
 
+def test_create_database_with_java_owner() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace(
+        "default",
+        {
+            "hive.metastore.database.owner": "javaberg",
+            "hive.metastore.database.owner-type": "USER",
+            "property": "true",
+        },
+    )
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == "javaberg"
+    assert called_database.ownerType == PrincipalType.USER
+    assert called_database.parameters == {"property": "true"}
+
+
+def test_create_database_rejects_owner_type_without_owner() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+
+    with pytest.raises(ValueError, match="hive.metastore.database.owner-type requires hive.metastore.database.owner"):
+        catalog.create_namespace("default", {"hive.metastore.database.owner-type": "USER"})
+
+
+def test_create_database_rejects_lowercase_owner_type() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+
+    with pytest.raises(ValueError, match="Invalid hive.metastore.database.owner-type: group"):
+        catalog.create_namespace(
+            "default",
+            {
+                "hive.metastore.database.owner": "javaberg",
+                "hive.metastore.database.owner-type": "group",
+            },
+        )
+
+
 def test_create_database_already_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1173,6 +1284,24 @@ def test_load_namespace_properties(hive_database: HiveDatabase) -> None:
     assert catalog.load_namespace_properties("default2") == {"location": hive_database.locationUri, "test": "property"}
 
     catalog._client.__enter__().get_database.assert_called_with(name="default2")
+
+
+def test_load_namespace_properties_includes_owner(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.ownerName = "javaberg"
+    database.ownerType = PrincipalType.USER
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    assert catalog.load_namespace_properties("default2") == {
+        "location": database.locationUri,
+        "test": "property",
+        "hive.metastore.database.owner": "javaberg",
+        "hive.metastore.database.owner-type": "USER",
+    }
 
 
 def test_load_namespace_properties_does_not_exists() -> None:
@@ -1216,6 +1345,60 @@ def test_update_namespace_properties(hive_database: HiveDatabase) -> None:
             remote_dbname=None,
         ),
     )
+
+
+def test_update_namespace_properties_removes_owner(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.ownerName = "javaberg"
+    database.ownerType = PrincipalType.USER
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+    catalog._client.__enter__().alter_database.return_value = None
+
+    summary = catalog.update_namespace_properties(
+        namespace="default",
+        removals={"hive.metastore.database.owner", "hive.metastore.database.owner-type"},
+    )
+
+    assert set(summary.removed) == {"hive.metastore.database.owner", "hive.metastore.database.owner-type"}
+    assert summary.missing == []
+
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.ownerName == getpass.getuser()
+    assert altered_database.ownerType == PrincipalType.USER
+
+
+def test_update_namespace_properties_rejects_setting_owner_alone(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="has to be performed together or not at all"):
+        catalog.update_namespace_properties("default", updates={"hive.metastore.database.owner": "alice"})
+
+
+def test_update_namespace_properties_rejects_setting_owner_type_alone(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="has to be performed together or not at all"):
+        catalog.update_namespace_properties("default", updates={"hive.metastore.database.owner-type": "USER"})
+
+
+def test_update_namespace_properties_rejects_removing_owner_alone(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="has to be performed together or not at all"):
+        catalog.update_namespace_properties("default", removals={"hive.metastore.database.owner"})
 
 
 def test_update_namespace_properties_namespace_does_not_exists() -> None:
@@ -1344,6 +1527,36 @@ def test_hive_wait_for_lock() -> None:
     assert catalog._client.check_lock.call_count == 5
 
 
+def test_hive_lock_check_java_millisecond_properties() -> None:
+    catalog = HiveCatalog(
+        HIVE_CATALOG_NAME,
+        uri=HIVE_METASTORE_FAKE_URL,
+        **{
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
+        },
+    )
+
+    assert catalog._lock_check_min_wait_time == 0.1
+    assert catalog._lock_check_max_wait_time == 0.5
+
+
+def test_hive_lock_check_native_properties_take_precedence() -> None:
+    catalog = HiveCatalog(
+        HIVE_CATALOG_NAME,
+        uri=HIVE_METASTORE_FAKE_URL,
+        **{
+            LOCK_CHECK_MIN_WAIT_TIME: "1.5",
+            LOCK_CHECK_MIN_WAIT_TIME_MS: "100",
+            LOCK_CHECK_MAX_WAIT_TIME: "2.5",
+            LOCK_CHECK_MAX_WAIT_TIME_MS: "500",
+        },
+    )
+
+    assert catalog._lock_check_min_wait_time == 1.5
+    assert catalog._lock_check_max_wait_time == 2.5
+
+
 def test_create_hive_client_success() -> None:
     properties = {"uri": "thrift://localhost:10000", "ugi": "user"}
 
@@ -1395,6 +1608,27 @@ def test_create_hive_client_multiple_uris() -> None:
             ]
         )
         assert client is not None
+
+
+@pytest.mark.parametrize("reachable_first", [True, False])
+def test_create_hive_client_multiple_uris_skips_unreachable_uri(reachable_first: bool) -> None:
+    # Port 0 means pick any available port.
+    reachable = thrift.transport.TSocket.TServerSocket(port=0)
+    reachable.listen()
+    unreachable = thrift.transport.TSocket.TServerSocket(port=0)
+    unreachable.listen()
+    uris = [
+        f"thrift://localhost:{reachable.handle.getsockname()[1]}",
+        f"thrift://localhost:{unreachable.handle.getsockname()[1]}",
+    ]
+    unreachable.close()
+    properties = {"uri": ",".join(uris if reachable_first else reversed(uris))}
+
+    try:
+        with HiveCatalog._create_hive_client(properties):
+            pass
+    finally:
+        reachable.close()
 
 
 def test_create_hive_client_failure() -> None:
@@ -1481,6 +1715,44 @@ def test_kerberized_client_uses_fresh_transport_on_reuse(
             second_transport_id = id(client._transport)
 
         assert first_transport_id != second_transport_id
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")
+def test_kerberized_client_falls_back_after_failed_handshake(
+    kerberized_hive_metastore_fake_url: str,
+) -> None:
+    server = SaslServer(
+        # Port 0 means pick any available port.
+        socket=thrift.transport.TSocket.TServerSocket(port=0),
+        # Always return a message with status 4 (ERROR).
+        response=struct.pack(">BI", 4, 0),
+    )
+    server.start()
+    client = HiveCatalog._create_hive_client(
+        {"uri": f"thrift://localhost:{server.port},{kerberized_hive_metastore_fake_url}", HIVE_KERBEROS_AUTH: "true"}
+    )
+    assert isinstance(client, _FailoverHiveClient)
+    with (
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientStep",
+            return_value=None,
+        ),
+        patch(
+            "puresasl.mechanisms.kerberos.authGSSClientResponse",
+            return_value=base64.b64encode(b"Some Response"),
+        ),
+        patch(
+            "puresasl.mechanisms.GSSAPIMechanism.complete",
+            return_value=True,
+        ),
+    ):
+        try:
+            for _ in range(2):
+                with client:
+                    pass
+            assert not client._clients[0]._transport.isOpen()
+        finally:
+            server.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")

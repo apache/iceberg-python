@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import Callable
 from textwrap import dedent
 from typing import Any
 
@@ -22,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg.exceptions import ResolveError, ValidationError
+from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException
 from pyiceberg.schema import (
     Accessor,
     Schema,
@@ -54,7 +56,9 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UnknownType,
@@ -614,6 +618,33 @@ def test_prune_columns_string_full(table_schema_nested_with_struct_key_map: Sche
         schema_id=1,
         identifier_field_ids=[1],
     )
+
+
+def test_prune_columns_keeps_nested_identifier_field() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=10,
+            name="s",
+            field_type=StructType(
+                NestedField(field_id=11, name="x", field_type=IntegerType(), required=True),
+                NestedField(field_id=12, name="y", field_type=IntegerType(), required=False),
+            ),
+            required=True,
+        ),
+        NestedField(field_id=20, name="b", field_type=IntegerType(), required=False),
+        schema_id=1,
+        identifier_field_ids=[11],
+    )
+
+    # Selecting the struct keeps the nested identifier field, so it stays an identifier
+    assert prune_columns(schema, {10}, True).identifier_field_ids == [11]
+    assert schema.select("s").identifier_field_ids == [11]
+    # Selecting the identifier field itself also keeps it
+    assert prune_columns(schema, {11}, False).identifier_field_ids == [11]
+    # Pruning the identifier field away drops it from the identifier fields
+    assert prune_columns(schema, {20}, True).identifier_field_ids == []
+    # The struct is retained but the identifier field inside it is pruned away
+    assert prune_columns(schema, {12}, False).identifier_field_ids == []
 
 
 def test_prune_columns_list(table_schema_nested: Schema) -> None:
@@ -1406,6 +1437,85 @@ def test_detect_invalid_promotion_string_to_float(table_v2: Table) -> None:
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
+def test_update_column_allows_non_spec_promotions(table_v2: Table) -> None:
+    # Not valid promotions in the spec, but allowed on purpose, see promote()
+    for current_type, new_type in [(StringType(), BinaryType()), (BinaryType(), StringType()), (FixedType(16), UUIDType())]:
+        current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=current_type, required=False))
+        update = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", new_type)
+        assert update._apply().find_field("aCol").field_type == new_type
+
+    current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(15), required=False))
+    with pytest.raises(ValidationError, match=r"^Cannot change column type: aCol: fixed\[15\] -> uuid$"):
+        UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+
+
+@pytest.mark.parametrize(
+    "current_type, new_type, current_default, new_default",
+    [
+        (StringType(), BinaryType(), "2024", b"2024"),
+        (StringType(), BinaryType(), "abc", b"abc"),
+        (StringType(), BinaryType(), "\u00e9", b"\xc3\xa9"),
+        (BinaryType(), StringType(), b"hi", "hi"),
+    ],
+)
+def test_update_column_keeps_default_value_between_string_and_binary(
+    table_v3: Table, current_type: IcebergType, new_type: IcebergType, current_default: Any, new_default: Any
+) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1,
+            name="aCol",
+            field_type=current_type,
+            required=False,
+            initial_default=current_default,
+            write_default=current_default,
+        )
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", new_type)._apply()
+
+    field = applied.find_field("aCol")
+    assert field.field_type == new_type
+    assert field.initial_default == new_default
+    assert field.write_default == new_default
+
+
+@pytest.mark.parametrize(
+    "pending_update",
+    [
+        lambda update: update.rename_column("aCol", "bCol"),
+        lambda update: update.update_column("aCol", doc="a doc"),
+        lambda update: update.make_column_optional("aCol"),
+    ],
+    ids=["rename", "doc", "optional"],
+)
+def test_update_column_keeps_default_value_after_pending_update(
+    table_v3: Table, pending_update: Callable[[UpdateSchema], UpdateSchema]
+) -> None:
+    current_schema = Schema(
+        NestedField(field_id=1, name="aCol", field_type=StringType(), required=True, initial_default="ab", write_default="ab")
+    )
+
+    update = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema)
+    applied = pending_update(update).update_column("aCol", BinaryType())._apply()
+
+    field = applied.find_field(1)
+    assert field.field_type == BinaryType()
+    assert field.initial_default == b"ab"
+    assert field.write_default == b"ab"
+
+
+def test_update_column_rejects_binary_default_that_is_not_utf8(table_v3: Table) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1, name="aCol", field_type=BinaryType(), required=False, initial_default=b"\xff", write_default=b"\xff"
+        )
+    )
+
+    with pytest.raises(ValueError, match="is not valid UTF-8"):
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", StringType())
+
+
 # decimal(P,S) Fixed-point decimal; precision P, scale S -> Scale is fixed [1],
 # precision must be 38 or less
 def test_type_promote_decimal_to_fixed_scale_with_wider_precision(table_v2: Table) -> None:
@@ -1800,6 +1910,30 @@ def test_union_with_pa_schema(primitive_fields: NestedField, table_v2: Table) ->
     )
 
     assert new_schema == expected_schema
+
+
+def test_union_with_pa_schema_uses_table_format_version(table_v2: Table, table_v3: Table) -> None:
+    pa_schema = pa.schema(
+        [
+            pa.field("ts", pa.timestamp("ns"), nullable=True),
+            pa.field("tstz", pa.timestamp("ns", tz="UTC"), nullable=True),
+            pa.field("note", pa.null(), nullable=True),
+        ]
+    )
+
+    new_schema = UpdateSchema(transaction=Transaction(table_v3), schema=Schema()).union_by_name(pa_schema)._apply()
+
+    assert new_schema == Schema(
+        NestedField(field_id=1, name="ts", field_type=TimestampNanoType(), required=False),
+        NestedField(field_id=2, name="tstz", field_type=TimestamptzNanoType(), required=False),
+        NestedField(field_id=3, name="note", field_type=UnknownType(), required=False),
+    )
+
+    with pytest.raises(UnsupportedPyArrowTypeException, match=r"Column 'ts' has an unsupported type: timestamp\[ns\]"):
+        UpdateSchema(transaction=Transaction(table_v2), schema=Schema()).union_by_name(pa_schema)
+
+    with pytest.raises(UnsupportedPyArrowTypeException, match=r"Column 'ts' has an unsupported type: timestamp\[ns\]"):
+        UpdateSchema(transaction=Transaction(table_v3), schema=Schema()).union_by_name(pa_schema, format_version=2)
 
 
 def test_rename_struct_containing_identifier_field(table_v2: Table) -> None:

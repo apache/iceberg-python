@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import threading
+import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
@@ -147,8 +148,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
                 "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
             ],
         }
     )
@@ -182,6 +183,34 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     remove_update = next((u for u in updates if getattr(u, "action", None) == "remove-snapshots"), None)
     assert remove_update is not None
     assert remove_update.snapshot_ids == []
+
+
+def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that older_than reads a naive datetime, as datetime.now() returns it, in the local time zone."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on Windows")
+    EXPIRE_SNAPSHOT = 3051729675574597004
+    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot_ms = 1515100955770
+
+    table_v2.metadata = table_v2.metadata.model_copy(
+        update={"refs": {"main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch")}}
+    )
+
+    # A zone east of UTC, so reading local time as UTC moves the cutoff nine hours earlier
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        local_snapshot_time = datetime.fromtimestamp(expire_snapshot_ms / 1000)
+        for cutoff, expected in (
+            (local_snapshot_time - timedelta(minutes=1), set()),
+            (local_snapshot_time + timedelta(minutes=1), {EXPIRE_SNAPSHOT}),
+        ):
+            expire = table_v2.maintenance.expire_snapshots().older_than(cutoff)
+            assert expire._snapshot_ids_to_expire == expected
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_expire_snapshots_by_ids(table_v2: Table) -> None:
@@ -403,22 +432,25 @@ def test_expire_snapshots_concurrent_rollback_preserves_main(tmp_path_factory: p
     tmp_dir = tmp_path_factory.mktemp("iceberg_expire")
     warehouse = f"file://{tmp_dir.as_posix()}"
     cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
-    cat.create_namespace("ns")
-    t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
-    t.append(pa.table({"x": [1]}))
-    current_snapshot = t.current_snapshot()
-    assert current_snapshot is not None
-    s1 = current_snapshot.snapshot_id
-    t.append(pa.table({"x": [2]}))
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        current_snapshot = t.current_snapshot()
+        assert current_snapshot is not None
+        s1 = current_snapshot.snapshot_id
+        t.append(pa.table({"x": [2]}))
 
-    cat.load_table("ns.t").manage_snapshots().rollback_to_snapshot(s1).commit()
+        cat.load_table("ns.t").manage_snapshots().rollback_to_snapshot(s1).commit()
 
-    t.maintenance.expire_snapshots().by_id(s1).commit()
+        t.maintenance.expire_snapshots().by_id(s1).commit()
 
-    reloaded = cat.load_table("ns.t")
-    assert "main" in reloaded.metadata.refs
-    assert reloaded.metadata.refs["main"].snapshot_id == s1
-    assert reloaded.scan().to_arrow()["x"].to_pylist() == [1]
+        reloaded = cat.load_table("ns.t")
+        assert "main" in reloaded.metadata.refs
+        assert reloaded.metadata.refs["main"].snapshot_id == s1
+        assert reloaded.scan().to_arrow()["x"].to_pylist() == [1]
+    finally:
+        cat.engine.dispose()
 
 
 def test_expire_snapshots_stale_table_concurrent_append_and_tag_drop(tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -430,27 +462,30 @@ def test_expire_snapshots_stale_table_concurrent_append_and_tag_drop(tmp_path_fa
     tmp_dir = tmp_path_factory.mktemp("iceberg_expire_append")
     warehouse = f"file://{tmp_dir.as_posix()}"
     cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
-    cat.create_namespace("ns")
-    t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
-    t.append(pa.table({"x": [1]}))
-    s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
-    t.append(pa.table({"x": [2]}))
-    s2 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
-    t.manage_snapshots().create_tag(s2, "old_tag").commit()
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+        s2 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.manage_snapshots().create_tag(s2, "old_tag").commit()
 
-    # Concurrent writer appends to main and drops an unrelated tag
-    other = cat.load_table("ns.t")
-    other.append(pa.table({"x": [3]}))
-    other.manage_snapshots().remove_tag("old_tag").commit()
+        # Concurrent writer appends to main and drops an unrelated tag
+        other = cat.load_table("ns.t")
+        other.append(pa.table({"x": [3]}))
+        other.manage_snapshots().remove_tag("old_tag").commit()
 
-    # Stale handle expires s1 cleanly
-    t.maintenance.expire_snapshots().by_id(s1).commit()
+        # Stale handle expires s1 cleanly
+        t.maintenance.expire_snapshots().by_id(s1).commit()
 
-    reloaded = cat.load_table("ns.t")
-    assert reloaded.metadata.snapshot_by_id(s1) is None
-    assert "main" in reloaded.metadata.refs
-    assert "old_tag" not in reloaded.metadata.refs
-    assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert "main" in reloaded.metadata.refs
+        assert "old_tag" not in reloaded.metadata.refs
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    finally:
+        cat.engine.dispose()
 
 
 def test_expire_snapshots_concurrent_tag_on_expiring_snapshot(tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -462,20 +497,23 @@ def test_expire_snapshots_concurrent_tag_on_expiring_snapshot(tmp_path_factory: 
     tmp_dir = tmp_path_factory.mktemp("iceberg_expire_tag")
     warehouse = f"file://{tmp_dir.as_posix()}"
     cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
-    cat.create_namespace("ns")
-    t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
-    t.append(pa.table({"x": [1]}))
-    s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
-    t.append(pa.table({"x": [2]}))
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
 
-    cat.load_table("ns.t").manage_snapshots().create_tag(s1, "keep_s1").commit()
+        cat.load_table("ns.t").manage_snapshots().create_tag(s1, "keep_s1").commit()
 
-    t.maintenance.expire_snapshots().by_id(s1).commit()
+        t.maintenance.expire_snapshots().by_id(s1).commit()
 
-    reloaded = cat.load_table("ns.t")
-    assert "keep_s1" in reloaded.metadata.refs
-    assert reloaded.metadata.refs["keep_s1"].snapshot_id == s1
-    assert reloaded.metadata.snapshot_by_id(s1) is not None
+        reloaded = cat.load_table("ns.t")
+        assert "keep_s1" in reloaded.metadata.refs
+        assert reloaded.metadata.refs["keep_s1"].snapshot_id == s1
+        assert reloaded.metadata.snapshot_by_id(s1) is not None
+    finally:
+        cat.engine.dispose()
 
 
 def test_expire_snapshots_retries_on_in_flight_commit_failed(tmp_path_factory: pytest.TempPathFactory) -> None:
@@ -492,28 +530,32 @@ def test_expire_snapshots_retries_on_in_flight_commit_failed(tmp_path_factory: p
     db_uri = f"sqlite:///{(tmp_dir / 'catalog.db').as_posix()}"
     cat = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
     cat2 = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
-    cat.create_namespace("ns")
-    t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
-    t.append(pa.table({"x": [1]}))
-    s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
-    t.append(pa.table({"x": [2]}))
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
 
-    orig_commit_table = cat.commit_table
-    attempts = 0
+        orig_commit_table = cat.commit_table
+        attempts = 0
 
-    def flaky_commit_table(table, requirements, updates):  # type: ignore[no-untyped-def]
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            # Simulate an in-flight concurrent append after initial refresh
-            cat2.load_table("ns.t").append(pa.table({"x": [3]}))
-            raise CommitFailedException("Requirement failed: branch main has changed")
-        return orig_commit_table(table, requirements, updates)
+        def flaky_commit_table(table, requirements, updates):  # type: ignore[no-untyped-def]
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                # Simulate an in-flight concurrent append after initial refresh
+                cat2.load_table("ns.t").append(pa.table({"x": [3]}))
+                raise CommitFailedException("Requirement failed: branch main has changed")
+            return orig_commit_table(table, requirements, updates)
 
-    with patch.object(cat, "commit_table", side_effect=flaky_commit_table):
-        t.maintenance.expire_snapshots().by_id(s1).commit()
+        with patch.object(cat, "commit_table", side_effect=flaky_commit_table):
+            t.maintenance.expire_snapshots().by_id(s1).commit()
 
-    assert attempts == 2
-    reloaded = cat.load_table("ns.t")
-    assert reloaded.metadata.snapshot_by_id(s1) is None
-    assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+        assert attempts == 2
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    finally:
+        cat2.engine.dispose()
+        cat.engine.dispose()

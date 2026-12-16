@@ -41,11 +41,13 @@ from pyiceberg.view import View
 def catch_exception() -> Callable:  # type: ignore
     def decorator(func: Callable) -> Callable:  # type: ignore
         @wraps(func)
-        def wrapper(*args: Any, **kwargs: Any):  # type: ignore
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return func(*args, **kwargs)
             except Exception as e:
-                ctx: Context = click.get_current_context(silent=True)
+                ctx = click.get_current_context(silent=True)
+                if ctx is None:
+                    raise
                 _, output = _catalog_and_output(ctx)
                 output.exception(e)
                 ctx.exit(1)

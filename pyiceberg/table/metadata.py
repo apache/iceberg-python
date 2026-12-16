@@ -45,12 +45,12 @@ from pyiceberg.typedef import (
     IcebergRootModel,
     Properties,
 )
-from pyiceberg.types import NestedField, StructType, transform_dict_value_to_str
+from pyiceberg.types import IcebergType, NestedField, StructType, UnknownType, transform_dict_value_to_str
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import datetime_to_millis
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
 CURRENT_SNAPSHOT_ID = "current-snapshot-id"
 CURRENT_SCHEMA_ID = "current-schema-id"
@@ -117,6 +117,18 @@ def check_sort_orders(table_metadata: TableMetadata) -> TableMetadata:
                 return table_metadata
 
         raise ValidationError(f"default-sort-order-id {default_sort_order_id} can't be found in {sort_orders}")
+    return table_metadata
+
+
+def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetadataV3) -> TableMetadataV2 | TableMetadataV3:
+    """Check that no snapshot has a sequence number greater than last-sequence-number."""
+    for snapshot in table_metadata.snapshots:
+        sequence_number = snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER
+        if sequence_number > table_metadata.last_sequence_number:
+            raise ValidationError(
+                f"Invalid snapshot with sequence number {sequence_number} greater than last sequence number "
+                f"{table_metadata.last_sequence_number}"
+            )
     return table_metadata
 
 
@@ -298,6 +310,16 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Return a dict the partition specs this table."""
         return {spec.spec_id: spec for spec in self.partition_specs}
 
+    def _resolve_field_type(self, field_id: int) -> IcebergType:
+        """Resolve a field's type from the current schema or historical schemas."""
+        if field := self.schema()._lazy_id_to_field.get(field_id):
+            return field.field_type
+        # Historical partition specs may reference columns dropped in later schema evolutions.
+        for schema in reversed(self.schemas):
+            if field := schema._lazy_id_to_field.get(field_id):
+                return field.field_type
+        return UnknownType()
+
     def specs_struct(self, spec_ids: Iterable[int] | None = None) -> StructType:
         """Produce a struct of the combined PartitionSpecs.
 
@@ -316,13 +338,11 @@ class TableMetadataCommonFields(IcebergBaseModel):
         # Collect all the fields
         struct_fields = {field.field_id: field for spec in selected_specs for field in spec.fields}
 
-        schema = self.schema()
-
         nested_fields = []
         # Sort them by field_id in order to get a deterministic output
         for field_id in sorted(struct_fields):
             field = struct_fields[field_id]
-            source_type = schema.find_type(field.source_id)
+            source_type = self._resolve_field_type(field.source_id)
             result_type = field.transform.result_type(source_type)
             nested_fields.append(NestedField(field_id=field.field_id, name=field.name, type=result_type, required=False))
 
@@ -361,7 +381,9 @@ class TableMetadataCommonFields(IcebergBaseModel):
         return None
 
     def next_sequence_number(self) -> int:
-        return self.last_sequence_number + 1 if self.format_version > 1 else INITIAL_SEQUENCE_NUMBER
+        if isinstance(self, (TableMetadataV2, TableMetadataV3)):
+            return self.last_sequence_number + 1
+        return INITIAL_SEQUENCE_NUMBER
 
     def sort_order(self) -> SortOrder:
         """Get the current sort order for this table, or UNSORTED_SORT_ORDER if there is no sort order."""
@@ -380,7 +402,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
         # Snapshot field `sequence-number` should not be written for v1 metadata
-        if self.format_version == 1:
+        if isinstance(self, TableMetadataV1):
             return [snapshot.model_copy(update={"sequence_number": None}) for snapshot in snapshots]
         return snapshots
 
@@ -487,6 +509,16 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
             else:
                 data[PARTITION_SPECS] = [{"field-id": 0, "fields": ()}]
 
+        # In v1 the partition field ids were not tracked, but assigned sequentially from 1000 in each spec
+        for spec in data[PARTITION_SPECS]:
+            fields = spec[FIELDS]
+            missing = sum(1 for field in fields if field.get(FIELD_ID) is None)
+            if missing == len(fields):
+                for pos, field in enumerate(fields):
+                    field[FIELD_ID] = PARTITION_FIELD_ID_START + pos
+            elif missing:
+                raise ValueError(f"Cannot parse spec with missing field IDs: {missing} missing of {len(fields)} fields.")
+
         data[LAST_PARTITION_ID] = max(
             [field.get(FIELD_ID) for spec in data[PARTITION_SPECS] for field in spec[FIELDS]],
             default=PARTITION_FIELD_ID_START - 1,
@@ -560,6 +592,10 @@ class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
         return check_sort_orders(self)
 
     @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
+
+    @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
@@ -604,6 +640,10 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
         return check_sort_orders(self)
 
     @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
+
+    @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
@@ -622,7 +662,7 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     """An optional list of encryption keys used for table encryption."""
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Set custom serializer to leave out `encryption-keys` when it is empty."""
         serialized: dict[str, Any] = handler(self)
         if not self.encryption_keys:
@@ -668,7 +708,8 @@ def new_table_metadata(
 ) -> TableMetadata:
     from pyiceberg.table import TableProperties
 
-    # Remove format-version so it does not get persisted
+    # Remove format-version so it does not get persisted, without changing the caller's properties
+    properties = dict(properties)
     format_version = int(properties.pop(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION))
 
     schema.check_format_version_compatibility(format_version)
@@ -677,6 +718,8 @@ def new_table_metadata(
     fresh_schema = assign_fresh_schema_ids(schema)
     fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, schema, fresh_schema)
     fresh_sort_order = assign_fresh_sort_order_ids(sort_order, schema, fresh_schema)
+    fresh_partition_spec.check_compatible(fresh_schema)
+    fresh_sort_order.check_compatible(fresh_schema)
 
     if table_uuid is None:
         table_uuid = uuid.uuid4()

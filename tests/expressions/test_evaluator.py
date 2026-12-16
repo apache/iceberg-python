@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -48,6 +49,7 @@ from pyiceberg.expressions import (
     StartsWith,
 )
 from pyiceberg.expressions.visitors import (
+    IN_PREDICATE_LIMIT,
     ROWS_CANNOT_MATCH,
     ROWS_MIGHT_MATCH,
     ROWS_MIGHT_NOT_MATCH,
@@ -68,6 +70,7 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    StructType,
     TimestampType,
 )
 
@@ -679,6 +682,86 @@ def test_integer_in(schema_data_file: Schema, data_file: DataFile) -> None:
     assert should_read, "Should read: large in expression"
 
 
+def test_integer_in_above_limit(schema_data_file: Schema, data_file: DataFile) -> None:
+    below_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT - 1, INT_MIN_VALUE))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", below_lower)).eval(data_file)
+    assert not should_read, "Should not read: id below lower bound (max 29 < 30)"
+
+    above_upper = set(range(INT_MAX_VALUE + 1, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 2))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", above_upper)).eval(data_file)
+    assert not should_read, "Should not read: id above upper bound (min 80 > 79)"
+
+    equal_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE + 1))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", equal_lower)).eval(data_file)
+    assert should_read, "Should read: id equal to lower bound (max 30 == 30)"
+
+    equal_upper = set(range(INT_MAX_VALUE, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 1))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", equal_upper)).eval(data_file)
+    assert should_read, "Should read: id equal to upper bound (min 79 == 79)"
+
+    straddle = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MAX_VALUE + 2))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", straddle)).eval(data_file)
+    assert should_read, "Should read: id range overlaps bounds"
+
+    outside_both = {*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE), INT_MAX_VALUE + 1}
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", outside_both)).eval(data_file)
+    assert not should_read, "Should not read: no id between lower and upper bounds"
+
+    should_read = _InclusiveMetricsEvaluator(
+        schema_data_file, In("all_nulls", {str(i) for i in range(IN_PREDICATE_LIMIT + 1)})
+    ).eval(data_file)
+    assert not should_read, "Should skip: in on all nulls column"
+
+
+def test_integer_in_at_limit(schema_data_file: Schema, data_file: DataFile) -> None:
+    below_lower = set(range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE))
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", below_lower)).eval(data_file)
+    assert not should_read, "Should not read: id below lower bound (max 29 < 30)"
+
+    outside_both = {*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT + 1, INT_MIN_VALUE), INT_MAX_VALUE + 1}
+    should_read = _InclusiveMetricsEvaluator(schema_data_file, In("id", outside_both)).eval(data_file)
+    assert not should_read, "Should not read: no id between lower and upper bounds"
+
+
+def test_inclusive_in_reuses_evaluator_and_handles_partial_bounds(schema_data_file: Schema) -> None:
+    def _file_with_bounds(lower: int | None, upper: int | None) -> DataFile:
+        return DataFile.from_args(
+            file_path="file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=Record(),
+            record_count=10,
+            file_size_in_bytes=100,
+            value_counts={1: 10},
+            null_value_counts={1: 0},
+            lower_bounds={1: _to_byte_buffer(IntegerType(), lower)} if lower is not None else {},
+            upper_bounds={1: _to_byte_buffer(IntegerType(), upper)} if upper is not None else {},
+        )
+
+    with patch("pyiceberg.expressions.visitors.sorted", wraps=sorted, create=True) as mock_sorted:
+        evaluator = _InclusiveMetricsEvaluator(
+            schema_data_file,
+            Or(In("id", {10, 50, 90}), In("id", {200, 300})),
+        )
+        assert mock_sorted.call_count == 2, "Each In predicate should be sorted once at evaluator init"
+
+        assert not evaluator.eval(_file_with_bounds(0, 9)), "All literals above upper bound"
+        assert evaluator.eval(_file_with_bounds(10, 20)), "Matches lower bound"
+        assert not evaluator.eval(_file_with_bounds(11, 49)), "Literals straddle bounds with no overlap"
+        assert evaluator.eval(_file_with_bounds(40, 60)), "Matches interior literal"
+        assert evaluator.eval(_file_with_bounds(250, 300)), "Matches second In branch in Or"
+        assert not evaluator.eval(_file_with_bounds(301, 400)), "All literals below lower bound"
+        # Only upper bound present
+        assert not evaluator.eval(_file_with_bounds(None, 9)), "Smallest literal > upper bound"
+        assert evaluator.eval(_file_with_bounds(None, 10)), "Smallest literal == upper bound"
+        # Only lower bound present
+        assert evaluator.eval(_file_with_bounds(300, None)), "Largest literal == lower bound"
+        assert not evaluator.eval(_file_with_bounds(301, None)), "Largest literal < lower bound"
+        # Neither bound present
+        assert evaluator.eval(_file_with_bounds(None, None)), "No bounds cannot prune"
+
+        assert mock_sorted.call_count == 2, "Cached sorted literals should be reused across eval() calls"
+
+
 def test_integer_not_in(schema_data_file: Schema, data_file: DataFile) -> None:
     should_read = _InclusiveMetricsEvaluator(schema_data_file, NotIn("id", {INT_MIN_VALUE - 25, INT_MIN_VALUE - 24})).eval(
         data_file
@@ -912,6 +995,58 @@ def test_inclusive_metrics_evaluator_in(schema_data_file_nan: Schema, data_file_
 
     should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", (22, 25))).eval(data_file_nan)
     assert should_read, "Should match: overlap with upper bounds"
+
+
+def test_inclusive_metrics_evaluator_in_out_of_range_at_integer_bound() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    int_max = to_bytes(IntegerType(), 2147483647)
+    data_file = DataFile.from_args(
+        file_path="file_int_max.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=10,
+        file_size_in_bytes=1,
+        value_counts={1: 10},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 0},
+        lower_bounds={1: int_max},
+        upper_bounds={1: int_max},
+    )
+    # Only out-of-range literals: the file at the integer max must not match
+    assert not _InclusiveMetricsEvaluator(schema, In("x", {2147483648, 1})).eval(data_file)
+    assert not _StrictMetricsEvaluator(schema, In("x", {2147483648, 2147483649})).eval(data_file)
+    assert _StrictMetricsEvaluator(schema, Not(In("x", {2147483648, 1}))).eval(data_file)
+    # The legitimate max next to an out-of-range literal still matches
+    assert _InclusiveMetricsEvaluator(schema, In("x", {2147483647, 2147483648})).eval(data_file)
+    assert _InclusiveMetricsEvaluator(schema, Not(In("x", {2147483648, 2147483649}))).eval(data_file)
+
+
+def test_inclusive_metrics_evaluator_in_above_limit(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
+    below_seven = {float(i) for i in range(-IN_PREDICATE_LIMIT, 1)}
+    above_twenty_two = {float(i) for i in range(30, 30 + IN_PREDICATE_LIMIT + 1)}
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("all_nan", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all nan column doesn't contain number"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("max_nan", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all values are smaller than lower bound"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("max_nan", above_twenty_two)).eval(data_file_nan)
+    assert should_read, "Should match: upper bound is nan"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("min_max_nan", below_seven)).eval(data_file_nan)
+    assert should_read, "Should match: no visibility"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("all_nan_null_bounds", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all nan column doesn't contain number"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", below_seven)).eval(data_file_nan)
+    assert not should_read, "Should not match: all values are smaller than lower bound"
+
+    should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, In("some_nan_correct_bounds", above_twenty_two)).eval(
+        data_file_nan
+    )
+    assert not should_read, "Should not match: all values are larger than upper bound"
 
 
 def test_inclusive_metrics_evaluator_not_in(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
@@ -1252,6 +1387,37 @@ def test_strict_some_nulls(strict_data_file_schema: Schema, strict_data_file_2: 
     assert not should_read, "Should not match: equal on some nulls column"
 
 
+def test_strict_metrics_evaluator_nested_struct_field() -> None:
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "x", IntegerType(), required=False)), required=False),
+    )
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={3: 2},
+        null_value_counts={3: 0},
+        nan_value_counts=None,
+        lower_bounds={3: to_bytes(IntegerType(), 1)},
+        upper_bounds={3: to_bytes(IntegerType(), 1)},
+    )
+
+    for predicate in [
+        GreaterThan("s.x", 0),
+        GreaterThanOrEqual("s.x", 1),
+        LessThan("s.x", 2),
+        LessThanOrEqual("s.x", 1),
+        EqualTo("s.x", 1),
+        NotEqualTo("s.x", 0),
+        In("s.x", {1, 2}),
+        NotIn("s.x", {0, 2}),
+    ]:
+        assert _StrictMetricsEvaluator(schema, predicate).eval(data_file) == ROWS_MUST_MATCH
+
+
 def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     data_file = DataFile.from_args(
@@ -1272,6 +1438,40 @@ def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> N
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5, 6})).eval(data_file)
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-null value is 5"
+
+
+def test_strict_in_does_not_match_zero_with_other_sign() -> None:
+    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
+
+    for zero, other_zero in [(0.0, -0.0), (-0.0, 0.0)]:
+        data_file = DataFile.from_args(
+            file_path="file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition={},
+            record_count=1,
+            file_size_in_bytes=1,
+            value_counts={1: 1},
+            null_value_counts={1: 0},
+            nan_value_counts={1: 0},
+            lower_bounds={1: to_bytes(DoubleType(), zero)},
+            upper_bounds={1: to_bytes(DoubleType(), zero)},
+        )
+
+        should_read = _StrictMetricsEvaluator(schema, In("x", {other_zero, 5.0})).eval(data_file)
+        assert should_read == ROWS_MIGHT_NOT_MATCH, f"Should not match: {zero} is not in {{{other_zero}, 5.0}}"
+
+        should_read = _StrictMetricsEvaluator(schema, In("x", {zero, 5.0})).eval(data_file)
+        assert should_read == ROWS_MUST_MATCH, f"Should match: {zero} is in {{{zero}, 5.0}}"
+
+
+def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))
+    tbl.append(pa.table({"x": pa.array([0.0], pa.float64())}))
+
+    tbl.delete(In("x", {-0.0, 5.0}))
+
+    assert tbl.scan().to_arrow()["x"].to_pylist() == [0.0]
 
 
 def test_strict_not_equal_and_not_in_with_all_nulls() -> None:
@@ -1361,6 +1561,31 @@ def test_strict_not_equal_and_not_in_with_mixed_nans_and_matching_bounds(field_t
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5.0, 6.0})).eval(data_file)
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-NaN value is 5.0"
+
+
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+def test_strict_not_in_with_nan_upper_bound(field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "x", field_type, required=False))
+    # Column contains {1.0, NaN}: min is 1.0, max is NaN (NaN sorts greatest).
+    # The non-NaN row 1.0 is in the literal set, so the file cannot be proven
+    # to fully match NotIn, even though the NaN count is known.
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 1},
+        lower_bounds={1: to_bytes(field_type, 1.0)},
+        upper_bounds={1: to_bytes(field_type, float("nan"))},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, NotIn("x", {1.0, 2.0})).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, (
+        "NaN upper bound makes the bounds unusable: the non-NaN row 1.0 is in the literal set"
+    )
 
 
 @pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])

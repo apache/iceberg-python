@@ -710,8 +710,11 @@ class SetPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundSetPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
-        literal_set = self.literals
-        return self.as_bound(bound_term, {lit.to(bound_term.ref().field.field_type) for lit in literal_set})  # type: ignore
+        field_type = bound_term.ref().field.field_type
+        # Drop AboveMax/BelowMin before building the set: sentinels carry the
+        # type max/min as their value and compare equal to the real max/min.
+        converted = (lit.to(field_type) for lit in self.literals)
+        return self.as_bound(bound_term, {lit for lit in converted if not isinstance(lit, (AboveMax, BelowMin))})  # type: ignore
 
     def __str__(self) -> str:
         """Return the string representation of the SetPredicate class."""
