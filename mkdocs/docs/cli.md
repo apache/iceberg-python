@@ -289,8 +289,12 @@ Expire snapshots from table metadata by snapshot ID, by timestamp, or both (unde
 
 ```sh
 ➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207000
-Expired snapshots on nyc.taxis
+Snapshot with ID 5937117119577207000 is protected and cannot be expired.
+```
 
+To expire older, unprotected snapshots by ID or by timestamp:
+
+```sh
 ➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 1111111111111111111 --snapshot-id 2222222222222222222
 Expired snapshots on nyc.taxis
 

@@ -89,42 +89,41 @@ def test_expire_snapshots_by_id(catalog: InMemoryCatalog) -> None:
     assert [s.snapshot_id for s in reloaded.metadata.snapshots] == [snapshot_ids[3]]
 
 
-def test_expire_snapshots_older_than(catalog: InMemoryCatalog) -> None:
+@pytest.mark.parametrize(
+    "older_than_arg",
+    [
+        (datetime.now() + timedelta(days=1)).replace(microsecond=0).isoformat(),
+        (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0).isoformat(),
+        (datetime.now() + timedelta(days=1)).replace(microsecond=0).strftime("%Y-%m-%d"),
+    ],
+    ids=["naive_iso", "utc_z", "utc_offset", "date_only"],
+)
+def test_expire_snapshots_older_than(catalog: InMemoryCatalog, older_than_arg: str) -> None:
     catalog.create_namespace(TEST_TABLE_NAMESPACE)
-    future_local = (datetime.now() + timedelta(days=1)).replace(microsecond=0)
-    future_utc = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
-    formats = [
-        future_local.isoformat(),
-        future_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        future_utc.isoformat(),
-        future_local.strftime("%Y-%m-%d"),
-    ]
+    table = catalog.create_table(identifier=TEST_TABLE_IDENTIFIER, schema=TEST_TABLE_SCHEMA)
+    arrow_table = pa.Table.from_pylist([{"x": 1, "y": 2, "z": 3}], schema=table.schema().as_arrow())
+
+    snapshot_ids = []
+    for _ in range(3):
+        table.append(arrow_table)
+        current = table.current_snapshot()
+        assert current is not None
+        snapshot_ids.append(current.snapshot_id)
+
+    table.manage_snapshots().create_tag(snapshot_ids[0], "keep_tag").commit()
 
     runner = CliRunner()
-    for idx, older_than_arg in enumerate(formats):
-        identifier = ("default", f"my_table_{idx}")
-        table = catalog.create_table(identifier=identifier, schema=TEST_TABLE_SCHEMA)
-        arrow_table = pa.Table.from_pylist([{"x": 1, "y": 2, "z": 3}], schema=table.schema().as_arrow())
+    past_result = runner.invoke(run, ["expire-snapshots", "default.my_table", "--older-than", "2024-01-01T00:00:00Z"])
+    assert past_result.exit_code == 0
+    assert [s.snapshot_id for s in catalog.load_table(TEST_TABLE_IDENTIFIER).metadata.snapshots] == snapshot_ids
 
-        snapshot_ids = []
-        for _ in range(3):
-            table.append(arrow_table)
-            current = table.current_snapshot()
-            assert current is not None
-            snapshot_ids.append(current.snapshot_id)
+    result = runner.invoke(run, ["expire-snapshots", "default.my_table", "--older-than", older_than_arg])
+    assert result.exit_code == 0
+    assert result.output == "Expired snapshots on default.my_table\n"
 
-        table.manage_snapshots().create_tag(snapshot_ids[0], "keep_tag").commit()
-
-        past_result = runner.invoke(run, ["expire-snapshots", f"default.my_table_{idx}", "--older-than", "2024-01-01T00:00:00Z"])
-        assert past_result.exit_code == 0
-        assert [s.snapshot_id for s in catalog.load_table(identifier).metadata.snapshots] == snapshot_ids
-
-        result = runner.invoke(run, ["expire-snapshots", f"default.my_table_{idx}", "--older-than", older_than_arg])
-        assert result.exit_code == 0
-        assert result.output == f"Expired snapshots on default.my_table_{idx}\n"
-
-        remaining = [s.snapshot_id for s in catalog.load_table(identifier).metadata.snapshots]
-        assert remaining == [snapshot_ids[0], snapshot_ids[2]]
+    remaining = [s.snapshot_id for s in catalog.load_table(TEST_TABLE_IDENTIFIER).metadata.snapshots]
+    assert remaining == [snapshot_ids[0], snapshot_ids[2]]
 
 
 def test_expire_snapshots_by_id_and_older_than(catalog: InMemoryCatalog) -> None:
