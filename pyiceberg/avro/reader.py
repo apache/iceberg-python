@@ -347,7 +347,7 @@ class StructReader(Reader):
                 reading_callbacks.append((None, field.skip))
 
         self._field_reader_functions = tuple(reading_callbacks)
-        self._hash = hash(self._field_reader_functions)
+        self._hash = hash((self._field_reader_functions, self.struct))
         self._max_pos = 1 + max_pos
         self._positions = _field_id_positions(struct)
 
@@ -371,7 +371,9 @@ class StructReader(Reader):
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the StructReader class."""
         return (
-            self.field_readers == other.field_readers and self.create_struct == other.create_struct
+            self.field_readers == other.field_readers
+            and self.create_struct == other.create_struct
+            and self.struct == other.struct
             if isinstance(other, StructReader)
             else False
         )

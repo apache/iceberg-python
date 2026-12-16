@@ -351,6 +351,9 @@ def test_resolver_temporal_initial_value_reads_like_stored_value(decoder_class: 
 
 def test_resolve_writer() -> None:
     actual = resolve_writer(record_schema=MANIFEST_ENTRY_SCHEMAS[2], file_schema=MANIFEST_ENTRY_SCHEMAS[1])
+    v2_df = MANIFEST_ENTRY_SCHEMAS[2].as_struct().fields[4].field_type
+    v1_df = MANIFEST_ENTRY_SCHEMAS[1].as_struct().fields[2].field_type
+    assert isinstance(v2_df, StructType) and isinstance(v1_df, StructType)
     expected = StructWriter(
         (
             (0, IntegerWriter()),
@@ -361,7 +364,7 @@ def test_resolve_writer() -> None:
                     (
                         (1, StringWriter()),
                         (2, StringWriter()),
-                        (3, StructWriter(())),
+                        (3, StructWriter((), record_struct=StructType(), file_struct=StructType())),
                         (4, IntegerWriter()),
                         (5, IntegerWriter()),
                         (None, DefaultWriter(writer=IntegerWriter(), value=67108864)),
@@ -374,10 +377,14 @@ def test_resolve_writer() -> None:
                         (12, OptionWriter(option=BinaryWriter())),
                         (13, OptionWriter(option=ListWriter(element_writer=IntegerWriter()))),
                         (15, OptionWriter(option=IntegerWriter())),
-                    )
+                    ),
+                    record_struct=v2_df,
+                    file_struct=v1_df,
                 ),
             ),
-        )
+        ),
+        record_struct=MANIFEST_ENTRY_SCHEMAS[2].as_struct(),
+        file_struct=MANIFEST_ENTRY_SCHEMAS[1].as_struct(),
     )
 
     assert actual == expected
@@ -394,49 +401,58 @@ def test_resolve_writer_promotion() -> None:
 
 
 def test_writer_ordering() -> None:
-    actual = resolve_writer(
-        record_schema=Schema(
-            NestedField(field_id=1, name="str", type=StringType(), required=True),
-            NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
-        ),
-        file_schema=Schema(
-            NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
-            NestedField(field_id=1, name="str", type=StringType(), required=True),
-        ),
+    record_schema = Schema(
+        NestedField(field_id=1, name="str", type=StringType(), required=True),
+        NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
     )
+    file_schema = Schema(
+        NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
+        NestedField(field_id=1, name="str", type=StringType(), required=True),
+    )
+    actual = resolve_writer(record_schema=record_schema, file_schema=file_schema)
 
-    expected = StructWriter(((1, DoubleWriter()), (0, StringWriter())))
+    expected = StructWriter(
+        ((1, DoubleWriter()), (0, StringWriter())),
+        record_struct=record_schema.as_struct(),
+        file_struct=file_schema.as_struct(),
+    )
 
     assert actual == expected
 
 
 def test_writer_one_more_field() -> None:
-    actual = resolve_writer(
-        record_schema=Schema(
-            NestedField(field_id=3, name="bool", type=BooleanType(), required=True),
-            NestedField(field_id=1, name="str", type=StringType(), required=True),
-            NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
-        ),
-        file_schema=Schema(
-            NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
-            NestedField(field_id=1, name="str", type=StringType(), required=True),
-        ),
+    record_schema = Schema(
+        NestedField(field_id=3, name="bool", type=BooleanType(), required=True),
+        NestedField(field_id=1, name="str", type=StringType(), required=True),
+        NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
     )
+    file_schema = Schema(
+        NestedField(field_id=2, name="dbl", type=DoubleType(), required=True),
+        NestedField(field_id=1, name="str", type=StringType(), required=True),
+    )
+    actual = resolve_writer(record_schema=record_schema, file_schema=file_schema)
 
-    expected = StructWriter(((2, DoubleWriter()), (1, StringWriter())))
+    expected = StructWriter(
+        ((2, DoubleWriter()), (1, StringWriter())),
+        record_struct=record_schema.as_struct(),
+        file_struct=file_schema.as_struct(),
+    )
 
     assert actual == expected
 
 
 def test_writer_missing_optional_in_read_schema() -> None:
-    actual = resolve_writer(
-        record_schema=Schema(),
-        file_schema=Schema(
-            NestedField(field_id=1, name="str", type=StringType(), required=False),
-        ),
+    record_schema = Schema()
+    file_schema = Schema(
+        NestedField(field_id=1, name="str", type=StringType(), required=False),
     )
+    actual = resolve_writer(record_schema=record_schema, file_schema=file_schema)
 
-    expected = StructWriter(field_writers=((None, OptionWriter(option=StringWriter())),))
+    expected = StructWriter(
+        field_writers=((None, OptionWriter(option=StringWriter())),),
+        record_struct=record_schema.as_struct(),
+        file_struct=file_schema.as_struct(),
+    )
 
     assert actual == expected
 

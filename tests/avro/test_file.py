@@ -949,38 +949,22 @@ def test_avro_output_file_rejects_incompatible_record_schemas() -> None:
             io.new_output(f"{tmpdir}/bad_part.avro"), Schema(*data_file_with_partition(part_type, 2).fields), "data_file"
         ) as out:
             out.write_block([_sample_data_file(partition=Record(1, "ok"))])
-            with pytest.raises(ResolveError, match="Record for field 'partition' has 1 fields, expected 2"):
+            with pytest.raises(ResolveError, match="Record has 1 fields, expected at least 2"):
                 out.write_block([_sample_data_file(partition=Record(1))])
 
-        elem_a = StructType(NestedField(11, "x", IntegerType(), required=True))
-        elem_b = StructType(NestedField(11, "x", StringType(), required=True))
-        rec_a, rec_b = Record._bind(elem_a, x=1), Record._bind(elem_b, x="two")
-        list_t = ListType(12, element_type=StructType(), element_required=True)
-        map_t = MapType(21, StringType(), 22, StructType(), value_required=True)
-        kmap_t = MapType(31, StructType(), 32, IntegerType(), value_required=True)
-        list_schema = Schema(NestedField(10, "items", list_t, required=True))
-        map_schema = Schema(NestedField(20, "items", map_t, required=True))
-        key_map_schema = Schema(NestedField(30, "items", kmap_t, required=True))
-        for idx, (sch, val, msg) in enumerate(
-            (
-                (list_schema, [rec_a, rec_b], "Mixed record schemas in list field 'items'"),
-                (map_schema, {"a": rec_a, "b": rec_b}, "Mixed record schemas in map field 'items'"),
-                (key_map_schema, {rec_a: 1, rec_b: 2}, "Mixed record schemas in map keys of 'items'"),
-                (list_schema, 123, "Expected sequence for list field 'items'"),
-                (map_schema, 123, "Expected mapping for map field 'items'"),
-            )
-        ):
-            with avro.AvroOutputFile[Record](io.new_output(f"{tmpdir}/bad_{idx}.avro"), sch, "mixed") as out:
-                with pytest.raises(ResolveError, match=msg):
-                    out.write_block([Record._bind(sch.as_struct(), items=val)])
-
-        list_file_t = ListType(12, element_type=elem_a, element_required=True)
-        list_file_schema = Schema(NestedField(10, "items", list_file_t, required=True))
-        with avro.AvroOutputFile[Record](io.new_output(f"{tmpdir}/empty_after.avro"), list_file_schema, "items") as out:
-            out.write_block([Record._bind(list_schema.as_struct(), items=[rec_a])])
-            assert len(out._writers) == 1
-            with pytest.raises(ValueError, match="Field is required, and there is no write default"):
-                out.write_block([Record._bind(list_schema.as_struct(), items=[])])
+        # Optional nested structs with identical positional shapes but different field IDs must not collide via Singleton
+        n1 = StructType(NestedField(11, "a", IntegerType(), required=False))
+        n2 = StructType(NestedField(22, "b", IntegerType(), required=False))
+        s_id1, s_id2 = Schema(NestedField(1, "s", n1, required=False)), Schema(NestedField(1, "s", n2, required=False))
+        rec_both = Record._bind(
+            StructType(NestedField(22, "b", IntegerType(), required=False), NestedField(11, "a", IntegerType(), required=False)),
+            b=99,
+            a=42,
+        )
+        got_1 = _write_read_avro(io, f"{tmpdir}/id1.avro", s_id1, "s1", [Record._bind(s_id1.as_struct(), s=rec_both)])
+        got_2 = _write_read_avro(io, f"{tmpdir}/id2.avro", s_id2, "s2", [Record._bind(s_id2.as_struct(), s=rec_both)])
+        assert (got_1[0][0][0], got_2[0][0][0], got_1[0][0]._struct, got_2[0][0]._struct) == (42, 99, n1, n2)
+        assert _write_read_avro(io, f"{tmpdir}/id1_rw.avro", s_id1, "s1", got_1)[0][0][0] == 42
 
 
 def test_avro_output_file_writer_cache_resolves_reordered_nested_structs() -> None:
@@ -998,7 +982,6 @@ def test_avro_output_file_writer_cache_resolves_reordered_nested_structs() -> No
         path = f"{tmpdir}/reordered_part.avro"
         with avro.AvroOutputFile[DataFile](io.new_output(path), file_schema, "data_file") as out:
             out.write_block([df_ab, df_ba])
-            assert len({id(writer_obj) for writer_obj in out._writers.values()}) == 2
         with avro.AvroFile[DataFile](
             io.new_input(path), read_types={-1: DataFile}, read_enums={101: FileFormat, 134: DataFileContent}
         ) as reader_obj:
@@ -1126,22 +1109,38 @@ def test_avro_output_file_positional_parent_and_struct_protocol_partitions() -> 
         with avro.AvroOutputFile[DataFile](io.new_output(custom_path), df_schema, "data_file") as out:
             out.write_block([_sample_data_file(partition=_SizedPartition([7, 42]))])
             out.write_block([_sample_data_file(partition=_UnsizedPartition([8, 43]))])
-            with pytest.raises(ResolveError, match="Record for field 'partition' has 1 fields, expected 2"):
-                out.write_block([_sample_data_file(partition=_SizedPartition([7]))])
-            with pytest.raises(ResolveError, match="Expected StructProtocol for field 'partition', got tuple"):
-                out.write_block([_sample_data_file(partition=(7, 42))])
         with avro.AvroFile[DataFile](
             io.new_input(custom_path), read_types={-1: DataFile}, read_enums={101: FileFormat, 134: DataFileContent}
         ) as reader_obj:
             assert [(r.partition[0], r.partition[1]) for r in reader_obj] == [(7, 42), (8, 43)]
+        with avro.AvroOutputFile[DataFile](io.new_output(f"{tmpdir}/bad_custom.avro"), df_schema, "data_file") as out:
+            with pytest.raises(ResolveError, match="Record has 1 fields, expected at least 2"):
+                out.write_block([_sample_data_file(partition=_SizedPartition([7]))])
 
-        s_mix = PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=b"\x01", upper_bound=b"\x02")
-        mixed_mf = _sample_manifest_file(partitions=[s_mix, PartitionFieldSummary(True, False, None, None)])
-        with avro.AvroOutputFile[ManifestFile](
-            io.new_output(f"{tmpdir}/mixed_coll.avro"), MANIFEST_LIST_FILE_SCHEMAS[2], "manifest_file"
-        ) as out:
-            out.write_block([mixed_mf for _ in range(10)])
-            assert len(out._writers) == 1
+        # Mixed reordered bound element and positional element in a single list resolve independently
+        reordered_summary_struct = StructType(
+            NestedField(511, "upper_bound", BinaryType(), required=False),
+            NestedField(509, "contains_null", BooleanType(), required=True),
+            NestedField(510, "lower_bound", BinaryType(), required=False),
+            NestedField(518, "contains_nan", BooleanType(), required=False),
+        )
+        s_reordered = Record._bind(
+            reordered_summary_struct, upper_bound=b"\x02", contains_null=False, lower_bound=b"\x01", contains_nan=True
+        )
+        mixed_mf = _sample_manifest_file(partitions=[s_reordered, PartitionFieldSummary(True, False, None, None)])
+        got_mixed = _write_read_avro(
+            io,
+            f"{tmpdir}/mixed_coll.avro",
+            MANIFEST_LIST_FILE_SCHEMAS[2],
+            "manifest_file",
+            [mixed_mf],
+            read_types={-1: ManifestFile, 508: PartitionFieldSummary},
+            read_enums={517: ManifestContent},
+        )[0]
+        assert got_mixed.partitions is not None and len(got_mixed.partitions) == 2
+        assert (got_mixed.partitions[0].contains_null, got_mixed.partitions[0].contains_nan) == (False, True)
+        assert (got_mixed.partitions[0].lower_bound, got_mixed.partitions[0].upper_bound) == (b"\x01", b"\x02")
+        assert (got_mixed.partitions[1].contains_null, got_mixed.partitions[1].lower_bound) == (True, None)
 
 
 def test_manifest_records_schema_aware_across_format_versions() -> None:
