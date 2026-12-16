@@ -47,7 +47,6 @@ from pyparsing import (
     infix_notation,
     one_of,
     opAssoc,
-    sgl_quoted_string,
 )
 from pyparsing.common import pyparsing_common as common
 
@@ -118,7 +117,7 @@ def _(result: ParseResults) -> Reference:
 
 
 boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
-string = sgl_quoted_string.set_name("a quoted string")
+string = QuotedString("'", esc_quote="''", unquote_results=True, convert_whitespace_escapes=False).set_name("a quoted string")
 decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
@@ -139,7 +138,7 @@ def _(result: ParseResults) -> Literal[bool]:
 
 @string.set_parse_action
 def _(result: ParseResults) -> Literal[str]:
-    return StringLiteral(result[0][1:-1].replace("''", "'"))
+    return StringLiteral(result[0])
 
 
 @decimal.set_parse_action
