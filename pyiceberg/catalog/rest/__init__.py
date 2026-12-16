@@ -23,8 +23,10 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum, StrEnum
 from types import TracebackType
@@ -541,9 +543,33 @@ _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 _TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
 
-# Monotonic deadline after which the Idempotency-Key of the request in flight must not be reused.
-# Set by `_RetryTimeoutHTTPAdapter.send` for keyed requests and read by `_IdempotencyKeyLifetimeRetry`.
-_IDEMPOTENCY_KEY_DEADLINE: ContextVar[float | None] = ContextVar("_IDEMPOTENCY_KEY_DEADLINE", default=None)
+
+@dataclass(frozen=True, slots=True)
+class _RetryContext:
+    idempotency_key_deadline: float | None = None
+
+    @classmethod
+    def for_request(
+        cls,
+        request: PreparedRequest,
+        idempotency_key_lifetime: timedelta | None,
+    ) -> _RetryContext | None:
+        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
+            return None
+        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+
+
+# Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
+_RETRY_CONTEXT: ContextVar[_RetryContext | None] = ContextVar("_RETRY_CONTEXT", default=None)
+
+
+@contextmanager
+def _retry_context(ctx: _RetryContext | None) -> Generator[None, None, None]:
+    token = _RETRY_CONTEXT.set(ctx)
+    try:
+        yield
+    finally:
+        _RETRY_CONTEXT.reset(token)
 
 
 def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
@@ -581,7 +607,8 @@ class _IdempotencyKeyLifetimeRetry(Retry):
         _stacktrace: TracebackType | None = None,
     ) -> Self:
         new_retry = super().increment(method, url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace)
-        deadline = _IDEMPOTENCY_KEY_DEADLINE.get()
+        ctx = _RETRY_CONTEXT.get()
+        deadline = ctx.idempotency_key_deadline if ctx is not None else None
         if deadline is not None and time.monotonic() + new_retry._max_sleep(response) >= deadline:
             # Same as running out of retries: urllib3 returns the last response (raise_on_status=False)
             # so `_handle_non_200_response` raises the typed error, or re-raises the connection error.
@@ -627,14 +654,15 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        resolved_timeout = cast(float | tuple[float, float] | tuple[float, None] | None, timeout)
-        if self._idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
-            return super().send(request, stream=stream, timeout=resolved_timeout, verify=verify, cert=cert, proxies=proxies)
-        token = _IDEMPOTENCY_KEY_DEADLINE.set(time.monotonic() + self._idempotency_key_lifetime.total_seconds())
-        try:
-            return super().send(request, stream=stream, timeout=resolved_timeout, verify=verify, cert=cert, proxies=proxies)
-        finally:
-            _IDEMPOTENCY_KEY_DEADLINE.reset(token)
+        with _retry_context(_RetryContext.for_request(request, self._idempotency_key_lifetime)):
+            return super().send(
+                request,
+                stream=stream,
+                timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
 
 
 def _create_connection_adapter(
