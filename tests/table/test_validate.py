@@ -228,8 +228,8 @@ def test_validate_deleted_data_files_raises_on_conflict(
     class DummyEntry:
         snapshot_id = 123
 
-    with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=[DummyEntry()]):
-        with pytest.raises(ValidationException):
+    with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter([DummyEntry()])):
+        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
             _validate_deleted_data_files(
                 table=table,
                 starting_snapshot=newest_snapshot,
@@ -387,8 +387,8 @@ def test_validate_added_data_files_raises_on_conflict(
     class DummyEntry:
         snapshot_id = 123
 
-    with patch("pyiceberg.table.update.validate._added_data_files", return_value=[DummyEntry()]):
-        with pytest.raises(ValidationException):
+    with patch("pyiceberg.table.update.validate._added_data_files", return_value=iter([DummyEntry()])):
+        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
             _validate_added_data_files(
                 table=table,
                 starting_snapshot=newest_snapshot,

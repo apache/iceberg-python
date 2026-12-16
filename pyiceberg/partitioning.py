@@ -236,11 +236,13 @@ class PartitionSpec(IcebergBaseModel):
         schema_ids = schema._lazy_id_to_field
         for field in self.fields:
             if source_field := schema_ids.get(field.source_id):
-                result_type = field.transform.result_type(source_field.field_type)
-                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=False))
+                source_type = source_field.field_type
             else:
-                # Since the source field has been drop we cannot determine the type
-                nested_fields.append(NestedField(field.field_id, field.name, UnknownType()))
+                # Source field dropped: transforms with a fixed result type still work
+                source_type = UnknownType()
+            nested_fields.append(
+                NestedField(field.field_id, field.name, field.transform.result_type(source_type), required=False)
+            )
         return StructType(*nested_fields)
 
     def partition_to_path(self, data: Record, schema: Schema) -> str:
@@ -308,6 +310,9 @@ def validate_partition_name(
         raise ValueError("Undefined name")
     if field_name in partition_names:
         raise ValueError(f"Partition name has to be unique: {field_name}")
+    if schema.find_column_name(source_id) is None:
+        # No conflict if the source column was dropped: the field belongs to a historical spec or is a v1 void field
+        return
 
     try:
         schema_field = schema.find_field(field_name)
