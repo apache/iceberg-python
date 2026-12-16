@@ -17,6 +17,7 @@
 import json
 import os
 import uuid
+from collections.abc import Generator
 from pathlib import PosixPath
 from typing import Any
 from unittest import mock
@@ -45,7 +46,7 @@ from pyiceberg.view.metadata import ViewMetadata
 def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
     # mock to prevent parsing ~/.pyiceberg.yaml or {PYICEBERG_HOME}/.pyiceberg.yaml
     mocker.patch.dict(os.environ, values={"HOME": empty_home_dir_path, "PYICEBERG_HOME": empty_home_dir_path})
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", Config())
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=Config())
 
     runner = CliRunner()
     result = runner.invoke(run, ["list"])
@@ -57,7 +58,7 @@ def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
 def test_hive_catalog_missing_uri_shows_helpful_error(mocker: MockFixture) -> None:
     mock_env_config = mocker.MagicMock()
     mock_env_config.get_catalog_config.return_value = {"type": "hive"}
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", mock_env_config)
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
     runner = CliRunner()
     result = runner.invoke(run, ["--catalog", "my_hive_catalog", "list"])
@@ -102,12 +103,13 @@ def env_vars(mocker: MockFixture) -> None:
 
 
 @pytest.fixture(name="catalog")
-def fixture_catalog(mocker: MockFixture, tmp_path: PosixPath) -> InMemoryCatalog:
+def fixture_catalog(mocker: MockFixture, tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     in_memory_catalog = InMemoryCatalog(
         "test.in_memory.catalog", **{WAREHOUSE: tmp_path.absolute().as_posix(), "test.key": "test.value"}
     )
     mocker.patch("pyiceberg.cli.console.load_catalog", return_value=in_memory_catalog)
-    return in_memory_catalog
+    yield in_memory_catalog
+    in_memory_catalog.close()
 
 
 @pytest.fixture(name="namespace_properties")

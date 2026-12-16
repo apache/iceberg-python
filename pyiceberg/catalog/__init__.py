@@ -68,7 +68,7 @@ from pyiceberg.typedef import (
     RecursiveDict,
     TableVersion,
 )
-from pyiceberg.utils.config import Config, merge_config
+from pyiceberg.utils.config import Config, get_env_config, merge_config
 from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -78,8 +78,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 logger = logging.getLogger(__name__)
-
-_ENV_CONFIG = Config()
 
 TOKEN = "token"
 TYPE = "type"
@@ -153,6 +151,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     ([\w-]{36})        # UUID (36 characters, including hyphens)
     (?:\.\w+)?         # optional codec name
     \.metadata\.json   # file extension
+    (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
     re.X,
 )
@@ -295,10 +294,11 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         ValueError: Raises a ValueError in case properties are missing or malformed,
             or if it could not determine the catalog based on the properties.
     """
+    env_config = get_env_config()
     if name is None:
-        name = _ENV_CONFIG.get_default_catalog_name()
+        name = env_config.get_default_catalog_name()
 
-    env = _ENV_CONFIG.get_catalog_config(name)
+    env = env_config.get_catalog_config(name)
     conf: RecursiveDict = merge_config(env or {}, cast(RecursiveDict, properties))
 
     catalog_type: CatalogType | None
@@ -331,7 +331,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
 
 def list_catalogs() -> list[str]:
-    return _ENV_CONFIG.get_known_catalogs()
+    return get_env_config().get_known_catalogs()
 
 
 def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
@@ -467,6 +467,9 @@ class Catalog(ABC):
 
         Returns:
             CreateTableTransaction: createTableTransaction instance.
+
+        Raises:
+            TableAlreadyExistsError: If a table with the name already exists.
         """
 
     def create_table_if_not_exists(
@@ -999,6 +1002,8 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
         )

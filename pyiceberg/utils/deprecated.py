@@ -17,10 +17,15 @@
 import functools
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import ParamSpec, TypeVar
+
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
-def deprecated(deprecated_in: str, removed_in: str, help_message: str | None = None) -> Callable:  # type: ignore
+def deprecated(
+    deprecated_in: str, removed_in: str, help_message: str | None = None
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Mark functions as deprecated.
 
     Adding this will result in a warning being emitted when the function is used.
@@ -28,12 +33,12 @@ def deprecated(deprecated_in: str, removed_in: str, help_message: str | None = N
     if help_message is not None:
         help_message = f" {help_message}."
 
-    def decorator(func: Callable):  # type: ignore
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
         # Not every callable has a __name__, so the type checker can't assume one
         func_name = getattr(func, "__name__", repr(func))
 
         @functools.wraps(func)
-        def new_func(*args: Any, **kwargs: Any) -> Any:
+        def new_func(*args: P.args, **kwargs: P.kwargs) -> R:
             message = f"Call to {func_name}, deprecated in {deprecated_in}, will be removed in {removed_in}.{help_message}"
 
             _deprecation_warning(message)

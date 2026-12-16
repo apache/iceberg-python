@@ -230,6 +230,79 @@ def test_rename_branch(catalog: Catalog) -> None:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_branch(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    assert len(tbl.history()) > 2
+
+    current_snapshot_id = tbl.history()[-1].snapshot_id
+    older_snapshot_id = tbl.history()[-2].snapshot_id
+
+    branch_name = "branch_to_replace"
+    tbl.manage_snapshots().create_branch(older_snapshot_id, branch_name, 1, 2, 3).commit()
+    try:
+        branch = tbl.metadata.refs.get(branch_name)
+        assert branch is not None
+        assert branch.snapshot_id == older_snapshot_id
+        assert branch.snapshot_ref_type == SnapshotRefType.BRANCH
+        assert branch.max_ref_age_ms == 1
+        assert branch.max_snapshot_age_ms == 2
+        assert branch.min_snapshots_to_keep == 3
+
+        tbl.manage_snapshots().replace_branch(branch_name=branch_name, snapshot_id=current_snapshot_id).commit()
+
+        branch = tbl.metadata.refs.get(branch_name)
+        assert branch is not None
+        assert branch.snapshot_id == current_snapshot_id
+        assert branch.snapshot_ref_type == SnapshotRefType.BRANCH
+        assert branch.max_ref_age_ms == 1
+        assert branch.max_snapshot_age_ms == 2
+        assert branch.min_snapshots_to_keep == 3
+    finally:
+        tbl.manage_snapshots().remove_branch(branch_name=branch_name).commit()
+    assert tbl.metadata.refs.get(branch_name, None) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_branch_chained_with_create_branch(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+
+    current_snapshot_id = tbl.history()[-1].snapshot_id
+    older_snapshot_id = tbl.history()[-2].snapshot_id
+
+    branch_name = "branch_to_chain_replace"
+    try:
+        tbl.manage_snapshots().create_branch(older_snapshot_id, branch_name).replace_branch(
+            branch_name, current_snapshot_id
+        ).commit()
+
+        branch = tbl.metadata.refs.get(branch_name)
+        assert branch is not None
+        assert branch.snapshot_id == current_snapshot_id
+    finally:
+        tbl.manage_snapshots().remove_branch(branch_name=branch_name).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
+def test_replace_branch_with_unknown_snapshot(catalog: Catalog) -> None:
+    identifier = "default.test_table_snapshot_operations"
+    tbl = catalog.load_table(identifier)
+    snapshot_id = tbl.history()[-1].snapshot_id
+
+    branch_name = "branch_to_replace_unknown"
+    tbl.manage_snapshots().create_branch(snapshot_id, branch_name).commit()
+    try:
+        with pytest.raises(ValueError, match="unknown snapshot"):
+            tbl.manage_snapshots().replace_branch(branch_name=branch_name, snapshot_id=-1).commit()
+    finally:
+        tbl.manage_snapshots().remove_branch(branch_name=branch_name).commit()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
 def test_set_current_snapshot(catalog: Catalog) -> None:
     identifier = "default.test_table_snapshot_operations"
     tbl = catalog.load_table(identifier)

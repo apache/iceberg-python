@@ -25,7 +25,7 @@ import tempfile
 import uuid
 import warnings
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -823,7 +823,7 @@ def test_geometry_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
     finally:
@@ -853,7 +853,7 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
         for algorithm in ("planar", "Planar", "PLANAR"):
@@ -2237,8 +2237,10 @@ field_3: [[3]]"""
 
 
 @pytest.fixture
-def catalog() -> InMemoryCatalog:
-    return InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+def catalog() -> Generator[InMemoryCatalog, None, None]:
+    catalog = InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+    yield catalog
+    catalog.close()
 
 
 def test_projection_filter(schema_int: Schema, file_int: str) -> None:

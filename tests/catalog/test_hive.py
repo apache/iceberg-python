@@ -1118,6 +1118,7 @@ def test_list_tables(hive_table: HiveTable) -> None:
     tbl3 = deepcopy(hive_table)
     tbl3.tableName = "table3"
     tbl3.dbName = "database"
+    assert tbl3.parameters is not None
     tbl3.parameters["table_type"] = "non_iceberg"
     tbl4 = deepcopy(hive_table)
     tbl4.tableName = "table4"

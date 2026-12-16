@@ -1228,28 +1228,26 @@ class Transaction:
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
-                    properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-                ),
+                property_as_int(properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT),
             )
             # All retry properties are clamped to non-negative values: a negative wait
             # would raise ValueError from time.sleep mid-retry and mask the original
             # CommitFailedException.
             min_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MIN_RETRY_WAIT_MS, TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             max_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MAX_RETRY_WAIT_MS, TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             total_timeout_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT
                 ),
             )
@@ -2167,7 +2165,7 @@ class StaticTable(Table):
             lines = stream.read().decode("utf-8").splitlines()
 
         content = lines[0] if lines else ""
-        if content.endswith(".metadata.json"):
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
             return f"{metadata_dir}/v{content}.metadata.json"
@@ -2176,7 +2174,7 @@ class StaticTable(Table):
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)

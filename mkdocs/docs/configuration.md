@@ -961,6 +961,33 @@ catalog:
 
 <!-- prettier-ignore-end -->
 
+### BigQuery Metastore Catalog
+
+To use BigQuery Metastore as the catalog, install the extra with `pip install "pyiceberg[bigquery]"` and set the catalog `type` to `bigquery`:
+
+```yaml
+legacy-current-snapshot-id: true
+
+catalog:
+  default:
+    type: bigquery
+    gcp.bigquery.project-id: my-project
+    gcp.bigquery.location: US
+    warehouse: gs://my-bucket/warehouse  # Required to create namespaces
+```
+
+BigQuery requires `current-snapshot-id` to be present in the table metadata, so the catalog refuses to start unless `legacy-current-snapshot-id` is enabled. See [Backward Compatibility](configuration.md#backward-compatibility) for how to set it.
+
+| Key                           | Example                            | Description                                                                                               |
+| ----------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| gcp.bigquery.project-id       | my-project                         | The Google Cloud project that holds the BigQuery datasets. Required                                       |
+| gcp.bigquery.location         | US                                 | The BigQuery location to use                                                                              |
+| gcp.bigquery.credential-file  | /path/to/service-account.json      | Path to a service account key file                                                                        |
+| gcp.bigquery.credentials-info | '{"type": "service_account", ...}' | The contents of a service account key, as a JSON string. Quote it in YAML so it isn't parsed as a mapping |
+
+<!-- markdown-link-check-disable-next-line -->
+Set at most one of `gcp.bigquery.credential-file` and `gcp.bigquery.credentials-info`. If neither is set, the client uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials). When a table is created without a location, it is placed under `{warehouse}/{namespace}/{table}`.
+
 ### Custom Catalog Implementations
 
 If you want to load any custom catalog implementation, you can set catalog configurations like the following:
