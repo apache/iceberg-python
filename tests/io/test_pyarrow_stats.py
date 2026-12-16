@@ -74,6 +74,7 @@ from pyiceberg.types import (
     FloatType,
     IntegerType,
     NestedField,
+    PrimitiveType,
     StringType,
 )
 from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, time_to_micros
@@ -1168,33 +1169,30 @@ def test_add_files_binary_string_invalid_utf8_and_null_bounds(tmp_path: Any) -> 
         assert bin_data_file.lower_bounds[1] == to_bytes(BinaryType(), b"abc")
         assert bin_data_file.upper_bounds[1] == to_bytes(BinaryType(), b"abc")
         assert bin_data_file.null_value_counts[1] == 2
-
-        for iceberg_type in (StringType(), BinaryType()):
-            schema = Schema(NestedField(1, "value", iceberg_type, required=False))
-            col_meta = SimpleNamespace(
-                data_page_offset=4,
-                dictionary_page_offset=None,
-                has_dictionary_page=False,
-                path_in_schema="value",
-                total_compressed_size=16,
-                num_values=2,
-                statistics=SimpleNamespace(
-                    has_null_count=True,
-                    null_count=2,
-                    has_min_max=True,
-                    physical_type="BYTE_ARRAY",
-                    min=None,
-                    max=None,
-                ),
-            )
-            rg_meta = SimpleNamespace(column=lambda _idx, col=col_meta: col)
-            md_view = SimpleNamespace(num_row_groups=1, num_columns=1, num_rows=2, row_group=lambda _idx, rg=rg_meta: rg)
-            stats = data_file_statistics_from_parquet_metadata(
-                parquet_metadata=md_view,
-                stats_columns=compute_statistics_plan(schema, {}),
-                parquet_column_mapping=parquet_path_to_id_mapping(schema),
-            )
-            assert stats.to_serialized_dict()["lower_bounds"] == {}
-            assert stats.to_serialized_dict()["upper_bounds"] == {}
     finally:
         catalog.close()
+
+
+@pytest.mark.parametrize("iceberg_type", [StringType(), BinaryType()])
+def test_parquet_string_binary_stats_with_none_bounds(iceberg_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "value", iceberg_type, required=False))
+    col_meta = SimpleNamespace(
+        data_page_offset=4,
+        dictionary_page_offset=None,
+        has_dictionary_page=False,
+        path_in_schema="value",
+        total_compressed_size=16,
+        num_values=2,
+        statistics=SimpleNamespace(
+            has_null_count=True, null_count=2, has_min_max=True, physical_type="BYTE_ARRAY", min=None, max=None
+        ),
+    )
+    rg_meta = SimpleNamespace(column=lambda _idx: col_meta)
+    md_view = SimpleNamespace(num_row_groups=1, num_columns=1, num_rows=2, row_group=lambda _idx: rg_meta)
+    stats = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=md_view,
+        stats_columns=compute_statistics_plan(schema, {}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    assert stats.to_serialized_dict()["lower_bounds"] == {}
+    assert stats.to_serialized_dict()["upper_bounds"] == {}
