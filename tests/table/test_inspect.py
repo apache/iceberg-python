@@ -17,7 +17,7 @@
 
 from collections.abc import Generator
 from pathlib import PosixPath
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pytest
@@ -26,12 +26,15 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import Table
 from pyiceberg.table.inspect import InspectTable, _readable_bound
+from pyiceberg.table.metadata import TableMetadataV3
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
 from tests.catalog.test_base import InMemoryCatalog
+from tests.table.test_commit_retry import commit_partition_position_delete
 
 
 def test_readable_bound_with_empty_bytes() -> None:
@@ -334,3 +337,85 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
     assert getattr(tbl.inspect, method)().num_rows == 0
     with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
         getattr(tbl.inspect, method)(snapshot_id=0)
+
+
+def _as_v3_table(table: Table) -> Table:
+    metadata = TableMetadataV3(**{**table.metadata.model_dump(by_alias=True), "format-version": 3})
+    return Table(
+        identifier=table.name(),
+        metadata=metadata,
+        metadata_location=table.metadata_location,
+        io=table.io,
+        catalog=table.catalog,
+    )
+
+
+def test_position_deletes_empty_table(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    tbl = catalog.create_table("default.position_deletes_empty", schema)
+
+    for table, expected_columns in [
+        (tbl, ["file_path", "pos", "row", "spec_id", "delete_file_path"]),
+        (
+            _as_v3_table(tbl),
+            [
+                "file_path",
+                "pos",
+                "row",
+                "spec_id",
+                "delete_file_path",
+                "content_offset",
+                "content_size_in_bytes",
+            ],
+        ),
+    ]:
+        result = table.inspect.position_deletes()
+
+        assert result.num_rows == 0
+        assert result.column_names == expected_columns
+
+
+def test_position_deletes_reads_committed_delete_files(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    tbl = catalog.create_table("default.position_deletes_committed", schema, partition_spec=spec)
+    tbl.append(pa.table({"x": [1, 2]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=True)])))
+
+    appended_snapshot_id = cast(Snapshot, tbl.current_snapshot()).snapshot_id
+    data_file_path = next(iter(tbl.scan().plan_files())).file.file_path
+    commit_partition_position_delete(tbl, Record(1), data_file_path, 0)
+
+    rows = tbl.inspect.position_deletes().to_pylist()
+    assert [(row["file_path"], row["pos"]) for row in rows] == [(data_file_path, 0)]
+    assert rows[0]["partition"] == {"x": 1}
+    assert rows[0]["spec_id"] == tbl.metadata.default_spec_id
+    assert rows[0]["delete_file_path"] != data_file_path
+
+    assert tbl.inspect.position_deletes(snapshot_id=appended_snapshot_id).num_rows == 0
+
+
+def test_position_deletes_v3_includes_content_location(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    tbl = catalog.create_table("default.position_deletes_v3", schema, partition_spec=spec)
+    tbl.append(pa.table({"x": [1, 2]}, schema=pa.schema([pa.field("x", pa.int64(), nullable=True)])))
+    data_file_path = next(iter(tbl.scan().plan_files())).file.file_path
+    commit_partition_position_delete(
+        tbl,
+        Record(1),
+        data_file_path,
+        0,
+        content_offset=64,
+        content_size_in_bytes=128,
+        manifest_version=3,
+    )
+
+    rows = _as_v3_table(tbl).inspect.position_deletes().to_pylist()
+
+    assert len(rows) == 1
+    assert rows[0]["file_path"] == data_file_path
+    assert rows[0]["pos"] == 0
+    assert rows[0]["row"] is None
+    assert rows[0]["partition"] == {"x": 1}
+    assert rows[0]["content_offset"] == 64
+    assert rows[0]["content_size_in_bytes"] == 128

@@ -1034,3 +1034,122 @@ class InspectTable:
                 See ``_get_files_schema`` for the full column list.
         """
         return self._all_files({DataFileContent.POSITION_DELETES, DataFileContent.EQUALITY_DELETES})
+
+    def _get_position_deletes_schema(self) -> pa.Schema:
+        """Build the PyArrow schema for the position deletes metadata table.
+
+        Returns:
+            pa.Schema: The position deletes schema.
+        """
+        import pyarrow as pa
+
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        fields = [
+            pa.field("file_path", pa.string(), nullable=False),
+            pa.field("pos", pa.int64(), nullable=False),
+            pa.field("row", schema_to_pyarrow(self.tbl.metadata.schema().as_struct()), nullable=True),
+        ]
+        partition_type = self.tbl.metadata.specs_struct()
+        if partition_type.fields:
+            fields.append(pa.field("partition", schema_to_pyarrow(partition_type), nullable=False))
+        fields.extend(
+            [
+                pa.field("spec_id", pa.int32(), nullable=False),
+                pa.field("delete_file_path", pa.string(), nullable=False),
+            ]
+        )
+        if self.tbl.metadata.format_version >= 3:
+            fields.extend(
+                [
+                    pa.field("content_offset", pa.int64(), nullable=True),
+                    pa.field("content_size_in_bytes", pa.int64(), nullable=True),
+                ]
+            )
+        return pa.schema(fields)
+
+    def _position_deletes_from_manifest(self, manifest: ManifestFile) -> pa.Table:
+        """Read the position delete records from a single manifest.
+
+        Args:
+            manifest: The manifest to read.
+
+        Returns:
+            pa.Table: Position delete rows conforming to the position deletes schema.
+        """
+        import pyarrow as pa
+
+        from pyiceberg.io.pyarrow import _read_deletes
+
+        schema = self._get_position_deletes_schema()
+        if manifest.content != ManifestContent.DELETES:
+            return schema.empty_table()
+
+        spec = self.tbl.metadata.specs()[manifest.partition_spec_id]
+        include_partition = "partition" in schema.names
+        include_content_location = "content_offset" in schema.names
+        tables = []
+        for entry in manifest.fetch_manifest_entry(io=self.tbl.io):
+            data_file = entry.data_file
+            if data_file.content != DataFileContent.POSITION_DELETES:
+                continue
+
+            partition = {field.name: data_file.partition[pos] for pos, field in enumerate(spec.fields)}
+            for file_path, positions in _read_deletes(self.tbl.io, data_file).items():
+                num_rows = len(positions)
+                columns = {
+                    "file_path": pa.repeat(pa.scalar(file_path, pa.string()), num_rows),
+                    "pos": positions,
+                    "row": pa.nulls(num_rows, schema.field("row").type),
+                    "spec_id": pa.repeat(pa.scalar(manifest.partition_spec_id, pa.int32()), num_rows),
+                    "delete_file_path": pa.repeat(pa.scalar(data_file.file_path, pa.string()), num_rows),
+                }
+                if include_partition:
+                    columns["partition"] = pa.repeat(pa.scalar(partition, schema.field("partition").type), num_rows)
+                if include_content_location:
+                    columns["content_offset"] = pa.repeat(
+                        pa.scalar(data_file.content_offset, schema.field("content_offset").type), num_rows
+                    )
+                    columns["content_size_in_bytes"] = pa.repeat(
+                        pa.scalar(data_file.content_size_in_bytes, schema.field("content_size_in_bytes").type), num_rows
+                    )
+                tables.append(pa.Table.from_pydict(columns).select(schema.names).cast(schema))
+
+        return pa.concat_tables(tables) if tables else schema.empty_table()
+
+    def position_deletes(self, snapshot_id: int | None = None) -> pa.Table:
+        """Return position delete records for a snapshot as a PyArrow Table.
+
+        Each row names a data file and the row position deleted from it. The
+        optional ``row`` column is null because position delete files are not
+        required to store the deleted row.
+
+        Args:
+            snapshot_id: The snapshot to inspect. Defaults to the current snapshot.
+
+        Returns:
+            pa.Table: A table with columns: ``file_path`` (string), ``pos``
+                (int64), ``row`` (struct, nullable), ``partition`` (struct,
+                only when the table is partitioned), ``spec_id`` (int32),
+                ``delete_file_path`` (string), and, for format version 3,
+                ``content_offset`` and ``content_size_in_bytes`` (int64,
+                nullable). Returns an empty table when the table has no
+                snapshots.
+        """
+        import pyarrow as pa
+
+        if snapshot_id is None and not self.tbl.metadata.current_snapshot():
+            return self._get_position_deletes_schema().empty_table()
+
+        snapshot = self._get_snapshot(snapshot_id)
+        results = [
+            result
+            for result in ExecutorFactory.get_or_create().map(
+                self._position_deletes_from_manifest,
+                snapshot.manifests(self.tbl.io, self.tbl.encryption_manager),
+            )
+            if result.num_rows > 0
+        ]
+        if not results:
+            return self._get_position_deletes_schema().empty_table()
+        return pa.concat_tables(results)
