@@ -535,8 +535,6 @@ class _IsoDateTime(click.ParamType):
     name = "datetime"
 
     def convert(self, value: Any, param: click.Parameter | None, ctx: Context | None) -> datetime:
-        if isinstance(value, datetime):
-            return value
         try:
             return datetime.fromisoformat(value)
         except (ValueError, TypeError):

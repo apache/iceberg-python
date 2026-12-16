@@ -285,7 +285,7 @@ Dropped view: nyc.taxi_trips
 
 ## Expire snapshots
 
-Expire snapshots from table metadata by snapshot ID, by timestamp, or both (underlying data files are not deleted). `--older-than` skips branch heads and tagged snapshots; passing a protected snapshot ID to `--snapshot-id` raises an error.
+Expire snapshots from table metadata by snapshot ID, by timestamp, or both (underlying data files are not deleted). `--older-than` skips branch heads and tagged snapshots; passing a protected snapshot ID to `--snapshot-id` raises an error. Timestamps without a timezone offset are interpreted as local time; include an offset or `Z` for UTC.
 
 ```sh
 ➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207000
