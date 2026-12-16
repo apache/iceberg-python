@@ -82,17 +82,10 @@ class _MemoryInputFile(InputFile):
 
 def _open_metadata_file(io: FileIO, location: str) -> InputFile:
     """Open a metadata file, reading its bytes through the content cache when the FileIO has one."""
-    cache = io.content_cache
-    if cache is None:
+    if io._read_cached is None:
         return io.new_input(location)
 
-    if (data := cache.get(location)) is None:
-        input_file = io.new_input(location)
-        with input_file.open() as stream:
-            data = stream.read()
-        cache.put(location, data)
-
-    return _MemoryInputFile(location, data)
+    return _MemoryInputFile(location, io._read_cached(location))
 
 
 class DataFileContent(int, Enum):

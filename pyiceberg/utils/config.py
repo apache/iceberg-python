@@ -17,7 +17,12 @@
 import logging
 import os
 
-import strictyaml
+import yaml
+
+try:
+    from yaml import CBaseLoader as _YamlLoader
+except ImportError:
+    from yaml import BaseLoader as _YamlLoader  # type: ignore[assignment]
 
 from pyiceberg.typedef import UTF8, FrozenDict, RecursiveDict
 from pyiceberg.types import strtobool
@@ -57,13 +62,29 @@ def _lowercase_dictionary_keys(input_dict: RecursiveDict) -> RecursiveDict:
     return {k.lower(): _lowercase_dictionary_keys(v) if isinstance(v, dict) else v for k, v in input_dict.items()}
 
 
+def _catalog_names(config: RecursiveDict) -> frozenset[str]:
+    """Return the names of the catalogs in the configuration."""
+    catalogs = config.get(CATALOG)
+    return frozenset(catalogs) if isinstance(catalogs, dict) else frozenset()
+
+
+def _resolve_catalog_name(name: str, catalogs: frozenset[str]) -> str:
+    """Return the only catalog whose name equals `name` when `_` and `-` are treated alike, or `name` when none or several do."""
+    matches = [catalog for catalog in catalogs if catalog.replace("_", "-") == name.replace("_", "-")]
+    return matches[0] if len(matches) == 1 else name
+
+
 class Config:
     config: RecursiveDict
+    _env_catalogs: frozenset[str]
 
     def __init__(self) -> None:
         config = self._from_configuration_files() or {}
+        file_catalogs = _catalog_names(config)
         config = merge_config(config, self._from_environment_variables(config))
         self.config = FrozenDict(**config)
+        # Catalogs that only environment variables define, stored under the dashed spelling of their name
+        self._env_catalogs = _catalog_names(config) - file_catalogs
 
     @staticmethod
     def _from_configuration_files() -> RecursiveDict | None:
@@ -79,9 +100,9 @@ class Config:
                 if os.path.isfile(path):
                     with open(path, encoding=UTF8) as f:
                         yml_str = f.read()
-                    file_config = strictyaml.load(yml_str).data
+                    file_config = yaml.load(yml_str, Loader=_YamlLoader)
                     if not isinstance(file_config, dict):
-                        # An empty or comment-only document parses as a string
+                        # An empty or comment-only document parses as None
                         return None
                     file_config_lowercase = _lowercase_dictionary_keys(file_config)
                     return file_config_lowercase
@@ -126,6 +147,7 @@ class Config:
                             f"Incompatible configurations, merging dict with a value: {'.'.join(path)}, value: {config_value}"
                         )
 
+        file_catalogs = _catalog_names(config)
         for env_var, config_value in os.environ.items():
             # Make it lowercase to make it case-insensitive
             env_var_lower = env_var.lower()
@@ -133,6 +155,9 @@ class Config:
                 key = env_var_lower[len(PYICEBERG) :]
                 parts = key.split("__", maxsplit=2)
                 parts_normalized = [part.replace("__", ".").replace("_", "-") for part in parts]
+                if len(parts_normalized) > 1 and parts_normalized[0] == CATALOG:
+                    # A variable cannot spell an underscore in a catalog name, so match it against the file's catalogs
+                    parts_normalized[1] = _resolve_catalog_name(parts_normalized[1], file_catalogs)
                 set_property(config, parts_normalized, config_value)
 
         return config
@@ -155,6 +180,11 @@ class Config:
             catalogs = self.config[CATALOG]
             if not isinstance(catalogs, dict):
                 raise ValueError(f"Catalog configurations needs to be an object: {catalog_name}")
+            if catalog_name_lower not in catalogs:
+                # Environment variables alone store `my_catalog` as `my-catalog`
+                dashed_name = catalog_name_lower.replace("_", "-")
+                if dashed_name in self._env_catalogs:
+                    catalog_name_lower = dashed_name
             if catalog_name_lower in catalogs:
                 catalog_conf = catalogs[catalog_name_lower]
                 if not isinstance(catalog_conf, dict):

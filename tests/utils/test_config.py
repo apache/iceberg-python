@@ -19,7 +19,7 @@ from typing import Any, cast
 from unittest import mock
 
 import pytest
-from strictyaml import as_document
+import yaml
 
 from pyiceberg.typedef import UTF8, RecursiveDict
 from pyiceberg.utils.config import Config, _lowercase_dictionary_keys, merge_config
@@ -64,10 +64,60 @@ def test_list_all_known_catalogs() -> None:
     assert "development" in catalogs
 
 
+@mock.patch.dict(
+    os.environ,
+    {"PYICEBERG_DEFAULT_CATALOG": "Lake_House_Prod", "PYICEBERG_CATALOG__LAKE_HOUSE_PROD__URI": "https://service.io/api"},
+)
+def test_from_environment_variables_catalog_name_with_underscores() -> None:
+    with mock.patch.object(Config, "_from_configuration_files", return_value=None):
+        config = Config()
+    assert config.get_catalog_config(config.get_default_catalog_name()) == {"uri": "https://service.io/api"}
+    assert config.get_catalog_config("lake-house-prod") == {"uri": "https://service.io/api"}
+
+
+def test_from_environment_variables_override_catalog_name_with_underscores(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    config_path = str(tmp_path_factory.mktemp("config"))
+    with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
+        yaml_str = yaml.safe_dump({"catalog": {"Lake_House_Prod": {"uri": "https://service.io/api", "s3.access-key-id": "file"}}})
+        file.write(yaml_str)
+
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
+    monkeypatch.setenv("PYICEBERG_CATALOG__Lake_House_Prod__S3__ACCESS_KEY_ID", "env")
+    config = Config()
+    assert config.get_catalog_config("lake_house_prod") == {"uri": "https://service.io/api", "s3.access-key-id": "env"}
+    assert config.get_catalog_config("lake-house-prod") is None
+    assert "lake-house-prod" not in config.get_known_catalogs()
+
+
+def test_from_environment_variables_keeps_catalogs_that_differ_in_dash_and_underscore(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    config_path = str(tmp_path_factory.mktemp("config"))
+    names = ["lake_house", "lake-house", "a_b-c", "a-b_c", "my-catalog"]
+    with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
+        file.write(yaml.safe_dump({"catalog": {name: {"uri": f"https://{name}.io"} for name in names}}))
+
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
+    monkeypatch.setenv("PYICEBERG_CATALOG__LAKE_HOUSE__TOKEN", "lake-house")
+    monkeypatch.setenv("PYICEBERG_CATALOG__A_B_C__TOKEN", "a-b-c")
+    config = Config()
+    # The catalog with the dashed name takes the variable
+    assert config.get_catalog_config("lake_house") == {"uri": "https://lake_house.io"}
+    assert config.get_catalog_config("lake-house") == {"uri": "https://lake-house.io", "token": "lake-house"}
+    # Two catalogs match and neither has the dashed name, so the variable configures a catalog of its own
+    assert config.get_catalog_config("a_b-c") == {"uri": "https://a_b-c.io"}
+    assert config.get_catalog_config("a-b_c") == {"uri": "https://a-b_c.io"}
+    assert config.get_catalog_config("a-b-c") == {"token": "a-b-c"}
+    # A lookup does not fall back to a catalog of the file with the other spelling
+    assert config.get_catalog_config("my_catalog") is None
+
+
 def test_from_configuration_files(tmp_path_factory: pytest.TempPathFactory) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
-        yaml_str = as_document({"catalog": {"production": {"uri": "https://service.io/api"}}}).as_yaml()
+        yaml_str = yaml.safe_dump({"catalog": {"production": {"uri": "https://service.io/api"}}})
         file.write(yaml_str)
 
     os.environ["PYICEBERG_HOME"] = config_path
@@ -112,7 +162,7 @@ def test_merge_config_lhs_wins_when_rhs_is_none() -> None:
 def test_from_configuration_files_get_typed_value(tmp_path_factory: pytest.TempPathFactory) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
-        yaml_str = as_document({"max-workers": "4", "legacy-current-snapshot-id": "True"}).as_yaml()
+        yaml_str = yaml.safe_dump({"max-workers": "4", "legacy-current-snapshot-id": "True"})
         file.write(yaml_str)
 
     os.environ["PYICEBERG_HOME"] = config_path
@@ -124,6 +174,36 @@ def test_from_configuration_files_get_typed_value(tmp_path_factory: pytest.TempP
 
     assert Config().get_bool("legacy-current-snapshot-id")
     assert Config().get_int("max-workers") == 4
+
+
+def test_from_configuration_files_keeps_scalars_as_strings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    config_path = str(tmp_path_factory.mktemp("config"))
+    with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
+        file.write(
+            "max-workers: 4\n"
+            "legacy-current-snapshot-id: yes\n"
+            "sample-rate: 1.0\n"
+            "country: NO\n"
+            "null-val: null\n"
+            "tilde-val: ~\n"
+            "empty-val:\n"
+            "date-val: 2024-01-01\n"
+        )
+
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
+    config = Config()
+    assert config.config["max-workers"] == "4"
+    assert config.config["legacy-current-snapshot-id"] == "yes"
+    assert config.config["sample-rate"] == "1.0"
+    assert config.config["country"] == "NO"
+    assert config.config["null-val"] == "null"
+    assert config.config["tilde-val"] == "~"
+    assert config.config["empty-val"] == ""
+    assert config.config["date-val"] == "2024-01-01"
+    assert config.get_int("max-workers") == 4
+    assert config.get_bool("legacy-current-snapshot-id")
 
 
 @pytest.mark.parametrize(
@@ -182,7 +262,7 @@ def test_config_lookup_order(
             config_file_path = os.path.join(path, ".pyiceberg.yaml")
             content = {"catalog": {"default": {"uri": uri}}}
             with open(config_file_path, "w", encoding="utf-8") as file:
-                yaml_str = as_document(content).as_yaml()
+                yaml_str = yaml.safe_dump(content)
                 file.write(yaml_str)
 
     # Create temporary directories for PYICEBERG_HOME, home (~), and cwd

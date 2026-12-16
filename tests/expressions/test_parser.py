@@ -235,6 +235,12 @@ def test_with_function() -> None:
     assert "Expected end of text, found 'and'" in str(exc_info)
 
 
+def test_quoted_column_escapes() -> None:
+    assert parser.parse('"a""b" = 1') == EqualTo(Reference('a"b'), literal(1))
+    assert parser.parse('"""a" = 1') == EqualTo(Reference('"a'), literal(1))
+    assert parser.parse('"C:\\dir" = 1') == EqualTo(Reference("C:\\dir"), literal(1))
+
+
 def test_nested_fields() -> None:
     assert EqualTo("foo.bar", "data") == parser.parse("foo.bar = 'data'")
     assert LessThan("location.x", DecimalLiteral(Decimal(52.00))) == parser.parse("location.x < 52.00")
@@ -250,7 +256,7 @@ def test_quoted_column_with_dots() -> None:
     with pytest.raises(ParseException) as exc_info:
         parser.parse("'foo.bar'.baz = 'data'")
 
-    assert "Expected '<=' | '<>' | '<' | '>=' | '>' | '==' | '=' | '!=', found '.'" in str(exc_info.value)
+    assert "Expected a comparison operator, found '.'" in str(exc_info.value)
 
 
 def test_quoted_column_with_spaces() -> None:
@@ -306,3 +312,14 @@ def test_boolean_as_operand(expression: str, expected: BooleanExpression) -> Non
 def test_boolean_as_literal_is_unchanged() -> None:
     assert parser.parse("foo = true") == EqualTo(Reference("foo"), literal(True))
     assert parser.parse("foo in (true, false)") == In(Reference("foo"), {literal(True), literal(False)})
+
+
+def test_literal_with_tab_is_preserved() -> None:
+    assert EqualTo("foo", "a\tb") == parser.parse("foo = 'a\tb'")
+
+
+def test_literal_with_tab_does_not_depend_on_its_position() -> None:
+    one_char_column = parser.parse("a = 'x\ty'")
+    two_char_column = parser.parse("ab = 'x\ty'")
+
+    assert one_char_column.literal.value == two_char_column.literal.value
