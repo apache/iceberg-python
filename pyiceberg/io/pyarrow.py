@@ -168,7 +168,7 @@ from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
 from pyiceberg.transforms import IdentityTransform, TruncateTransform
-from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
+from pyiceberg.typedef import EMPTY_DICT, UTF8, Properties, Record, TableVersion
 from pyiceberg.types import (
     DEFAULT_GEOMETRY_CRS,
     BinaryType,
@@ -3144,6 +3144,14 @@ def _file_parquet_path_to_id_mapping(parquet_metadata: pq.FileMetaData, file_sch
     return dict(zip(paths, field_ids, strict=True))
 
 
+def _normalize_parquet_stat_bound(bound: object, iceberg_type: PrimitiveType) -> object:
+    if isinstance(iceberg_type, StringType) and isinstance(bound, bytes):
+        return bound.decode(UTF8)
+    if isinstance(iceberg_type, BinaryType) and isinstance(bound, str):
+        return bound.encode(UTF8)
+    return bound
+
+
 def data_file_statistics_from_parquet_metadata(
     parquet_metadata: pq.FileMetaData,
     stats_columns: dict[int, StatisticsCollector],
@@ -3248,8 +3256,8 @@ def data_file_statistics_from_parquet_metadata(
                             else None
                         )
                     else:
-                        col_aggs[field_id].update_min(statistics.min)
-                        col_aggs[field_id].update_max(statistics.max)
+                        col_aggs[field_id].update_min(_normalize_parquet_stat_bound(statistics.min, stats_col.iceberg_type))
+                        col_aggs[field_id].update_max(_normalize_parquet_stat_bound(statistics.max, stats_col.iceberg_type))
 
                 except pyarrow.lib.ArrowNotImplementedError as e:
                     invalidate_col.add(field_id)
