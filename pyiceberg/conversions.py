@@ -717,10 +717,13 @@ def _(primitive_type: TimestamptzNanoType, val: Any) -> int:
 @from_json.register(FloatType)
 def _(primitive_type: FloatType, val: Any) -> float:
     """JSON float deserializes into a Python float, rounded to float32."""
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     try:
-        return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(val))[0]
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+        return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(fval))[0]
     except OverflowError as e:
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
 
@@ -728,9 +731,15 @@ def _(primitive_type: FloatType, val: Any) -> float:
 @from_json.register(DoubleType)
 def _(primitive_type: DoubleType, val: Any) -> float:
     """JSON float deserializes into a Python float."""
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
-    return float(val)
+    try:
+        val = float(val)
+    except OverflowError as e:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
+    if not math.isfinite(val):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    return val
 
 
 @from_json.register(StringType)

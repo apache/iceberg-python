@@ -708,8 +708,8 @@ def test_nested_field_integer_default_range() -> None:
 
 def test_nested_field_floating_default_rejects_non_finite() -> None:
     for field_type, invalid_values in [
-        (FloatType(), [1e39, float("inf"), float("-inf"), float("nan")]),
-        (DoubleType(), [float("inf"), float("-inf"), float("nan")]),
+        (FloatType(), [1e39, 10**400, float("inf"), float("-inf"), float("nan")]),
+        (DoubleType(), [10**400, float("inf"), float("-inf"), float("nan")]),
     ]:
         for key in ["initial-default", "write-default"]:
             for invalid in invalid_values:
