@@ -131,7 +131,7 @@ class StreamingBinaryDecoder(BinaryDecoder):
     """Decodes bytes into Python physical primitives."""
 
     __slots__ = "_input_stream"
-    _input_stream: InputStream
+    _input_stream: InputStream | io.BytesIO
 
     def __init__(self, input_stream: bytes | InputStream) -> None:
         """Reader is a Python object on which we can call read, seek, and tell."""

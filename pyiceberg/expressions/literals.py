@@ -45,7 +45,9 @@ from pyiceberg.types import (
     IntegerType,
     LongType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -89,7 +91,7 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
 
     root: L = Field()
 
-    def __init__(self, value: L, value_type: type[L], /, **data):  # type: ignore
+    def __init__(self, value: L, value_type: type[L], /, **data: Any) -> None:
         if value is None:
             raise TypeError("Invalid literal value: None")
 
@@ -105,7 +107,7 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
 
     @singledispatchmethod
     @abstractmethod
-    def to(self, type_var: IcebergType) -> Literal[L]: ...  # pragma: no cover
+    def to(self, type_var: IcebergType) -> Literal[Any]: ...  # pragma: no cover
 
     def __repr__(self) -> str:
         """Return the string representation of the Literal class."""
@@ -387,32 +389,34 @@ def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
 
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
+        if isinstance(value, float):
+            # Narrow to float32 like Java, so the value matches float32 bounds and partition values
+            value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
-        self._value32 = struct.unpack("<f", struct.pack("<f", value))[0]
 
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        return self._value32 == other
+        return self.value == other
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
-        return self._value32 < other
+        return self.value < other
 
     def __gt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than another instance."""
-        return self._value32 > other
+        return self.value > other
 
     def __le__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than or equal to another instance."""
-        return self._value32 <= other
+        return self.value <= other
 
     def __ge__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than or equal to another instance."""
-        return self._value32 >= other
+        return self.value >= other
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
-        return hash(self._value32)
+        return hash(self.value)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -551,6 +555,23 @@ class TimestamptzLiteral(TimestampLiteral):
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
+
+
+class TimestampNanoLiteral(Literal[int]):
+    def __init__(self, value: int) -> None:
+        super().__init__(value, int)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestampNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return self
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return self
 
 
 class DecimalLiteral(Literal[Decimal]):

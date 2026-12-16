@@ -23,11 +23,12 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypedDict,
 )
 from urllib.parse import quote, unquote
 
@@ -40,7 +41,14 @@ from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
 from pyiceberg.catalog import TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
-from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
+from pyiceberg.catalog.rest.auth import (
+    AUTH_MANAGER,
+    AuthManager,
+    AuthManagerAdapter,
+    AuthManagerFactory,
+    LegacyOAuth2AuthManager,
+    OAuth2AuthManager,
+)
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
@@ -91,6 +99,8 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
     S3_SIGNER,
     FileIO,
@@ -202,6 +212,7 @@ class Endpoints:
     fetch_planning_result: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     cancel_planning: str = "namespaces/{namespace}/tables/{table}/plan/{plan_id}"
     fetch_scan_tasks: str = "namespaces/{namespace}/tables/{table}/tasks"
+    remote_sign: str = "namespaces/{namespace}/tables/{table}/sign"
 
 
 API_PREFIX = "/v1/{prefix}"
@@ -242,6 +253,7 @@ class Capability:
         http_method=HttpMethod.DELETE, path=f"{API_PREFIX}/namespaces/{{namespace}}/tables/{{table}}/plan/{{plan-id}}"
     )
     V1_TABLE_SCAN_PLAN_TASKS = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.fetch_scan_tasks}")
+    V1_TABLE_REMOTE_SIGN = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.remote_sign}")
 
 
 # Default endpoints for backwards compatibility with legacy servers that don't return endpoints
@@ -376,12 +388,26 @@ def _user_agent() -> str:
     return f"pyiceberg/{__version__} ({platform.python_implementation().lower()} {platform.python_version()})"
 
 
-_RETRY_ARGS = {
+class _RetryArgs(TypedDict):
+    retry: retry_if_exception_type
+    stop: stop_after_attempt
+    before_sleep: Callable[[RetryCallState], None]
+    reraise: bool
+
+
+_RETRY_ARGS: _RetryArgs = {
     "retry": retry_if_exception_type((AuthorizationExpiredError, UnauthorizedError)),
     "stop": stop_after_attempt(2),
     "before_sleep": _retry_hook,
     "reraise": True,
 }
+
+
+class RemoteSigningConfig(IcebergBaseModel):
+    """Static settings that the remote signer sends with every request to the signing endpoint."""
+
+    properties: dict[str, str] = Field(default_factory=dict)
+    headers: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class TableResponse(IcebergBaseModel):
@@ -390,6 +416,7 @@ class TableResponse(IcebergBaseModel):
     config: NullableProperties = Field(default_factory=dict)
     storage_credentials: NullableList[StorageCredential] = Field(alias="storage-credentials", default_factory=list)
     labels: Labels = Field(default_factory=Labels)
+    remote_signing_config: RemoteSigningConfig | None = Field(alias="remote-signing-config", default=None)
 
 
 class LoadCredentialsResponse(IcebergBaseModel):
@@ -640,6 +667,10 @@ class RestCatalog(Catalog):
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
+            if isinstance(self._auth_manager, OAuth2AuthManager):
+                # The token request is not sent through the session, so it needs the SSL settings explicitly
+                self._auth_manager.token_provider.verify = session.verify
+                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -838,7 +869,12 @@ class RestCatalog(Catalog):
         retries = 0
 
         while True:
-            response = self._fetch_planning_result(identifier, plan_id)
+            try:
+                response = self._fetch_planning_result(identifier, plan_id)
+            except Exception:
+                # Release the plan, which may still be running on the server.
+                self._cancel_planning(identifier, plan_id)
+                raise
 
             if isinstance(response, PlanCompleted):
                 return response
@@ -902,15 +938,22 @@ class RestCatalog(Catalog):
         if isinstance(response, PlanCancelled):
             raise RuntimeError("Received status: cancelled")
 
+        # The _fetch_planning_result response has no plan-id, so keep the one from the submit response.
+        plan_id = response.plan_id
         if isinstance(response, PlanSubmitted):
-            if not response.plan_id:
+            if not plan_id:
                 raise ValueError("Async scan planning submitted without plan-id")
-            response = self._poll_until_completed(identifier, response.plan_id)
+            response = self._poll_until_completed(identifier, plan_id)
 
         if not isinstance(response, PlanCompleted):
             raise RuntimeError(f"Invalid planStatus for response: {type(response).__name__}")
 
-        tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        try:
+            tasks = self._expand_plan_tasks(identifier, response, request.filter or AlwaysTrue())
+        finally:
+            # Release the plan on the server after the tasks are fetched or the fetch fails, as Java does.
+            if plan_id:
+                self._cancel_planning(identifier, plan_id)
         return PlannedScanResult(
             tasks=tasks,
             storage_credentials=response.storage_credentials,
@@ -1145,7 +1188,11 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
@@ -1163,12 +1210,33 @@ class RestCatalog(Catalog):
             metadata_location=table_response.metadata_location,  # type: ignore
             metadata=table_response.metadata,
             io=self._load_file_io(
-                {**table_response.config, **credential_config},
+                {
+                    **table_response.config,
+                    **credential_config,
+                    **self._remote_signing_properties(identifier_tuple, table_response),
+                },
                 table_response.metadata_location,
                 table_properties=table_response.metadata.properties,
             ),
             catalog=self,
         )
+
+    def _remote_signing_properties(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Properties:
+        """Return the FileIO properties for the remote signer of a table."""
+        properties: Properties = {}
+        # Java always sets the signing endpoint of the table. PyIceberg sets it only when the server lists it,
+        # so that a server that serves only the deprecated default endpoint keeps working.
+        if Capability.V1_TABLE_REMOTE_SIGN in self._supported_endpoints:
+            # The signer resolves this path against the catalog URI, so it has no leading slash.
+            path = "v1/"
+            if prefix := self.properties.get(PREFIX):
+                path += prefix if prefix.endswith("/") else f"{prefix}/"
+            properties[REMOTE_SIGNING_ENDPOINT] = path + Endpoints.remote_sign.format(
+                **self._split_identifier_for_path(identifier_tuple)
+            )
+        if (config := table_response.remote_signing_config) and (config.properties or config.headers):
+            properties[REMOTE_SIGNING_CONFIG] = config.model_dump_json()
+        return properties
 
     def _response_to_view(self, identifier_tuple: tuple[str, ...], view_response: ViewResponse) -> View:
         return View(
@@ -1182,9 +1250,9 @@ class RestCatalog(Catalog):
         # Reactive token refresh is atypical - we should proactively refresh tokens in a separate thread
         # instead of retrying on Auth Exceptions. Keeping refresh behavior for the LegacyOAuth2AuthManager
         # for backward compatibility
-        auth_manager = self._session.auth.auth_manager  # type: ignore[union-attr]
-        if isinstance(auth_manager, LegacyOAuth2AuthManager):
-            auth_manager._refresh_token()
+        auth = self._session.auth
+        if isinstance(auth, AuthManagerAdapter) and isinstance(auth.auth_manager, LegacyOAuth2AuthManager):
+            auth.auth_manager._refresh_token()
 
     def _config_headers(self, session: Session) -> None:
         header_properties = get_header_properties(self.properties)

@@ -233,6 +233,49 @@ def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) 
         tbl2.delete("x == 1")
 
 
+def test_concurrent_append_delete_files_retries_successfully(catalog: Catalog) -> None:
+    """A path-based delete retries after an unrelated concurrent append."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.app_del_files_test", schema=schema)
+
+    tbl = catalog.load_table("default.app_del_files_test")
+    tbl.append(pa.table({"x": [1, 2, 3]}))
+    file_path = next(f["file_path"] for f in tbl.inspect.files().to_pylist() if f["record_count"] == 3)
+
+    deleting = catalog.load_table("default.app_del_files_test")
+    appending = catalog.load_table("default.app_del_files_test")
+
+    appending.append(pa.table({"x": [4]}))
+    deleting.delete_files([file_path])
+
+    refreshed = catalog.load_table("default.app_del_files_test")
+    assert refreshed.scan().to_arrow()["x"].to_pylist() == [4]
+
+
+def test_concurrent_delete_of_target_files_raises_validation_exception(catalog: Catalog) -> None:
+    """A path-based delete fails when a target file was removed concurrently."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.del_del_files_test", schema=schema)
+
+    tbl = catalog.load_table("default.del_del_files_test")
+    tbl.append(pa.table({"x": [1, 2, 3]}))
+    file_path = next(f["file_path"] for f in tbl.inspect.files().to_pylist() if f["record_count"] == 3)
+
+    first = catalog.load_table("default.del_del_files_test")
+    second = catalog.load_table("default.del_del_files_test")
+
+    first.delete_files([file_path])
+
+    with pytest.raises(ValidationException, match="concurrently deleted"):
+        second.delete_files([file_path])
+
+
 def test_concurrent_append_case_insensitive_delete_retries_successfully(catalog: Catalog) -> None:
     """A case-insensitive delete that does not conflict with a concurrent append retries and commits."""
     catalog.create_namespace("default")
