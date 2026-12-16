@@ -1439,6 +1439,40 @@ def test_update_namespace_properties_hive2_rejects_blank_comment(hive_database: 
     catalog._client.__enter__().alter_database.assert_not_called()
 
 
+def test_update_namespace_properties_hive2_allows_unchanged_comment_and_location(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    location = database.locationUri
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    catalog.update_namespace_properties(
+        "default", updates={"comment": "a comment", "location": location, "owner": "example-owner"}
+    )
+
+    catalog._client.__enter__().alter_database.assert_called_once()
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.parameters["owner"] == "example-owner"
+    assert altered_database.description == "a comment"
+    assert altered_database.locationUri == location
+
+
+def test_update_namespace_properties_hive2_rejects_changed_location_with_unchanged_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    database.locationUri = "s3://warehouse/current"
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: location$"):
+        catalog.update_namespace_properties("default", updates={"comment": "a comment", "location": "s3://warehouse/new"})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
 @pytest.mark.parametrize("removals", [set(), {"comment"}])
 def test_update_namespace_properties_namespace_does_not_exists(removals: set[str]) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)

@@ -922,7 +922,10 @@ class HiveCatalog(MetastoreCatalog):
             # Hive ignores a blank comment and rejects a blank location on alter_database, and Hive 2 ignores any change to them.
             # Remove these checks once a Hive release can clear or change them.
             fixed_keys = (COMMENT, LOCATION)
-            if self._hive2_compatible and (changed := [key for key in fixed_keys if key in updates]):
+            current = {COMMENT: database.description, LOCATION: database.locationUri}
+            if self._hive2_compatible and (
+                changed := [key for key in fixed_keys if key in updates and updates[key] != current[key]]
+            ):
                 raise ValueError(f"Hive 2 cannot change namespace properties: {', '.join(changed)}")
             if cleared := [
                 key
