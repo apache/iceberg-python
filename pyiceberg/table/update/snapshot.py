@@ -1376,6 +1376,12 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
 
+    def commit(self) -> None:
+        if not self._transaction._updates:
+            self._transaction._table.refresh()
+        self._transaction._register_expire_snapshots(self)
+        super().commit()
+
     def _commit(self) -> UpdatesAndRequirements:
         """
         Commit the staged updates and requirements.
@@ -1386,13 +1392,17 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             Tuple of updates and requirements to be committed,
             as required by the calling parent apply functions.
         """
-        # Remove any protected snapshot IDs from the set to expire, just in case
+        # Remove any protected or already-removed snapshot IDs from the set to expire
+        existing_ids = {snapshot.snapshot_id for snapshot in self._transaction.table_metadata.snapshots}
         protected_ids = self._get_protected_snapshot_ids()
+        self._snapshot_ids_to_expire &= existing_ids
         self._snapshot_ids_to_expire -= protected_ids
         update = RemoveSnapshotsUpdate(snapshot_ids=self._snapshot_ids_to_expire)
-        self._updates += (update,)
-        for ref_name, ref in self._transaction.table_metadata.refs.items():
-            self._requirements += (AssertRefSnapshotId(ref=ref_name, snapshot_id=ref.snapshot_id),)
+        self._updates = (update,)
+        self._requirements = tuple(
+            AssertRefSnapshotId(ref=ref_name, snapshot_id=ref.snapshot_id)
+            for ref_name, ref in self._transaction.table_metadata.refs.items()
+        )
         return self._updates, self._requirements
 
     def _get_protected_snapshot_ids(self) -> set[int]:
