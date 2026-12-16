@@ -377,6 +377,12 @@ class Transaction:
         Returns:
             The alter table builder.
         """
+        if updates := self._upgrade_table_version_updates(format_version):
+            return self._apply(updates)
+
+        return self
+
+    def _upgrade_table_version_updates(self, format_version: TableVersion) -> tuple[TableUpdate, ...]:
         if format_version not in {1, 2}:
             raise ValueError(f"Unsupported table format version: {format_version}")
 
@@ -384,9 +390,9 @@ class Transaction:
             raise ValueError(f"Cannot downgrade v{self.table_metadata.format_version} table to v{format_version}")
 
         if format_version > self.table_metadata.format_version:
-            return self._apply((UpgradeFormatVersionUpdate(format_version=format_version),))
+            return (UpgradeFormatVersionUpdate(format_version=format_version),)
 
-        return self
+        return ()
 
     def set_properties(self, properties: Properties = EMPTY_DICT, **kwargs: Any) -> Transaction:
         """Set properties.
@@ -406,11 +412,18 @@ class Transaction:
         if properties and kwargs:
             raise ValueError("Cannot pass both properties and kwargs")
         updates = dict(properties or kwargs)
-        if (format_version := property_as_int(updates, TableProperties.FORMAT_VERSION)) is not None:
-            self.upgrade_table_version(format_version=cast(TableVersion, format_version))
-        updates.pop(TableProperties.FORMAT_VERSION, None)
+        table_updates: tuple[TableUpdate, ...] = ()
+        if TableProperties.FORMAT_VERSION in updates:
+            if (format_version := property_as_int(updates, TableProperties.FORMAT_VERSION)) is None:
+                raise ValueError(
+                    f"Invalid table property {TableProperties.FORMAT_VERSION}: {updates[TableProperties.FORMAT_VERSION]!r}"
+                )
+            table_updates += self._upgrade_table_version_updates(cast(TableVersion, format_version))
+            del updates[TableProperties.FORMAT_VERSION]
         if updates:
-            return self._apply((SetPropertiesUpdate(updates=updates),))
+            table_updates += (SetPropertiesUpdate(updates=updates),)
+        if table_updates:
+            return self._apply(table_updates)
         return self
 
     def _set_ref_snapshot(
