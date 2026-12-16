@@ -117,7 +117,7 @@ def _(result: ParseResults) -> Reference:
 
 
 boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
-string = QuotedString("'", esc_quote="''", unquote_results=True).set_name("a quoted string")
+string = QuotedString("'", esc_quote="''", unquote_results=True, convert_whitespace_escapes=False).set_name("a quoted string")
 decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
