@@ -879,9 +879,9 @@ def test_create_table_transaction_table_already_exists(
     catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
 
     with pytest.raises(TableAlreadyExistsError) as exc_info:
-        catalog.create_table_transaction(("default", "new_tabl2e"), schema=table_schema_simple)
+        catalog.create_table_transaction(("default", "new_table"), schema=table_schema_simple)
 
-    assert "Table default.new_tabl2e already exists" in str(exc_info.value)
+    assert "Table default.new_table already exists" in str(exc_info.value)
 
 
 def test_create_table_transaction(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
