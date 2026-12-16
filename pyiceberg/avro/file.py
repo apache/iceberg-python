@@ -399,9 +399,6 @@ def _infer_positional_struct_type(
     return _infer_struct_fields(value, target_struct, file_struct)
 
 
-_MAX_FAST_MATCHERS = 8
-
-
 @lru_cache(maxsize=256)
 def _has_nested_struct(iceberg_type: IcebergType) -> bool:
     if isinstance(iceberg_type, StructType):
@@ -418,205 +415,6 @@ def _has_nested_struct_fields(struct: StructType) -> bool:
     return any(_has_nested_struct(field.field_type) for field in struct.fields)
 
 
-def _match_none(value: Any) -> bool:
-    return value is None
-
-
-def _match_invalid(_: Any) -> bool:
-    return False
-
-
-def _match_any(_: Any) -> bool:
-    return True
-
-
-def _build_items_matcher(
-    elem_type: IcebergType,
-    items: Iterable[Any],
-    file_elem_type: IcebergType | None,
-) -> Callable[[Iterable[Any]], bool]:
-    sample = next((item for item in items if item is not None), None)
-    if sample is None:
-        return lambda seq: all(item is None for item in seq)
-
-    elem_matcher = _build_value_matcher(elem_type, sample, file_elem_type)
-
-    def match_items(seq: Iterable[Any]) -> bool:
-        has_value = False
-        for item in seq:
-            if item is not None:
-                if not elem_matcher(item):
-                    return False
-                has_value = True
-        return has_value
-
-    return match_items
-
-
-def _build_nested_checks(
-    value: StructProtocol,
-    base_struct: StructType,
-    file_struct: StructType | None,
-) -> tuple[tuple[int, Callable[[Any], bool]], ...]:
-    if not _has_nested_struct_fields(base_struct):
-        return ()
-    file_positions = _field_id_positions(file_struct) if file_struct is not None else None
-    checks: list[tuple[int, Callable[[Any], bool]]] = []
-    for pos, field in enumerate(base_struct.fields):
-        if not _has_nested_struct(field.field_type):
-            continue
-        file_field_type: IcebergType | None = None
-        if file_struct is not None and file_positions is not None:
-            file_pos = file_positions.get(field.field_id)
-            if file_pos is None:
-                continue
-            file_field_type = file_struct.fields[file_pos].field_type
-        field_val = value._data[pos] if isinstance(value, Record) else value[pos]
-        checks.append((pos, _build_value_matcher(field.field_type, field_val, file_field_type)))
-    return tuple(checks)
-
-
-def _build_positional_matcher(
-    value: StructProtocol,
-    declared_type: StructType,
-    file_struct: StructType | None,
-) -> Callable[[Any], bool]:
-    target_struct, check_len = _positional_target_struct(value, declared_type, file_struct)
-    expected_len = len(target_struct.fields)
-    checks = _build_nested_checks(value, target_struct, file_struct)
-
-    if isinstance(value, Record):
-        if not checks:
-
-            def match_rec_leaf(v: Any) -> bool:
-                return isinstance(v, Record) and v._struct is None and (not check_len or len(v._data) == expected_len)
-
-            return match_rec_leaf
-
-        if len(checks) == 1:
-            pos0, child0 = checks[0]
-
-            def match_rec_single(v: Any) -> bool:
-                return (
-                    isinstance(v, Record)
-                    and v._struct is None
-                    and (not check_len or len(v._data) == expected_len)
-                    and child0(v._data[pos0])
-                )
-
-            return match_rec_single
-
-        def match_rec_multi(v: Any) -> bool:
-            if not isinstance(v, Record) or v._struct is not None or (check_len and len(v._data) != expected_len):
-                return False
-            data = v._data
-            return all(child_matcher(data[check_pos]) for check_pos, child_matcher in checks)
-
-        return match_rec_multi
-
-    value_type = type(value)
-
-    def match_custom(v: Any) -> bool:
-        if type(v) is not value_type or (check_len and isinstance(v, Sized) and len(v) != expected_len):
-            return False
-        return all(child_matcher(v[check_pos]) for check_pos, child_matcher in checks)
-
-    return match_custom
-
-
-def _build_value_matcher(declared_type: IcebergType, value: Any, file_type: IcebergType | None) -> Callable[[Any], bool]:
-    if isinstance(declared_type, StructType):
-        file_sub = file_type if isinstance(file_type, StructType) else None
-        if isinstance(value, Record) and value._struct is not None:
-            return _build_record_matcher(value, file_sub)
-        if value is None:
-            return _match_none
-        if isinstance(value, StructProtocol):
-            return _build_positional_matcher(value, declared_type, file_sub)
-        return _match_invalid
-
-    if isinstance(declared_type, ListType) and _has_nested_struct(declared_type.element_type):
-        if value is None:
-            return _match_none
-        if not _is_list_value(value):
-            return _match_invalid
-        file_elem_type = file_type.element_type if isinstance(file_type, ListType) else None
-        items_matcher = _build_items_matcher(declared_type.element_type, value, file_elem_type)
-        return lambda v: _is_list_value(v) and items_matcher(v)
-
-    if isinstance(declared_type, MapType) and _has_nested_struct(declared_type):
-        if value is None:
-            return _match_none
-        if not isinstance(value, Mapping):
-            return _match_invalid
-        key_matcher = (
-            _build_items_matcher(
-                declared_type.key_type,
-                value.keys(),
-                file_type.key_type if isinstance(file_type, MapType) else None,
-            )
-            if _has_nested_struct(declared_type.key_type)
-            else None
-        )
-        val_matcher = (
-            _build_items_matcher(
-                declared_type.value_type,
-                value.values(),
-                file_type.value_type if isinstance(file_type, MapType) else None,
-            )
-            if _has_nested_struct(declared_type.value_type)
-            else None
-        )
-
-        def match_map(v: Any) -> bool:
-            if not isinstance(v, Mapping):
-                return False
-            if key_matcher is not None and not key_matcher(v.keys()):
-                return False
-            return val_matcher is None or val_matcher(v.values())
-
-        return match_map
-
-    return _match_any
-
-
-def _build_record_matcher(record: Record, file_struct: StructType | None) -> Callable[[Any], bool]:
-    record_struct = record._struct
-    if record_struct is None:
-        raise ResolveError("Cannot infer schema for a Record without a bound StructType")
-
-    expected_len = len(record_struct.fields)
-    checks = _build_nested_checks(record, record_struct, file_struct)
-
-    if not checks:
-
-        def match_leaf(obj: Any) -> bool:
-            return isinstance(obj, Record) and obj._struct is record_struct and len(obj._data) == expected_len
-
-        return match_leaf
-
-    if len(checks) == 1:
-        pos0, child0 = checks[0]
-
-        def match_single(obj: Any) -> bool:
-            return (
-                isinstance(obj, Record)
-                and obj._struct is record_struct
-                and len(obj._data) == expected_len
-                and child0(obj._data[pos0])
-            )
-
-        return match_single
-
-    def match_multi(obj: Any) -> bool:
-        if not isinstance(obj, Record) or obj._struct is not record_struct or len(obj._data) != expected_len:
-            return False
-        data = obj._data
-        return all(child_matcher(data[check_pos]) for check_pos, child_matcher in checks)
-
-    return match_multi
-
-
 class AvroOutputFile(Generic[D]):
     output_file: OutputFile
     output_stream: OutputStream
@@ -628,9 +426,6 @@ class AvroOutputFile(Generic[D]):
     _default_struct: StructType
     _file_struct: StructType
     _writers: dict[StructType, Writer]
-    _last_matcher: Callable[[Any], bool] | None
-    _last_writer: Writer | None
-    _fast_matchers: list[tuple[Callable[[Any], bool], Writer]]
 
     def __init__(
         self,
@@ -648,9 +443,6 @@ class AvroOutputFile(Generic[D]):
         self._file_struct = file_schema.as_struct()
         self._default_struct = self._file_struct if record_schema is None else record_schema.as_struct()
         self._writers = {}
-        self._last_matcher = None
-        self._last_writer = None
-        self._fast_matchers = []
         self.writer = (
             construct_writer(file_schema=self.file_schema)
             if record_schema is None
@@ -720,15 +512,6 @@ class AvroOutputFile(Generic[D]):
         ):
             return self.writer
 
-        if self._last_matcher is not None and self._last_writer is not None and self._last_matcher(obj):
-            return self._last_writer
-
-        for matcher, cached_writer in self._fast_matchers:
-            if matcher is not self._last_matcher and matcher(obj):
-                self._last_matcher = matcher
-                self._last_writer = cached_writer
-                return cached_writer
-
         if isinstance(obj, Record) and obj._struct is not None:
             effective_struct = _infer_struct_type(obj, self._file_struct)
         else:
@@ -742,27 +525,11 @@ class AvroOutputFile(Generic[D]):
                 else resolve_writer(record_schema=Schema(*effective_struct.fields), file_schema=self.file_schema)
             )
             self._writers[effective_struct] = writer
-
-        matcher = (
-            _build_record_matcher(obj, self._file_struct)
-            if isinstance(obj, Record) and obj._struct is not None
-            else _build_positional_matcher(obj, self._default_struct, self._file_struct)
-        )
-        if matcher(obj):
-            self._last_matcher = matcher
-            self._last_writer = writer
-            if len(self._fast_matchers) < _MAX_FAST_MATCHERS:
-                self._fast_matchers.append((matcher, writer))
         return writer
 
     def write_block(self, objects: list[D]) -> None:
         for obj in objects:
-            writer = (
-                self._last_writer
-                if self._last_matcher is not None and self._last_writer is not None and self._last_matcher(obj)
-                else self._writer_for(obj)
-            )
-            writer.write(self._block_encoder, obj)
+            self._writer_for(obj).write(self._block_encoder, obj)
             self._block_records += 1
             if self._block.tell() >= self.sync_interval:
                 self._flush_block()

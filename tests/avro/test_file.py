@@ -978,7 +978,7 @@ def test_avro_output_file_rejects_incompatible_record_schemas() -> None:
         list_file_schema = Schema(NestedField(10, "items", list_file_t, required=True))
         with avro.AvroOutputFile[Record](io.new_output(f"{tmpdir}/empty_after.avro"), list_file_schema, "items") as out:
             out.write_block([Record._bind(list_schema.as_struct(), items=[rec_a])])
-            assert out._last_matcher is not None
+            assert len(out._writers) == 1
             with pytest.raises(ValueError, match="Field is required, and there is no write default"):
                 out.write_block([Record._bind(list_schema.as_struct(), items=[])])
 
@@ -1141,7 +1141,7 @@ def test_avro_output_file_positional_parent_and_struct_protocol_partitions() -> 
             io.new_output(f"{tmpdir}/mixed_coll.avro"), MANIFEST_LIST_FILE_SCHEMAS[2], "manifest_file"
         ) as out:
             out.write_block([mixed_mf for _ in range(10)])
-            assert len(out._fast_matchers) == 0
+            assert len(out._writers) == 1
 
 
 def test_manifest_records_schema_aware_across_format_versions() -> None:
