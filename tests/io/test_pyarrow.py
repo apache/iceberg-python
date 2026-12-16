@@ -3468,6 +3468,34 @@ def test_parse_location_windows_drive_letter() -> None:
         assert result_path == os.path.abspath(path)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only behavior")
+def test_parse_location_windows_file_uri() -> None:
+    """The slash before the drive letter in a file URI is not part of the path."""
+    for location in ("file:///C:/Users/test/file.avro", "file:/C:/Users/test/file.avro"):
+        assert PyArrowFileIO.parse_location(location) == ("file", "", "C:/Users/test/file.avro")
+
+    # Paths without a drive letter are unchanged
+    assert PyArrowFileIO.parse_location("file:///tmp/file.avro") == ("file", "", "/tmp/file.avro")
+    assert PyArrowFileIO.parse_location("file:////server/share/file.avro") == ("file", "", "//server/share/file.avro")
+
+
+def test_write_read_delete_file_uri(tmp_path: Path) -> None:
+    """Path.as_uri() returns file:///C:/... on Windows and file:///... elsewhere."""
+    io = PyArrowFileIO()
+    path = tmp_path / "nested" / "file.txt"
+    location = path.as_uri()
+
+    with io.new_output(location).create() as output_stream:
+        output_stream.write(b"foo")
+    assert path.read_bytes() == b"foo"
+
+    with io.new_input(location).open() as input_stream:
+        assert input_stream.read() == b"foo"
+
+    io.delete(location)
+    assert not path.exists()
+
+
 def test_make_compatible_name() -> None:
     assert make_compatible_name("label/abc") == "label_x2Fabc"
     assert make_compatible_name("label?abc") == "label_x3Fabc"
