@@ -41,10 +41,12 @@ from pyiceberg.exceptions import ValidationError
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -737,13 +739,13 @@ class PartitionFieldSummary(Record):
 
 
 class PartitionFieldStats:
-    _type: PrimitiveType
+    _type: IcebergType
     _contains_null: bool
     _contains_nan: bool
     _min: Any
     _max: Any
 
-    def __init__(self, iceberg_type: PrimitiveType) -> None:
+    def __init__(self, iceberg_type: IcebergType) -> None:
         self._type = iceberg_type
         self._contains_null = False
         self._contains_nan = False
@@ -751,12 +753,13 @@ class PartitionFieldStats:
         self._max = None
 
     def to_summary(self) -> PartitionFieldSummary:
-        return PartitionFieldSummary(
-            self._contains_null,
-            self._contains_nan,
-            to_bytes(self._type, self._min) if self._min is not None else None,
-            to_bytes(self._type, self._max) if self._max is not None else None,
-        )
+        if isinstance(self._type, PrimitiveType):
+            lower_bound = to_bytes(self._type, self._min) if self._min is not None else None
+            upper_bound = to_bytes(self._type, self._max) if self._max is not None else None
+        else:
+            lower_bound = None
+            upper_bound = None
+        return PartitionFieldSummary(self._contains_null, self._contains_nan, lower_bound, upper_bound)
 
     def update(self, value: Any) -> None:
         if value is None:
@@ -779,16 +782,16 @@ class PartitionFieldStats:
 
 
 def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partitions: list[Record]) -> list[PartitionFieldSummary]:
-    types: list[PrimitiveType] = []
-    for field in spec.partition_type(schema).fields:
-        if not isinstance(field.field_type, PrimitiveType):
-            raise ValueError(f"Expected a primitive type for the partition field, got {field.field_type}")
-        types.append(field.field_type)
+    types = [field.field_type for field in spec.partition_type(schema).fields]
     field_stats = [PartitionFieldStats(field_type) for field_type in types]
     for partition_keys in partitions:
-        for i in range(len(types)):
-            partition_key = partition_keys[i]
-            field_stats[i].update(partition_key)
+        for i, field_type in enumerate(types):
+            if not isinstance(field_type, PrimitiveType):
+                if isinstance(spec.fields[i].transform, VoidTransform):
+                    field_stats[i].update(None)
+                    continue
+                raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
+            field_stats[i].update(partition_keys[i])
     return [field.to_summary() for field in field_stats]
 
 
