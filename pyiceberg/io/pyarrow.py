@@ -328,6 +328,8 @@ class PyArrowFile(InputFile, OutputFile):
     def __len__(self) -> int:
         """Return the total length of the file, in bytes."""
         file_info = self._file_info()
+        if file_info.size is None:
+            raise ValueError(f"Cannot determine length of {self.location}")
         return file_info.size
 
     @override
@@ -3050,7 +3052,7 @@ class _ArrowVisibleValuesAccessor(ArrowAccessor):
             return None
         # flatten has no kernel for maps, so the map is read as a list of its entries
         entries_type = pa.list_(pa.struct([partner_map.type.key_field, partner_map.type.item_field]))
-        return cast(pa.ListArray, partner_map.cast(entries_type)).flatten()
+        return cast(pa.StructArray, cast(pa.ListArray, partner_map.cast(entries_type)).flatten())
 
 
 class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
@@ -3881,7 +3883,7 @@ def _get_field_from_arrow_table(arrow_table: pa.Table, field_path: tuple[str, ..
         field_path: The names from the top-level field down to the field (e.g., ("bar", "baz") for nested access)
 
     Returns:
-        The field as a PyArrow Array
+        The field as a PyArrow ChunkedArray
 
     Raises:
         KeyError: If the field path cannot be resolved

@@ -21,7 +21,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias
 from typing import Literal as TypingLiteral
 
 from pydantic import ConfigDict, Field, SerializeAsAny, model_validator
@@ -834,7 +834,7 @@ class In(SetPredicate):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> In:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -844,13 +844,13 @@ class In(SetPredicate):
             literals_set = _to_literal_set(literals)
         count = len(literals_set)
         if count == 0:
-            return cast(In, AlwaysFalse())
+            return AlwaysFalse()
         elif count == 1:
-            return cast(In, EqualTo(term, next(iter(literals_set))))
+            return EqualTo(term, next(iter(literals_set)))
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> NotIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return NotIn(self.term, self.literals)
 
@@ -869,7 +869,7 @@ class NotIn(SetPredicate, ABC):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> NotIn:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -879,13 +879,13 @@ class NotIn(SetPredicate, ABC):
             literals_set = _to_literal_set(literals)
         count = len(literals_set)
         if count == 0:
-            return cast(NotIn, AlwaysTrue())
+            return AlwaysTrue()
         elif count == 1:
-            return cast(NotIn, NotEqualTo(term, next(iter(literals_set))))
+            return NotEqualTo(term, next(iter(literals_set)))
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> In:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return In(self.term, self.literals)
 
