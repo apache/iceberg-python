@@ -404,6 +404,11 @@ class Schema(IcebergBaseModel):
                     f"{field.field_type} is only supported in {field.field_type.minimum_format_version()} or higher. "
                     f"Current format version is: {format_version}"
                 )
+            if format_version < 3 and field.initial_default is not None:
+                raise ValueError(
+                    f"Non-null initial-default for {field.name} is only supported in 3 or higher. "
+                    f"Current format version is: {format_version}"
+                )
 
 
 class SchemaVisitor(Generic[T], ABC):
@@ -1522,13 +1527,23 @@ def prune_columns(schema: Schema, selected: set[int], select_full_types: bool = 
         select_full_types: Return the full struct when a subset is recorded
 
     Returns:
-        The pruned schema.
+        The pruned schema. Identifier fields that are pruned away are dropped
+        from ``identifier_field_ids``, so the pruned schema may no longer
+        identify rows.
     """
     result = visit(schema.as_struct(), _PruneColumnsVisitor(selected, select_full_types))
+    pruned = result or StructType()
+    if schema.identifier_field_ids:
+        retained_field_ids = index_by_id(pruned)
+        identifier_field_ids = list(
+            dict.fromkeys(field_id for field_id in schema.identifier_field_ids if field_id in retained_field_ids)
+        )
+    else:
+        identifier_field_ids = []
     return Schema(
-        *(result or StructType()).fields,
+        *pruned.fields,
         schema_id=schema.schema_id,
-        identifier_field_ids=list(selected.intersection(schema.identifier_field_ids)),
+        identifier_field_ids=identifier_field_ids,
     )
 
 
@@ -1705,6 +1720,8 @@ def _(file_type: FloatType, read_type: IcebergType) -> IcebergType:
 @promote.register(StringType)
 def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, BinaryType):
+        # Not a valid promotion in the spec, but allowed on purpose: strings and binary are both stored as bytes, so one
+        # can be read as the other. See https://github.com/apache/iceberg/pull/5151. Schema updates use this rule too.
         return read_type
     else:
         raise ResolveError(f"Cannot promote an string to {read_type}")
@@ -1713,6 +1730,7 @@ def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
 @promote.register(BinaryType)
 def _(file_type: BinaryType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, StringType):
+        # Not a valid promotion in the spec, but allowed on purpose, see string -> binary above
         return read_type
     else:
         raise ResolveError(f"Cannot promote an binary to {read_type}")
@@ -1732,7 +1750,9 @@ def _(file_type: DecimalType, read_type: IcebergType) -> IcebergType:
 @promote.register(FixedType)
 def _(file_type: FixedType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, UUIDType) and len(file_type) == 16:
-        # Since pyarrow reads parquet UUID as fixed 16-byte binary, the promotion is needed to ensure read compatibility
+        # Not a valid promotion in the spec, but allowed on purpose: older PyArrow versions had no UUID type and read
+        # Parquet UUIDs as fixed 16-byte binary. This keeps such columns readable as UUID, and lets update_column()
+        # turn them into UUID.
         return read_type
     else:
         raise ResolveError(f"Cannot promote {file_type} to {read_type}")

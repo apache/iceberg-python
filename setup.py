@@ -44,7 +44,7 @@ try:
     import Cython.Compiler.Options
     from Cython.Build import cythonize
 
-    Cython.Compiler.Options.annotate = True
+    Cython.Compiler.Options.annotate = True  # ty: ignore[invalid-assignment]
 
     if os.name == "nt":  # Windows
         extra_compile_args = ["/O2"]
