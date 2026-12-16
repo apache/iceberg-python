@@ -1551,6 +1551,11 @@ def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypat
     assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
 
 
+def test_s3v4_rest_signer_rejects_a_non_dict_ssl() -> None:
+    with pytest.raises(ValueError, match=r"^`ssl` must be a mapping, got: str$"):
+        S3V4RestSigner(properties={"uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign", "ssl": "/ca.pem"})
+
+
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
     requests_mock.post(
         f"{TEST_URI}/v1/aws/s3/sign",

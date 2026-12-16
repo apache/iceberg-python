@@ -138,7 +138,9 @@ class S3V4RestSigner(S3RequestSigner):
         super().__init__(properties)
         self._session = requests.Session()
         # The signer calls the catalog, so it needs the same TLS settings.
-        if isinstance(ssl_config := self.properties.get(SSL), dict):
+        if ssl_config := self.properties.get(SSL):
+            if not isinstance(ssl_config, dict):
+                raise ValueError(f"`{SSL}` must be a mapping, got: {type(ssl_config).__name__}")
             _apply_ssl_config(self._session, ssl_config)
 
         base_uri = self._deprecated_signer_property(
