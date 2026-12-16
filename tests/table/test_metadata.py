@@ -18,7 +18,7 @@
 
 import io
 import json
-from copy import copy
+from copy import copy, deepcopy
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -40,6 +40,13 @@ from pyiceberg.table.metadata import (
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.update import (
+    AddPartitionSpecUpdate,
+    AddSchemaUpdate,
+    SetCurrentSchemaUpdate,
+    SetDefaultSpecUpdate,
+    update_table_metadata,
+)
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import UTF8
 from pyiceberg.types import (
@@ -175,7 +182,7 @@ def test_updating_metadata(example_table_metadata_v2: dict[str, Any]) -> None:
 def test_serialize_v1(example_table_metadata_v1: dict[str, Any]) -> None:
     table_metadata = TableMetadataV1(**example_table_metadata_v1)
     table_metadata_json = table_metadata.model_dump_json()
-    expected = """{"location":"s3://bucket/test/location","table-uuid":"d20125c8-7284-442c-9aea-15fee620737c","last-updated-ms":1602638573874,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}],"current-schema-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{},"snapshots":[{"snapshot-id":1925,"timestamp-ms":1602638573822,"manifest-list":"s3://bucket/test/manifest-list"}],"snapshot-log":[],"metadata-log":[],"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,"refs":{},"statistics":[],"partition-statistics":[],"format-version":1,"schema":{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},"partition-spec":[{"name":"x","transform":"identity","source-id":1,"field-id":1000}]}"""
+    expected = """{"location":"s3://bucket/test/location","table-uuid":"d20125c8-7284-442c-9aea-15fee620737c","last-updated-ms":1602638573874,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}],"current-schema-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{},"snapshots":[{"snapshot-id":1925,"timestamp-ms":1602638573822,"manifest-list":"s3://bucket/test/manifest-list"}],"snapshot-log":[],"metadata-log":[],"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,"refs":{},"statistics":[],"partition-statistics":[],"format-version":1,"schema":{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},"partition-spec":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}"""
     assert table_metadata_json == expected
 
 
@@ -523,6 +530,34 @@ def test_v1_writing_metadata(example_table_metadata_v1: dict[str, Any]) -> None:
     metadata_v1 = json.loads(metadata_v1_json)
 
     assert "last-sequence-number" not in metadata_v1
+
+
+def test_v1_writes_current_schema_and_partition_spec(example_table_metadata_v1: dict[str, Any]) -> None:
+    """
+    https://iceberg.apache.org/spec/#table-metadata-fields
+
+    Writing v1 metadata:
+        - The deprecated schema and partition-spec fields must hold the current schema and partition spec
+    """
+    table_metadata = TableMetadataV1(**example_table_metadata_v1)
+    new_schema = Schema(*table_metadata.schema().fields, NestedField(4, "w", LongType()), schema_id=1)
+    new_spec = PartitionSpec(PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="y"), spec_id=1)
+
+    updated_metadata = update_table_metadata(
+        table_metadata,
+        (
+            AddSchemaUpdate(schema_=new_schema),
+            SetCurrentSchemaUpdate(schema_id=-1),
+            AddPartitionSpecUpdate(spec=new_spec),
+            SetDefaultSpecUpdate(spec_id=-1),
+        ),
+    )
+    metadata_v1 = json.loads(updated_metadata.model_dump_json())
+
+    assert metadata_v1["current-schema-id"] == 1
+    assert metadata_v1["schema"] == metadata_v1["schemas"][1]
+    assert metadata_v1["default-spec-id"] == 1
+    assert metadata_v1["partition-spec"] == metadata_v1["partition-specs"][1]["fields"]
 
 
 def test_v1_metadata_for_v2(example_table_metadata_v1: dict[str, Any]) -> None:
@@ -1156,3 +1191,28 @@ def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas
     assert table_metadata.specs_struct() == StructType(
         NestedField(1000, "p", UnknownType(), required=False),
     )
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_greater_than_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"] + 1
+
+    with pytest.raises(ValidationError, match="Invalid snapshot with sequence number 35 greater than last sequence number 34"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_equal_to_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"]
+
+    assert TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots[-1].sequence_number == 34
+
+
+def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v1)
+    for snapshot in metadata["snapshots"]:
+        snapshot.pop("sequence-number", None)
+
+    assert len(TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots) == len(metadata["snapshots"])

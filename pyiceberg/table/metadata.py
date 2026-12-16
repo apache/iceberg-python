@@ -50,7 +50,7 @@ from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import datetime_to_millis
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
 CURRENT_SNAPSHOT_ID = "current-snapshot-id"
 CURRENT_SCHEMA_ID = "current-schema-id"
@@ -117,6 +117,18 @@ def check_sort_orders(table_metadata: TableMetadata) -> TableMetadata:
                 return table_metadata
 
         raise ValidationError(f"default-sort-order-id {default_sort_order_id} can't be found in {sort_orders}")
+    return table_metadata
+
+
+def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetadataV3) -> TableMetadataV2 | TableMetadataV3:
+    """Check that no snapshot has a sequence number greater than last-sequence-number."""
+    for snapshot in table_metadata.snapshots:
+        sequence_number = snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER
+        if sequence_number > table_metadata.last_sequence_number:
+            raise ValidationError(
+                f"Invalid snapshot with sequence number {sequence_number} greater than last sequence number "
+                f"{table_metadata.last_sequence_number}"
+            )
     return table_metadata
 
 
@@ -369,7 +381,9 @@ class TableMetadataCommonFields(IcebergBaseModel):
         return None
 
     def next_sequence_number(self) -> int:
-        return self.last_sequence_number + 1 if self.format_version > 1 else INITIAL_SEQUENCE_NUMBER
+        if isinstance(self, (TableMetadataV2, TableMetadataV3)):
+            return self.last_sequence_number + 1
+        return INITIAL_SEQUENCE_NUMBER
 
     def sort_order(self) -> SortOrder:
         """Get the current sort order for this table, or UNSORTED_SORT_ORDER if there is no sort order."""
@@ -388,7 +402,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
         # Snapshot field `sequence-number` should not be written for v1 metadata
-        if self.format_version == 1:
+        if isinstance(self, TableMetadataV1):
             return [snapshot.model_copy(update={"sequence_number": None}) for snapshot in snapshots]
         return snapshots
 
@@ -549,6 +563,15 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Older readers only know the deprecated fields, so write the current schema and partition spec to them, like Java
+    @field_serializer("schema_")
+    def serialize_schema(self, _: Schema) -> Schema:
+        return self.schema()
+
+    @field_serializer("partition_spec")
+    def serialize_partition_spec(self, _: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [field.model_dump() for field in self.spec().fields]
+
 
 class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     """Represents version 2 of the Table Metadata.
@@ -576,6 +599,10 @@ class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     @model_validator(mode="after")
     def check_sort_orders(self) -> TableMetadata:
         return check_sort_orders(self)
+
+    @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
 
     @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
@@ -622,6 +649,10 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
         return check_sort_orders(self)
 
     @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
+
+    @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
@@ -640,7 +671,7 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     """An optional list of encryption keys used for table encryption."""
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Set custom serializer to leave out `encryption-keys` when it is empty."""
         serialized: dict[str, Any] = handler(self)
         if not self.encryption_keys:
@@ -696,6 +727,8 @@ def new_table_metadata(
     fresh_schema = assign_fresh_schema_ids(schema)
     fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, schema, fresh_schema)
     fresh_sort_order = assign_fresh_sort_order_ids(sort_order, schema, fresh_schema)
+    fresh_partition_spec.check_compatible(fresh_schema)
+    fresh_sort_order.check_compatible(fresh_schema)
 
     if table_uuid is None:
         table_uuid = uuid.uuid4()

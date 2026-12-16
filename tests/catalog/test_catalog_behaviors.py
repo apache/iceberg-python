@@ -20,8 +20,10 @@ Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 """
 
 import json
+import logging
 import os
 from collections.abc import Callable, Generator
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,7 @@ from pydantic_core import ValidationError
 from pytest_lazy_fixtures import lf
 from sqlalchemy.exc import IntegrityError
 
-from pyiceberg.catalog import Catalog
+from pyiceberg.catalog import Catalog, delete_files
 from pyiceberg.exceptions import (
     CommitFailedException,
     NamespaceAlreadyExistsError,
@@ -40,23 +42,29 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
+from pyiceberg.expressions import NotEqualTo
+from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
     BooleanType,
     DoubleType,
+    FloatType,
     IntegerType,
+    ListType,
     LongType,
     NestedField,
     StringType,
     TimestampNanoType,
+    TimestampType,
     UnknownType,
 )
 
@@ -114,6 +122,16 @@ def test_create_table_raises_error_when_table_already_exists(
     catalog.create_table(test_table_identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         catalog.create_table(test_table_identifier, table_schema_nested)
+
+
+def test_create_table_transaction_raises_error_when_table_already_exists(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    catalog.create_table(test_table_identifier, table_schema_nested)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table_transaction(test_table_identifier, table_schema_nested)
 
 
 def test_table_exists(catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema) -> None:
@@ -323,6 +341,74 @@ def test_create_table_location_override(
     )
     assert catalog.load_table(test_table_identifier) == table
     assert table.location() == new_location
+
+
+@pytest.mark.parametrize(
+    "partition_spec, sort_order, error",
+    [
+        (
+            PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="l")),
+            UNSORTED_SORT_ORDER,
+            "Cannot partition by non-primitive source field",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="s_day")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field s with type string for transform: day",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=5, field_id=1000, transform=BucketTransform(4), name="d_bucket")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field d with type double for transform: bucket",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=3, transform=IdentityTransform())),
+            "Cannot sort by non-primitive source field",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=2, transform=DayTransform())),
+            "Invalid source field s with type string for transform: day",
+        ),
+    ],
+)
+def test_create_table_rejects_incompatible_spec_or_sort_order(
+    catalog: Catalog,
+    test_table_identifier: Identifier,
+    partition_spec: PartitionSpec,
+    sort_order: SortOrder,
+    error: str,
+) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "s", StringType(), required=False),
+        NestedField(3, "l", ListType(4, IntegerType()), required=False),
+        NestedField(5, "d", DoubleType(), required=False),
+    )
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    with pytest.raises(IcebergValidationError, match=error):
+        catalog.create_table(test_table_identifier, schema, partition_spec=partition_spec, sort_order=sort_order)
+
+    assert not catalog.table_exists(test_table_identifier)
+
+
+def test_create_table_with_compatible_spec_and_sort_order(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "ts", TimestampType(), required=False))
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    table = catalog.create_table(
+        test_table_identifier,
+        schema,
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day")),
+        sort_order=SortOrder(SortField(source_id=1, transform=IdentityTransform())),
+    )
+
+    assert table.spec().fields[0].transform == DayTransform()
+    assert table.sort_order().fields[0].transform == IdentityTransform()
 
 
 def test_create_table_removes_trailing_slash_from_location(
@@ -671,6 +757,7 @@ def test_catalog_commit_table_applies_schema_updates(
         NestedField(2, "y", LongType(), doc="comment"),
         NestedField(3, "z", LongType()),
         NestedField(4, "add", LongType()),
+        schema_id=1,
     )
 
     response = table.catalog.commit_table(
@@ -741,6 +828,55 @@ def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema,
     assert os.path.exists(updated_metadata_2.metadata_file[len("file://") :])
 
 
+def test_delete_metadata_already_removed_by_server_does_not_warn(
+    catalog: Catalog, table_schema_nested: Schema, random_table_identifier: Identifier, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A REST catalog server may remove old metadata files during the commit, before the client tries."""
+    namespace = Catalog.namespace_from(random_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(
+        random_table_identifier,
+        table_schema_nested,
+        properties={
+            TableProperties.METADATA_PREVIOUS_VERSIONS_MAX: "2",
+            TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED: "true",
+        },
+    )
+
+    removed_by_server = 0
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        for i in range(6):
+            # With previous-versions-max=2, a commit on a full log drops the oldest entry.
+            # Simulate the server deleting that file as part of the commit.
+            if len(table.metadata.metadata_log) >= 2:
+                oldest = table.metadata.metadata_log[0].metadata_file.replace("file://", "")
+                os.remove(oldest)
+                removed_by_server += 1
+
+            with table.update_schema() as update:
+                update.add_column(path=f"new_column_{i}", field_type=IntegerType())
+
+    assert removed_by_server > 0
+    assert "Failed to delete metadata file" not in caplog.text
+
+
+def test_delete_files_still_warns_on_other_os_errors(caplog: pytest.LogCaptureFixture) -> None:
+    class PermissionDeniedIO(FileIO):
+        def new_input(self, location: str) -> InputFile:
+            raise NotImplementedError
+
+        def new_output(self, location: str) -> OutputFile:
+            raise NotImplementedError
+
+        def delete(self, location: str | InputFile | OutputFile) -> None:
+            raise PermissionError(f"denied: {location}")
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        delete_files(PermissionDeniedIO(), {"file:///warehouse/00000.metadata.json"}, "metadata")
+
+    assert "Failed to delete metadata file file:///warehouse/00000.metadata.json" in caplog.text
+
+
 # Table properties tests
 
 
@@ -778,6 +914,40 @@ def test_remove_properties_already_removed_by_concurrent_commit(
     assert catalog.load_table(test_table_identifier).properties == {}
 
 
+def test_remove_unset_properties_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1"})
+
+    metadata_location = table.metadata_location
+    table.transaction().remove_properties("missing", "also-missing").commit_transaction()
+
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.properties == {"a": "1"}
+    # Nothing was removed, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+
+
+def test_set_unchanged_properties_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1"})
+
+    metadata_location = table.metadata_location
+    table.transaction().set_properties(a="1").commit_transaction()
+
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.properties["a"] == "1"
+    # The value is already set, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+
+
 # Append table
 
 
@@ -812,6 +982,39 @@ def test_append_table(catalog: Catalog, table_schema_simple: Schema, test_table_
 
     # read back the data
     assert df == table.scan().to_arrow()
+
+
+# Expire snapshots
+
+
+def test_expire_snapshots_with_nothing_to_expire_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    df = pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple))
+    table.append(df)
+    table.append(df)
+
+    metadata_location = table.metadata_location
+    metadata_log = table.metadata.metadata_log
+    table.maintenance.expire_snapshots().older_than(datetime.now() - timedelta(days=5)).commit()
+    table.maintenance.expire_snapshots().commit()
+
+    loaded = catalog.load_table(test_table_identifier)
+    # Nothing was expired, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+    assert loaded.metadata.metadata_log == metadata_log
+    assert len(loaded.metadata.snapshots) == 2
+
+    # Expiring a snapshot still commits
+    first_snapshot_id = loaded.metadata.snapshots[0].snapshot_id
+    loaded.maintenance.expire_snapshots().by_id(first_snapshot_id).commit()
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.metadata_location != metadata_location
+    assert [snapshot.snapshot_id for snapshot in loaded.metadata.snapshots] == [loaded.metadata.current_snapshot_id]
 
 
 # Test writes
@@ -872,6 +1075,21 @@ def test_table_writes_metadata_to_default_path(
     assert location_provider.new_metadata_location("").startswith(metadata_path)
     assert manifests[0].manifest_path.startswith(metadata_path)
     assert table.metadata_location.startswith(metadata_path)
+
+
+def test_table_writes_metadata_without_existence_check(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_simple: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject_existence_check(self: object) -> bool:
+        raise PermissionError("existence check rejected by the storage")
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow.PyArrowFile.exists", reject_existence_check)
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    table.transaction().set_properties(a="1").commit_transaction()
+
+    assert catalog.load_table(test_table_identifier).properties == {"a": "1"}
 
 
 def test_table_metadata_writes_reflect_latest_path(
@@ -1351,7 +1569,7 @@ def test_load_namespace_properties_non_existing_namespace(catalog: Catalog) -> N
 def test_load_empty_namespace_properties(catalog: Catalog, test_namespace: Identifier) -> None:
     catalog.create_namespace(test_namespace)
     listed_properties = catalog.load_namespace_properties(test_namespace)
-    assert listed_properties == {"exists": "true"}
+    assert listed_properties == {}
 
 
 # List namespaces tests
@@ -1430,7 +1648,23 @@ def test_update_namespace_properties_removes_all_properties(catalog: Catalog, te
     assert update_report.removed == ["comment"]
     assert catalog.namespace_exists(test_namespace)
     assert test_namespace in catalog.list_namespaces(test_namespace[:-1])
-    assert catalog.load_namespace_properties(test_namespace) == {"exists": "true"}
+    assert catalog.load_namespace_properties(test_namespace) == {}
+
+
+def test_namespace_rejects_reserved_exists_property(catalog: Catalog, test_namespace: Identifier) -> None:
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.create_namespace(test_namespace, {"exists": "false"})
+    assert not catalog.namespace_exists(test_namespace)
+
+    catalog.create_namespace(test_namespace, {"comment": "this is a test description"})
+    with pytest.raises(ValueError, match="Cannot set reserved property: exists"):
+        catalog.update_namespace_properties(test_namespace, updates={"exists": "false"})
+
+    update_report = catalog.update_namespace_properties(test_namespace, removals={"exists", "comment"})
+    assert update_report.removed == ["comment"]
+    assert update_report.missing == ["exists"]
+    assert catalog.namespace_exists(test_namespace)
+    assert catalog.load_namespace_properties(test_namespace) == {}
 
 
 def test_update_namespace_metadata_raises_error_when_namespace_does_not_exist(
@@ -1592,6 +1826,42 @@ def test_overwrite_record_batch_reader(catalog: Catalog) -> None:
     assert len(tbl.scan().to_arrow()) == total_rows
 
 
+def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    pa_table = pa.table({"x": [1, 2, 3], "p": [1, 2, 2], "v": [None, None, "c"]})
+    filters = [
+        # A null v makes the second branch null for x=2, which matches neither branch
+        "(p == 1 AND v IS NULL) OR (p == 2 AND v == 'c')",
+        # A null v leaves the filter true for x=1
+        "p == 1 OR v == 'c'",
+        "v != 'c'",
+        "NOT (v == 'c')",
+    ]
+    for i, row_filter in enumerate(filters):
+        tbl = catalog.create_table(identifier=f"default.delete_filter_with_null_{i}_{catalog.name}", schema=pa_table.schema)
+        tbl.append(pa_table)
+        matched = set(tbl.scan(row_filter=row_filter).to_arrow()["x"].to_pylist())
+        expected = sorted({1, 2, 3} - matched)
+
+        tbl.delete(row_filter)
+        assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
+
+        tbl.overwrite(pa_table, overwrite_filter="x > 0")
+        tbl.overwrite(pa_table.slice(0, 0), overwrite_filter=row_filter)
+        assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
+
+
+def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([pa.field("x", pa.int32())]))])
+    tbl = catalog.create_table(identifier=f"default.delete_nested_struct_field_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1, 2], "s": [{"x": 1}, {"x": 7}]}, schema=arrow_schema))
+
+    tbl.delete(NotEqualTo("s.x", 1))
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
+
+
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.overwrite_history", schema=pa.schema([("x", pa.int64())]))
@@ -1686,6 +1956,65 @@ def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, forma
         tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
 
 
+def test_readd_column_after_identity_partition_drop(catalog: Catalog) -> None:
+    # Follows Java's TestAlterTablePartitionFields.testReaddColumnAfterIdentityPartitionDrop
+    catalog.create_namespace("default")
+    identifier = f"default.readd_column_after_identity_partition_drop_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+            NestedField(3, "data", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+    )
+    tbl.update_spec().remove_field("category").commit()
+    tbl.update_schema().rename_column("category", "old_category").commit()
+
+    # The removed partition field still has its source column, so a new column cannot take its name
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.update_schema().delete_column("old_category").commit()
+    tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.append(pa.Table.from_pydict({"id": [1], "data": ["a"], "category": ["books"]}, schema=schema_to_pyarrow(tbl.schema())))
+    assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": "a", "category": "books"}]
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_evolve_table_after_partition_source_name_reused(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.evolve_table_after_partition_source_name_reused_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+        properties={"format-version": str(format_version)},
+    )
+    tbl.update_spec().remove_field("category").commit()
+    # The column is dropped and re-added by another engine, such as Spark with Iceberg 1.11
+    re_added = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(3, "category", StringType(), required=False),
+        schema_id=1,
+    )
+    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=re_added), SetCurrentSchemaUpdate()))
+    tbl.refresh()
+
+    tbl.update_schema().union_by_name(tbl.schema()).commit()
+    tbl.update_schema().add_column("data", StringType()).commit()
+    assert [(field.field_id, field.name) for field in tbl.schema().fields] == [(1, "id"), (3, "category"), (4, "data")]
+
+    # On v1 the removed field stays in the current spec as a void field, which update_spec checks too
+    tbl.update_spec().add_identity("id").commit()
+    assert tbl.spec().fields[-1].name == "id"
+
+
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_nan_identity_partition_{catalog.name}"
@@ -1708,6 +2037,36 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
+
+
+def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "s", StringType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="s"))
+    arrow_schema = schema_to_pyarrow(iceberg_schema)
+
+    def write_file(tbl: Table, name: str, ids: list[int], values: list[str | None]) -> str:
+        file_path = f"{tbl.location()}/data/{name}.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(pa.Table.from_pydict({"id": ids, "s": values}, schema=arrow_schema), fos)
+        return file_path
+
+    identifier = f"default.add_files_partition_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+    tbl.add_files([write_file(tbl, "a", [1, 2], ["a", "a"]), write_file(tbl, "null", [3, 4], [None, None])])
+    assert sorted(tbl.scan(row_filter="s = 'a'").to_arrow()["id"].to_pylist()) == [1, 2]
+    assert sorted(tbl.scan(row_filter="s IS NULL").to_arrow()["id"].to_pylist()) == [3, 4]
+
+    # A value and NULL are two partition values, like 'a' and 'b'
+    with pytest.raises(ValueError, match="more than one partition values for Partition Field: s"):
+        tbl.add_files([write_file(tbl, "a_and_null", [5, 6], ["a", None])])
+
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
 
 
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
@@ -1878,6 +2237,46 @@ def test_replace_files_in_nan_identity_partition(catalog: Catalog) -> None:
         assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == expected_nan_ids, name
 
 
+def test_delete_not_null_removes_nan_rows(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.delete_not_null_nan_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema)
+    # The null row means the file is rewritten rather than dropped as a whole
+    tbl.append(
+        pa.Table.from_pydict({"id": [1, 2, 3], "value": [1.0, float("nan"), None]}, schema=schema_to_pyarrow(iceberg_schema))
+    )
+
+    # NaN is not null, so the delete removes the same rows that the scan returns
+    assert sorted(tbl.scan(row_filter="value is not null").to_arrow()["id"].to_pylist()) == [1, 2]
+    tbl.delete("value is not null")
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [3]
+
+
+def test_delete_keeps_nan_rows_that_do_not_match_the_filter(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.delete_keeps_nan_rows_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema)
+    tbl.append(
+        pa.Table.from_pydict(
+            {"id": [1, 2], "value": [1.0, float("nan")]},
+            schema=schema_to_pyarrow(iceberg_schema),
+        )
+    )
+
+    # NaN < 5.0 is false, so the NaN row must survive and the file cannot be dropped as a whole
+    tbl.delete("value < 5.0")
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [2]
+
+
 def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.scan_integer_decimal_literal_{catalog.name}"
@@ -1985,3 +2384,40 @@ def test_record_batch_reader_schema_mismatch_writes_no_files(catalog: Catalog) -
     # _append_snapshot_producer opens.
     assert tbl.metadata.current_snapshot() is None
     assert len(tbl.scan().to_arrow()) == 0
+
+
+def _create_float_table(catalog: Catalog, name: str, partitioned: bool) -> Table:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", FloatType(), required=False),
+    )
+    partition_spec = (
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        if partitioned
+        else UNPARTITIONED_PARTITION_SPEC
+    )
+    tbl = catalog.create_table(identifier=f"default.{name}_{catalog.name}", schema=iceberg_schema, partition_spec=partition_spec)
+    # 0.1 and 0.7 are not exact in float32, and they end up as the bounds of the data file (or as partition values)
+    tbl.append(pa.Table.from_pydict({"id": [1, 2, 3], "value": [0.1, 0.4, 0.7]}, schema=schema_to_pyarrow(iceberg_schema)))
+    return tbl
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_scan_float_column_by_value(catalog: Catalog, partitioned: bool) -> None:
+    tbl = _create_float_table(catalog, "scan_float_column", partitioned)
+
+    assert tbl.scan(row_filter="value = 0.1").to_arrow()["id"].to_pylist() == [1]
+    assert tbl.scan(row_filter="value <= 0.1").to_arrow()["id"].to_pylist() == [1]
+    assert tbl.scan(row_filter="value >= 0.7").to_arrow()["id"].to_pylist() == [3]
+    assert sorted(tbl.scan(row_filter="value in (0.1, 0.7)").to_arrow()["id"].to_pylist()) == [1, 3]
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("delete_filter, remaining", [("value != 0.1", [1]), ("value = 0.1", [2, 3])])
+def test_delete_float_column_by_value(catalog: Catalog, partitioned: bool, delete_filter: str, remaining: list[int]) -> None:
+    tbl = _create_float_table(catalog, "delete_float_column", partitioned)
+
+    tbl.delete(delete_filter)
+
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining

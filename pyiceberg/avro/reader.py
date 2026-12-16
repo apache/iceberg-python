@@ -432,6 +432,7 @@ class MapReader(Reader):
         else:
             self._is_int_int = False
             self._is_int_bytes = False
+        if not (self._is_int_int or self._is_int_bytes):
             self._key_reader = self.key.read
             self._value_reader = self.value.read
         self._hash = hash((self.key, self.value))
