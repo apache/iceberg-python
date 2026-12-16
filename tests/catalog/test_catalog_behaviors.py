@@ -46,7 +46,7 @@ from pyiceberg.exceptions import (
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile
-from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException, _dataframe_to_data_files, schema_to_pyarrow
+from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
@@ -1246,7 +1246,8 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
 
 
 def test_create_table_from_unsigned_arrow_schema(catalog: Catalog) -> None:
-    # uint32 needs a long to hold all its values, also in a list, a struct or a map and as the values of a dictionary.
+    # uint32 needs a long to hold all its values, also in a list, a struct or a map and as the values of a dictionary,
+    # and uint64 values that fit a long are written as one.
     # The indices of a dictionary are not data, so a categorical with uint32 indices stays a string column.
     catalog.create_namespace("default")
     df = pa.table(
@@ -1254,6 +1255,7 @@ def test_create_table_from_unsigned_arrow_schema(catalog: Catalog) -> None:
             "u8": pa.array([1, 255], pa.uint8()),
             "u16": pa.array([1, 65535], pa.uint16()),
             "u32": pa.array([1, 2**32 - 1], pa.uint32()),
+            "u64": pa.array([1, 2**63 - 1], pa.uint64()),
             "u32_dictionary": pa.DictionaryArray.from_arrays(pa.array([0, 1], pa.int8()), pa.array([1, 2**32 - 1], pa.uint32())),
             "u32_list": pa.array([[1], [2**32 - 1]], pa.list_(pa.uint32())),
             "u32_struct": pa.array([{"u": 1}, {"u": 2**32 - 1}], pa.struct([("u", pa.uint32())])),
@@ -1266,6 +1268,7 @@ def test_create_table_from_unsigned_arrow_schema(catalog: Catalog) -> None:
         "u8": IntegerType(),
         "u16": IntegerType(),
         "u32": LongType(),
+        "u64": LongType(),
         "u32_dictionary": LongType(),
         "u32_list.element": LongType(),
         "u32_struct.u": LongType(),
@@ -1285,6 +1288,7 @@ def test_create_table_from_unsigned_arrow_schema(catalog: Catalog) -> None:
         "u8": ("INT32", "NONE"),
         "u16": ("INT32", "NONE"),
         "u32": ("INT64", "NONE"),
+        "u64": ("INT64", "NONE"),
         "u32_dictionary": ("INT64", "NONE"),
         "u32_list.list.element": ("INT64", "NONE"),
         "u32_struct.u": ("INT64", "NONE"),
@@ -1295,37 +1299,34 @@ def test_create_table_from_unsigned_arrow_schema(catalog: Catalog) -> None:
     assert table.scan().to_arrow().to_pylist() == df.to_pylist()
 
 
-def test_write_unsigned_input_without_a_lossless_signed_type_is_rejected(catalog: Catalog) -> None:
-    # No signed Iceberg integer type holds every uint64 value
+def test_write_unsigned_input_that_does_not_fit_is_rejected(catalog: Catalog) -> None:
+    # uint64 values that fit a long are appended, a value above 2**63 - 1 overflows the checked cast,
+    # and uint32 data needs a long column. The table is partitioned by another column, so x reaches the cast.
     catalog.create_namespace("default")
-    with pytest.raises(UnsupportedPyArrowTypeException, match="Column 'x' has an unsupported type: uint64") as exc_info:
-        catalog.create_table("default.uint64", schema=pa.schema([("x", pa.uint64())]))
-    assert "No signed Iceberg integer type holds every uint64 value" in str(exc_info.value.__cause__)
-    assert not catalog.table_exists("default.uint64")
-
-    # Every write that checks a dataframe rejects uint64 for a long column and uint32 for an int column, also with small values
-    cases: list[tuple[IntegerType | LongType, pa.DataType, type[Exception], str]] = [
-        (LongType(), pa.uint64(), UnsupportedPyArrowTypeException, "Column 'x' has an unsupported type: uint64"),
-        (IntegerType(), pa.uint32(), ValueError, "Mismatch in fields"),
+    cases: list[tuple[IntegerType | LongType, pa.Array, pa.Array, str]] = [
+        (LongType(), pa.array([1], pa.uint64()), pa.array([2, 2**64 - 1], pa.uint64()), "not in range"),
+        (IntegerType(), pa.array([1], pa.int32()), pa.array([2, 3], pa.uint32()), "Mismatch in fields"),
     ]
-    for iceberg_type, arrow_type, error, message in cases:
-        identifier = f"default.{arrow_type}"
+    for iceberg_type, fits, does_not_fit, message in cases:
+        identifier = f"default.{does_not_fit.type}"
         table = catalog.create_table(
             identifier,
-            schema=Schema(NestedField(1, "x", iceberg_type, required=False)),
-            partition_spec=PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "x")),
+            schema=Schema(NestedField(1, "p", IntegerType(), required=False), NestedField(2, "x", iceberg_type, required=False)),
+            partition_spec=PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "p")),
         )
-        df = pa.table({"x": pa.array([1, 2], arrow_type)})
-        with pytest.raises(error, match=message):
+        table.append(pa.table({"p": pa.array([1], pa.int32()), "x": fits}))
+        df = pa.table({"p": pa.array([1, 1], pa.int32()), "x": does_not_fit})
+        with pytest.raises(ValueError, match=message):
             table.append(df)
-        with pytest.raises(error, match=message):
+        with pytest.raises(ValueError, match=message):
             table.overwrite(df)
-        with pytest.raises(error, match=message):
+        with pytest.raises(ValueError, match=message):
             table.dynamic_partition_overwrite(df)
-        # An upsert checks the dataframe before it scans, also when it has nothing to insert
-        with pytest.raises(error, match=message):
-            table.upsert(df, join_cols=["x"], when_not_matched_insert_all=False)
-        assert catalog.load_table(identifier).snapshots() == []
+        with pytest.raises(ValueError, match=message):
+            table.upsert(df, join_cols=["x"])
+        table = catalog.load_table(identifier)
+        assert len(table.snapshots()) == 1
+        assert table.scan().to_arrow().to_pylist() == [{"p": 1, "x": 1}]
 
 
 def test_union_by_name_promotes_int_column_to_long_for_uint32(catalog: Catalog) -> None:
@@ -1353,35 +1354,46 @@ def test_union_by_name_promotes_int_column_to_long_for_uint32(catalog: Catalog) 
 
 
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
-def test_files_with_unsigned_integer_columns_stay_readable(catalog: Catalog, tmp_path: Path, with_field_ids: bool) -> None:
-    # Files written by earlier versions can store uint32 for an int column and uint64 for a long column. They are still
-    # read by their physical width, also above the signed range, and can be rewritten and promoted.
+def test_add_files_with_unsigned_integer_columns(catalog: Catalog, tmp_path: Path, with_field_ids: bool) -> None:
+    # Files written by other tools can store unsigned integers: uint32 and uint64 go under long columns, uint16 under an
+    # int column. They are read as signed integers and can be rewritten and promoted.
     catalog.create_namespace("default")
     table = catalog.create_table(
         "default.unsigned_files",
         schema=Schema(
             NestedField(1, "id", LongType(), required=False),
-            NestedField(2, "u32", IntegerType(), required=False),
-            NestedField(3, "u64", LongType(), required=False),
+            NestedField(2, "u16", IntegerType(), required=False),
+            NestedField(3, "u32", LongType(), required=False),
+            NestedField(4, "u64", LongType(), required=False),
         ),
-        # Bounds above the signed range cannot be stored, so this table has no column metrics
-        properties={TableProperties.DEFAULT_WRITE_METRICS_MODE: "none"},
     )
-    fields = [pa.field("id", pa.int64()), pa.field("u32", pa.uint32()), pa.field("u64", pa.uint64())]
+    fields = [
+        pa.field("id", pa.int64()),
+        pa.field("u16", pa.uint16()),
+        pa.field("u32", pa.uint32()),
+        pa.field("u64", pa.uint64()),
+    ]
     if with_field_ids:
         fields = [field.with_metadata({"PARQUET:field_id": str(field_id)}) for field_id, field in enumerate(fields, start=1)]
     file_path = f"{tmp_path}/unsigned.parquet"
-    data = {"id": [1, 2, 3], "u32": [1, 2, 2**31 + 5], "u64": [1, 2, 2**63 + 5]}
+    data = {"id": [1, 2, 3], "u16": [1, 2, 2**16 - 1], "u32": [1, 2, 2**32 - 1], "u64": [1, 2, 2**63 - 1]}
     pq.write_table(pa.table(data, schema=pa.schema(fields)), file_path)
     assert [str(column.logical_type) for column in pq.read_metadata(file_path).schema] == [
         "None",
+        "Int(bitWidth=16, isSigned=false)",
         "Int(bitWidth=32, isSigned=false)",
         "Int(bitWidth=64, isSigned=false)",
     ]
     table.add_files([file_path])
 
-    rows = [{"id": 1, "u32": 1, "u64": 1}, {"id": 2, "u32": 2, "u64": 2}, {"id": 3, "u32": 2**31 + 5, "u64": 2**63 + 5}]
-    assert table.scan().to_arrow().to_pylist() == rows
+    rows = [
+        {"id": 1, "u16": 1, "u32": 1, "u64": 1},
+        {"id": 2, "u16": 2, "u32": 2, "u64": 2},
+        {"id": 3, "u16": 2**16 - 1, "u32": 2**32 - 1, "u64": 2**63 - 1},
+    ]
+    result = table.scan().to_arrow()
+    assert [result.schema.field(name).type for name in ("u16", "u32", "u64")] == [pa.int32(), pa.int64(), pa.int64()]
+    assert result.to_pylist() == rows
     assert table.scan(row_filter="u32 = 2").to_arrow().to_pylist() == rows[1:2]
     assert table.scan(selected_fields=("id",)).to_arrow().to_pylist() == [{"id": 1}, {"id": 2}, {"id": 3}]
 
@@ -1389,9 +1401,9 @@ def test_files_with_unsigned_integer_columns_stay_readable(catalog: Catalog, tmp
     assert table.scan().to_arrow().to_pylist() == rows[1:]
 
     with table.update_schema() as update:
-        update.update_column("u32", LongType())
+        update.update_column("u16", LongType())
     result = table.scan().to_arrow()
-    assert result.schema.field("u32").type == pa.int64()
+    assert result.schema.field("u16").type == pa.int64()
     assert result.to_pylist() == rows[1:]
 
 

@@ -1616,7 +1616,8 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
             return BooleanType()
         elif pa.types.is_integer(primitive):
             width = primitive.bit_width
-            if width <= 32:
+            # Unsigned 32-bit integers need a long to hold every value, like Java's MessageTypeToType
+            if width < 32 or (width == 32 and pa.types.is_signed_integer(primitive)):
                 return IntegerType()
             elif width <= 64:
                 return LongType()
@@ -1837,44 +1838,6 @@ class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
 
     def _field_id(self, field: pa.Field) -> int:
         return -1
-
-
-class _ConvertInputToIceberg(_ConvertToIceberg):
-    """Converts the PyArrow schema of data that a user provides to an Iceberg Schema.
-
-    An unsigned integer maps to the smallest signed type that holds all its values, the mapping Java's
-    MessageTypeToType uses for Parquet files, so it is written as a plain int32 or int64. The schema of a data file
-    keeps the width-based types of `_ConvertToIceberg`, so files that already store an unsigned column stay readable.
-    """
-
-    def primitive(self, primitive: pa.DataType) -> PrimitiveType:
-        if pa.types.is_uint32(primitive):
-            return LongType()
-        elif pa.types.is_uint64(primitive):
-            raise TypeError("No signed Iceberg integer type holds every uint64 value; cast the column to int64 or decimal(20, 0)")
-        return super().primitive(primitive)
-
-
-class _ConvertInputToIcebergWithoutIDs(_ConvertInputToIceberg, _ConvertToIcebergWithoutIDs):
-    """Converts the PyArrow schema of data that a user provides to an Iceberg Schema with all -1 ids."""
-
-
-def _pyarrow_input_to_schema(
-    schema: pa.Schema,
-    name_mapping: NameMapping,
-    downcast_ns_timestamp_to_us: bool = False,
-    format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
-) -> Schema:
-    """Like `pyarrow_to_schema`, for the schema of data that a user provides (see `_ConvertInputToIceberg`)."""
-    if visit_pyarrow(schema, _HasIds()):
-        return visit_pyarrow(
-            schema, _ConvertInputToIceberg(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version)
-        )
-    schema_without_ids = visit_pyarrow(
-        schema,
-        _ConvertInputToIcebergWithoutIDs(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version),
-    )
-    return apply_name_mapping(schema_without_ids, name_mapping)
 
 
 def _get_column_projection_values(
@@ -2387,10 +2350,12 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     # Cast smaller integer types to target type for cross-platform compatibility
                     # Only allow widening conversions (smaller bit width to larger)
                     # Narrowing conversions fall through to promote() handling below
-                    if pa.types.is_integer(values.type):
-                        source_width = values.type.bit_width
+                    source_type = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+                    if pa.types.is_integer(source_type):
+                        source_width = source_type.bit_width
                         target_width = target_type.bit_width
-                        if source_width < target_width:
+                        # Unsigned integers are written as signed, the checked cast raises on overflow
+                        if source_width < target_width or pa.types.is_unsigned_integer(source_type):
                             return values.cast(target_type)
                 elif isinstance(field.field_type, (FloatType, DoubleType)):
                     # Cast smaller float types to target type for cross-platform compatibility
@@ -3579,8 +3544,6 @@ def _check_pyarrow_schema_compatible(
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
     name_mapping: NameMapping | None = None,
-    *,
-    physical_types: bool = False,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
@@ -3588,8 +3551,6 @@ def _check_pyarrow_schema_compatible(
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
     If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
     `requested_schema`.
-    `provided_schema` is converted as the schema of data to write, where an unsigned integer needs a signed type that
-    holds all its values. With `physical_types`, it is converted as the schema of a data file, by bit width like a read.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3600,9 +3561,8 @@ def _check_pyarrow_schema_compatible(
     if name_mapping is None:
         name_mapping = requested_schema.name_mapping
 
-    to_schema = pyarrow_to_schema if physical_types else _pyarrow_input_to_schema
     try:
-        iceberg_schema = to_schema(
+        iceberg_schema = pyarrow_to_schema(
             provided_schema,
             name_mapping=name_mapping,
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
@@ -3640,11 +3600,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     schema = table_metadata.schema()
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     file_schema = _check_pyarrow_schema_compatible(
-        schema,
-        arrow_schema,
-        format_version=table_metadata.format_version,
-        name_mapping=table_metadata.name_mapping(),
-        physical_types=True,
+        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
     )
     # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
     names_by_id: dict[int, list[str]] = {}

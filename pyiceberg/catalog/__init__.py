@@ -919,13 +919,13 @@ class Catalog(ABC):
         try:
             import pyarrow as pa
 
-            from pyiceberg.io.pyarrow import _ConvertInputToIcebergWithoutIDs, visit_pyarrow
+            from pyiceberg.io.pyarrow import _ConvertToIcebergWithoutIDs, visit_pyarrow
 
             downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
             if isinstance(schema, pa.Schema):
                 schema: Schema = visit_pyarrow(  # type: ignore
                     schema,
-                    _ConvertInputToIcebergWithoutIDs(
+                    _ConvertToIcebergWithoutIDs(
                         downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
                     ),
                 )

@@ -36,8 +36,6 @@ from pyiceberg.expressions import (
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io.pyarrow import (
     UnsupportedPyArrowTypeException,
-    _ConvertInputToIceberg,
-    _ConvertInputToIcebergWithoutIDs,
     _ConvertToArrowSchema,
     _ConvertToIceberg,
     _ConvertToIcebergWithoutIDs,
@@ -498,7 +496,7 @@ def test_every_supported_pyarrow_primitive_type_maps_to_iceberg() -> None:
         (pa.int64(), LongType()),
         (pa.uint8(), IntegerType()),
         (pa.uint16(), IntegerType()),
-        (pa.uint32(), IntegerType()),
+        (pa.uint32(), LongType()),
         (pa.uint64(), LongType()),
         (pa.float16(), FloatType()),
         (pa.float32(), FloatType()),
@@ -571,21 +569,10 @@ def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
         assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
 
 
-def test_unsigned_input_maps_to_a_signed_type_that_holds_every_value() -> None:
-    """In data that a user provides, uint32 maps to long and uint64 is rejected."""
-    cases: list[tuple[pa.DataType, IcebergType]] = [
-        (pa.uint8(), IntegerType()),
-        (pa.uint16(), IntegerType()),
-        (pa.uint32(), LongType()),
-        # The values of a dictionary are the data, its indices are not
-        (pa.dictionary(pa.int8(), pa.uint32()), LongType()),
-        (pa.dictionary(pa.uint32(), pa.string()), StringType()),
-    ]
-    for pyarrow_type, expected in cases:
-        assert visit_pyarrow(pyarrow_type, _ConvertInputToIceberg()) == expected, pyarrow_type
-    for pyarrow_type in (pa.uint64(), pa.dictionary(pa.int8(), pa.uint64())):
-        with pytest.raises(TypeError, match=re.escape("No signed Iceberg integer type holds every uint64 value")):
-            visit_pyarrow(pyarrow_type, _ConvertInputToIceberg())
+def test_unsigned_32_bit_integers_map_to_long_in_nested_types_and_dictionaries() -> None:
+    # The values of a dictionary are the data, its indices are not
+    assert visit_pyarrow(pa.dictionary(pa.int8(), pa.uint32()), _ConvertToIceberg()) == LongType()
+    assert visit_pyarrow(pa.dictionary(pa.uint32(), pa.string()), _ConvertToIceberg()) == StringType()
 
     nested = pa.schema(
         [
@@ -596,16 +583,13 @@ def test_unsigned_input_maps_to_a_signed_type_that_holds_every_value() -> None:
             pa.field("struct", pa.struct([pa.field("u", pa.uint32())])),
         ]
     )
-    assert visit_pyarrow(nested, _ConvertInputToIcebergWithoutIDs()) == Schema(
+    assert visit_pyarrow(nested, _ConvertToIcebergWithoutIDs()) == Schema(
         NestedField(-1, "list", ListType(-1, LongType(), element_required=False), required=False),
         NestedField(-1, "large_list", ListType(-1, LongType(), element_required=False), required=False),
         NestedField(-1, "fixed_size_list", ListType(-1, LongType(), element_required=False), required=False),
         NestedField(-1, "map", MapType(-1, LongType(), -1, IntegerType(), value_required=False), required=False),
         NestedField(-1, "struct", StructType(NestedField(-1, "u", LongType(), required=False)), required=False),
     )
-    for pyarrow_type in (pa.list_(pa.uint64()), pa.map_(pa.string(), pa.uint64()), pa.struct([pa.field("u", pa.uint64())])):
-        with pytest.raises(UnsupportedPyArrowTypeException, match="has an unsupported type: .*uint64"):
-            visit_pyarrow(pa.schema([pa.field("x", pyarrow_type)]), _ConvertInputToIcebergWithoutIDs())
 
 
 def test_round_schema_conversion_simple(table_schema_simple: Schema) -> None:
