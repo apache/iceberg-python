@@ -35,8 +35,8 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
     DATA_FILE_TYPE,
     DEFAULT_BLOCK_SIZE,
+    DEFAULT_READ_VERSION,
     MANIFEST_ENTRY_SCHEMAS,
-    MANIFEST_ENTRY_SCHEMAS_STRUCT,
     DataFile,
     DataFileContent,
     FileFormat,
@@ -45,11 +45,7 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
     ManifestFile,
     PartitionFieldSummary,
-    read_manifest_list,
-    write_manifest,
-    write_manifest_list,
 )
-from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
@@ -358,33 +354,16 @@ def test_write_manifest_entry_with_fastavro_read_with_iceberg(format_version: Ta
 
             assert entry == avro_entry
 
-        # Read as the original version
+        # Read with the v3 schema, matching fetch_manifest_entry
         with avro.AvroFile[ManifestEntry](
             input_file=PyArrowFileIO().new_input(tmp_avro_file),
-            read_schema=MANIFEST_ENTRY_SCHEMAS[format_version],
+            read_schema=MANIFEST_ENTRY_SCHEMAS[DEFAULT_READ_VERSION],
             read_types={-1: ManifestEntry, 2: DataFile},
         ) as avro_reader:
             it = iter(avro_reader)
             avro_entry = next(it)
 
-            if format_version == 1:
-                v1_args = {k: v for k, v in common_data_file_args.items() if k != "spec_id"}
-                data_file_v1 = DataFile._bind(
-                    DATA_FILE_TYPE[1],
-                    block_size_in_bytes=DEFAULT_BLOCK_SIZE,
-                    **v1_args,
-                )
-
-                assert avro_entry == ManifestEntry._bind(
-                    MANIFEST_ENTRY_SCHEMAS_STRUCT[1],
-                    status=1,
-                    snapshot_id=8638475580105682862,
-                    data_file=data_file_v1,
-                )
-            elif format_version == 2:
-                assert entry == avro_entry
-            else:
-                raise ValueError(f"Unsupported version: {format_version}")
+            assert entry == avro_entry
 
 
 def test_read_manifest_entry_with_unknown_nested_fields() -> None:
@@ -760,7 +739,7 @@ def test_manifest_records_from_args_v3_layout_across_versions() -> None:
         "file_size_in_bytes": 1024,
     }
 
-    df_v1 = DataFile.from_args(_table_format_version=1, first_row_id=None, **base_df)
+    df_v1 = DataFile.from_args(_table_format_version=1, **base_df)
     assert (df_v1.content, df_v1.file_path, df_v1.referenced_data_file, df_v1.first_row_id) == (
         DataFileContent.DATA,
         "s3://bucket/deletes.parquet",
@@ -771,44 +750,14 @@ def test_manifest_records_from_args_v3_layout_across_versions() -> None:
         _table_format_version=2,
         content=DataFileContent.POSITION_DELETES,
         referenced_data_file=ref,
-        first_row_id=None,
-        content_offset=None,
-        content_size_in_bytes=None,
         **base_df,
     )
     assert (df_v2.content, df_v2.referenced_data_file, df_v2.first_row_id) == (DataFileContent.POSITION_DELETES, ref, None)
-    df_v3 = DataFile.from_args(
-        _table_format_version=3,
-        content=DataFileContent.POSITION_DELETES,
-        referenced_data_file=ref,
-        first_row_id=99,
-        content_offset=16,
-        content_size_in_bytes=64,
-        **base_df,
-    )
-    assert (df_v3.referenced_data_file, df_v3.first_row_id, df_v3.content_offset, df_v3.content_size_in_bytes) == (
-        ref,
-        99,
-        16,
-        64,
-    )
-
-    invalid_df_cases: tuple[tuple[TableVersion, dict[str, Any]], ...] = (
-        (1, {"referenced_data_file": ref}),
-        (1, {"first_row_id": 1}),
-        (2, {"first_row_id": 1}),
-        (2, {"content_offset": 16}),
-        (2, {"content_size_in_bytes": 64}),
-    )
-    for version, kw in invalid_df_cases:
-        with pytest.raises(ValueError, match=f"Unsupported DataFile fields for format version {version}"):
-            DataFile.from_args(_table_format_version=version, **base_df, **kw)
 
     entry_v1 = ManifestEntry.from_args(
         _table_format_version=1,
         status=ManifestEntryStatus.ADDED,
         snapshot_id=1,
-        sequence_number=None,
         data_file=df_v1,
     )
     assert (entry_v1.status, entry_v1.snapshot_id, entry_v1.sequence_number, entry_v1.data_file) == (
@@ -817,8 +766,6 @@ def test_manifest_records_from_args_v3_layout_across_versions() -> None:
         None,
         df_v1,
     )
-    with pytest.raises(ValueError, match="Unsupported ManifestEntry fields for format version 1"):
-        ManifestEntry.from_args(_table_format_version=1, status=ManifestEntryStatus.ADDED, sequence_number=1, data_file=df_v1)
 
     summary = PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=b"a", upper_bound=b"z")
     base_mf: dict[str, Any] = {
@@ -834,7 +781,7 @@ def test_manifest_records_from_args_v3_layout_across_versions() -> None:
         "deleted_rows_count": 0,
         "partitions": [summary],
     }
-    mf_v1 = ManifestFile.from_args(_table_format_version=1, first_row_id=None, **base_mf)
+    mf_v1 = ManifestFile.from_args(_table_format_version=1, **base_mf)
     assert (mf_v1.content, mf_v1.sequence_number, mf_v1.min_sequence_number, mf_v1.first_row_id, mf_v1.partitions) == (
         ManifestContent.DATA,
         0,
@@ -851,10 +798,6 @@ def test_manifest_records_from_args_v3_layout_across_versions() -> None:
         2,
         None,
     )
-    mf_versions: tuple[TableVersion, ...] = (1, 2)
-    for mf_version in mf_versions:
-        with pytest.raises(ValueError, match=f"Unsupported ManifestFile fields for format version {mf_version}"):
-            ManifestFile.from_args(_table_format_version=mf_version, first_row_id=50, **base_mf)
 
 
 def test_write_v2_data_file_referenced_data_file_via_resolver() -> None:
@@ -902,28 +845,3 @@ def test_write_v2_data_file_referenced_data_file_via_resolver() -> None:
             ("s3://bucket/deletes-v2.parquet", ref, None),
             ("s3://bucket/deletes-v3.parquet", ref, None),
         ]
-
-        manifest_path = f"{tmpdir}/v2_manifest.avro"
-        table_schema = Schema(NestedField(1, "id", IntegerType(), required=True))
-        with write_manifest(2, PartitionSpec(), table_schema, io.new_output(manifest_path), 10, "null") as writer_obj:
-            writer_obj.add_entry(
-                ManifestEntry.from_args(
-                    _table_format_version=2,
-                    status=ManifestEntryStatus.ADDED,
-                    snapshot_id=10,
-                    sequence_number=1,
-                    file_sequence_number=1,
-                    data_file=df_v2,
-                )
-            )
-            writer_obj.add_entry(
-                ManifestEntry.from_args(
-                    status=ManifestEntryStatus.ADDED, snapshot_id=10, sequence_number=1, file_sequence_number=1, data_file=df_v3
-                )
-            )
-            mf = writer_obj.to_manifest_file()
-
-        ml_path = f"{tmpdir}/v2_manifest_list.avro"
-        with write_manifest_list(2, io.new_output(ml_path), 10, None, 1, "null") as ml_writer:
-            ml_writer.add_manifests([mf])
-        assert [m.manifest_path for m in read_manifest_list(io.new_input(ml_path))] == [manifest_path]

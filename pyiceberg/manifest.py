@@ -497,26 +497,11 @@ def data_file_with_partition(partition_type: StructType, format_version: TableVe
     )
 
 
-def _validate_version_fields(
-    cls_name: str,
-    format_version: TableVersion,
-    structs: dict[int, StructType],
-    arguments: dict[str, Any],
-) -> None:
-    version_fields = {f.name for f in structs[format_version].fields}
-    v3_fields = {f.name for f in structs[DEFAULT_READ_VERSION].fields}
-    if bad := sorted(k for k, v in arguments.items() if k in v3_fields and k not in version_fields and v is not None):
-        raise ValueError(f"Unsupported {cls_name} fields for format version {format_version}: {', '.join(bad)}")
-
-
 class DataFile(Record):
     @classmethod
     def from_args(
         cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, *, spec_id: int | None = None, **arguments: Any
     ) -> DataFile:
-        _validate_version_fields(cls.__name__, _table_format_version, DATA_FILE_TYPE, arguments)
-        if _table_format_version == 1:
-            arguments.pop("block_size_in_bytes", None)
         data_file = super()._bind(DATA_FILE_TYPE[DEFAULT_READ_VERSION], **arguments)
         if spec_id is not None:
             data_file.spec_id = spec_id
@@ -673,7 +658,6 @@ def manifest_entry_schema_with_data_file(format_version: TableVersion, data_file
 class ManifestEntry(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestEntry:
-        _validate_version_fields(cls.__name__, _table_format_version, MANIFEST_ENTRY_SCHEMAS_STRUCT, arguments)
         return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[DEFAULT_READ_VERSION])
 
     @property
@@ -868,7 +852,6 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        _validate_version_fields(cls.__name__, _table_format_version, MANIFEST_LIST_FILE_STRUCTS, arguments)
         return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION])
 
     @property
