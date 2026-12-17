@@ -15,7 +15,6 @@
 #  specific language governing permissions and limitations
 #  under the License.
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
@@ -212,11 +211,19 @@ def test_create_v1_table(
 @pytest.mark.parametrize("doc", [None, "", "Column description"], ids=["missing", "empty", "nonempty"])
 @mock_aws
 def test_create_table_preserves_column_description(
-    _glue: boto3.client, tmp_path: Path, database_name: str, table_name: str, doc: str | None
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    doc: str | None,
 ) -> None:
-    catalog = GlueCatalog("glue", client=_glue, warehouse=tmp_path.as_uri())
+    catalog = GlueCatalog("glue", client=_glue, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    identifier = (database_name, table_name)
     catalog.create_namespace(database_name)
-    catalog.create_table((database_name, table_name), Schema(NestedField(1, "value", IntegerType(), doc=doc)))
+    catalog.create_table(identifier, Schema(NestedField(1, "value", IntegerType(), doc=doc)))
+
+    assert catalog.load_table(identifier).schema().find_field(1).doc == doc
 
     column = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"][0]
     assert ("Comment" in column) is (doc is not None)
