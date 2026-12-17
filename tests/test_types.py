@@ -1135,22 +1135,26 @@ def test_nested_field_geography_with_params_as_string() -> None:
 
 
 @pytest.mark.parametrize("key", ["initial-default", "write-default"])
-def test_nested_field_rejects_non_null_default(key: str) -> None:
-    for field_type, default in (
+@pytest.mark.parametrize(
+    "field_type, default",
+    [
         (UnknownType(), "a"),
         (GeometryType(), "POINT (30 10)"),
         (GeometryType("EPSG:4326"), b"\x01\x01"),
         (GeographyType(), "POINT (30 10)"),
         (GeographyType("EPSG:4326", "karney"), b"\x01\x01"),
-    ):
-        error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
-        # Both as constructed in Python and as loaded from JSON, where the type is a string
-        for type_value in (field_type, str(field_type)):
-            field = {"id": 1, "name": "field", "type": type_value, "required": False}
-            with pytest.raises(ValueError, match=error):
-                NestedField.model_validate({**field, key: default})
+    ],
+    ids=str,
+)
+def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes, key: str) -> None:
+    error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
+    # Both as constructed in Python and as loaded from JSON, where the type is a string
+    for type_value in (field_type, str(field_type)):
+        field = {"id": 1, "name": "field", "type": type_value, "required": False}
+        with pytest.raises(ValueError, match=error):
+            NestedField.model_validate({**field, key: default})
 
-            assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
+        assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
 
 
 def test_decimal_precision_validation() -> None:
