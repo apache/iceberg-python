@@ -1243,7 +1243,8 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
         encryption = import_module("pyarrow.parquet.encryption")
-        create_decryption_properties = encryption.create_decryption_properties
+        helper_name = "create_decryption_properties"
+        create_decryption_properties = getattr(encryption, helper_name)
     except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
@@ -1257,7 +1258,8 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
 
     try:
         encryption = import_module("pyarrow.parquet.encryption")
-        create_encryption_properties = encryption.create_encryption_properties
+        helper_name = "create_encryption_properties"
+        create_encryption_properties = getattr(encryption, helper_name)
     except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
