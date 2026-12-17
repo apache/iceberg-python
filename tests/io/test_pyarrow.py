@@ -102,6 +102,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
+    _dataframe_to_data_files,
     _determine_partitions,
     _primitive_to_physical,
     _read_all_delete_files,
@@ -3609,6 +3610,72 @@ def test_bin_pack_arrow_table_target_size_smaller_than_row(arrow_table_with_null
     bin_packed = list(bin_pack_arrow_table(arrow_table_with_null, target_file_size=1))
     assert len(bin_packed) == arrow_table_with_null.num_rows
     assert sum(batch.num_rows for bin_ in bin_packed for batch in bin_) == arrow_table_with_null.num_rows
+
+
+def _streaming_table_metadata(tmp_path: Path, properties: dict[str, str]) -> TableMetadataV2:
+    return TableMetadataV2(
+        location=f"file://{tmp_path}",
+        last_column_id=2,
+        format_version=2,
+        schemas=[Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "data", StringType(), required=False))],
+        partition_specs=[PartitionSpec()],
+        properties=properties,
+    )
+
+
+def _streaming_table(num_rows: int, compressible: bool) -> pa.Table:
+    data = ["payload-" * 8] * num_rows if compressible else [uuid.uuid4().hex for _ in range(num_rows)]
+    return pa.table({"id": pa.array(range(num_rows), type=pa.int64()), "data": data})
+
+
+@pytest.mark.parametrize("compressible", [True, False])
+@pytest.mark.parametrize("batch_size", [1_000, 200_000])
+def test_streaming_write_rolls_at_target_size_on_disk(tmp_path: Path, compressible: bool, batch_size: int) -> None:
+    target = 256 * 1024
+    table = _streaming_table(200_000, compressible)
+    metadata = _streaming_table_metadata(tmp_path, {TableProperties.WRITE_TARGET_FILE_SIZE_BYTES: str(target)})
+
+    data_files = list(_dataframe_to_data_files(metadata, table.to_reader(max_chunksize=batch_size), PyArrowFileIO()))
+
+    assert len(data_files) > 1
+    for data_file in data_files[:-1]:
+        assert target <= data_file.file_size_in_bytes <= 1.25 * target
+    written = pa.concat_tables([pq.read_table(data_file.file_path.removeprefix("file://")) for data_file in data_files])
+    assert written.to_pydict() == table.to_pydict()
+    assert [data_file.file_size_in_bytes for data_file in data_files] == [
+        os.path.getsize(data_file.file_path.removeprefix("file://")) for data_file in data_files
+    ]
+
+
+def test_streaming_write_does_not_read_ahead(tmp_path: Path) -> None:
+    """The first file is complete before the batches of the next file are read."""
+    table = _streaming_table(100_000, compressible=False)
+    consumed_rows = 0
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        nonlocal consumed_rows
+        for batch in table.to_batches(max_chunksize=1_000):
+            consumed_rows += batch.num_rows
+            yield batch
+
+    reader = pa.RecordBatchReader.from_batches(table.schema, batches())
+    metadata = _streaming_table_metadata(tmp_path, {TableProperties.WRITE_TARGET_FILE_SIZE_BYTES: str(256 * 1024)})
+
+    first_file = next(iter(_dataframe_to_data_files(metadata, reader, PyArrowFileIO())))
+
+    assert 0 <= consumed_rows - first_file.record_count < 1_000
+    assert consumed_rows < table.num_rows
+
+
+def test_streaming_write_skips_empty_batches(tmp_path: Path) -> None:
+    table = _streaming_table(10, compressible=True)
+    empty, batch = [pa.RecordBatch.from_pylist([], schema=table.schema)], table.to_batches()
+    metadata = _streaming_table_metadata(tmp_path, {TableProperties.WRITE_TARGET_FILE_SIZE_BYTES: "1000000"})
+
+    for batches, expected in ((empty, []), ([*empty, *batch, *empty], [10])):
+        reader = pa.RecordBatchReader.from_batches(table.schema, batches)
+        data_files = _dataframe_to_data_files(metadata, reader, PyArrowFileIO())
+        assert [data_file.record_count for data_file in data_files] == expected
 
 
 def test_bin_pack_record_batches_single_bin(arrow_table_with_null: pa.Table) -> None:

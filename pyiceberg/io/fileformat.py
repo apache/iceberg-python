@@ -125,6 +125,10 @@ class FileFormatWriter(ABC):
     def close(self) -> DataFileStatistics:
         """Finalize the file and return statistics."""
 
+    def length(self) -> int:
+        """Return the estimated size of the file in bytes, including rows that are buffered but not yet written."""
+        raise NotImplementedError(f"{type(self).__name__} does not report the length of the file")
+
     def result(self) -> DataFileStatistics:
         """Return statistics from a previous close() call."""
         if self._result is None:
