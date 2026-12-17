@@ -1613,7 +1613,13 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _snapshot_ids_to_expire: set[int]
 
     def __init__(self, transaction: Transaction) -> None:
+        from pyiceberg.table import TableProperties
+
         super().__init__(transaction)
+        if not property_as_bool(
+            transaction.table_metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT
+        ):
+            raise ValidationException("Cannot expire snapshots: GC is disabled (deleting files may corrupt other tables)")
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
