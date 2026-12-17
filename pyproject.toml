@@ -294,7 +294,6 @@ invalid-assignment = "ignore"
 invalid-explicit-return = "ignore"
 lost-keyword-for-regular-parameter = "ignore"
 missing-module-member = "ignore"
-no-matching-overload = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']
