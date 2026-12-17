@@ -317,7 +317,7 @@ PyIceberg uses [`HfFileSystem`](https://huggingface.co/docs/huggingface_hub/guid
 | hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                                                                           |
 | hf.token    | hf_xxx                   | Hugging Face access token for repositories and Storage Buckets (optional if `HF_TOKEN` or `hf auth login` is set) |
 
-For example, to use a Storage Bucket as an Iceberg warehouse with a local SQLite catalog:
+For example, to use a Storage Bucket as an Iceberg warehouse with a local SQLite catalog, install both extras with `pip install "pyiceberg[hf,sql-sqlite]"`:
 
 ```py
 from pyiceberg.catalog import load_catalog
