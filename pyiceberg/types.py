@@ -271,7 +271,8 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):
+# The keyword-only arguments of RootModel.model_dump are positional in IcebergBaseModel
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):  # ty: ignore[incompatible-method-override]
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()

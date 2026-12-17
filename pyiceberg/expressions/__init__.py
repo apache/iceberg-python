@@ -341,7 +341,8 @@ class And(BooleanExpression):
         # De Morgan's law: not (A and B) = (not A) or (not B)
         return Or(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The And constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the And expression."""
         return And(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -392,7 +393,8 @@ class Or(BooleanExpression):
         # De Morgan's law: not (A or B) = (not A) and (not B)
         return And(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The Or constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Or expression."""
         return Or(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -438,7 +440,8 @@ class Not(BooleanExpression):
         """Transform the Expression into its negated version."""
         return self.child
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The Not constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Not expression."""
         return Not(copy.deepcopy(self.child, memo))
 
