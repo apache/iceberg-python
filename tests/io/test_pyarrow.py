@@ -3468,11 +3468,11 @@ def test_parse_location_windows_drive_letter() -> None:
         assert result_path == os.path.abspath(path)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only behavior")
-def test_parse_location_windows_file_uri() -> None:
+@pytest.mark.skipif(sys.platform != "win32", reason="Drive-letter file URIs only parse correctly on Windows")
+@pytest.mark.parametrize("location", ["file:///C:/Users/test/file.avro", "file:/C:/Users/test/file.avro"])
+def test_parse_location_windows_file_uri(location: str) -> None:
     """The slash before the drive letter in a file URI is not part of the path."""
-    for location in ("file:///C:/Users/test/file.avro", "file:/C:/Users/test/file.avro"):
-        assert PyArrowFileIO.parse_location(location) == ("file", "", "C:/Users/test/file.avro")
+    assert PyArrowFileIO.parse_location(location) == ("file", "", "C:/Users/test/file.avro")
 
     # Paths without a drive letter are unchanged
     assert PyArrowFileIO.parse_location("file:///tmp/file.avro") == ("file", "", "/tmp/file.avro")
