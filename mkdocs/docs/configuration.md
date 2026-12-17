@@ -200,7 +200,7 @@ For the FileIO there are several configuration options available:
 
 <!-- markdown-link-check-enable-->
 
-The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. `http-client.type` selects which timeout keys are applied, matching Java.
+The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. One exception: with `FsspecFileIO`, `s3.force-virtual-addressing=false` does not turn off the path-style access set by `s3.path-style-access=true`, since false only means virtual addressing is not forced. `http-client.type` selects which timeout keys are applied, matching Java.
 
 Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
 
