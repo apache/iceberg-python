@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import Generator
 from pathlib import PosixPath
 from typing import Any
 
@@ -42,10 +43,11 @@ def test_readable_bound_without_bound() -> None:
 
 
 @pytest.fixture
-def catalog(tmp_path: PosixPath) -> InMemoryCatalog:
+def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     cat = InMemoryCatalog("test.in_memory.catalog", warehouse=tmp_path.absolute().as_posix())
     cat.create_namespace("default")
-    return cat
+    yield cat
+    cat.close()
 
 
 def test_inspect_entries_and_files_render_empty_string_bound(catalog: InMemoryCatalog) -> None:
@@ -102,6 +104,21 @@ def test_inspect_entries_and_files_with_data_file_without_metrics(catalog: InMem
     files = tbl.inspect.files().to_pylist()
     assert len(files) == 1
     assert files[0]["column_sizes"] is None
+
+
+def test_inspect_snapshots_operation_is_null_without_summary(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    tbl = catalog.create_table("default.snapshot_without_summary", schema)
+    tbl.append(pa.table({"x": [1]}, schema=pa.schema([pa.field("x", pa.int64())])))
+    assert tbl.inspect.snapshots().column("operation").to_pylist() == ["append"]
+
+    # The summary is optional in v1, so a snapshot without one has no operation
+    snapshot = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [snapshot]})
+
+    snapshots = tbl.inspect.snapshots()
+    assert snapshots.column("operation").to_pylist() == [None]
+    assert snapshots.column("summary").to_pylist() == [None]
 
 
 @pytest.mark.parametrize("method", ["files", "data_files", "delete_files", "all_files", "all_data_files", "all_delete_files"])
@@ -307,4 +324,97 @@ def test_inspect_after_promoting_then_dropping_partition_column(catalog: InMemor
     assert sorted(row["v"] for row in tbl.inspect.partitions().to_pydict()["partition"]) == [10, 20]
     assert tbl.inspect.manifests().to_pydict()["partition_summaries"][0] == [
         {"contains_null": False, "contains_nan": False, "lower_bound": "10", "upper_bound": "20"}
+    ]
+
+
+@pytest.mark.parametrize("method", ["files", "data_files", "delete_files"])
+def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog: InMemoryCatalog, method: str) -> None:
+    tbl = catalog.create_table("default.no_snapshots", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    assert getattr(tbl.inspect, method)().num_rows == 0
+    with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+        getattr(tbl.inspect, method)(snapshot_id=0)
+
+
+def test_inspect_manifests_by_snapshot_id(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.manifests_by_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    tbl.append(pa.table({"x": [1]}))
+    s1 = tbl.current_snapshot()
+    assert s1 is not None
+
+    tbl.append(pa.table({"x": [2]}))
+    s2 = tbl.current_snapshot()
+    assert s2 is not None
+
+    current_manifests = tbl.inspect.manifests()
+    assert current_manifests.num_rows == 2
+    assert current_manifests.equals(tbl.inspect.manifests(snapshot_id=s2.snapshot_id))
+
+    s1_manifests = tbl.inspect.manifests(snapshot_id=s1.snapshot_id)
+    assert s1_manifests.num_rows == 1
+    assert s1_manifests.to_pydict()["added_snapshot_id"] == [s1.snapshot_id]
+
+
+def test_inspect_manifests_empty_and_missing_snapshot(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.manifests_missing_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    empty_manifests = tbl.inspect.manifests()
+    assert empty_manifests.num_rows == 0
+    assert empty_manifests.schema == tbl.inspect._get_manifests_schema()
+
+    for bad_id in (0, 999):
+        with pytest.raises(ValueError, match=f"Cannot find snapshot with ID {bad_id}"):
+            tbl.inspect.manifests(snapshot_id=bad_id)
+
+    tbl.append(pa.table({"x": [1]}))
+    for bad_id in (0, 999):
+        with pytest.raises(ValueError, match=f"Cannot find snapshot with ID {bad_id}"):
+            tbl.inspect.manifests(snapshot_id=bad_id)
+
+
+def test_inspect_manifests_historical_snapshot_after_schema_and_spec_evolution(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "p", StringType(), required=False),
+        NestedField(3, "q", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+    tbl = catalog.create_table("default.manifests_historical_evolution", schema, partition_spec=spec)
+
+    tbl.append(pa.table({"id": [1, 2], "p": ["a", "b"], "q": ["x", "y"]}))
+    s1 = tbl.current_snapshot()
+    assert s1 is not None
+
+    with tbl.update_spec() as spec_update:
+        spec_update.rename_field("p", "p_renamed")
+    tbl.append(pa.table({"id": [3], "p": ["c"], "q": ["z"]}))
+    s2 = tbl.current_snapshot()
+    assert s2 is not None
+
+    with tbl.update_spec() as spec_update:
+        spec_update.remove_field("p_renamed")
+        spec_update.add_identity("q")
+    with tbl.update_schema() as schema_update:
+        schema_update.delete_column("p")
+    with tbl.update_schema() as schema_update:
+        schema_update.add_column("p", IntegerType())
+    with tbl.update_spec() as spec_update:
+        spec_update.add_identity("p")
+    tbl.append(pa.table({"id": pa.array([4], pa.int64()), "q": ["w"], "p": pa.array([10], pa.int32())}))
+
+    s1_manifests = tbl.inspect.manifests(snapshot_id=s1.snapshot_id).to_pydict()
+    assert s1_manifests["added_snapshot_id"] == [s1.snapshot_id]
+    assert s1_manifests["partition_summaries"] == [
+        [{"contains_null": False, "contains_nan": False, "lower_bound": "a", "upper_bound": "b"}]
+    ]
+
+    s2_manifests = tbl.inspect.manifests(snapshot_id=s2.snapshot_id).to_pydict()
+    assert len(s2_manifests["added_snapshot_id"]) == 2
+    summaries_by_snapshot = dict(zip(s2_manifests["added_snapshot_id"], s2_manifests["partition_summaries"], strict=True))
+    assert summaries_by_snapshot[s1.snapshot_id] == [
+        {"contains_null": False, "contains_nan": False, "lower_bound": "a", "upper_bound": "b"}
+    ]
+    assert summaries_by_snapshot[s2.snapshot_id] == [
+        {"contains_null": False, "contains_nan": False, "lower_bound": "c", "upper_bound": "c"}
     ]

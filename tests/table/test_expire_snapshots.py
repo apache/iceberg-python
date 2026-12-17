@@ -120,7 +120,7 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -177,8 +177,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
                 "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
             ],
         }
     )
@@ -248,7 +248,7 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )

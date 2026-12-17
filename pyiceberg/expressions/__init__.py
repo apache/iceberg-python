@@ -341,7 +341,8 @@ class And(BooleanExpression):
         # De Morgan's law: not (A and B) = (not A) or (not B)
         return Or(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> And:
+    # The And constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the And expression."""
         return And(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -392,7 +393,8 @@ class Or(BooleanExpression):
         # De Morgan's law: not (A or B) = (not A) and (not B)
         return And(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Or:
+    # The Or constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Or expression."""
         return Or(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -438,7 +440,8 @@ class Not(BooleanExpression):
         """Transform the Expression into its negated version."""
         return self.child
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Not:
+    # The Not constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Not expression."""
         return Not(copy.deepcopy(self.child, memo))
 
@@ -574,7 +577,7 @@ class BoundIsNull(BoundUnaryPredicate):
             return AlwaysFalse()
         return super().__new__(cls)
 
-    def __invert__(self) -> BoundNotNull:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotNull(self.term)
 
@@ -589,7 +592,7 @@ class BoundNotNull(BoundUnaryPredicate):
             return AlwaysTrue()
         return super().__new__(cls)
 
-    def __invert__(self) -> BoundIsNull:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIsNull(self.term)
 
@@ -635,7 +638,7 @@ class BoundIsNaN(BoundUnaryPredicate):
             return super().__new__(cls)
         return AlwaysFalse()
 
-    def __invert__(self) -> BoundNotNaN:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotNaN(self.term)
 
@@ -651,7 +654,7 @@ class BoundNotNaN(BoundUnaryPredicate):
             return super().__new__(cls)
         return AlwaysTrue()
 
-    def __invert__(self) -> BoundIsNaN:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIsNaN(self.term)
 
@@ -710,8 +713,11 @@ class SetPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundSetPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
-        literal_set = self.literals
-        return self.as_bound(bound_term, {lit.to(bound_term.ref().field.field_type) for lit in literal_set})  # type: ignore
+        field_type = bound_term.ref().field.field_type
+        # Drop AboveMax/BelowMin before building the set: sentinels carry the
+        # type max/min as their value and compare equal to the real max/min.
+        converted = (lit.to(field_type) for lit in self.literals)
+        return self.as_bound(bound_term, {lit for lit in converted if not isinstance(lit, (AboveMax, BelowMin))})  # type: ignore
 
     def __str__(self) -> str:
         """Return the string representation of the SetPredicate class."""
@@ -785,7 +791,7 @@ class BoundIn(BoundSetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> BoundNotIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotIn(self.term, self.literals)
 
@@ -812,7 +818,7 @@ class BoundNotIn(BoundSetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> BoundIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIn(self.term, self.literals)
 
@@ -831,7 +837,7 @@ class In(SetPredicate):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> In:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -847,7 +853,7 @@ class In(SetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> NotIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return NotIn(self.term, self.literals)
 
@@ -866,7 +872,7 @@ class NotIn(SetPredicate, ABC):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> NotIn:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -882,7 +888,7 @@ class NotIn(SetPredicate, ABC):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> In:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return In(self.term, self.literals)
 
@@ -907,7 +913,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
     def literal(self) -> LiteralValue:
         return self.value
 
-    def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundLiteralPredicate:
+    def bind(self, schema: Schema, case_sensitive: bool = True) -> BooleanExpression:
         bound_term = self.term.bind(schema, case_sensitive)
         lit = self.literal.to(bound_term.ref().field.field_type)
 

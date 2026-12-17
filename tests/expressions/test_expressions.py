@@ -19,6 +19,7 @@
 import copy
 import pickle
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
 
@@ -62,8 +63,8 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, literal
-from pyiceberg.expressions.visitors import _from_byte_buffer
+from pyiceberg.expressions.literals import FloatLiteral, Literal, TimeLiteral, TimestampLiteral, literal
+from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
@@ -77,6 +78,7 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimeType,
 )
 
 
@@ -307,6 +309,49 @@ def test_empty_bind_not_in(table_schema_simple: Schema) -> None:
 def test_bind_starts_with_out_of_range_literal(table_schema_simple: Schema, expression: BooleanExpression, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         expression.bind(table_schema_simple)
+
+
+def test_bind_in_out_of_range_literals() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    # Out-of-range literals are dropped, they must not match the type max/min
+    assert In("x", {2147483648, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert In("x", {-2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+    # All literals out of range: nothing can match an In, everything matches a NotIn
+    assert In("x", {2147483648, 2147483649}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {2147483648, -2147483649}).bind(schema) == AlwaysTrue()
+    # A single out-of-range literal binds through the EqualTo path
+    assert In("x", {2147483648}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {-2147483649}).bind(schema) == AlwaysTrue()
+    # Mixed above-max and below-min with a valid value
+    assert In("x", {2147483648, -2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, -2147483649, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+
+    # The legitimate max/min must survive next to an out-of-range literal:
+    # the AboveMax/BelowMin sentinel carries the same value, so filtering
+    # after building a set would drop both.
+    assert In("x", {2147483647, 2147483648}).bind(schema) == BoundEqualTo(ref, literal(2147483647))
+    assert In("x", {-2147483648, -2147483649}).bind(schema) == BoundEqualTo(ref, literal(-2147483648))
+
+    # Not(In(...)): both the bind-then-rewrite and rewrite-then-bind paths
+    # must end up at the same bound expression
+    expr = Not(In("x", {2147483648, 1}))
+    assert rewrite_not(bind(schema, expr, True)) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, rewrite_not(expr), True) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, Not(In("x", {2147483648, 2147483649})), True) == AlwaysTrue()
+
+
+def test_bind_in_out_of_range_literals_long_and_float() -> None:
+    long_schema = Schema(NestedField(1, "x", LongType(), required=False))
+    long_ref = BoundReference(long_schema.find_field(1), long_schema.accessor_for_field(1))
+    assert In("x", {9223372036854775808, 5}).bind(long_schema) == BoundEqualTo(long_ref, literal(5))
+    assert In("x", {9223372036854775808, 9223372036854775809}).bind(long_schema) == AlwaysFalse()
+    assert NotIn("x", {-9223372036854775809, -9223372036854775810}).bind(long_schema) == AlwaysTrue()
+
+    float_schema = Schema(NestedField(1, "x", FloatType(), required=False))
+    float_ref = BoundReference(float_schema.find_field(1), float_schema.accessor_for_field(1))
+    assert In("x", {1e40, 1.5}).bind(float_schema) == BoundEqualTo(float_ref, FloatLiteral(1.5))
 
 
 def test_bind_not_in_equal_term(table_schema_simple: Schema) -> None:
@@ -789,6 +834,65 @@ def test_not_json_serialization_and_deserialization() -> None:
     not_expr = Not(GreaterThan("a", 22))
     json_str = not_expr.model_dump_json()
     assert json_str == """{"type":"not","child":{"term":"a","type":"gt","value":22}}"""
+
+
+def test_time_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for micros, iso in [
+        (0, "00:00:00"),
+        (36930000000, "10:15:30"),
+        (36930123456, "10:15:30.123456"),
+        (86399999999, "23:59:59.999999"),
+    ]:
+        json_str = EqualTo("time", TimeLiteral(micros)).model_dump_json()
+        assert json_str == f'{{"term":"time","type":"eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundEqualTo)
+        assert bound.literal == TimeLiteral(micros)
+
+
+def test_time_filter_rejects_zone_offsets() -> None:
+    schema = Schema(NestedField(1, "time", TimeType()))
+    for value in ("12:00:00Z", "12:00:00+00:00", "12:00:00+02:00", "12:00:00.123456-05:00"):
+        with pytest.raises(ValueError, match="Could not convert .* into a time"):
+            EqualTo("time", value).bind(schema)
+
+
+def test_timestamptz_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for value, iso in [
+        (datetime(2024, 1, 1, tzinfo=UTC), "2024-01-01T00:00:00+00:00"),
+        (datetime(2017, 8, 18, 7, 21, 1, 919234, tzinfo=timezone(timedelta(hours=-7))), "2017-08-18T14:21:01.919234+00:00"),
+    ]:
+        json_str = GreaterThanOrEqual("timestamptz", value).model_dump_json()
+        assert json_str == f'{{"term":"timestamptz","type":"gt-eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundGreaterThanOrEqual)
+        assert bound.literal == literal(value)
+
+
+def test_datetime_json_round_trip_on_timestamp_column(table_schema_with_all_types: Schema) -> None:
+    predicate = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1, tzinfo=UTC))
+
+    # Binding directly drops the zone
+    bound = bind(table_schema_with_all_types, predicate, case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert type(bound.literal) is TimestampLiteral
+    assert bound.literal.value == 1704067200000000
+
+    # The JSON keeps the +00:00 offset, which a timestamp value must not include
+    json_str = predicate.model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00+00:00"}'
+    with pytest.raises(ValueError) as exc_info:
+        bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert str(exc_info.value) == "Zone offset provided, but not expected: 2024-01-01T00:00:00+00:00"
+
+    # A naive datetime still round-trips
+    json_str = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1)).model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00"}'
+    bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert bound.literal == TimestampLiteral(1704067200000000)
 
 
 def test_always_true() -> None:

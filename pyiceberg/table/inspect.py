@@ -138,7 +138,7 @@ class InspectTable:
                     "committed_at": datetime.fromtimestamp(snapshot.timestamp_ms / 1000.0, tz=UTC),
                     "snapshot_id": snapshot.snapshot_id,
                     "parent_id": snapshot.parent_snapshot_id,
-                    "operation": str(operation),
+                    "operation": operation,
                     "manifest_list": snapshot.manifest_list,
                     "summary": additional_properties,
                 }
@@ -635,15 +635,22 @@ class InspectTable:
             schema=self._get_all_manifests_schema() if is_all_manifests_table else self._get_manifests_schema(),
         )
 
-    def manifests(self) -> pa.Table:
-        """Return the manifest files for the current snapshot as a PyArrow Table.
+    def manifests(self, snapshot_id: int | None = None) -> pa.Table:
+        """Return the manifest files for a snapshot as a PyArrow Table.
+
+        Args:
+            snapshot_id: The snapshot to inspect. Defaults to the current snapshot.
 
         Returns:
-            pa.Table: Manifest metadata for the current snapshot, or an empty
-                table if the table has no snapshots.
+            pa.Table: Manifest metadata for the specified snapshot, or an empty
+                table if the table has no snapshots and snapshot_id is None.
                 See ``_get_manifests_schema`` for the full column list.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
-        return self._generate_manifests_table(self.tbl.current_snapshot())
+        snapshot = self._get_snapshot(snapshot_id) if snapshot_id is not None else self.tbl.current_snapshot()
+        return self._generate_manifests_table(snapshot)
 
     def metadata_log_entries(self) -> pa.Table:
         """Return the metadata log of the table as a PyArrow Table.
@@ -890,10 +897,13 @@ class InspectTable:
 
         Returns:
             pa.Table: Concatenated file metadata from all manifests in the snapshot.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
-        if not snapshot_id and not self.tbl.metadata.current_snapshot():
+        if snapshot_id is None and not self.tbl.metadata.current_snapshot():
             return self._get_files_schema().empty_table()
 
         snapshot = self._get_snapshot(snapshot_id)
