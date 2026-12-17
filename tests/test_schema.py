@@ -1243,6 +1243,42 @@ def test_union_adds_required_columns_as_optional(table_v2: Table, allow_incompat
     assert applied.find_field("address.street").required
 
 
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    "field_type, initial_default, write_default",
+    [
+        (LongType(), 34, 35),
+        (LongType(), None, 35),
+        (LongType(), 34, None),
+        (TimestampNanoType(), 1, 2),
+    ],
+)
+def test_union_keeps_defaults_of_new_columns(
+    table_v3: Table, required: bool, field_type: PrimitiveType, initial_default: int | None, write_default: int | None
+) -> None:
+    current_schema = Schema(
+        NestedField(1, "address", StructType(NestedField(2, "street", StringType(), required=False)), required=False),
+    )
+
+    def new_field(field_id: int) -> NestedField:
+        return NestedField(
+            field_id, "added", field_type, required=required, initial_default=initial_default, write_default=write_default
+        )
+
+    new_schema = Schema(
+        NestedField(1, "address", StructType(new_field(2)), required=False),
+        new_field(3),
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).union_by_name(new_schema)._apply()
+
+    for name in ("added", "address.added"):
+        field = applied.find_field(name)
+        assert field.optional
+        assert field.initial_default == initial_default
+        assert field.write_default == write_default
+
+
 def test_add_nested_lists(primitive_fields: NestedField, table_v2: Table) -> None:
     new_schema = Schema(
         NestedField(
