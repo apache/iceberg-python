@@ -14,12 +14,15 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
 from pyiceberg.avro import STRUCT_DOUBLE, STRUCT_FLOAT
 from pyiceberg.io import OutputStream
 from pyiceberg.typedef import UTF8
+
+_SINGLE_BYTES: tuple[bytes, ...] = tuple(bytes([i]) for i in range(128))
 
 
 class BinaryEncoder:
@@ -39,15 +42,78 @@ class BinaryEncoder:
         Args:
             boolean: The boolean to write.
         """
-        self.write(bytes([bool(boolean)]))
+        self.write(b"\x01" if boolean else b"\x00")
 
     def write_int(self, integer: int) -> None:
         """Integer and long values are written using variable-length zig-zag coding."""
         datum = (integer << 1) ^ (integer >> 63)
+        if (datum & ~0x7F) == 0:
+            self.write(_SINGLE_BYTES[datum])
+            return
+        buf = bytearray()
         while (datum & ~0x7F) != 0:
-            self.write(bytes([(datum & 0x7F) | 0x80]))
+            buf.append((datum & 0x7F) | 0x80)
             datum >>= 7
-        self.write(bytes([datum]))
+        buf.append(datum)
+        self.write(bytes(buf))
+
+    def write_int_int_map(self, val: Mapping[int, int]) -> None:
+        """Encode a mapping of int/long keys to int/long values in a single buffered write."""
+        n = len(val)
+        if n == 0:
+            self.write(_SINGLE_BYTES[0])
+            return
+        buf = bytearray()
+        append = buf.append
+        # Zig-zag varint encoding is inlined below to avoid per-element Python call overhead.
+        datum = (n << 1) ^ (n >> 63)
+        while (datum & ~0x7F) != 0:
+            append((datum & 0x7F) | 0x80)
+            datum >>= 7
+        append(datum)
+        for k, v in val.items():
+            datum = (k << 1) ^ (k >> 63)
+            while (datum & ~0x7F) != 0:
+                append((datum & 0x7F) | 0x80)
+                datum >>= 7
+            append(datum)
+            datum = (v << 1) ^ (v >> 63)
+            while (datum & ~0x7F) != 0:
+                append((datum & 0x7F) | 0x80)
+                datum >>= 7
+            append(datum)
+        append(0)
+        self.write(bytes(buf))
+
+    def write_int_bytes_map(self, val: Mapping[int, bytes]) -> None:
+        """Encode a mapping of int/long keys to bytes values in a single buffered write."""
+        n = len(val)
+        if n == 0:
+            self.write(_SINGLE_BYTES[0])
+            return
+        buf = bytearray()
+        append = buf.append
+        extend = buf.extend
+        datum = (n << 1) ^ (n >> 63)
+        while (datum & ~0x7F) != 0:
+            append((datum & 0x7F) | 0x80)
+            datum >>= 7
+        append(datum)
+        for k, v in val.items():
+            datum = (k << 1) ^ (k >> 63)
+            while (datum & ~0x7F) != 0:
+                append((datum & 0x7F) | 0x80)
+                datum >>= 7
+            append(datum)
+            lv = len(v)
+            datum = (lv << 1) ^ (lv >> 63)
+            while (datum & ~0x7F) != 0:
+                append((datum & 0x7F) | 0x80)
+                datum >>= 7
+            append(datum)
+            extend(v)
+        append(0)
+        self.write(bytes(buf))
 
     def write_float(self, f: float) -> None:
         """Write a float as 4 bytes."""
