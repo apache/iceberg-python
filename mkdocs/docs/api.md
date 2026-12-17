@@ -949,6 +949,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:

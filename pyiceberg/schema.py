@@ -1347,7 +1347,8 @@ def assign_fresh_schema_ids(schema_or_type: Schema | IcebergType, next_id: Calla
     return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id))
 
 
-class _SetFreshIDs(PreOrderSchemaVisitor[IcebergType]):
+# The result type depends on the kind of node that is visited
+class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
     """Traverses the schema and assigns monotonically increasing ids."""
 
     old_id_to_new_id: dict[int, int]
@@ -1651,13 +1652,11 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
 
     @staticmethod
     def _project_selected_struct(projected_field: IcebergType | None) -> StructType:
-        if projected_field and not isinstance(projected_field, StructType):
-            raise ValueError("Expected a struct")
-
         if projected_field is None:
             return StructType()
-        else:
-            return projected_field
+        if not isinstance(projected_field, StructType):
+            raise ValueError("Expected a struct")
+        return projected_field
 
     @staticmethod
     def _project_list(list_type: ListType, element_result: IcebergType) -> ListType:

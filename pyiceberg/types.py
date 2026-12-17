@@ -271,7 +271,8 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):
+# The keyword-only arguments of RootModel.model_dump are positional in IcebergBaseModel
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):  # ty: ignore[incompatible-method-override]
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()
@@ -395,7 +396,11 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
     if v is not None:
         from pyiceberg.conversions import from_json
 
-        return from_json(context.data.get("field_type"), v)
+        field_type = context.data.get("field_type")
+        # The spec does not allow non-null defaults for these types
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+            raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
+        return from_json(field_type, v)
     else:
         return None
 

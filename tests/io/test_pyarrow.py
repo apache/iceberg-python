@@ -1118,6 +1118,23 @@ def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
 
 
+def test_expression_to_pyarrow_timestamp_ns() -> None:
+    nanos = 1503066061919234567
+    for field_type, zone, offset in [(TimestampNanoType(), None, ""), (TimestamptzNanoType(), "UTC", "+00:00")]:
+        schema = Schema(NestedField(1, "ts", field_type, required=False))
+        values = pa.array([nanos - 1, nanos, nanos + 1, None], type=pa.timestamp("ns", tz=zone))
+        arrow_table = pa.table({"id": [1, 2, 3, 4], "ts": values})
+        value = f"2017-08-18T14:21:01.919234567{offset}"
+        for predicate, expected in [
+            (EqualTo("ts", value), [2]),
+            (LessThan("ts", value), [1]),
+            (GreaterThanOrEqual("ts", value), [2, 3]),
+            (In("ts", [value, f"2017-08-18T14:21:01.919234568{offset}"]), [2, 3]),
+        ]:
+            bound_expr = predicate.bind(schema)
+            assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected
+
+
 def test_expression_to_pyarrow_field_names_with_dots() -> None:
     schema = Schema(
         NestedField(1, "user.id", StringType(), required=False),

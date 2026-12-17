@@ -206,10 +206,10 @@ class InputStream(Protocol):
     """
 
     @abstractmethod
-    def read(self, size: int = 0) -> bytes: ...
+    def read(self, size: int = 0, /) -> bytes: ...
 
     @abstractmethod
-    def seek(self, offset: int, whence: int = SEEK_SET) -> int: ...
+    def seek(self, offset: int, whence: int = SEEK_SET, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -221,7 +221,9 @@ class InputStream(Protocol):
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -234,7 +236,7 @@ class OutputStream(Protocol):  # pragma: no cover
     """
 
     @abstractmethod
-    def write(self, b: bytes) -> int: ...
+    def write(self, b: bytes, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -247,7 +249,9 @@ class OutputStream(Protocol):  # pragma: no cover
         """Provide setup when opening an OutputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 

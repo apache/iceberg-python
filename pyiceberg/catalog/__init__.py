@@ -28,6 +28,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -961,11 +962,11 @@ class Catalog(ABC):
         Default implementation does nothing. Override in subclasses that need cleanup.
         """
 
-    def __enter__(self) -> Catalog:
+    def __enter__(self) -> Self:
         """Enter the context manager.
 
         Returns:
-            Catalog: The catalog instance.
+            Self: The catalog instance.
         """
         return self
 
