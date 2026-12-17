@@ -949,6 +949,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -1597,6 +1603,12 @@ Set the maximum age of snapshots to keep for a branch, preserving its other rete
 
 ```python
 table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
 #### Scanning a branch or tag

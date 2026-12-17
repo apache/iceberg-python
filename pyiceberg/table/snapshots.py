@@ -237,7 +237,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
         if key.lower() == "operation":
-            self.operation = value
+            object.__setattr__(self, "operation", Operation(value))
         else:
             self._additional_properties[key] = value
 
@@ -246,7 +246,8 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         # Operation is required
         return 1 + len(self._additional_properties)
 
-    def __iter__(self) -> Iterator[str]:
+    # Iterates over the keys like a map, instead of over the Pydantic fields
+    def __iter__(self) -> Iterator[str]:  # ty: ignore[incompatible-method-override]
         """Iterate over the keys of the summary, like a map."""
         yield "operation"
         yield from self._additional_properties

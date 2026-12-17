@@ -45,14 +45,14 @@ _DV_BLOB_MIN_SIZE_BYTES = _DV_BLOB_LENGTH.size + _DV_BLOB_MAGIC.size + _ROARING_
 
 class DeletionVector:
     referenced_data_file: str
-    _bitmaps: list[BitMap]
+    _bitmaps: list[BitMap | FrozenBitMap]
 
-    def __init__(self, referenced_data_file: str, bitmaps: list[BitMap]) -> None:
+    def __init__(self, referenced_data_file: str, bitmaps: list[BitMap | FrozenBitMap]) -> None:
         self.referenced_data_file = referenced_data_file
         self._bitmaps = bitmaps
 
     @staticmethod
-    def _deserialize_bitmap(payload: bytes) -> list[BitMap]:
+    def _deserialize_bitmap(payload: bytes) -> list[BitMap | FrozenBitMap]:
         payload_view = memoryview(payload)
         offset = _ROARING_BITMAP_COUNT_SIZE_BYTES
         number_of_bitmaps = int.from_bytes(payload_view[:offset], byteorder="little")
@@ -90,7 +90,7 @@ class DeletionVector:
         return bitmaps
 
     @staticmethod
-    def _bitmaps_to_chunked_array(bitmaps: list[BitMap]) -> "pa.ChunkedArray":
+    def _bitmaps_to_chunked_array(bitmaps: list[BitMap | FrozenBitMap]) -> "pa.ChunkedArray":
         import pyarrow as pa
 
         # Use int64 even when the first bitmap is empty or there are no bitmaps.
@@ -102,7 +102,7 @@ class DeletionVector:
         return self._bitmaps_to_chunked_array(self._bitmaps)
 
 
-def _deserialize_dv_blob(blob: bytes, record_count: int | None = None) -> list[BitMap]:
+def _deserialize_dv_blob(blob: bytes, record_count: int | None = None) -> list[BitMap | FrozenBitMap]:
     # The DV blob encoding matches Iceberg Java's BitmapPositionDeleteIndex:
     # 4-byte big-endian bitmap-data length, 4-byte little-endian magic number,
     # portable Roaring bitmap data, and 4-byte big-endian CRC-32.

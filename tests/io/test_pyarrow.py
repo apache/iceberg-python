@@ -25,7 +25,7 @@ import tempfile
 import uuid
 import warnings
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -823,7 +823,7 @@ def test_geometry_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
     finally:
@@ -853,7 +853,7 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
         for algorithm in ("planar", "Planar", "PLANAR"):
@@ -1116,6 +1116,23 @@ def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
             (BoundNotStartsWith(payload, literal(b"a")), [2]),
         ]:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
+
+
+def test_expression_to_pyarrow_timestamp_ns() -> None:
+    nanos = 1503066061919234567
+    for field_type, zone, offset in [(TimestampNanoType(), None, ""), (TimestamptzNanoType(), "UTC", "+00:00")]:
+        schema = Schema(NestedField(1, "ts", field_type, required=False))
+        values = pa.array([nanos - 1, nanos, nanos + 1, None], type=pa.timestamp("ns", tz=zone))
+        arrow_table = pa.table({"id": [1, 2, 3, 4], "ts": values})
+        value = f"2017-08-18T14:21:01.919234567{offset}"
+        for predicate, expected in [
+            (EqualTo("ts", value), [2]),
+            (LessThan("ts", value), [1]),
+            (GreaterThanOrEqual("ts", value), [2, 3]),
+            (In("ts", [value, f"2017-08-18T14:21:01.919234568{offset}"]), [2, 3]),
+        ]:
+            bound_expr = predicate.bind(schema)
+            assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected
 
 
 def test_expression_to_pyarrow_field_names_with_dots() -> None:
@@ -2237,8 +2254,10 @@ field_3: [[3]]"""
 
 
 @pytest.fixture
-def catalog() -> InMemoryCatalog:
-    return InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+def catalog() -> Generator[InMemoryCatalog, None, None]:
+    catalog = InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+    yield catalog
+    catalog.close()
 
 
 def test_projection_filter(schema_int: Schema, file_int: str) -> None:

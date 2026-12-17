@@ -88,7 +88,7 @@ def _values_differ(
         )
 
     both_null = pc.and_(pc.is_null(source_values), pc.is_null(target_values))
-    return pc.invert(pc.or_(equal, both_null))
+    return cast(pa.Array | pa.ChunkedArray, pc.invert(pc.or_(equal, both_null)))
 
 
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
@@ -147,7 +147,7 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
             source_table.column(key).take(source_indices),
             target_table.column(key).take(target_indices),
         )
-        changed = column_changed if changed is None else pc.or_(changed, column_changed)
+        changed = column_changed if changed is None else cast(pa.Array | pa.ChunkedArray, pc.or_(changed, column_changed))
 
     # Step 5: Take rows from source table using the indices and cast to target schema
     if changed is not None and pc.any(changed).as_py():
