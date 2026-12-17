@@ -2229,9 +2229,15 @@ def test_load_view_referenced_by(rest_mock: Mocker, example_view_metadata_rest_j
         status_code=200,
         request_headers=TEST_HEADERS,
     )
-    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
-    catalog.load_view(("fokko", "view"), referenced_by=[("prod", "analytics", "quarterly_view")])
-    assert urlsplit(rest_mock.last_request.url).query == "referenced-by=prod%1Fanalytics%1Fquarterly_view"
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("prod", "analytics", "quarterly_view")], "prod%1Fanalytics%1Fquarterly_view"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_view(("fokko", "view"), referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_view_missing_metadata_location(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -4217,9 +4223,15 @@ def test_load_credentials_referenced_by(rest_mock: Mocker) -> None:
         status_code=200,
         request_headers=TEST_HEADERS,
     )
-    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
-    catalog.load_credentials(("fokko", "table"), "s3://warehouse/table", referenced_by=[("ns", "view")])
-    assert urlsplit(rest_mock.last_request.url).query == "referenced-by=ns%1Fview"
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("ns", "view")], "ns%1Fview"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_credentials(("fokko", "table"), "s3://warehouse/table", referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_table_without_storage_credentials(
