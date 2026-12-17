@@ -678,6 +678,12 @@ def _(primitive_type: TimestamptzType, val: Any) -> datetime:
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
+def _check_nanos_range(primitive_type: TimestampNanoType | TimestamptzNanoType, nanos: int) -> int:
+    if not LongType.min <= nanos <= LongType.max:
+        raise ValueError(f"Cannot parse default as a {primitive_type} value: {nanos} is out of range")
+    return nanos
+
+
 @from_json.register(TimestampNanoType)
 def _(primitive_type: TimestampNanoType, val: Any) -> int:
     """JSON ISO8601 string into nanoseconds since epoch.
@@ -685,13 +691,14 @@ def _(primitive_type: TimestampNanoType, val: Any) -> int:
     Python datetime cannot hold nanoseconds, so the value stays an int.
     """
     if isinstance(val, str):
-        return timestamp_to_nanos(val)
+        nanos = timestamp_to_nanos(val)
     elif isinstance(val, datetime):
-        return datetime_to_nanos(val)
+        nanos = datetime_to_nanos(val)
     elif isinstance(val, int) and not isinstance(val, bool):
-        return val
+        nanos = val
     else:
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    return _check_nanos_range(primitive_type, nanos)
 
 
 @from_json.register(TimestamptzNanoType)
@@ -704,13 +711,13 @@ def _(primitive_type: TimestamptzNanoType, val: Any) -> int:
         nanos = timestamptz_to_nanos(val)
         if not is_utc_timestamptz(val):
             raise ValueError(f"Cannot parse default as a {TimestamptzNanoType()} value: {val}, offset must be +00:00")
-        return nanos
     elif isinstance(val, datetime):
-        return datetime_to_nanos(val)
+        nanos = datetime_to_nanos(val)
     elif isinstance(val, int) and not isinstance(val, bool):
-        return val
+        nanos = val
     else:
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    return _check_nanos_range(primitive_type, nanos)
 
 
 @from_json.register(FloatType)

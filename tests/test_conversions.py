@@ -102,6 +102,7 @@ from pyiceberg.types import (
     FloatType,
     IntegerType,
     LongType,
+    NestedField,
     PrimitiveType,
     StringType,
     TimestampNanoType,
@@ -720,6 +721,38 @@ def test_json_deserialization_accepts_utc_timestamptz_offsets(json_val: str, exp
 def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:
     with pytest.raises(ValueError, match=r"offset must be \+00:00"):
         conversions.from_json(TimestamptzNanoType(), "2007-12-03T10:15:30+01:00")
+
+
+def test_json_nano_timestamp_rejects_out_of_range_defaults() -> None:
+    for field_type in (TimestampNanoType(), TimestamptzNanoType()):
+        suffix = "+00:00" if isinstance(field_type, TimestamptzNanoType) else ""
+        for value in (
+            LongType.min - 1,
+            LongType.max + 1,
+            "1677-09-21T00:12:43.145224191" + suffix,
+            "2262-04-11T23:47:16.854775808" + suffix,
+            datetime(1677, 9, 21, tzinfo=UTC if suffix else None),
+            datetime(2262, 4, 12, tzinfo=UTC if suffix else None),
+        ):
+            with pytest.raises(ValueError, match="out of range"):
+                conversions.from_json(field_type, value)
+            for default_name in ("initial-default", "write-default"):
+                with pytest.raises(ValueError, match="out of range"):
+                    NestedField.model_validate({"id": 1, "name": "ts", "type": str(field_type), default_name: value})
+
+
+def test_json_nano_timestamp_accepts_range_boundaries() -> None:
+    for field_type in (TimestampNanoType(), TimestamptzNanoType()):
+        suffix = "+00:00" if isinstance(field_type, TimestamptzNanoType) else ""
+        for value, expected in (
+            ("1677-09-21T00:12:43.145224192" + suffix, LongType.min),
+            ("2262-04-11T23:47:16.854775807" + suffix, LongType.max),
+            (LongType.min, LongType.min),
+            (LongType.max, LongType.max),
+            (datetime(1970, 1, 1, tzinfo=UTC if suffix else None), 0),
+        ):
+            assert conversions.from_json(field_type, value) == expected
+            assert conversions.from_json(field_type, conversions.to_json(field_type, expected)) == expected
 
 
 def test_unknown_type_conversions() -> None:
