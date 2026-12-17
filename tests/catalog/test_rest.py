@@ -3125,6 +3125,42 @@ def test_session_retries_keyed_post_with_the_same_key() -> None:
         assert server["idempotency_keys"] == [key, key]
 
 
+def test_session_retries_408_on_keyed_post_with_the_same_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+
+        key = server["idempotency_keys"][0]
+        assert key is not None
+        assert server["namespace_calls"] == 2
+        assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_does_not_retry_408_without_idempotency_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "2",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(RESTError):
+            catalog.list_namespaces()
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
+
+
 def test_session_does_not_retry_keyed_post_past_the_key_lifetime() -> None:
     # Retry-After (60s) is longer than the advertised lifetime (PT30S), so the retry would reuse an expired key.
     with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30S", retry_after="60") as server:
