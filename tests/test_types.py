@@ -26,6 +26,7 @@ import pydantic_core
 import pytest
 
 from pyiceberg.exceptions import ValidationError
+from pyiceberg.schema import Schema
 from pyiceberg.types import (
     DEFAULT_GEOGRAPHY_ALGORITHM,
     DEFAULT_GEOGRAPHY_CRS,
@@ -53,6 +54,7 @@ from pyiceberg.types import (
     TimestamptzNanoType,
     TimestamptzType,
     TimeType,
+    UnknownType,
     UUIDType,
     strtobool,
     transform_dict_value_to_str,
@@ -277,6 +279,29 @@ def test_nested_field() -> None:
 
     with pytest.raises(pydantic_core.ValidationError, match="Cannot deserialize value, value is not a valid string"):
         _ = (NestedField(1, "field", StringType(), required=True, write_default=(1, "a", True)),)  # type: ignore
+
+
+@pytest.mark.parametrize("field_type", [UnknownType(), "unknown"], ids=["instance", "string"])
+def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type: field"):
+        NestedField(1, "field", field_type, required=True)
+
+    assert NestedField(1, "field", field_type).optional
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "unknown", "required": True}]},
+        {"type": "list", "element-id": 2, "element": "unknown", "element-required": True},
+        {"type": "map", "key-id": 2, "key": "unknown", "value-id": 3, "value": "string", "value-required": False},
+        {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "unknown", "value-required": True},
+    ],
+    ids=["struct-child", "list-element", "map-key", "map-value"],
+)
+def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
@@ -630,6 +655,13 @@ def test_nested_field_decimal_default_json_number() -> None:
 def test_nested_field_default_invalid_json_value(key: str, type_str: str, invalid: Any) -> None:
     with pytest.raises(ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {type_str}: {invalid!r}")):
         NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: invalid}))
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize("type_str", ["timestamptz", "timestamptz_ns"])
+def test_nested_field_timestamptz_default_rejects_non_utc_offset(key: str, type_str: str) -> None:
+    with pytest.raises(ValueError, match=r"offset must be \+00:00"):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: "2007-12-03T10:15:30+01:00"}))
 
 
 def test_repr_nested_field_default_nones_should_not_appear() -> None:

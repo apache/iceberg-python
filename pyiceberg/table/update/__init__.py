@@ -60,7 +60,7 @@ from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
     from pyiceberg.table import Transaction
 
@@ -874,11 +874,11 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
             base_metadata.properties,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT,
-        ),  # type: ignore
+        ),
     )
     previous_metadata_log = base_metadata.metadata_log
-    if len(base_metadata.metadata_log) >= max_metadata_log_entries:  # type: ignore
-        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1  # type: ignore
+    if len(base_metadata.metadata_log) >= max_metadata_log_entries:
+        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1
         previous_metadata_log = base_metadata.metadata_log[remove_index:]
     metadata_updates: dict[str, Any] = {
         "metadata_log": previous_metadata_log + [MetadataLogEntry(metadata_file=metadata_location, timestamp_ms=last_updated_ms)]
@@ -936,7 +936,7 @@ class AssertRefSnapshotId(ValidatableTableRequirement):
     snapshot_id: int | None = Field(default=None, alias="snapshot-id")
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         partial_result = handler(self)
         # Ensure "snapshot-id" is always present, even if value is None
         return {**partial_result, "snapshot-id": self.snapshot_id}

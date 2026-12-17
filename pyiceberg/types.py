@@ -174,6 +174,52 @@ def strtobool(val: str) -> bool:
         raise ValueError(f"Invalid truth value: {val!r}")
 
 
+def _parse_primitive_type(v: str) -> PrimitiveType:
+    if v == "boolean":
+        return BooleanType()
+    elif v == "string":
+        return StringType()
+    elif v == "int":
+        return IntegerType()
+    elif v == "long":
+        return LongType()
+    if v == "float":
+        return FloatType()
+    if v == "double":
+        return DoubleType()
+    if v == "timestamp":
+        return TimestampType()
+    if v == "timestamptz":
+        return TimestamptzType()
+    if v == "timestamp_ns":
+        return TimestampNanoType()
+    if v == "timestamptz_ns":
+        return TimestamptzNanoType()
+    if v == "date":
+        return DateType()
+    if v == "time":
+        return TimeType()
+    if v == "uuid":
+        return UUIDType()
+    if v == "binary":
+        return BinaryType()
+    if v == "unknown":
+        return UnknownType()
+    if v.startswith("fixed"):
+        return FixedType(_parse_fixed_type(v))
+    if v.startswith("decimal"):
+        precision, scale = _parse_decimal_type(v)
+        return DecimalType(precision, scale)
+    if v.lstrip().lower().startswith("geometry"):
+        crs = _parse_geometry_type(v)
+        return GeometryType(crs)
+    if v.lstrip().lower().startswith("geography"):
+        crs, algorithm = _parse_geography_type(v)
+        return GeographyType(crs, algorithm)
+    else:
+        raise ValueError(f"Type not recognized: {v}")
+
+
 class IcebergType(IcebergBaseModel):
     """Base type for all Iceberg Types.
 
@@ -199,49 +245,7 @@ class IcebergType(IcebergBaseModel):
             if cls.__name__ == "GeographyType" and not v.lstrip().lower().startswith("geography"):
                 return handler(v)
 
-            if v == "boolean":
-                return BooleanType()
-            elif v == "string":
-                return StringType()
-            elif v == "int":
-                return IntegerType()
-            elif v == "long":
-                return LongType()
-            if v == "float":
-                return FloatType()
-            if v == "double":
-                return DoubleType()
-            if v == "timestamp":
-                return TimestampType()
-            if v == "timestamptz":
-                return TimestamptzType()
-            if v == "timestamp_ns":
-                return TimestampNanoType()
-            if v == "timestamptz_ns":
-                return TimestamptzNanoType()
-            if v == "date":
-                return DateType()
-            if v == "time":
-                return TimeType()
-            if v == "uuid":
-                return UUIDType()
-            if v == "binary":
-                return BinaryType()
-            if v == "unknown":
-                return UnknownType()
-            if v.startswith("fixed"):
-                return FixedType(_parse_fixed_type(v))
-            if v.startswith("decimal"):
-                precision, scale = _parse_decimal_type(v)
-                return DecimalType(precision, scale)
-            if v.lstrip().lower().startswith("geometry"):
-                crs = _parse_geometry_type(v)
-                return GeometryType(crs)
-            if v.lstrip().lower().startswith("geography"):
-                crs, algorithm = _parse_geography_type(v)
-                return GeographyType(crs, algorithm)
-            else:
-                raise ValueError(f"Type not recognized: {v}")
+            return _parse_primitive_type(v)
         if isinstance(v, dict) and cls == IcebergType:
             complex_type = v.get("type")
             if complex_type == "list":
@@ -267,7 +271,7 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[str], IcebergType):
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()
@@ -445,10 +449,16 @@ class NestedField(IcebergType):
         """Convert string values into IcebergType instances."""
         if isinstance(v, str):
             try:
-                return IcebergType.handle_primitive_type(v, None)
+                return _parse_primitive_type(v)
             except ValueError as e:
                 raise ValueError(f"Unsupported field type: '{v}'") from e
         return v
+
+    @model_validator(mode="after")
+    def check_unknown_optional(self) -> NestedField:
+        if self.required and isinstance(self.field_type, UnknownType):
+            raise ValueError(f"Cannot create required field with unknown type: {self.name}")
+        return self
 
     def __init__(
         self,

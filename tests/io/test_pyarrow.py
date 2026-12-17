@@ -25,7 +25,7 @@ import tempfile
 import uuid
 import warnings
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -823,7 +823,7 @@ def test_geometry_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
     finally:
@@ -853,7 +853,7 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         return original_import(name, *args, **kwargs)
 
     try:
-        builtins.__import__ = mock_import
+        builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
         for algorithm in ("planar", "Planar", "PLANAR"):
@@ -2237,8 +2237,10 @@ field_3: [[3]]"""
 
 
 @pytest.fixture
-def catalog() -> InMemoryCatalog:
-    return InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+def catalog() -> Generator[InMemoryCatalog, None, None]:
+    catalog = InMemoryCatalog("test.in_memory.catalog", **{"test.key": "test.value"})
+    yield catalog
+    catalog.close()
 
 
 def test_projection_filter(schema_int: Schema, file_int: str) -> None:
@@ -5224,6 +5226,53 @@ def test__to_requested_schema_time_ns_without_downcast_raises_exception() -> Non
         _to_requested_schema(requested_schema, file_schema, batch, downcast_ns_timestamp_to_us=False, include_field_ids=False)
 
     assert "Unsupported schema projection from time64[ns] to time64[us]" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("offset,length", [(0, 4), (1, 2)], ids=["full", "sliced"])
+def test__to_requested_schema_fixed_size_list_of_structs(offset: int, length: int) -> None:
+    file_schema = Schema(
+        NestedField(1, "items", ListType(2, StructType(NestedField(3, "x", IntegerType())), element_required=False))
+    )
+    requested_schema = Schema(
+        NestedField(
+            1,
+            "items",
+            ListType(
+                2,
+                StructType(NestedField(4, "added", StringType()), NestedField(3, "renamed", LongType())),
+                element_required=False,
+            ),
+        )
+    )
+    array = pa.array(
+        [[{"x": 1}, {"x": 2}], None, [{"x": 3}, None], [{"x": 4}, {"x": 5}]],
+        type=pa.list_(pa.struct([pa.field("x", pa.int32())]), 2),
+    )
+    batch = pa.record_batch([array], names=["items"]).slice(offset, length)
+
+    result = _to_requested_schema(requested_schema, file_schema, batch)
+
+    assert (
+        result.to_pylist()
+        == [
+            {"items": [{"added": None, "renamed": 1}, {"added": None, "renamed": 2}]},
+            {"items": None},
+            {"items": [{"added": None, "renamed": 3}, None]},
+            {"items": [{"added": None, "renamed": 4}, {"added": None, "renamed": 5}]},
+        ][offset : offset + length]
+    )
+    assert result.schema.field("items").type.value_type.field("renamed").type == pa.int64()
+
+
+def test_append_fixed_size_list_of_structs(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "items", ListType(2, StructType(NestedField(3, "x", IntegerType())), element_required=False)))
+    tbl = catalog.create_table("default.fixed_size_structs", schema)
+    data = pa.table({"items": pa.array([[{"x": 1}, {"x": 2}], None], type=pa.list_(pa.struct([pa.field("x", pa.int32())]), 2))})
+
+    tbl.append(data)
+
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
 def test__to_requested_schema_null_map_of_structs() -> None:

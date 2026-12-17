@@ -237,7 +237,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
         if key.lower() == "operation":
-            self.operation = value
+            object.__setattr__(self, "operation", Operation(value))
         else:
             self._additional_properties[key] = value
 

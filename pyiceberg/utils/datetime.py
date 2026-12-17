@@ -69,8 +69,11 @@ def days_to_date(days: int) -> date:
 
 
 def time_str_to_micros(time_str: str) -> int:
-    """Convert an ISO-8601 formatted time to microseconds from midnight."""
-    return time_to_micros(time.fromisoformat(time_str))
+    """Convert an ISO-8601 local time to microseconds from midnight."""
+    parsed_time = time.fromisoformat(time_str)
+    if parsed_time.tzinfo is not None:
+        raise ValueError(f"Zone offset provided, but not expected: {time_str}")
+    return time_to_micros(parsed_time)
 
 
 def time_to_micros(t: time) -> int:

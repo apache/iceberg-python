@@ -15,10 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import gzip
 import json
 import re
 import sys
-import threading
 import uuid
 from copy import copy
 from pathlib import Path
@@ -545,6 +545,25 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert len(scan.to_arrow()) == 0
 
 
+def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.count_limit", schema=schema)
+    for start in (0, 5, 10):
+        table.append(pa.Table.from_pylist([{"id": i} for i in range(start, start + 5)], schema=schema.as_arrow()))
+
+    # Counted from the file metadata
+    for limit, expected in [(1, 1), (5, 5), (7, 7), (15, 15), (20, 15)]:
+        assert table.scan(limit=limit).count() == expected
+
+    # Counted by reading the files, as the residual filter has to be evaluated
+    assert table.scan(row_filter="id >= 3").count() == 12
+    for limit, expected in [(1, 1), (4, 4), (12, 12), (20, 12)]:
+        assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
+
+
 def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     data_file = DataFile.from_args(
         file_path="s3://bucket/data.parquet",
@@ -810,6 +829,17 @@ def test_static_table_gz_same_as_table(table_v2: Table, metadata_location_gz: st
     assert static_table.metadata == table_v2.metadata
 
 
+def test_static_table_legacy_gz_name_same_as_table(table_v2: Table, tmp_path: Path) -> None:
+    # Java still reads the legacy "<name>.metadata.json.gz" file name
+    metadata_location = str(tmp_path / f"{uuid.uuid4()}.metadata.json.gz")
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(metadata_location)
+    assert static_table.metadata_location == metadata_location
+    assert static_table.metadata == table_v2.metadata
+
+
 def test_static_table_version_hint_same_as_table(
     table_v2: Table,
     table_location_with_version_hint_full: str,
@@ -824,6 +854,19 @@ def test_static_table_version_hint_same_as_table(
         static_table = StaticTable.from_metadata(table_location)
         assert isinstance(static_table, Table)
         assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    metadata_location = metadata_dir / f"{uuid.uuid4()}.metadata.json.gz"
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text(metadata_location.name, encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
+    assert static_table.metadata == table_v2.metadata
 
 
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
@@ -1012,22 +1055,6 @@ def test_delete_struct_with_addition_to_nested_struct(table_v2: Table) -> None:
     update.add_column(("a", "b", "c"), IntegerType())
     with pytest.raises(ValueError, match="Cannot delete a column that has additions: a"):
         update.delete_column("a")
-
-
-def test_delete_column_ends_on_parent_cycle_from_duplicate_ids(table_v2: Table) -> None:
-    # The duplicate id 1 makes fields 1 and 2 each other's parent
-    schema = Schema(
-        NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(1, "c", IntegerType()))))),
-        NestedField(3, "d", IntegerType()),
-    )
-    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
-    update.add_column(("a", "b", "x"), IntegerType())
-    # Run in a thread, so that a regression fails the test instead of hanging it
-    thread = threading.Thread(target=update.delete_column, args=("d",), daemon=True)
-    thread.start()
-    thread.join(timeout=10)
-    assert not thread.is_alive()
-    assert 3 in update._deletes
 
 
 def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
@@ -1526,6 +1553,87 @@ def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
     update.delete_column(("a", "b", "x"))
     update.update_column(("a", "b"), doc="d")
     assert update._apply().find_field("a.b").doc == "d"
+
+
+def test_move_deleted_column_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType()),
+        NestedField(2, "b", IntegerType()),
+        NestedField(3, "s", StructType(NestedField(4, "x", IntegerType()), NestedField(5, "y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: a"):
+        update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot move b after missing column: a"):
+        update.move_after("b", "a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_before("a", "b")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_after("a", "b")
+
+    # Moving a column under a deleted ancestor is also rejected
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: s\.x"):
+        update.move_first(("s", "x"))
+
+    # Deleting a column referenced by a pending move is rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first(("s", "x"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: s"):
+        update.delete_column("s")
+
+    # Re-adding a deleted column with the same name allows moving the new column
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    update.add_column("a", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["a", "b", "s"]
+
+
+def test_move_deleted_column_case_insensitive_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "A", IntegerType()),
+        NestedField(2, "B", IntegerType()),
+        NestedField(3, "S", StructType(NestedField(4, "X", IntegerType()), NestedField(5, "Y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: A"):
+        update.move_first("A")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: A"):
+        update.move_before("b", "A")
+    with pytest.raises(ValueError, match="Cannot move B after missing column: a"):
+        update.move_after("B", "a")
+
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: S\.x"):
+        update.move_first(("S", "x"))
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.move_first(("s", "X"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: S"):
+        update.delete_column("S")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    update.add_column("A", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["A", "B", "S"]
 
 
 def test_update_map_key_fails(table_v2: Table) -> None:

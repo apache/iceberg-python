@@ -168,7 +168,7 @@ def _lock_check_wait_time(
 class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
-    _transport: TTransport
+    _transport: TTransport.TTransportBase
     _ugi: list[str] | None
     _was_opened: bool
 
@@ -188,7 +188,7 @@ class _HiveClient:
         self._transport = self._init_thrift_transport()
         self._was_opened = False
 
-    def _init_thrift_transport(self) -> TTransport:
+    def _init_thrift_transport(self) -> TTransport.TTransportBase:
         url_parts = urlparse(self._uri)
         socket = TSocket.TSocket(url_parts.hostname, url_parts.port)
         if not self._kerberos_auth:
@@ -404,7 +404,7 @@ class HiveCatalog(MetastoreCatalog):
             raise ValueError(f"Unable to connect to hive using uri: {properties[URI]}")
 
     def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
-        properties: dict[str, str] = table.parameters
+        properties: dict[str, str] = dict(table.parameters or {})
         if TABLE_TYPE not in properties:
             raise NoSuchPropertyException(
                 f"Property table_type missing, could not determine type: {table.dbName}.{table.tableName}"
@@ -884,7 +884,7 @@ class HiveCatalog(MetastoreCatalog):
             return [
                 (database_name, table.tableName)
                 for table in self._fetch_hive_tables(open_client, database_name)
-                if table.parameters.get(TABLE_TYPE, "").lower() == ICEBERG
+                if table.tableName is not None and table.parameters.get(TABLE_TYPE, "").lower() == ICEBERG
             ]
 
     @override
@@ -944,6 +944,7 @@ class HiveCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If comment or location is removed or set to a blank value, or changed with hive.hive2-compatible.
         """
         self._check_for_overlap(updates=updates, removals=removals)
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
@@ -953,6 +954,22 @@ class HiveCatalog(MetastoreCatalog):
                 parameters = database.parameters
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
+
+            # Hive ignores a blank comment and rejects a blank location on alter_database, and Hive 2 ignores any change to them.
+            # Remove these checks once a Hive release can clear or change them.
+            fixed_keys = (COMMENT, LOCATION)
+            current = {COMMENT: database.description, LOCATION: database.locationUri}
+            if self._hive2_compatible and (
+                changed := [key for key in fixed_keys if key in updates and updates[key] != current[key]]
+            ):
+                raise ValueError(f"Hive 2 cannot change namespace properties: {', '.join(changed)}")
+            if cleared := [
+                key
+                for key in fixed_keys
+                if key in (removals or set())
+                or (key in updates and (not isinstance(updates[key], str) or not updates[key].strip()))
+            ]:
+                raise ValueError(f"Hive cannot remove namespace properties: {', '.join(cleared)}")
 
             removed: set[str] = set()
             updated: set[str] = set()
