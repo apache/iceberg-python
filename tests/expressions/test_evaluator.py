@@ -1354,7 +1354,7 @@ def test_strict_all_nulls(strict_data_file_schema: Schema, strict_data_file_1: D
     assert should_read, "Should match: non-null column contains no null values"
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotEqualTo("all_nulls", "a")).eval(strict_data_file_1)
-    assert should_read, "Should match: notEqual on all nulls column"
+    assert not should_read, "Should not match: a row scan does not match null != value"
 
 
 def test_strict_no_nulls(strict_data_file_schema: Schema, strict_data_file_1: DataFile) -> None:
@@ -1474,6 +1474,17 @@ def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
     assert tbl.scan().to_arrow()["x"].to_pylist() == [0.0]
 
 
+@pytest.mark.parametrize("values", [[None, 5], [None, 1, 5], [None, None]])
+def test_delete_not_equal_keeps_null_rows(catalog: Catalog, values: list[int | None]) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.not_equal_nulls", Schema(NestedField(1, "x", LongType(), required=False)))
+    tbl.append(pa.table({"x": pa.array(values, pa.int64())}))
+
+    tbl.delete(NotEqualTo("x", 1))
+
+    assert tbl.scan().to_arrow()["x"].to_pylist() == [v for v in values if v is None or v == 1]
+
+
 def test_strict_not_equal_and_not_in_with_all_nulls() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     data_file = DataFile.from_args(
@@ -1488,7 +1499,7 @@ def test_strict_not_equal_and_not_in_with_all_nulls() -> None:
     )
 
     should_read = _StrictMetricsEvaluator(schema, NotEqualTo("x", 5)).eval(data_file)
-    assert should_read == ROWS_MUST_MATCH, "Should match: notEqual on all-null column"
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: a row scan does not match null != value"
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5, 6})).eval(data_file)
     assert should_read == ROWS_MUST_MATCH, "Should match: notIn on all-null column"

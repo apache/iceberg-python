@@ -1801,11 +1801,13 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when X < Min or Max < X because it is not in the range
         field_id = term.ref().field.field_id
 
-        # If metrics prove the column contains only nulls or only NaNs, no row can have
-        # a value equal to the literal, so every row satisfies NotEqualTo. Partial
-        # null/NaN counts are not enough: a remaining non-null/non-NaN value may still
-        # equal the literal, so fall through to the bounds checks.
-        if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
+        # A row scan does not match null != X, so a file with nulls cannot be dropped whole.
+        if self._can_contain_nulls(field_id):
+            return ROWS_MIGHT_NOT_MATCH
+
+        # NaN != X is true, so a file of only NaNs matches. A partial NaN count is not
+        # enough: a remaining value may still equal the literal, so check the bounds.
+        if self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
         field = term.ref().field
