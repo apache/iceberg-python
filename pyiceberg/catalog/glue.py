@@ -250,7 +250,7 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
                 },
             },
         )
-        if field.doc:
+        if field.doc is not None:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
             results[field.name]["Comment"] = glue_comments[field.name]
