@@ -2790,7 +2790,7 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
 
 
 @contextmanager
-def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime: str | None = None) -> Iterator[dict[str, Any]]:
+def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime: str | None = None, failure_status: int = 503) -> Iterator[dict[str, Any]]:
     """Stand up a loopback HTTP server that returns `num_failures` 503s for `/v1/namespaces` then a 200.
 
     Used in place of `requests_mock`, which replaces the HTTPAdapter and would bypass the retry logic.
@@ -2824,7 +2824,7 @@ def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime:
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
-                    self._respond(503, b"")
+                    self._respond(failure_status, b"")
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
             else:
@@ -2905,6 +2905,42 @@ def test_session_retries_keyed_post_with_the_same_key() -> None:
         key = server["idempotency_keys"][0]
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_retries_408_on_keyed_post_with_the_same_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+
+        key = server["idempotency_keys"][0]
+        assert key is not None
+        assert server["namespace_calls"] == 2
+        assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_does_not_retry_408_without_idempotency_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "2",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(RESTError):
+            catalog.list_namespaces()
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
 
 
 def test_mutations_send_idempotency_key_when_advertised(requests_mock: Mocker) -> None:

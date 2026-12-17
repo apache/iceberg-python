@@ -24,7 +24,9 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from enum import Enum, StrEnum
+from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -532,6 +534,18 @@ class ListViewsResponse(IcebergBaseModel):
 _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 
+_REQUEST_HAS_IDEMPOTENCY_KEY: ContextVar[bool] = ContextVar("_REQUEST_HAS_IDEMPOTENCY_KEY", default=False)
+
+
+class _IdempotencyAwareRetry(Retry):
+    """Retry policy that also retries HTTP 408 Request Timeout on keyed requests."""
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if status_code == HTTPStatus.REQUEST_TIMEOUT and _REQUEST_HAS_IDEMPOTENCY_KEY.get():
+            return self._is_method_retryable(method)
+        return super().is_retry(method, status_code, has_retry_after=has_retry_after)
+
+
 class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     """HTTPAdapter that applies a default per-request timeout.
 
@@ -555,14 +569,18 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(
-            request,
-            stream=stream,
-            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
-            verify=verify,
-            cert=cert,
-            proxies=proxies,
-        )
+        token = _REQUEST_HAS_IDEMPOTENCY_KEY.set(IDEMPOTENCY_KEY_HEADER in request.headers)
+        try:
+            return super().send(
+                request,
+                stream=stream,
+                timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+                verify=verify,
+                cert=cert,
+                proxies=proxies,
+            )
+        finally:
+            _REQUEST_HAS_IDEMPOTENCY_KEY.reset(token)
 
 
 def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
@@ -599,7 +617,7 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
 
     return _RetryTimeoutHTTPAdapter(
         timeout=timeout,
-        max_retries=Retry(
+        max_retries=_IdempotencyAwareRetry(
             # `retries` and `backoff_factor` fall back to a no-op Retry when unset, so a user can
             # configure only one without having to specify the rest of the policy.
             total=retries if retries is not None else DEFAULT_RETRIES,
