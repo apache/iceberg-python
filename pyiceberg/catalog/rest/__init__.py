@@ -560,8 +560,8 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
             stream=stream,
             timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
             verify=verify,
-            cert=cert,
-            proxies=proxies,
+            cert=cast(str | tuple[str, str] | None, cert),
+            proxies=cast(dict[str, str] | None, proxies),
         )
 
 

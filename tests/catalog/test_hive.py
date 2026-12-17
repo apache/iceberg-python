@@ -1699,6 +1699,11 @@ def test_hive_lock_check_native_properties_take_precedence() -> None:
     assert catalog._lock_check_max_wait_time == 2.5
 
 
+def test_hive_lock_check_retries_must_be_integer() -> None:
+    with pytest.raises(ValueError, match="Could not parse table property lock-check-retries to an integer: 4.0"):
+        HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{LOCK_CHECK_RETRIES: "4.0"})
+
+
 def test_create_hive_client_success() -> None:
     properties = {"uri": "thrift://localhost:10000", "ugi": "user"}
 
