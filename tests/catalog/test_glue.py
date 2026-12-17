@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
@@ -43,7 +44,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Properties
-from pyiceberg.types import IntegerType
+from pyiceberg.types import IntegerType, NestedField
 from tests.conftest import (
     BUCKET_NAME,
     TABLE_METADATA_LOCATION_REGEX,
@@ -206,6 +207,20 @@ def test_create_v1_table(
     }
 
     assert storage_descriptor["Location"] == f"s3://{BUCKET_NAME}/{database_name}.db/{table_name}"
+
+
+@pytest.mark.parametrize("doc", [None, "", "Column description"], ids=["missing", "empty", "nonempty"])
+@mock_aws
+def test_create_table_preserves_column_description(
+    _glue: boto3.client, tmp_path: Path, database_name: str, table_name: str, doc: str | None
+) -> None:
+    catalog = GlueCatalog("glue", client=_glue, warehouse=tmp_path.as_uri())
+    catalog.create_namespace(database_name)
+    catalog.create_table((database_name, table_name), Schema(NestedField(1, "value", IntegerType(), doc=doc)))
+
+    column = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"][0]
+    assert ("Comment" in column) is (doc is not None)
+    assert column.get("Comment") == doc
 
 
 @mock_aws
