@@ -1173,16 +1173,22 @@ def test_list_tables(hive_table: HiveTable) -> None:
     tbl4.tableName = "table4"
     tbl4.dbName = "database"
     tbl4.parameters.pop("table_type")
+    tbl5 = deepcopy(hive_table)
+    tbl5.tableName = "table5"
+    tbl5.dbName = "database"
+    tbl5.parameters = None
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().get_all_tables.return_value = ["table1", "table2", "table3", "table4"]
-    catalog._client.__enter__().get_table_objects_by_name_req.return_value = GetTablesResult(tables=[tbl1, tbl2, tbl3, tbl4])
+    catalog._client.__enter__().get_all_tables.return_value = ["table1", "table2", "table3", "table4", "table5"]
+    catalog._client.__enter__().get_table_objects_by_name_req.return_value = GetTablesResult(
+        tables=[tbl1, tbl2, tbl3, tbl4, tbl5]
+    )
 
     got_tables = catalog.list_tables("database")
     assert got_tables == [("database", "table1"), ("database", "table2")]
     catalog._client.__enter__().get_all_tables.assert_called_with(db_name="database")
     catalog._client.__enter__().get_table_objects_by_name_req.assert_called_with(
-        GetTablesRequest(dbName="database", tblNames=["table1", "table2", "table3", "table4"])
+        GetTablesRequest(dbName="database", tblNames=["table1", "table2", "table3", "table4", "table5"])
     )
 
 

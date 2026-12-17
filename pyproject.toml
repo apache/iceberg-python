@@ -293,7 +293,6 @@ allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
 # Rules that currently report errors are disabled so ty can run in CI; re-enable each one as its errors are fixed
 invalid-argument-type = "ignore"
 lost-keyword-for-regular-parameter = "ignore"
-missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']

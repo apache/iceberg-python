@@ -268,7 +268,8 @@ def test_null_and_nan_counts() -> None:
 
 
 @pytest.mark.parametrize("unknown_row_group", [0, 1])
-def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None:
+@pytest.mark.parametrize("null_count_is_missing", [False, True])
+def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int, null_count_is_missing: bool) -> None:
     schema = Schema(NestedField(1, "value", StringType()))
     arrow_schema = schema_to_pyarrow(schema)
     table = pa.table({"value": ["present", None]}, schema=arrow_schema)
@@ -296,8 +297,8 @@ def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None
             num_values=column.num_values,
             is_stats_set=column.is_stats_set,
             statistics=SimpleNamespace(
-                has_null_count=index != unknown_row_group,
-                null_count=column.statistics.null_count,
+                has_null_count=index != unknown_row_group or null_count_is_missing,
+                null_count=(None if index == unknown_row_group and null_count_is_missing else column.statistics.null_count),
             ),
         )
         row_groups.append(SimpleNamespace(column=lambda _index, column=column_metadata: column))
