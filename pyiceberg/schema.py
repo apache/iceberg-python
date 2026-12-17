@@ -1347,7 +1347,8 @@ def assign_fresh_schema_ids(schema_or_type: Schema | IcebergType, next_id: Calla
     return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id))
 
 
-class _SetFreshIDs(PreOrderSchemaVisitor[IcebergType]):
+# The result type depends on the kind of node that is visited
+class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
     """Traverses the schema and assigns monotonically increasing ids."""
 
     old_id_to_new_id: dict[int, int]

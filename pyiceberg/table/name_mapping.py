@@ -81,7 +81,8 @@ class NameMapping(IcebergRootModel[list[MappedField]]):
         """Return the number of mappings."""
         return len(self.root)
 
-    def __iter__(self) -> Iterator[MappedField]:
+    # Iterates over the mapped fields instead of the Pydantic fields
+    def __iter__(self) -> Iterator[MappedField]:  # ty: ignore[incompatible-method-override]
         """Iterate over the mapped fields."""
         return iter(self.root)
 
@@ -291,7 +292,8 @@ class NameMappingAccessor(PartnerAccessor[MappedField]):
         return None
 
 
-class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, IcebergType]):
+# The result type depends on the kind of node that is visited
+class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Any]):
     current_path: builtins.list[str]
 
     def __init__(self) -> None:
@@ -375,4 +377,4 @@ class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Iceberg
 
 
 def apply_name_mapping(schema_without_ids: Schema, name_mapping: NameMapping) -> Schema:
-    return visit_with_partner(schema_without_ids, name_mapping, NameMappingProjectionVisitor(), NameMappingAccessor())  # type: ignore
+    return visit_with_partner(schema_without_ids, name_mapping, NameMappingProjectionVisitor(), NameMappingAccessor())

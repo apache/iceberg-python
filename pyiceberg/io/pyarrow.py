@@ -791,7 +791,8 @@ def schema_to_pyarrow(
     return visit(schema, _ConvertToArrowSchema(metadata, include_field_ids, file_format))
 
 
-class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[pa.DataType]):
+# The result type depends on the kind of node that is visited
+class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
     _metadata: dict[bytes, bytes]
 
     def __init__(
@@ -1571,7 +1572,8 @@ def _geoarrow_crs_to_iceberg(crs: object) -> str:
     return crs
 
 
-class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
+# The result type depends on the kind of node that is visited
+class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     """Converts PyArrowSchema to Iceberg Schema."""
 
     _field_names: builtins.list[str]
@@ -1733,7 +1735,8 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[IcebergType | Schema]):
         self._field_names.pop()
 
 
-class _ConvertToLargeTypes(PyArrowSchemaVisitor[IcebergType | pa.Schema]):
+# The result type depends on the kind of node that is visited
+class _ConvertToLargeTypes(PyArrowSchemaVisitor[Any]):
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
         return pa.schema(struct_result)
 
@@ -1757,7 +1760,8 @@ class _ConvertToLargeTypes(PyArrowSchemaVisitor[IcebergType | pa.Schema]):
         return primitive
 
 
-class _ConvertToSmallTypes(PyArrowSchemaVisitor[IcebergType | pa.Schema]):
+# The result type depends on the kind of node that is visited
+class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
         return pa.schema(struct_result)
 
@@ -1781,7 +1785,8 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[IcebergType | pa.Schema]):
         return primitive
 
 
-class _ConvertViewTypes(PyArrowSchemaVisitor[pa.Schema | pa.DataType]):
+# The result type depends on the kind of node that is visited
+class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
     """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
 
     Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
