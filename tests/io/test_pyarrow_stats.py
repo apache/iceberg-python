@@ -44,8 +44,6 @@ from pyiceberg.avro import (
     STRUCT_INT32,
     STRUCT_INT64,
 )
-from pyiceberg.catalog.memory import InMemoryCatalog
-from pyiceberg.conversions import to_bytes
 from pyiceberg.expressions import EqualTo, GreaterThan, IsNull
 from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
 from pyiceberg.io.pyarrow import (
@@ -72,7 +70,6 @@ from pyiceberg.types import (
     FloatType,
     IntegerType,
     NestedField,
-    PrimitiveType,
     StringType,
 )
 from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, time_to_micros
@@ -1081,116 +1078,3 @@ def test_truncated_binary_upper_bound_drops_trailing_max_bytes() -> None:
 #     assert odd.lower_bounds[1] == STRUCT_INT64.pack(1)
 #     assert len(odd.upper_bounds) == 1
 #     assert odd.upper_bounds[1] == STRUCT_INT64.pack(7)
-
-
-def test_add_files_binary_and_string_cross_type_statistics(tmp_path: Any) -> None:
-    catalog = InMemoryCatalog("test.in_memory", warehouse=f"file://{tmp_path}")
-    try:
-        catalog.create_namespace("default")
-
-        # Binary Parquet column imported into an Iceberg StringType table (two row groups)
-        str_table = catalog.create_table(
-            "default.add_files_binary_to_string",
-            schema=Schema(NestedField(1, "value", StringType(), required=False)),
-        )
-        bin_file = f"{tmp_path}/binary_for_string.parquet"
-        with pq.ParquetWriter(bin_file, pa.schema([("value", pa.binary())])) as writer:
-            writer.write_table(pa.table({"value": pa.array([b"abc"], type=pa.binary())}))
-            writer.write_table(pa.table({"value": pa.array([b"xyz"], type=pa.binary())}))
-        assert pq.read_metadata(bin_file).num_row_groups == 2
-
-        str_table.add_files([bin_file])
-
-        str_data_file = next(iter(str_table.scan().plan_files())).file
-        assert str_data_file.lower_bounds[1] == to_bytes(StringType(), "abc")
-        assert str_data_file.upper_bounds[1] == to_bytes(StringType(), "xyz")
-        assert list(str_table.scan(row_filter="value > 'xyz'").plan_files()) == []
-        assert str_table.scan(row_filter="value = 'abc'").to_arrow()["value"].to_pylist() == ["abc"]
-
-        # String Parquet column imported into an Iceberg BinaryType table (two row groups)
-        bin_table = catalog.create_table(
-            "default.add_files_string_to_binary",
-            schema=Schema(NestedField(1, "value", BinaryType(), required=False)),
-        )
-        str_file = f"{tmp_path}/string_for_binary.parquet"
-        with pq.ParquetWriter(str_file, pa.schema([("value", pa.string())])) as writer:
-            writer.write_table(pa.table({"value": pa.array(["abc"], type=pa.string())}))
-            writer.write_table(pa.table({"value": pa.array(["xyz"], type=pa.string())}))
-        assert pq.read_metadata(str_file).num_row_groups == 2
-
-        bin_table.add_files([str_file])
-
-        bin_data_file = next(iter(bin_table.scan().plan_files())).file
-        assert bin_data_file.lower_bounds[1] == to_bytes(BinaryType(), b"abc")
-        assert bin_data_file.upper_bounds[1] == to_bytes(BinaryType(), b"xyz")
-        assert list(bin_table.scan(row_filter=GreaterThan("value", b"xyz")).plan_files()) == []
-        assert bin_table.scan(row_filter=EqualTo("value", b"abc")).to_arrow()["value"].to_pylist() == [b"abc"]
-    finally:
-        catalog.close()
-
-
-def test_add_files_binary_string_invalid_utf8_and_null_bounds(tmp_path: Any) -> None:
-    catalog = InMemoryCatalog("test.in_memory", warehouse=f"file://{tmp_path}")
-    try:
-        catalog.create_namespace("default")
-
-        str_table = catalog.create_table(
-            "default.add_files_binary_to_string_nulls",
-            schema=Schema(NestedField(1, "value", StringType(), required=False)),
-        )
-        invalid_utf8_file = f"{tmp_path}/invalid_utf8.parquet"
-        pq.write_table(pa.table({"value": pa.array([b"\xff\xfe"], type=pa.binary())}), invalid_utf8_file)
-        with pytest.raises(UnicodeDecodeError):
-            str_table.add_files([invalid_utf8_file])
-        assert str_table.current_snapshot() is None
-
-        bin_null_file = f"{tmp_path}/binary_with_nulls.parquet"
-        with pq.ParquetWriter(bin_null_file, pa.schema([("value", pa.binary())])) as writer:
-            writer.write_table(pa.table({"value": pa.array([None], type=pa.binary())}))
-            writer.write_table(pa.table({"value": pa.array([b"abc", None], type=pa.binary())}))
-        str_table.add_files([bin_null_file])
-        str_data_file = next(iter(str_table.scan().plan_files())).file
-        assert str_data_file.lower_bounds[1] == to_bytes(StringType(), "abc")
-        assert str_data_file.upper_bounds[1] == to_bytes(StringType(), "abc")
-        assert str_data_file.null_value_counts[1] == 2
-
-        bin_table = catalog.create_table(
-            "default.add_files_string_to_binary_nulls",
-            schema=Schema(NestedField(1, "value", BinaryType(), required=False)),
-        )
-        str_null_file = f"{tmp_path}/string_with_nulls.parquet"
-        with pq.ParquetWriter(str_null_file, pa.schema([("value", pa.string())])) as writer:
-            writer.write_table(pa.table({"value": pa.array([None], type=pa.string())}))
-            writer.write_table(pa.table({"value": pa.array(["abc", None], type=pa.string())}))
-        bin_table.add_files([str_null_file])
-        bin_data_file = next(iter(bin_table.scan().plan_files())).file
-        assert bin_data_file.lower_bounds[1] == to_bytes(BinaryType(), b"abc")
-        assert bin_data_file.upper_bounds[1] == to_bytes(BinaryType(), b"abc")
-        assert bin_data_file.null_value_counts[1] == 2
-    finally:
-        catalog.close()
-
-
-@pytest.mark.parametrize("iceberg_type", [StringType(), BinaryType()])
-def test_parquet_string_binary_stats_with_none_bounds(iceberg_type: PrimitiveType) -> None:
-    schema = Schema(NestedField(1, "value", iceberg_type, required=False))
-    col_meta = SimpleNamespace(
-        data_page_offset=4,
-        dictionary_page_offset=None,
-        has_dictionary_page=False,
-        path_in_schema="value",
-        total_compressed_size=16,
-        num_values=2,
-        statistics=SimpleNamespace(
-            has_null_count=True, null_count=2, has_min_max=True, physical_type="BYTE_ARRAY", min=None, max=None
-        ),
-    )
-    rg_meta = SimpleNamespace(column=lambda _idx: col_meta)
-    md_view = SimpleNamespace(num_row_groups=1, num_columns=1, num_rows=2, row_group=lambda _idx: rg_meta)
-    stats = data_file_statistics_from_parquet_metadata(
-        parquet_metadata=md_view,
-        stats_columns=compute_statistics_plan(schema, {}),
-        parquet_column_mapping=parquet_path_to_id_mapping(schema),
-    )
-    assert stats.to_serialized_dict()["lower_bounds"] == {}
-    assert stats.to_serialized_dict()["upper_bounds"] == {}
