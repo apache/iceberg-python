@@ -1896,6 +1896,53 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
     assert test_context.is_added_schema(2)
 
 
+def test_set_current_schema_uses_last_added_schema_not_highest_id(table_v2: Table) -> None:
+    metadata = table_v2.metadata
+    next_id = max(schema.schema_id for schema in metadata.schemas) + 1
+    first = Schema(
+        *metadata.schema().fields, NestedField(metadata.last_column_id + 1, "first_column", LongType()), schema_id=next_id + 1
+    )
+    last = Schema(*first.fields, NestedField(metadata.last_column_id + 2, "last_column", StringType()), schema_id=next_id)
+
+    updated = update_table_metadata(
+        metadata,
+        (AddSchemaUpdate(schema=first), AddSchemaUpdate(schema=last), SetCurrentSchemaUpdate(schema_id=-1)),
+    )
+
+    assert updated.current_schema_id == last.schema_id
+    assert updated.schema() == last
+
+
+def test_set_default_spec_uses_last_added_spec_not_highest_id(table_v2: Table) -> None:
+    metadata = table_v2.metadata
+    next_id = max(spec.spec_id for spec in metadata.partition_specs) + 1
+    first = PartitionSpec(PartitionField(1, 1001, BucketTransform(8), "x_bucket"), spec_id=next_id + 1)
+    last = PartitionSpec(PartitionField(2, 1002, BucketTransform(16), "y_bucket"), spec_id=next_id)
+
+    updated = update_table_metadata(
+        metadata,
+        (AddPartitionSpecUpdate(spec=first), AddPartitionSpecUpdate(spec=last), SetDefaultSpecUpdate(spec_id=-1)),
+    )
+
+    assert updated.default_spec_id == last.spec_id
+    assert updated.spec() == last
+
+
+def test_set_default_sort_order_uses_last_added_order_not_highest_id(table_v2: Table) -> None:
+    metadata = table_v2.metadata
+    next_id = max(order.order_id for order in metadata.sort_orders) + 1
+    first = SortOrder(SortField(1), order_id=next_id + 1)
+    last = SortOrder(SortField(2, direction=SortDirection.DESC), order_id=next_id)
+
+    updated = update_table_metadata(
+        metadata,
+        (AddSortOrderUpdate(sort_order=first), AddSortOrderUpdate(sort_order=last), SetDefaultSortOrderUpdate(sort_order_id=-1)),
+    )
+
+    assert updated.default_sort_order_id == last.order_id
+    assert updated.sort_order() == last
+
+
 def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) -> None:
     existing_schema = table_v2.metadata.schema_by_id(1)
     assert existing_schema is not None
