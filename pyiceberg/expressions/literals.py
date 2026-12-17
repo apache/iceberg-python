@@ -27,7 +27,7 @@ from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
 from math import isfinite, isinf, isnan
-from typing import Any, Generic
+from typing import Any, Generic, cast
 from uuid import UUID
 
 from pydantic import Field, model_serializer
@@ -160,30 +160,33 @@ def literal(value: L) -> Literal[L]:
         >>> literal(123)
         LongLiteral(123)
     """
+    result: Literal[Any]
     if isinstance(value, float):
-        return DoubleLiteral(value)
+        result = DoubleLiteral(value)
     elif isinstance(value, bool):
-        return BooleanLiteral(value)
+        result = BooleanLiteral(value)
     elif isinstance(value, int):
-        return LongLiteral(value)
+        result = LongLiteral(value)
     elif isinstance(value, str):
-        return StringLiteral(value)
+        result = StringLiteral(value)
     elif isinstance(value, UUID):
-        return UUIDLiteral(value)
+        result = UUIDLiteral(value)
     elif isinstance(value, bytes):
-        return BinaryLiteral(value)
+        result = BinaryLiteral(value)
     elif isinstance(value, Decimal):
-        return DecimalLiteral(value)
+        result = DecimalLiteral(value)
     elif isinstance(value, datetime):
         if value.tzinfo is not None:
-            return TimestamptzLiteral(datetime_to_micros(value))
-        return TimestampLiteral(datetime_to_micros(value))
+            result = TimestamptzLiteral(datetime_to_micros(value))
+        else:
+            result = TimestampLiteral(datetime_to_micros(value))
     elif isinstance(value, date):
-        return DateLiteral(date_to_days(value))
+        result = DateLiteral(date_to_days(value))
     elif isinstance(value, time):
-        return TimeLiteral(time_to_micros(value))
+        result = TimeLiteral(time_to_micros(value))
     else:
         raise TypeError(f"Invalid literal value: {repr(value)}")
+    return cast(Literal[L], result)
 
 
 class AboveMax(Literal[L]):

@@ -61,10 +61,12 @@ def test_load_catalog_impl_does_not_exist() -> None:
 
 
 def test_load_catalog_impl_from_config(mocker: MockerFixture) -> None:
-    mocker.patch(
-        "pyiceberg.catalog._ENV_CONFIG.get_catalog_config",
-        return_value={"py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog", "test.key": "test.value"},
-    )
+    mock_env_config = mocker.MagicMock()
+    mock_env_config.get_catalog_config.return_value = {
+        "py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog",
+        "test.key": "test.value",
+    }
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
     with load_catalog("catalog") as catalog:
         assert isinstance(catalog, InMemoryCatalog)
