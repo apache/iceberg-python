@@ -298,9 +298,7 @@ def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int, null_co
             is_stats_set=column.is_stats_set,
             statistics=SimpleNamespace(
                 has_null_count=index != unknown_row_group or null_count_is_missing,
-                null_count=(
-                    None if index == unknown_row_group and null_count_is_missing else column.statistics.null_count
-                ),
+                null_count=(None if index == unknown_row_group and null_count_is_missing else column.statistics.null_count),
             ),
         )
         row_groups.append(SimpleNamespace(column=lambda _index, column=column_metadata: column))
