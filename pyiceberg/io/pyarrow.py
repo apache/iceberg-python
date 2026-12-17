@@ -456,6 +456,9 @@ class PyArrowFileIO(FileIO):
             # configured on the AzureFileSystem itself, which expects paths of the form
             # <container>/<path>, so only the container belongs in the path here.
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
+        elif uri.scheme == "file" and _is_local_path(uri.path[1:]):
+            # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
+            return uri.scheme, uri.netloc, uri.path[1:]
         else:
             return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
