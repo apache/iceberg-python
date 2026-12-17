@@ -138,11 +138,11 @@ def _isolate_pyiceberg_config() -> None:
     Without this, tests will attempt to resolve a local ~/.pyiceberg.yaml while running pytest.
     This replaces the global catalog config once at session start with an env-only config.
     """
-    import pyiceberg.catalog as _catalog_module
-    from pyiceberg.utils.config import Config
+    from pyiceberg.utils.config import Config, get_env_config
 
+    get_env_config.cache_clear()
     with mock.patch.object(Config, "_from_configuration_files", return_value=None):
-        _catalog_module._ENV_CONFIG = Config()
+        _ = get_env_config().config
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -2488,7 +2488,7 @@ UNIFIED_AWS_SESSION_PROPERTIES = {
 
 
 @pytest.fixture(name="_bucket_initialize")
-def fixture_s3_bucket(_s3) -> None:  # type: ignore
+def fixture_s3_bucket(_s3: Any) -> None:
     _s3.create_bucket(Bucket=BUCKET_NAME)
 
 
@@ -3257,6 +3257,7 @@ def catalog(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[Catalog
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(params=list(_CATALOG_FACTORIES.keys()))
@@ -3269,6 +3270,7 @@ def catalog_with_warehouse(
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(name="random_table_identifier")

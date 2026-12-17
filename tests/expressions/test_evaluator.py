@@ -997,6 +997,30 @@ def test_inclusive_metrics_evaluator_in(schema_data_file_nan: Schema, data_file_
     assert should_read, "Should match: overlap with upper bounds"
 
 
+def test_inclusive_metrics_evaluator_in_out_of_range_at_integer_bound() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    int_max = to_bytes(IntegerType(), 2147483647)
+    data_file = DataFile.from_args(
+        file_path="file_int_max.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=10,
+        file_size_in_bytes=1,
+        value_counts={1: 10},
+        null_value_counts={1: 0},
+        nan_value_counts={1: 0},
+        lower_bounds={1: int_max},
+        upper_bounds={1: int_max},
+    )
+    # Only out-of-range literals: the file at the integer max must not match
+    assert not _InclusiveMetricsEvaluator(schema, In("x", {2147483648, 1})).eval(data_file)
+    assert not _StrictMetricsEvaluator(schema, In("x", {2147483648, 2147483649})).eval(data_file)
+    assert _StrictMetricsEvaluator(schema, Not(In("x", {2147483648, 1}))).eval(data_file)
+    # The legitimate max next to an out-of-range literal still matches
+    assert _InclusiveMetricsEvaluator(schema, In("x", {2147483647, 2147483648})).eval(data_file)
+    assert _InclusiveMetricsEvaluator(schema, Not(In("x", {2147483648, 2147483649}))).eval(data_file)
+
+
 def test_inclusive_metrics_evaluator_in_above_limit(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
     below_seven = {float(i) for i in range(-IN_PREDICATE_LIMIT, 1)}
     above_twenty_two = {float(i) for i in range(30, 30 + IN_PREDICATE_LIMIT + 1)}

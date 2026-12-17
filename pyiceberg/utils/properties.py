@@ -18,12 +18,21 @@
 from collections.abc import Mapping
 from typing import (
     Any,
+    overload,
 )
 
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 
 HEADER_PREFIX = "header."
+
+
+@overload
+def property_as_int(properties: Mapping[str, Any], property_name: str, default: int) -> int: ...
+
+
+@overload
+def property_as_int(properties: Mapping[str, Any], property_name: str, default: int | None = None) -> int | None: ...
 
 
 def property_as_int(

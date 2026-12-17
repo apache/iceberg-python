@@ -63,8 +63,8 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, TimeLiteral, TimestampLiteral, literal
-from pyiceberg.expressions.visitors import _from_byte_buffer, bind
+from pyiceberg.expressions.literals import FloatLiteral, Literal, TimeLiteral, TimestampLiteral, literal
+from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
@@ -309,6 +309,49 @@ def test_empty_bind_not_in(table_schema_simple: Schema) -> None:
 def test_bind_starts_with_out_of_range_literal(table_schema_simple: Schema, expression: BooleanExpression, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         expression.bind(table_schema_simple)
+
+
+def test_bind_in_out_of_range_literals() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    # Out-of-range literals are dropped, they must not match the type max/min
+    assert In("x", {2147483648, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert In("x", {-2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+    # All literals out of range: nothing can match an In, everything matches a NotIn
+    assert In("x", {2147483648, 2147483649}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {2147483648, -2147483649}).bind(schema) == AlwaysTrue()
+    # A single out-of-range literal binds through the EqualTo path
+    assert In("x", {2147483648}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {-2147483649}).bind(schema) == AlwaysTrue()
+    # Mixed above-max and below-min with a valid value
+    assert In("x", {2147483648, -2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, -2147483649, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+
+    # The legitimate max/min must survive next to an out-of-range literal:
+    # the AboveMax/BelowMin sentinel carries the same value, so filtering
+    # after building a set would drop both.
+    assert In("x", {2147483647, 2147483648}).bind(schema) == BoundEqualTo(ref, literal(2147483647))
+    assert In("x", {-2147483648, -2147483649}).bind(schema) == BoundEqualTo(ref, literal(-2147483648))
+
+    # Not(In(...)): both the bind-then-rewrite and rewrite-then-bind paths
+    # must end up at the same bound expression
+    expr = Not(In("x", {2147483648, 1}))
+    assert rewrite_not(bind(schema, expr, True)) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, rewrite_not(expr), True) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, Not(In("x", {2147483648, 2147483649})), True) == AlwaysTrue()
+
+
+def test_bind_in_out_of_range_literals_long_and_float() -> None:
+    long_schema = Schema(NestedField(1, "x", LongType(), required=False))
+    long_ref = BoundReference(long_schema.find_field(1), long_schema.accessor_for_field(1))
+    assert In("x", {9223372036854775808, 5}).bind(long_schema) == BoundEqualTo(long_ref, literal(5))
+    assert In("x", {9223372036854775808, 9223372036854775809}).bind(long_schema) == AlwaysFalse()
+    assert NotIn("x", {-9223372036854775809, -9223372036854775810}).bind(long_schema) == AlwaysTrue()
+
+    float_schema = Schema(NestedField(1, "x", FloatType(), required=False))
+    float_ref = BoundReference(float_schema.find_field(1), float_schema.accessor_for_field(1))
+    assert In("x", {1e40, 1.5}).bind(float_schema) == BoundEqualTo(float_ref, FloatLiteral(1.5))
 
 
 def test_bind_not_in_equal_term(table_schema_simple: Schema) -> None:

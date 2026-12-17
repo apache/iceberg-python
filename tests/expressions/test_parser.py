@@ -241,6 +241,18 @@ def test_quoted_column_escapes() -> None:
     assert parser.parse('"C:\\dir" = 1') == EqualTo(Reference("C:\\dir"), literal(1))
 
 
+def test_string_literal_escapes() -> None:
+    assert parser.parse("path = 'C:\\dir'") == EqualTo("path", "C:\\dir")
+    assert parser.parse("path = 'C:\\dir\\'") == EqualTo("path", "C:\\dir\\")
+    assert parser.parse(r"path = 'C:\temp'") == EqualTo("path", r"C:\temp")
+    assert parser.parse(r"path = 'C:\new\file'") == EqualTo("path", r"C:\new\file")
+    assert parser.parse("path = 'it''s'") == EqualTo("path", "it's")
+    assert parser.parse("path = 'a\\\\b'") == EqualTo("path", "a\\\\b")
+
+    with pytest.raises(ParseException):
+        parser.parse("path = 'a\\'b'")
+
+
 def test_nested_fields() -> None:
     assert EqualTo("foo.bar", "data") == parser.parse("foo.bar = 'data'")
     assert LessThan("location.x", DecimalLiteral(Decimal(52.00))) == parser.parse("location.x < 52.00")
@@ -312,3 +324,14 @@ def test_boolean_as_operand(expression: str, expected: BooleanExpression) -> Non
 def test_boolean_as_literal_is_unchanged() -> None:
     assert parser.parse("foo = true") == EqualTo(Reference("foo"), literal(True))
     assert parser.parse("foo in (true, false)") == In(Reference("foo"), {literal(True), literal(False)})
+
+
+def test_literal_with_tab_is_preserved() -> None:
+    assert EqualTo("foo", "a\tb") == parser.parse("foo = 'a\tb'")
+
+
+def test_literal_with_tab_does_not_depend_on_its_position() -> None:
+    one_char_column = parser.parse("a = 'x\ty'")
+    two_char_column = parser.parse("ab = 'x\ty'")
+
+    assert one_char_column.literal.value == two_char_column.literal.value
