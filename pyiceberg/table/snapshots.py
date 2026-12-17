@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -237,7 +237,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
         if key.lower() == "operation":
-            self.operation = value
+            object.__setattr__(self, "operation", Operation(value))
         else:
             self._additional_properties[key] = value
 
@@ -245,6 +245,17 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return the number of keys in the summary."""
         # Operation is required
         return 1 + len(self._additional_properties)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the keys of the summary, like a map."""
+        yield "operation"
+        yield from self._additional_properties
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether the key is in the summary."""
+        if isinstance(key, str) and key.lower() == "operation":
+            return True
+        return key in self._additional_properties
 
     @model_serializer
     def ser_model(self) -> dict[str, str]:
@@ -395,7 +406,9 @@ def update_snapshot_summaries(summary: Summary, previous_summary: Mapping[str, s
     if summary.operation not in {Operation.APPEND, Operation.OVERWRITE, Operation.DELETE}:
         raise ValueError(f"Operation not implemented: {summary.operation}")
 
-    if not previous_summary:
+    # No previous snapshot (None) starts the totals at zero. A previous snapshot without a summary
+    # (an empty mapping) carries no totals to build on, so none are written, like Java's SnapshotProducer.
+    if previous_summary is None:
         previous_summary = {
             TOTAL_DATA_FILES: "0",
             TOTAL_DELETE_FILES: "0",

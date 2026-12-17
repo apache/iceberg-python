@@ -41,11 +41,12 @@ def truncate_upper_bound_text_string(value: str, trunc_length: int | None) -> st
 def truncate_upper_bound_binary_string(value: bytes, trunc_length: int | None) -> bytes | None:
     result = value[:trunc_length]
     if result != value:
-        _bytes = [*result]
-        for i in range(-1, -len(result) - 1, -1):
+        _bytes = bytearray(result)
+        for i in range(len(_bytes) - 1, -1, -1):
             if _bytes[i] < 255:
                 _bytes[i] += 1
-                return b"".join([i.to_bytes(1, byteorder="little") for i in _bytes])
+                # drop the bytes after the incremented position, like Java's BinaryUtil.truncateBinaryMax
+                return bytes(_bytes[: i + 1])
         return None
 
     return result

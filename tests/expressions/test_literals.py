@@ -150,7 +150,7 @@ def test_integer_to_double_conversion() -> None:
 def test_integer_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(IntegerType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_integer_to_date_conversion() -> None:
@@ -239,7 +239,7 @@ def test_long_to_timestamp() -> None:
 def test_long_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(LongType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_float_to_double() -> None:
@@ -255,14 +255,14 @@ def test_float_to_double() -> None:
 def test_float_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(FloatType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_double_to_float_within_bound() -> None:
     lit = literal(34.56).to(DoubleType())
     float_lit = lit.to(FloatType())
 
-    assert lit.value == float_lit.value
+    assert float_lit.value == 34.560001373291016
 
 
 def test_double_to_float_outside_bound() -> None:
@@ -281,13 +281,24 @@ def test_double_to_float_outside_bound() -> None:
 def test_double_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(DoubleType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
-@pytest.mark.parametrize("literal_class", [FloatLiteral, DoubleLiteral])
 @pytest.mark.parametrize(
-    "value, decimal_value",
-    [(2.675, "2.68"), (1.005, "1.01"), (-2.675, "-2.68"), (0.125, "0.13"), (2.674, "2.67")],
+    "literal_class, value, decimal_value",
+    [
+        (DoubleLiteral, 2.675, "2.68"),
+        (DoubleLiteral, 1.005, "1.01"),
+        (DoubleLiteral, -2.675, "-2.68"),
+        (DoubleLiteral, 0.125, "0.13"),
+        (DoubleLiteral, 2.674, "2.67"),
+        # FloatLiteral narrows to float32 first (2.675f is 2.674999952...), like Java's BigDecimal.valueOf(Float)
+        (FloatLiteral, 2.675, "2.67"),
+        (FloatLiteral, 1.005, "1.00"),
+        (FloatLiteral, -2.675, "-2.67"),
+        (FloatLiteral, 0.125, "0.13"),
+        (FloatLiteral, 2.674, "2.67"),
+    ],
 )
 def test_float_and_double_to_decimal_round_half_up_on_shortest_repr(
     literal_class: type[FloatLiteral] | type[DoubleLiteral], value: float, decimal_value: str
@@ -483,8 +494,8 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)  # type: ignore
-    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()  # type: ignore
+    assert 3 == abs(decimal_lit.value.as_tuple().exponent)
+    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 
 def test_string_to_boolean_literal() -> None:
