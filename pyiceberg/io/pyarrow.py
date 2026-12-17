@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache, singledispatch
+from importlib import import_module
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -1241,9 +1242,9 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_decryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        create_decryption_properties = encryption.create_decryption_properties
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
     metadata = StandardKeyMetadata.from_bytes(key_metadata)
@@ -1255,9 +1256,9 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
         return None
 
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_encryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        create_encryption_properties = encryption.create_encryption_properties
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
     # Java does not store the AAD prefix in the file, readers take it from key metadata
