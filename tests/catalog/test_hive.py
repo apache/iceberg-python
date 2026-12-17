@@ -18,6 +18,7 @@
 import base64
 import copy
 import getpass
+import re
 import struct
 import sys
 import threading
@@ -62,6 +63,7 @@ from pyiceberg.catalog.hive import (
     LOCK_CHECK_MIN_WAIT_TIME_MS,
     LOCK_CHECK_RETRIES,
     HiveCatalog,
+    SchemaToHiveConverter,
     _construct_hive_storage_descriptor,
     _FailoverHiveClient,
     _HiveClient,
@@ -75,7 +77,7 @@ from pyiceberg.exceptions import (
     WaitingForLockException,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, visit
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -101,6 +103,9 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    GeographyType,
+    GeometryType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -108,7 +113,9 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -693,6 +700,17 @@ def test_create_table_with_given_location_removes_trailing_slash(
     assert metadata.model_dump() == expected.model_dump()
 
 
+@pytest.mark.parametrize(
+    "iceberg_type",
+    [TimestampNanoType(), TimestamptzNanoType(), GeometryType(), GeographyType()],
+    ids=["timestamp_ns", "timestamptz_ns", "geometry", "geography"],
+)
+def test_schema_to_hive_unsupported_type(iceberg_type: IcebergType) -> None:
+    schema = Schema(NestedField(field_id=1, name="col", field_type=iceberg_type, required=False))
+    with pytest.raises(TypeError, match=re.escape(f"Unsupported type for Hive: {iceberg_type}")):
+        visit(schema, SchemaToHiveConverter(hive2_compatible=False))
+
+
 @patch("time.time", MagicMock(return_value=12345))
 def test_create_v1_table(table_schema_simple: Schema, hive_database: HiveDatabase, hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
@@ -1100,6 +1118,7 @@ def test_list_tables(hive_table: HiveTable) -> None:
     tbl3 = deepcopy(hive_table)
     tbl3.tableName = "table3"
     tbl3.dbName = "database"
+    assert tbl3.parameters is not None
     tbl3.parameters["table_type"] = "non_iceberg"
     tbl4 = deepcopy(hive_table)
     tbl4.tableName = "table4"
@@ -1382,16 +1401,109 @@ def test_update_namespace_properties_rejects_removing_owner_alone(hive_database:
         catalog.update_namespace_properties("default", removals={"hive.metastore.database.owner"})
 
 
-def test_update_namespace_properties_namespace_does_not_exists() -> None:
+@pytest.mark.parametrize(
+    "removals, updates, key",
+    [
+        ({"comment"}, {}, "comment"),
+        ({"location"}, {}, "location"),
+        (set(), {"comment": ""}, "comment"),
+        (set(), {"comment": "  "}, "comment"),
+        (set(), {"comment": None}, "comment"),
+        (set(), {"location": ""}, "location"),
+        (set(), {"location": "  "}, "location"),
+        (set(), {"location": None}, "location"),
+    ],
+)
+def test_update_namespace_properties_rejects_clearing_comment_or_location(
+    hive_database: HiveDatabase, removals: set[str], updates: dict[str, str | None], key: str
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match=f"^Hive cannot remove namespace properties: {key}$"):
+        catalog.update_namespace_properties("default", removals=removals, updates=updates)
+
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("updates, key", [({"comment": "new"}, "comment"), ({"location": "s3://warehouse/new"}, "location")])
+@pytest.mark.parametrize("hive2_compatible", [True, False])
+def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
+    hive_database: HiveDatabase, updates: dict[str, str], key: str, hive2_compatible: bool
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": str(hive2_compatible)})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    if hive2_compatible:
+        with pytest.raises(ValueError, match=f"^Hive 2 cannot change namespace properties: {key}$"):
+            catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_not_called()
+    else:
+        catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_called_once()
+
+
+def test_update_namespace_properties_hive2_rejects_blank_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: comment$"):
+        catalog.update_namespace_properties("default", updates={"comment": ""})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+def test_update_namespace_properties_hive2_allows_unchanged_comment_and_location(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    location = database.locationUri
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    catalog.update_namespace_properties(
+        "default", updates={"comment": "a comment", "location": location, "owner": "example-owner"}
+    )
+
+    catalog._client.__enter__().alter_database.assert_called_once()
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.parameters["owner"] == "example-owner"
+    assert altered_database.description == "a comment"
+    assert altered_database.locationUri == location
+
+
+def test_update_namespace_properties_hive2_rejects_changed_location_with_unchanged_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    database.locationUri = "s3://warehouse/current"
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: location$"):
+        catalog.update_namespace_properties("default", updates={"comment": "a comment", "location": "s3://warehouse/new"})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("removals", [set(), {"comment"}])
+def test_update_namespace_properties_namespace_does_not_exists(removals: set[str]) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.side_effect = NoSuchObjectException(message="does_not_exists")
 
     with pytest.raises(NoSuchNamespaceError) as exc_info:
-        catalog.update_namespace_properties(("does_not_exists",), removals=set(), updates={})
+        catalog.update_namespace_properties(("does_not_exists",), removals=removals, updates={})
 
     assert "Database does not exists: does_not_exists" in str(exc_info.value)
+    catalog._client.__enter__().alter_database.assert_not_called()
 
 
 def test_update_namespace_properties_overlap() -> None:

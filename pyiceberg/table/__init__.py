@@ -977,6 +977,7 @@ class Transaction:
         """
         try:
             import pyarrow as pa  # noqa: F401
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -1055,7 +1056,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(expr_match_arrow, False))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1226,28 +1228,26 @@ class Transaction:
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
-                    properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-                ),
+                property_as_int(properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT),
             )
             # All retry properties are clamped to non-negative values: a negative wait
             # would raise ValueError from time.sleep mid-retry and mask the original
             # CommitFailedException.
             min_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MIN_RETRY_WAIT_MS, TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             max_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MAX_RETRY_WAIT_MS, TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             total_timeout_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT
                 ),
             )
@@ -2161,9 +2161,11 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
-        if content.endswith(".metadata.json"):
+        content = lines[0] if lines else ""
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
             return f"{metadata_dir}/v{content}.metadata.json"
@@ -2172,7 +2174,7 @@ class StaticTable(Table):
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)
@@ -2765,6 +2767,9 @@ class DataScan(TableScan):
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2780,10 +2785,11 @@ class DataScan(TableScan):
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
+        return res if self.limit is None else min(res, self.limit)
 
 
 IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)

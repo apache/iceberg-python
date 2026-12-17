@@ -23,12 +23,14 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import Enum, StrEnum
 from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
+    TypedDict,
+    cast,
 )
 from urllib.parse import quote, unquote
 
@@ -41,7 +43,14 @@ from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
 from pyiceberg.catalog import TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
-from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
+from pyiceberg.catalog.rest.auth import (
+    AUTH_MANAGER,
+    AuthManager,
+    AuthManagerAdapter,
+    AuthManagerFactory,
+    LegacyOAuth2AuthManager,
+    OAuth2AuthManager,
+)
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
@@ -382,7 +391,14 @@ def _user_agent() -> str:
     return f"pyiceberg/{__version__} ({platform.python_implementation().lower()} {platform.python_version()})"
 
 
-_RETRY_ARGS = {
+class _RetryArgs(TypedDict):
+    retry: retry_if_exception_type
+    stop: stop_after_attempt
+    before_sleep: Callable[[RetryCallState], None]
+    reraise: bool
+
+
+_RETRY_ARGS: _RetryArgs = {
     "retry": retry_if_exception_type((AuthorizationExpiredError, UnauthorizedError)),
     "stop": stop_after_attempt(2),
     "before_sleep": _retry_hook,
@@ -534,14 +550,21 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float, float] | tuple[float, None] = None,
+        timeout: None | float | tuple[float | None, float | None] = None,
         verify: bool | str = True,
         cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies)
+        return super().send(
+            request,
+            stream=stream,
+            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+            verify=verify,
+            cert=cert,
+            proxies=proxies,
+        )
 
 
 def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
@@ -654,6 +677,10 @@ class RestCatalog(Catalog):
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
+            if isinstance(self._auth_manager, OAuth2AuthManager):
+                # The token request is not sent through the session, so it needs the SSL settings explicitly
+                self._auth_manager.token_provider.verify = session.verify
+                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -1241,9 +1268,9 @@ class RestCatalog(Catalog):
         # Reactive token refresh is atypical - we should proactively refresh tokens in a separate thread
         # instead of retrying on Auth Exceptions. Keeping refresh behavior for the LegacyOAuth2AuthManager
         # for backward compatibility
-        auth_manager = self._session.auth.auth_manager  # type: ignore[union-attr]
-        if isinstance(auth_manager, LegacyOAuth2AuthManager):
-            auth_manager._refresh_token()
+        auth = self._session.auth
+        if isinstance(auth, AuthManagerAdapter) and isinstance(auth.auth_manager, LegacyOAuth2AuthManager):
+            auth.auth_manager._refresh_token()
 
     def _config_headers(self, session: Session) -> None:
         header_properties = get_header_properties(self.properties)

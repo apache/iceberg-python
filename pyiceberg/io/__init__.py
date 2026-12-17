@@ -207,10 +207,10 @@ class InputStream(Protocol):
     """
 
     @abstractmethod
-    def read(self, size: int = 0) -> bytes: ...
+    def read(self, size: int = 0, /) -> bytes: ...
 
     @abstractmethod
-    def seek(self, offset: int, whence: int = SEEK_SET) -> int: ...
+    def seek(self, offset: int, whence: int = SEEK_SET, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -222,7 +222,9 @@ class InputStream(Protocol):
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -235,7 +237,7 @@ class OutputStream(Protocol):  # pragma: no cover
     """
 
     @abstractmethod
-    def write(self, b: bytes) -> int: ...
+    def write(self, b: bytes, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -248,7 +250,9 @@ class OutputStream(Protocol):  # pragma: no cover
         """Provide setup when opening an OutputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -357,13 +361,13 @@ def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
     if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
         return None
 
-    max_total_bytes: int = property_as_int(  # type: ignore[assignment]
+    max_total_bytes: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT
     )
-    max_content_length: int = property_as_int(  # type: ignore[assignment]
+    max_content_length: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT
     )
-    expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
+    expiration_interval_ms: int = property_as_int(
         properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
     )
     cache: TTLCache[str, bytes] = TTLCache(

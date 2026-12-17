@@ -124,6 +124,16 @@ def test_create_table_raises_error_when_table_already_exists(
         catalog.create_table(test_table_identifier, table_schema_nested)
 
 
+def test_create_table_transaction_raises_error_when_table_already_exists(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    catalog.create_table(test_table_identifier, table_schema_nested)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table_transaction(test_table_identifier, table_schema_nested)
+
+
 def test_table_exists(catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema) -> None:
     namespace = Catalog.namespace_from(test_table_identifier)
     catalog.create_namespace(namespace)
@@ -1065,6 +1075,21 @@ def test_table_writes_metadata_to_default_path(
     assert location_provider.new_metadata_location("").startswith(metadata_path)
     assert manifests[0].manifest_path.startswith(metadata_path)
     assert table.metadata_location.startswith(metadata_path)
+
+
+def test_table_writes_metadata_without_existence_check(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_simple: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject_existence_check(self: object) -> bool:
+        raise PermissionError("existence check rejected by the storage")
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow.PyArrowFile.exists", reject_existence_check)
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    table.transaction().set_properties(a="1").commit_transaction()
+
+    assert catalog.load_table(test_table_identifier).properties == {"a": "1"}
 
 
 def test_table_metadata_writes_reflect_latest_path(

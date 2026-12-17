@@ -16,7 +16,8 @@
 # under the License.
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from bisect import bisect_left
+from collections.abc import Callable, Mapping, Sequence
 from functools import singledispatch
 from typing import (
     Any,
@@ -61,6 +62,7 @@ from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, L, LiteralValue, Record, StructProtocol
 from pyiceberg.types import (
+    BinaryType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -68,6 +70,7 @@ from pyiceberg.types import (
     IntegerType,
     LongType,
     PrimitiveType,
+    StringType,
     TimestampType,
     TimestamptzType,
 )
@@ -550,18 +553,43 @@ ROWS_MIGHT_NOT_MATCH = False
 IN_PREDICATE_LIMIT = 200
 
 
+def _collect_sorted_in_literals(expr: BooleanExpression) -> dict[int, list[Any]]:
+    sorted_literals: dict[int, list[Any]] = {}
+    stack: list[BooleanExpression] = [expr]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (And, Or)):
+            stack.append(node.left)
+            stack.append(node.right)
+        elif isinstance(node, Not):
+            stack.append(node.child)
+        elif isinstance(node, BoundIn):
+            value_set = node.value_set
+            sorted_literals[id(value_set)] = sorted(value_set)
+    return sorted_literals
+
+
 def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
     return from_bytes(field_type, val)
 
 
+def _in_literal_set(value: Any, literals: set[Any]) -> bool:
+    """Check set membership, treating -0.0 and 0.0 as different values like PyArrow's is_in does."""
+    if isinstance(value, float) and value == 0.0:
+        return any(lit == 0.0 and math.copysign(1.0, lit) == math.copysign(1.0, value) for lit in literals)
+    return value in literals
+
+
 class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
     partition_fields: list[PartitionFieldSummary]
     partition_filter: BooleanExpression
+    _sorted_literals: Mapping[int, Sequence[Any]]
 
     def __init__(self, partition_struct_schema: Schema, partition_filter: BooleanExpression, case_sensitive: bool) -> None:
         self.partition_filter = bind(partition_struct_schema, rewrite_not(partition_filter), case_sensitive)
+        self._sorted_literals = _collect_sorted_in_literals(self.partition_filter)
 
     def eval(self, manifest: ManifestFile) -> bool:
         if partitions := manifest.partitions:
@@ -578,14 +606,21 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         if field.lower_bound is None:
             return ROWS_CANNOT_MATCH
 
-        lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
+        sorted_literals = self._sorted_literals.get(id(literals))
+        if sorted_literals is None:
+            sorted_literals = sorted(literals)
 
-        if all(lower > val for val in literals):
+        if not sorted_literals:
+            return ROWS_CANNOT_MATCH
+
+        lower = _from_byte_buffer(term.ref().field.field_type, field.lower_bound)
+        idx = bisect_left(sorted_literals, lower)
+        if idx == len(sorted_literals):
             return ROWS_CANNOT_MATCH
 
         if field.upper_bound is not None:
             upper = _from_byte_buffer(term.ref().field.field_type, field.upper_bound)
-            if all(upper < val for val in literals):
+            if sorted_literals[idx] > upper:
                 return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
@@ -952,13 +987,14 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    integer to long, float to double, and decimal precision promotions. Every other predicate is bound to the file's type.
+    integer to long, float to double, and decimal precision promotions, or when its literal cannot be converted to the
+    file's type, which happens after a change between string and binary. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
         field = predicate.term.ref().field
         file_type = self.file_schema.find_type(field.field_id)
-        if _widens_literal(file_type, field.field_type):
+        if _widens_literal(file_type, field.field_type) or _is_string_binary_change(file_type, field.field_type):
             return predicate
         return bind(self.file_schema, self._as_unbound(predicate, file_column_name), case_sensitive=self.case_sensitive)
 
@@ -983,13 +1019,20 @@ def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
     )
 
 
+def _is_string_binary_change(file_type: IcebergType, table_type: IcebergType) -> bool:
+    """Whether a column changed between string and binary, whose literals cannot convert into each other."""
+    return (isinstance(file_type, StringType) and isinstance(table_type, BinaryType)) or (
+        isinstance(file_type, BinaryType) and isinstance(table_type, StringType)
+    )
+
+
 def resolve_missing_columns(
     expr: BooleanExpression, file_schema: Schema, case_sensitive: bool = True, projected_field_values: dict[int, Any] = EMPTY_DICT
 ) -> BooleanExpression:
     """Replace predicates on columns missing from the file with constants.
 
-    A predicate on a column whose file type would narrow a promoted literal stays bound to the schema it was bound
-    to. Every other predicate is bound to the file's type.
+    A predicate on a column whose file type would narrow a promoted literal, or that changed between string and
+    binary, stays bound to the schema it was bound to. Every other predicate is bound to the file's type.
     """
     return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
@@ -1233,12 +1276,14 @@ class _InclusiveMetricsEvaluator:
 
     expr: BooleanExpression
     include_empty_files: bool
+    _sorted_literals: Mapping[int, Sequence[Any]]
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
     ) -> None:
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
+        self._sorted_literals = _collect_sorted_in_literals(self.expr)
 
     def eval(self, file: DataFile) -> bool:
         """Test whether the file may contain records that match the expression."""
@@ -1251,11 +1296,17 @@ class _InclusiveMetricsEvaluator:
             # be updated once we implemented and set correct record count.
             return ROWS_MIGHT_MATCH
 
-        return visit(self.expr, _InclusiveMetricsEvaluationVisitor(file))
+        return visit(self.expr, _InclusiveMetricsEvaluationVisitor(file, self._sorted_literals))
 
 
 class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     """Evaluate inclusive metrics for one data file."""
+
+    _sorted_literals: Mapping[int, Sequence[Any]]
+
+    def __init__(self, file: DataFile, sorted_literals: Mapping[int, Sequence[Any]] = EMPTY_DICT) -> None:
+        super().__init__(file)
+        self._sorted_literals = sorted_literals
 
     def _may_contain_null(self, field_id: int) -> bool:
         # A missing null count means the count is unknown, so the column may contain nulls.
@@ -1440,6 +1491,14 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
+        sorted_literals = self._sorted_literals.get(id(literals))
+        if sorted_literals is None:
+            sorted_literals = sorted(literals)
+
+        if not sorted_literals:
+            return ROWS_CANNOT_MATCH
+
+        idx = 0
         lower_bound_bytes = self.lower_bounds.get(field_id)
         if lower_bound_bytes is not None:
             lower_bound = from_bytes(field.field_type, lower_bound_bytes)
@@ -1447,8 +1506,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
 
-            literals = {lit for lit in literals if lower_bound <= lit}  # type: ignore[operator]
-            if len(literals) == 0:
+            idx = bisect_left(sorted_literals, lower_bound)
+            if idx == len(sorted_literals):
                 return ROWS_CANNOT_MATCH
 
         upper_bound_bytes = self.upper_bounds.get(field_id)
@@ -1458,8 +1517,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if self._is_nan(upper_bound):
                 return ROWS_MIGHT_MATCH
 
-            literals = {lit for lit in literals if upper_bound >= lit}  # type: ignore[operator]
-            if len(literals) == 0:
+            if sorted_literals[idx] > upper_bound:
                 return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
@@ -1716,7 +1774,10 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         return ROWS_MIGHT_NOT_MATCH
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
-        # Rows must match when Min == X == Max
+        # Rows must match when Min == X == Max.
+        # Parquet may widen a file of plain zeros to bounds [-0.0, 0.0], so compare
+        # by value (0.0 == -0.0). Signed-zero handling for EqualTo / single-literal In
+        # is tracked in https://github.com/apache/iceberg-python/issues/4763.
         field_id = term.ref().field.field_id
 
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
@@ -1783,12 +1844,12 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if lower_bytes is not None and upper_bytes is not None:
             # similar to the implementation in eq, first check if the lower bound is in the set
             lower = _from_byte_buffer(field.field_type, lower_bytes)
-            if lower not in literals:
+            if not _in_literal_set(lower, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
             # check if the upper bound is in the set
             upper = _from_byte_buffer(field.field_type, upper_bytes)
-            if upper not in literals:
+            if not _in_literal_set(upper, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
             # finally check if the lower bound and the upper bound are equal
