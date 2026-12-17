@@ -403,7 +403,7 @@ class HiveCatalog(MetastoreCatalog):
         else:
             raise ValueError(f"Unable to connect to hive using uri: {properties[URI]}")
 
-    def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
+    def _validate_iceberg_table(self, table: HiveTable) -> None:
         properties: dict[str, str] = dict(table.parameters or {})
         if TABLE_TYPE not in properties:
             raise NoSuchPropertyException(
@@ -418,7 +418,7 @@ class HiveCatalog(MetastoreCatalog):
 
     def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
         self._validate_iceberg_table(table)
-        properties: dict[str, str] = table.parameters
+        properties: dict[str, str] = dict(table.parameters or {})
 
         if prop_metadata_location := properties.get(METADATA_LOCATION):
             metadata_location = prop_metadata_location
