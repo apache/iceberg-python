@@ -18,10 +18,11 @@
 
 import time
 
+import pyarrow as pa
 import pytest
 from pytest_lazy_fixtures import lf
 
-from pyiceberg.catalog.rest import RestCatalog
+from pyiceberg.catalog.rest import SNAPSHOT_LOADING_MODE, RestCatalog
 from pyiceberg.exceptions import NoSuchViewError
 from pyiceberg.schema import Schema
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewVersion
@@ -111,3 +112,24 @@ def test_load_view_with_table_ident(
     assert catalog.table_exists(table_identifier)
     with pytest.raises(NoSuchViewError):
         catalog.load_view(table_identifier)
+
+
+@pytest.mark.integration
+def test_refs_snapshot_loading_mode_reads_all_snapshots(
+    session_catalog: RestCatalog, table_name: str, database_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    session_catalog.create_namespace_if_not_exists(database_name)
+    table = session_catalog.create_table(identifier, schema=pa.schema([("id", pa.int64())]))
+    for i in range(3):
+        table.append(pa.table({"id": [i]}))
+    first = table.history()[0]
+
+    refs_catalog = RestCatalog("rest", **{**session_catalog.properties, SNAPSHOT_LOADING_MODE: "refs"})
+    # The server leaves out the two older snapshots, because no branch or tag references them.
+    assert len(refs_catalog._load_table_response(identifier, "refs").metadata.snapshots) == 1
+    refs_table = refs_catalog.load_table(identifier)
+
+    assert sorted(refs_table.incremental_append_scan().to_arrow()["id"].to_pylist()) == [0, 1, 2]
+    assert (as_of := refs_table.snapshot_as_of_timestamp(first.timestamp_ms)) is not None
+    assert as_of.snapshot_id == first.snapshot_id

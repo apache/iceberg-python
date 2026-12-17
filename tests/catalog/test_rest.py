@@ -84,6 +84,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.labels import FieldLabel, Labels
 from pyiceberg.table.metadata import TableMetadataV1
+from pyiceberg.table.snapshots import ancestors_of
 from pyiceberg.table.sorting import SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, RecursiveDict
@@ -1706,12 +1707,14 @@ def test_load_table_200(rest_mock: Mocker, example_table_metadata_with_snapshot_
 def test_load_table_200_loading_mode(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:
-    rest_mock.get(
-        f"{TEST_URI}v1/namespaces/fokko/tables/table?snapshots=refs",
-        json=example_table_metadata_with_snapshot_v1_rest_json,
-        status_code=200,
-        request_headers=TEST_HEADERS,
-    )
+    # model_dump() loads all snapshots, because refs mode can leave some out.
+    for mode in ("refs", "all"):
+        rest_mock.get(
+            f"{TEST_URI}v1/namespaces/fokko/tables/table?snapshots={mode}",
+            json=example_table_metadata_with_snapshot_v1_rest_json,
+            status_code=200,
+            request_headers=TEST_HEADERS,
+        )
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
     actual = catalog.load_table(("fokko", "table"))
     expected = Table(
@@ -1724,6 +1727,56 @@ def test_load_table_200_loading_mode(
     # First compare the dicts
     assert actual.metadata.model_dump() == expected.metadata.model_dump()
     assert actual == expected
+
+
+def test_load_table_refs_mode_loads_other_snapshots_on_first_use(
+    rest_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    # In refs mode the server leaves out the snapshots that no branch or tag references, here the
+    # parent of the current snapshot. Like Java, a read that needs the parent loads all snapshots once.
+    parent_id, current_id, staged_id = 3051729675574597004, 3055729675574597004, 3059729675574597004
+    metadata = {**example_table_metadata_v2, "refs": {"main": {"snapshot-id": current_id, "type": "branch"}}}
+    refs_metadata = {**metadata, "snapshots": [s for s in metadata["snapshots"] if s["snapshot-id"] == current_id]}
+    # By the time of the full load, a later commit has staged a snapshot. The loaded metadata leaves it out.
+    staged = {**metadata["snapshots"][1], "snapshot-id": staged_id, "sequence-number": 35}
+    all_metadata = {**metadata, "last-sequence-number": 35, "snapshots": [*metadata["snapshots"], staged]}
+    location = "s3://warehouse/database/table/metadata/00001.metadata.json"
+    for mode, table_metadata in (("refs", refs_metadata), ("all", all_metadata)):
+        rest_mock.get(
+            f"{TEST_URI}v1/namespaces/fokko/tables/table?snapshots={mode}",
+            json={"metadata-location": location, "metadata": table_metadata, "config": {}},
+            status_code=200,
+            request_headers=TEST_HEADERS,
+        )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
+
+    def loads_of_all_snapshots() -> int:
+        return sum(1 for request in rest_mock.request_history if request.qs.get("snapshots") == ["all"])
+
+    table = catalog.load_table(("fokko", "table"))
+    assert (current := table.current_snapshot()) is not None and current.snapshot_id == current_id
+    assert loads_of_all_snapshots() == 0
+
+    # An incremental append scan without a start walks the lineage of the current snapshot.
+    assert [snapshot.snapshot_id for snapshot in ancestors_of(current, table.metadata)] == [current_id, parent_id]
+    assert [snapshot.snapshot_id for snapshot in table.snapshots()] == [parent_id, current_id]
+    assert loads_of_all_snapshots() == 1
+
+    # Like Java, a table update loads the snapshots of the base once for all reads of the updated metadata.
+    transaction = catalog.load_table(("fokko", "table")).transaction().set_properties(owner="fokko")
+    for _ in range(2):
+        assert [snapshot.snapshot_id for snapshot in transaction.table_metadata.snapshots] == [parent_id, current_id]
+    assert loads_of_all_snapshots() == 2
+
+    # A pickled table keeps its loader, and serialization writes all snapshots.
+    table = catalog.load_table(("fokko", "table"))
+    unpickled = pickle.loads(pickle.dumps(table))
+    assert unpickled.metadata == table.metadata
+    assert [snapshot["snapshot-id"] for snapshot in unpickled.metadata.model_dump(by_alias=True)["snapshots"]] == [
+        parent_id,
+        current_id,
+    ]
+    assert loads_of_all_snapshots() == 3
 
 
 def test_load_table_honor_access_delegation(

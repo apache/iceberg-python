@@ -19,12 +19,13 @@ from __future__ import annotations
 import base64
 import datetime
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from copy import copy
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
-from pydantic import Field, field_serializer, field_validator, model_serializer, model_validator
+from pydantic import Field, PrivateAttr, field_serializer, field_validator, model_serializer, model_validator
 from pydantic import ValidationError as PydanticValidationError
+from typing_extensions import override
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, assign_fresh_partition_spec_ids
@@ -278,6 +279,42 @@ class TableMetadataCommonFields(IcebergBaseModel):
     write the partition statistics file during each write operation,
     or it can also be computed on demand."""
 
+    _snapshots_loader: Callable[[], list[Snapshot]] | None = PrivateAttr(default=None)
+    """Loads all snapshots when a REST catalog returned this metadata in refs mode, which has only the
+    snapshots that a branch or tag references. None when the snapshots are complete."""
+
+    def __getattribute__(self, name: str) -> Any:
+        """On the first read of `snapshots`, load the snapshots that refs mode left out, as Java does."""
+        if name == "snapshots" and object.__getattribute__(self, "__pydantic_private__").get("_snapshots_loader") is not None:
+            object.__getattribute__(self, "_load_snapshots")()
+        return object.__getattribute__(self, name)
+
+    def _load_snapshots(self) -> None:
+        if (loader := self._snapshots_loader) is None:
+            return
+        last_sequence_number = getattr(self, "last_sequence_number", INITIAL_SEQUENCE_NUMBER)
+        # A snapshot that a later commit added is not part of this metadata.
+        self.__dict__["snapshots"] = [
+            snapshot for snapshot in loader() if (snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER) <= last_sequence_number
+        ]
+        self._snapshots_loader = None
+
+    @override
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copy the metadata with all snapshots.
+
+        Like Java's TableMetadata.Builder, a copy loads the snapshots of this metadata first. The snapshots then
+        load once for this metadata and for all copies that table updates make from it.
+        """
+        self._load_snapshots()
+        return super().model_copy(update=update, deep=deep)
+
+    def __eq__(self, other: Any) -> bool:
+        """Compare the fields. The snapshots loader is not table state."""
+        if not isinstance(other, TableMetadataCommonFields):
+            return NotImplemented
+        return type(self) is type(other) and self.__dict__ == other.__dict__
+
     # validators
     @field_validator("properties", mode="before")
     def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
@@ -285,7 +322,11 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
     def snapshot_by_id(self, snapshot_id: int) -> Snapshot | None:
         """Get the snapshot by snapshot_id."""
-        return next((snapshot for snapshot in self.snapshots if snapshot.snapshot_id == snapshot_id), None)
+        # Like Java, look in the snapshots at hand first, so that a referenced snapshot does not load all snapshots.
+        snapshot = next((snapshot for snapshot in self.__dict__["snapshots"] if snapshot.snapshot_id == snapshot_id), None)
+        if snapshot is None and self._snapshots_loader is not None:
+            snapshot = next((snapshot for snapshot in self.snapshots if snapshot.snapshot_id == snapshot_id), None)
+        return snapshot
 
     def schema_by_id(self, schema_id: int) -> Schema | None:
         """Get the schema by schema_id."""
@@ -402,6 +443,8 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
+        # The serializer gets the field value as stored. Read the attribute to load the snapshots that refs mode left out.
+        snapshots = self.snapshots
         # Snapshot field `sequence-number` should not be written for v1 metadata
         if isinstance(self, TableMetadataV1):
             return [snapshot.model_copy(update={"sequence_number": None}) for snapshot in snapshots]
