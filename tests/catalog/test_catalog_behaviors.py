@@ -657,6 +657,38 @@ def test_purge_table(catalog: Catalog, table_schema_simple: Schema, test_table_i
         catalog.load_table(test_table_identifier)
 
 
+@pytest.mark.parametrize(
+    "gc_enabled, data_files_kept",
+    [
+        (None, False),
+        ("true", False),
+        ("false", True),
+    ],
+)
+def test_purge_table_respects_gc_enabled(
+    catalog: Catalog,
+    table_schema_simple: Schema,
+    test_table_identifier: Identifier,
+    gc_enabled: str | None,
+    data_files_kept: bool,
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    properties = {"gc.enabled": gc_enabled} if gc_enabled is not None else {}
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties=properties)
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    metadata_location = table.metadata_location
+    assert data_file_paths
+
+    catalog.purge_table(test_table_identifier)
+
+    with pytest.raises(NoSuchTableError):
+        catalog.load_table(test_table_identifier)
+    # Data files can be shared with another table when gc.enabled is false, so they are kept. Metadata is always removed.
+    assert [table.io.new_input(path).exists() for path in data_file_paths] == [data_files_kept] * len(data_file_paths)
+    assert not table.io.new_input(metadata_location).exists()
+
+
 def test_purge_encrypted_table_without_kms_client(
     catalog: Catalog, test_table_identifier: Identifier, example_table_metadata_v3_encrypted: dict[str, Any], tmp_path: Path
 ) -> None:
