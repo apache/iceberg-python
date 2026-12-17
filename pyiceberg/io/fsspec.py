@@ -31,6 +31,7 @@ from fsspec.implementations.local import LocalFileSystem
 from typing_extensions import override
 
 from pyiceberg.io import (
+    _S3_REQUEST_SIGNER,
     ADLS_ACCOUNT_HOST,
     ADLS_ACCOUNT_KEY,
     ADLS_ACCOUNT_NAME,
@@ -70,7 +71,6 @@ from pyiceberg.io import (
     S3_PROFILE_NAME,
     S3_PROXY_URI,
     S3_REGION,
-    S3_REQUEST_SIGNER,
     S3_REQUEST_TIMEOUT,
     S3_SECRET_ACCESS_KEY,
     S3_SERVER_SIDE_ENCRYPTION,
@@ -84,18 +84,6 @@ from pyiceberg.io import (
     OutputStream,
     _is_local_path,
     _resolve_s3_properties,
-)
-from pyiceberg.io.signer import (
-    SIGNERS as SIGNERS,
-)
-from pyiceberg.io.signer import (
-    S3RequestSigner as S3RequestSigner,
-)
-from pyiceberg.io.signer import (
-    S3V4RestSigner as S3V4RestSigner,
-)
-from pyiceberg.io.signer import (
-    create_s3_request_signer,
 )
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
@@ -121,13 +109,15 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     }
     config_kwargs = {}
     s3_additional_kwargs = {}
-    register_events: dict[str, S3RequestSigner] = {}
+    register_events: dict[str, Callable[..., Any]] = {}
 
-    if request_signer := properties.get(S3_REQUEST_SIGNER):
-        register_events["before-sign.s3"] = request_signer
+    if signer_factory := properties.get(_S3_REQUEST_SIGNER):
+        register_events["before-sign.s3"] = signer_factory()
     elif signer := properties.get(S3_SIGNER):
         logger.info("Loading signer %s", signer)
-        register_events["before-sign.s3"] = create_s3_request_signer(properties)
+        from pyiceberg.catalog.rest.signer import _create_s3_request_signer
+
+        register_events["before-sign.s3"] = _create_s3_request_signer(properties)
 
     if register_events:
         from botocore import UNSIGNED

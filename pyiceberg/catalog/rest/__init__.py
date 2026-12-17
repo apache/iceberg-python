@@ -25,6 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Mapping
 from enum import Enum, StrEnum
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -91,10 +92,10 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
+    _S3_REQUEST_SIGNER,
     REMOTE_SIGNING_CONFIG,
     REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
-    S3_REQUEST_SIGNER,
     S3_SIGNER,
     FileIO,
     load_file_io,
@@ -697,13 +698,15 @@ class RestCatalog(Catalog):
             merged_properties.pop(S3_SIGNER, None)
         if self._auth_manager:
             merged_properties[AUTH_MANAGER] = self._auth_manager
-        # Build the signer here when the catalog knows the remote signing endpoint, so the
-        # FileIO reuses this instance. Legacy signer properties are left for FileIO to resolve.
-        if merged_properties.get(S3_SIGNER) and merged_properties.get(REMOTE_SIGNING_ENDPOINT):
-            from pyiceberg.io.signer import create_s3_request_signer
+        file_io = load_file_io(merged_properties, location)
+        if merged_properties.get(S3_SIGNER):
+            from pyiceberg.catalog.rest.signer import _create_s3_request_signer
+            from pyiceberg.io.fsspec import FsspecFileIO
 
-            merged_properties[S3_REQUEST_SIGNER] = create_s3_request_signer(merged_properties)
-        return load_file_io(merged_properties, location)
+            if isinstance(file_io, FsspecFileIO):
+                signer_properties = {**merged_properties}
+                file_io.properties[_S3_REQUEST_SIGNER] = partial(_create_s3_request_signer, signer_properties)
+        return file_io
 
     def _effective_scan_planning_mode(self, table_config: Properties) -> ScanPlanningMode:
         """Resolve the scan planning mode, where a loadTable override wins over the catalog property.

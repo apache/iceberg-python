@@ -165,20 +165,7 @@ def _resolve_endpoint(base_uri: str, endpoint: str) -> str:
 SIGNERS: dict[str, type[S3RequestSigner]] = {"S3V4RestSigner": S3V4RestSigner}
 
 
-def create_s3_request_signer(properties: Properties) -> S3RequestSigner:
-    """Create the configured S3 request signer.
-
-    Args:
-        properties: Catalog and FileIO properties.
-
-    Returns:
-        The configured signer instance.
-
-    Raises:
-        ValueError: If the configured signer is not available.
-    """
-    signer = properties.get(S3_SIGNER)
-    if signer is not None:
-        if signer_cls := SIGNERS.get(str(signer)):
-            return signer_cls(properties)
-    raise ValueError(f"Signer not available: {signer}")
+def _create_s3_request_signer(properties: Properties) -> S3RequestSigner:
+    if signer_cls := SIGNERS.get(properties.get(S3_SIGNER, "")):
+        return signer_cls(properties)
+    raise ValueError(f"Signer not available: {properties.get(S3_SIGNER)}")
