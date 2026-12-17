@@ -24,7 +24,7 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation, getcontext, localcontext
 from functools import singledispatchmethod
 from math import isfinite, isinf, isnan
 from typing import Any, Generic, cast
@@ -601,7 +601,22 @@ class DecimalLiteral(Literal[Decimal]):
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
         if type_var.scale == -int(self.value.as_tuple().exponent):
             return self
-        raise ValueError(f"Could not convert {self.value} into a {type_var}")
+        # Rescale to the column's scale, as 9.5 to 9.50 for decimal(10, 2), since bucket and truncate use the unscaled
+        # value. Every field is set, so neither the caller's context nor decimal.DefaultContext changes the result
+        context = Context(
+            prec=max(1, self.value.adjusted() + type_var.scale + 2),
+            Emax=999999,
+            Emin=-999999,
+            clamp=0,
+            traps=[InvalidOperation],
+        )
+        try:
+            rescaled = self.value.quantize(Decimal((0, (1,), -type_var.scale)), context=context)
+        except InvalidOperation as exc:
+            raise ValueError(f"Could not convert {self.value} into a {type_var}") from exc
+        if rescaled != self.value:
+            raise ValueError(f"Could not convert {self.value} into a {type_var}, value would be rounded")
+        return DecimalLiteral(rescaled)
 
     @to.register(IntegerType)
     def _(self, type_var: IntegerType) -> Literal[int]:
@@ -709,12 +724,7 @@ class StringLiteral(Literal[str]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        dec = Decimal(self.value)
-        scale = -int(dec.as_tuple().exponent)
-        if type_var.scale == scale:
-            return DecimalLiteral(dec)
-        else:
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, scales differ {type_var.scale} <> {scale}")
+        return DecimalLiteral(Decimal(self.value)).to(type_var)
 
     @to.register(BooleanType)
     def _(self, type_var: BooleanType) -> Literal[bool]:
