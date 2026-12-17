@@ -311,10 +311,25 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 
 <!-- markdown-link-check-disable -->
 
-| Key         | Example                  | Description                                               |
-| ----------- | ------------------------ | --------------------------------------------------------- |
-| hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                   |
-| hf.token    | hf_xxx                   | The Hugging Face token to access HF Datasets repositories |
+PyIceberg uses [`HfFileSystem`](https://huggingface.co/docs/huggingface_hub/guides/hf_file_system) (install with `pip install "pyiceberg[hf]"`) for `hf://` URIs, supporting both Hugging Face Datasets (`hf://datasets/<owner>/<dataset>/...`) and [Storage Buckets](https://huggingface.co/docs/hub/storage-buckets) (`hf://buckets/<owner>/<bucket>/...`).
+
+| Key         | Example                  | Description                                                                                                       |
+| ----------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                                                                           |
+| hf.token    | hf_xxx                   | Hugging Face access token for repositories and Storage Buckets (optional if `HF_TOKEN` or `hf auth login` is set) |
+
+For example, to use a Storage Bucket as an Iceberg warehouse with a local SQLite catalog, install both extras with `pip install "pyiceberg[hf,sql-sqlite]"`:
+
+```py
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog(
+    "default",
+    type="sql",
+    uri="sqlite:///catalog.db",
+    warehouse="hf://buckets/username/my-bucket/warehouse",
+)
+```
 
 <!-- markdown-link-check-enable-->
 
