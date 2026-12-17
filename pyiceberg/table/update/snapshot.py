@@ -82,10 +82,11 @@ from pyiceberg.table.update import (
     UpdatesAndRequirements,
     UpdateTableMetadata,
 )
-from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Record
+from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.datetime import datetime_to_millis
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -131,6 +132,22 @@ class CommitWindow:
         return self.head is None or (self.base_id is not None and self.base_id == self.head.snapshot_id)
 
 
+def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
+    from pyiceberg.table import TableProperties
+
+    if TableProperties.MANIFEST_COMPRESSION not in properties and TableProperties.WRITE_AVRO_COMPRESSION in properties:
+        deprecation_message(
+            deprecated_in="0.13.0",
+            removed_in="0.14.0",
+            help_message=f"Using {TableProperties.WRITE_AVRO_COMPRESSION} for manifests is deprecated. "
+            f"Set {TableProperties.MANIFEST_COMPRESSION} instead.",
+        )
+    return properties.get(  # type: ignore
+        TableProperties.MANIFEST_COMPRESSION,
+        properties.get(TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.MANIFEST_COMPRESSION_DEFAULT),
+    )
+
+
 class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     commit_uuid: uuid.UUID
     _io: FileIO
@@ -173,11 +190,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._written_manifests = []
         self._uncommitted_manifests = []
         self._written_manifest_lists = []
-        from pyiceberg.table import TableProperties
-
-        self._compression = self._transaction.table_metadata.properties.get(  # type: ignore
-            TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT
-        )
+        self._compression = _manifest_compression(self._transaction.table_metadata.properties)
         self._target_branch = self._validate_target_branch(branch=branch)
         self._parent_snapshot_id = self._current_branch_head_id()
         self._starting_snapshot_id = self._parent_snapshot_id
