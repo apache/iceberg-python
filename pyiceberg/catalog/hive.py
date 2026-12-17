@@ -169,7 +169,7 @@ class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
     _transport: TTransport.TTransportBase
-    _ugi: list[str] | None
+    _ugi: tuple[str, list[str]] | None
     _was_opened: bool
 
     def __init__(
