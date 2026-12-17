@@ -16,9 +16,8 @@
 # under the License.
 
 from collections.abc import Callable, Generator
-from contextlib import closing
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import pytest
 from sqlalchemy import Engine, create_engine, event, inspect, text
@@ -89,21 +88,6 @@ def alchemy_engine(catalog_uri: str) -> Generator[Engine, None, None]:
 
 
 @pytest.fixture
-def create_catalog() -> Generator[Callable[..., SqlCatalog], None, None]:
-    """Create SQL catalogs that are closed after the test."""
-    catalogs: list[SqlCatalog] = []
-
-    def create(*args: Any, **kwargs: Any) -> SqlCatalog:
-        catalog = SqlCatalog(*args, **kwargs)
-        catalogs.append(catalog)
-        return catalog
-
-    yield create
-    for catalog in catalogs:
-        catalog.close()
-
-
-@pytest.fixture
 def create_v0_db() -> Generator[Callable[[str], Engine], None, None]:
     """Create SQLite databases with the V0 schema. Their engines are disposed after the test."""
     engines: list[Engine] = []
@@ -119,12 +103,11 @@ def create_v0_db() -> Generator[Callable[[str], Engine], None, None]:
 
 
 @pytest.fixture
-def v0_catalog(
-    tmp_path: Path, warehouse: Path, create_v0_db: Callable[[str], Engine], create_catalog: Callable[..., SqlCatalog]
-) -> SqlCatalog:
+def v0_catalog(tmp_path: Path, warehouse: Path, create_v0_db: Callable[[str], Engine]) -> Generator[SqlCatalog, None, None]:
     uri = f"sqlite:///{tmp_path.as_posix()}/v0-catalog"
     create_v0_db(uri)
-    return create_catalog("test", uri=uri, warehouse=f"file://{warehouse}", init_catalog_tables="false")
+    with SqlCatalog("test", uri=uri, warehouse=f"file://{warehouse}", init_catalog_tables="false") as catalog:
+        yield catalog
 
 
 def test_creation_with_no_uri(catalog_name: str) -> None:
@@ -137,7 +120,7 @@ def test_creation_with_unsupported_uri(catalog_name: str) -> None:
         SqlCatalog(catalog_name, uri="unsupported:xxx")
 
 
-def test_creation_with_echo_parameter(catalog_name: str, warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
+def test_creation_with_echo_parameter(catalog_name: str, warehouse: Path) -> None:
     # echo_param, expected_echo_value
     test_cases = [(None, strtobool(DEFAULT_ECHO_VALUE)), ("debug", "debug"), ("true", True), ("false", False)]
 
@@ -149,16 +132,14 @@ def test_creation_with_echo_parameter(catalog_name: str, warehouse: Path, create
         # None is for default value
         if echo_param is not None:
             props["echo"] = echo_param
-        catalog = create_catalog(catalog_name, **props)
-        assert catalog.engine._echo == expected_echo_value, (
-            f"Assertion failed: expected echo value {expected_echo_value}, "
-            f"but got {catalog.engine._echo}. For echo_param={echo_param}"
-        )
+        with SqlCatalog(catalog_name, **props) as catalog:
+            assert catalog.engine._echo == expected_echo_value, (
+                f"Assertion failed: expected echo value {expected_echo_value}, "
+                f"but got {catalog.engine._echo}. For echo_param={echo_param}"
+            )
 
 
-def test_creation_with_pool_pre_ping_parameter(
-    catalog_name: str, warehouse: Path, create_catalog: Callable[..., SqlCatalog]
-) -> None:
+def test_creation_with_pool_pre_ping_parameter(catalog_name: str, warehouse: Path) -> None:
     # pool_pre_ping_param, expected_pool_pre_ping_value
     test_cases = [
         (None, strtobool(DEFAULT_POOL_PRE_PING_VALUE)),
@@ -175,36 +156,32 @@ def test_creation_with_pool_pre_ping_parameter(
         if pool_pre_ping_param is not None:
             props["pool_pre_ping"] = pool_pre_ping_param
 
-        catalog = create_catalog(catalog_name, **props)
-        assert catalog.engine.pool._pre_ping == expected_pool_pre_ping_value, (
-            f"Assertion failed: expected pool_pre_ping value {expected_pool_pre_ping_value}, "
-            f"but got {catalog.engine.pool._pre_ping}. For pool_pre_ping_param={pool_pre_ping_param}"
-        )
+        with SqlCatalog(catalog_name, **props) as catalog:
+            assert catalog.engine.pool._pre_ping == expected_pool_pre_ping_value, (
+                f"Assertion failed: expected pool_pre_ping value {expected_pool_pre_ping_value}, "
+                f"but got {catalog.engine.pool._pre_ping}. For pool_pre_ping_param={pool_pre_ping_param}"
+            )
 
 
-def test_creation_with_existing_engine(catalog_name: str, warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
+def test_creation_with_existing_engine(catalog_name: str, warehouse: Path) -> None:
     engine = create_engine(f"sqlite:///{warehouse.as_posix()}/sql-catalog-engine")
 
-    catalog = create_catalog(catalog_name, engine=engine, warehouse=f"file://{warehouse}")
+    with SqlCatalog(catalog_name, engine=engine, warehouse=f"file://{warehouse}") as catalog:
+        assert catalog.engine is engine
+        confirm_all_tables_exist(catalog)
 
-    assert catalog.engine is engine
-    confirm_all_tables_exist(catalog)
-
-    catalog.create_namespace("default")
-    catalog.create_table("default.t", Schema(NestedField(1, "x", StringType())))
-    assert catalog.table_exists("default.t")
+        catalog.create_namespace("default")
+        catalog.create_table("default.t", Schema(NestedField(1, "x", StringType())))
+        assert catalog.table_exists("default.t")
 
 
-def test_creation_with_existing_engine_without_uri(
-    catalog_name: str, warehouse: Path, create_catalog: Callable[..., SqlCatalog]
-) -> None:
+def test_creation_with_existing_engine_without_uri(catalog_name: str, warehouse: Path) -> None:
     engine = create_engine(f"sqlite:///{warehouse.as_posix()}/sql-catalog-engine-no-uri")
 
-    catalog = create_catalog(catalog_name, engine=engine, warehouse=f"file://{warehouse}")
-
-    catalog.create_namespace("default")
-    catalog.create_table("default.t2", Schema(NestedField(1, "x", StringType())))
-    assert catalog.table_exists("default.t2")
+    with SqlCatalog(catalog_name, engine=engine, warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("default")
+        catalog.create_table("default.t2", Schema(NestedField(1, "x", StringType())))
+        assert catalog.table_exists("default.t2")
 
 
 def test_creation_from_impl(catalog_name: str, warehouse: Path) -> None:
@@ -253,7 +230,7 @@ def load_catalog_for_catalog_table_creation(catalog_name: str, catalog_uri: str)
 
 def test_creation_when_no_tables_exist(alchemy_engine: Engine, catalog_name: str, catalog_uri: str) -> None:
     confirm_no_tables_exist(alchemy_engine)
-    with closing(load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)) as catalog:
+    with load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri) as catalog:
         confirm_all_tables_exist(catalog)
 
 
@@ -265,7 +242,7 @@ def test_creation_when_one_tables_exists(alchemy_engine: Engine, catalog_name: s
     IcebergTables.__table__.create(bind=alchemy_engine)
     assert IcebergTables.__tablename__ in [t for t in inspector.get_table_names() if t in CATALOG_TABLES]
 
-    with closing(load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)) as catalog:
+    with load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri) as catalog:
         confirm_all_tables_exist(catalog)
 
 
@@ -278,7 +255,7 @@ def test_creation_when_all_tables_exists(alchemy_engine: Engine, catalog_name: s
     for c in CATALOG_TABLES:
         assert c in [t for t in inspector.get_table_names() if t in CATALOG_TABLES]
 
-    with closing(load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)) as catalog:
+    with load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri) as catalog:
         confirm_all_tables_exist(catalog)
 
 
@@ -339,9 +316,7 @@ def get_columns(engine: Engine) -> set[str]:
     return {c["name"] for c in inspect(engine).get_columns("iceberg_tables")}
 
 
-def test_adds_iceberg_type_column_to_old_schema(
-    warehouse: Path, create_catalog: Callable[..., SqlCatalog], create_v0_db: Callable[[str], Engine]
-) -> None:
+def test_adds_iceberg_type_column_to_old_schema(warehouse: Path, create_v0_db: Callable[[str], Engine]) -> None:
     uri = f"sqlite:///{warehouse.as_posix()}/test-migration-add-col"
     engine = create_v0_db(uri)
 
@@ -349,83 +324,81 @@ def test_adds_iceberg_type_column_to_old_schema(
     assert "iceberg_type" not in get_columns(engine)
 
     # Load the catalog with schema_version='v1' to trigger migration
-    catalog = create_catalog(
+    with SqlCatalog(
         name="test",
         uri=uri,
         warehouse=f"file://{warehouse}",
         init_catalog_tables="false",
         schema_version="v1",
-    )
-    assert "iceberg_type" in get_columns(catalog.engine)
+    ) as catalog:
+        assert "iceberg_type" in get_columns(catalog.engine)
 
 
-def test_idempotent_when_column_already_exists(warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
-    catalog = create_catalog(
+def test_idempotent_when_column_already_exists(warehouse: Path) -> None:
+    with SqlCatalog(
         name="test",
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
-    )
-    assert "iceberg_type" in get_columns(catalog.engine)
+    ) as catalog:
+        assert "iceberg_type" in get_columns(catalog.engine)
 
-    # Verify initialization is idempotent when column already exists
-    catalog._init_catalog()
-    assert "iceberg_type" in get_columns(catalog.engine)
+        # Verify initialization is idempotent when column already exists
+        catalog._init_catalog()
+        assert "iceberg_type" in get_columns(catalog.engine)
 
 
-def test_load_table_ranks_catalog_config_above_table_properties(
-    warehouse: Path, create_catalog: Callable[..., SqlCatalog]
-) -> None:
-    catalog = create_catalog(
+def test_load_table_ranks_catalog_config_above_table_properties(warehouse: Path) -> None:
+    with SqlCatalog(
         name="test",
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
         **{PY_IO_IMPL: ARROW_FILE_IO},
-    )
-    catalog.create_namespace("ns")
-    catalog.create_table(
-        ("ns", "tbl"),
-        Schema(NestedField(1, "id", StringType(), required=True)),
-        properties={PY_IO_IMPL: FSSPEC_FILE_IO, "s3.proxy-uri": "http://table-only-proxy"},
-    )
+    ) as catalog:
+        catalog.create_namespace("ns")
+        catalog.create_table(
+            ("ns", "tbl"),
+            Schema(NestedField(1, "id", StringType(), required=True)),
+            properties={PY_IO_IMPL: FSSPEC_FILE_IO, "s3.proxy-uri": "http://table-only-proxy"},
+        )
 
-    io = catalog.load_table(("ns", "tbl")).io
-    assert io.properties[PY_IO_IMPL] == ARROW_FILE_IO
-    assert io.properties["s3.proxy-uri"] == "http://table-only-proxy"
+        io = catalog.load_table(("ns", "tbl")).io
+        assert io.properties[PY_IO_IMPL] == ARROW_FILE_IO
+        assert io.properties["s3.proxy-uri"] == "http://table-only-proxy"
 
 
-def test_list_tables_filters_by_iceberg_type(warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
-    catalog = create_catalog(
+def test_list_tables_filters_by_iceberg_type(warehouse: Path) -> None:
+    with SqlCatalog(
         name="test",
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
-    )
-    catalog.create_namespace("ns")
-    schema = Schema(NestedField(1, "id", StringType(), required=True))
-    catalog.create_table(("ns", "table_V1"), schema)
+    ) as catalog:
+        catalog.create_namespace("ns")
+        schema = Schema(NestedField(1, "id", StringType(), required=True))
+        catalog.create_table(("ns", "table_V1"), schema)
 
-    # Insert a legacy-schema row (iceberg_type IS NULL); should appear in list_tables.
-    with catalog.engine.connect() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO iceberg_tables "
-                "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) "
-                "VALUES ('test', 'ns', 'table_V0', NULL, NULL, NULL)"
+        # Insert a legacy-schema row (iceberg_type IS NULL); should appear in list_tables.
+        with catalog.engine.connect() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO iceberg_tables "
+                    "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) "
+                    "VALUES ('test', 'ns', 'table_V0', NULL, NULL, NULL)"
+                )
             )
-        )
-        # Insert a non-TABLE row; should NOT appear in list_tables.
-        conn.execute(
-            text(
-                "INSERT INTO iceberg_tables "
-                "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) "
-                "VALUES ('test', 'ns', 'some_view', NULL, NULL, 'VIEW')"
+            # Insert a non-TABLE row; should NOT appear in list_tables.
+            conn.execute(
+                text(
+                    "INSERT INTO iceberg_tables "
+                    "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) "
+                    "VALUES ('test', 'ns', 'some_view', NULL, NULL, 'VIEW')"
+                )
             )
-        )
-        conn.commit()
+            conn.commit()
 
-    tables = [t[-1] for t in catalog.list_tables("ns")]
-    assert "table_V1" in tables
-    assert "table_V0" in tables
-    assert "some_view" not in tables
+        tables = [t[-1] for t in catalog.list_tables("ns")]
+        assert "table_V1" in tables
+        assert "table_V0" in tables
+        assert "some_view" not in tables
 
 
 def _insert_view_row(catalog: SqlCatalog, namespace: str, table_name: str) -> None:
@@ -443,104 +416,102 @@ def _insert_view_row(catalog: SqlCatalog, namespace: str, table_name: str) -> No
         conn.commit()
 
 
-def test_load_table_ignores_view_rows(warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
-    catalog = create_catalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
-    catalog.create_namespace("ns")
-    _insert_view_row(catalog, "ns", "a_view")
+def test_load_table_ignores_view_rows(warehouse: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        _insert_view_row(catalog, "ns", "a_view")
 
-    with pytest.raises(NoSuchTableError):
-        catalog.load_table(("ns", "a_view"))
-
-
-def test_drop_table_ignores_view_rows(warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
-    catalog = create_catalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
-    catalog.create_namespace("ns")
-    _insert_view_row(catalog, "ns", "a_view")
-
-    with pytest.raises(NoSuchTableError):
-        catalog.drop_table(("ns", "a_view"))
-
-    # The view row must not have been deleted.
-    with catalog.engine.connect() as conn:
-        row = conn.execute(text("SELECT iceberg_type FROM iceberg_tables WHERE table_name = 'a_view'")).fetchone()
-    assert row is not None
-    assert row[0] == "VIEW"
+        with pytest.raises(NoSuchTableError):
+            catalog.load_table(("ns", "a_view"))
 
 
-def test_rename_table_ignores_view_rows(warehouse: Path, create_catalog: Callable[..., SqlCatalog]) -> None:
-    catalog = create_catalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
-    catalog.create_namespace("ns")
-    _insert_view_row(catalog, "ns", "a_view")
+def test_drop_table_ignores_view_rows(warehouse: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        _insert_view_row(catalog, "ns", "a_view")
 
-    with pytest.raises(NoSuchTableError):
-        catalog.rename_table(("ns", "a_view"), ("ns", "renamed_view"))
+        with pytest.raises(NoSuchTableError):
+            catalog.drop_table(("ns", "a_view"))
 
-    # The view row must not have been renamed.
-    with catalog.engine.connect() as conn:
-        row = conn.execute(text("SELECT iceberg_type FROM iceberg_tables WHERE table_name = 'a_view'")).fetchone()
-    assert row is not None
-    assert row[0] == "VIEW"
-
-
-def test_register_table_rejects_view_and_unreadable_table_rows(
-    warehouse: Path, metadata_location: str, tmp_path: Path, create_catalog: Callable[..., SqlCatalog]
-) -> None:
-    catalog = create_catalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
-    catalog.create_namespace("ns")
-    _insert_view_row(catalog, "ns", "a_view")
-    # A table whose metadata file was removed after it was registered
-    removed_location = tmp_path / "00000-removed.metadata.json"
-    removed_location.write_text(Path(metadata_location).read_text())
-    catalog.register_table(("ns", "unreadable"), str(removed_location))
-    removed_location.unlink()
-
-    # A taken name raises before any metadata is read, and the existing rows stay as they are
-    for table_name in ["a_view", "unreadable"]:
-        with pytest.raises(TableAlreadyExistsError):
-            catalog.register_table(("ns", table_name), str(removed_location))
-    with catalog.engine.connect() as conn:
-        rows = conn.execute(text("SELECT table_name, metadata_location, iceberg_type FROM iceberg_tables")).fetchall()
-    assert sorted(tuple(row) for row in rows) == [
-        ("a_view", "s3://fake/metadata.json", "VIEW"),
-        ("unreadable", str(removed_location), "TABLE"),
-    ]
+        # The view row must not have been deleted.
+        with catalog.engine.connect() as conn:
+            row = conn.execute(text("SELECT iceberg_type FROM iceberg_tables WHERE table_name = 'a_view'")).fetchone()
+        assert row is not None
+        assert row[0] == "VIEW"
 
 
-def test_register_table_concurrent_integrity_error(
-    warehouse: Path, metadata_location: str, create_catalog: Callable[..., SqlCatalog]
-) -> None:
+def test_rename_table_ignores_view_rows(warehouse: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        _insert_view_row(catalog, "ns", "a_view")
+
+        with pytest.raises(NoSuchTableError):
+            catalog.rename_table(("ns", "a_view"), ("ns", "renamed_view"))
+
+        # The view row must not have been renamed.
+        with catalog.engine.connect() as conn:
+            row = conn.execute(text("SELECT iceberg_type FROM iceberg_tables WHERE table_name = 'a_view'")).fetchone()
+        assert row is not None
+        assert row[0] == "VIEW"
+
+
+def test_register_table_rejects_view_and_unreadable_table_rows(warehouse: Path, metadata_location: str, tmp_path: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        _insert_view_row(catalog, "ns", "a_view")
+        # A table whose metadata file was removed after it was registered
+        removed_location = tmp_path / "00000-removed.metadata.json"
+        removed_location.write_text(Path(metadata_location).read_text())
+        catalog.register_table(("ns", "unreadable"), str(removed_location))
+        removed_location.unlink()
+
+        # A taken name raises before any metadata is read, and the existing rows stay as they are
+        for table_name in ["a_view", "unreadable"]:
+            with pytest.raises(TableAlreadyExistsError):
+                catalog.register_table(("ns", table_name), str(removed_location))
+        with catalog.engine.connect() as conn:
+            rows = conn.execute(text("SELECT table_name, metadata_location, iceberg_type FROM iceberg_tables")).fetchall()
+        assert sorted(tuple(row) for row in rows) == [
+            ("a_view", "s3://fake/metadata.json", "VIEW"),
+            ("unreadable", str(removed_location), "TABLE"),
+        ]
+
+
+def test_register_table_concurrent_integrity_error(warehouse: Path, metadata_location: str) -> None:
     uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-register-table"
-    catalog_1 = create_catalog("test", uri=uri, warehouse=f"file://{warehouse}")
-    catalog_2 = create_catalog("test", uri=uri, warehouse=f"file://{warehouse}")
-    catalog_1.create_namespace("ns")
+    catalog_1 = SqlCatalog("test", uri=uri, warehouse=f"file://{warehouse}")
+    catalog_2 = SqlCatalog("test", uri=uri, warehouse=f"file://{warehouse}")
+    try:
+        catalog_1.create_namespace("ns")
 
-    # catalog_2 registers the name after the name check of catalog_1, right before its insert
-    @event.listens_for(catalog_1.engine, "before_cursor_execute")
-    def inject_concurrent_insert(_conn: object, _cursor: object, statement: str, *_: object) -> None:
-        if "INSERT INTO iceberg_tables" in statement:
-            catalog_2.register_table(("ns", "tbl"), metadata_location)
+        # catalog_2 registers the name after the name check of catalog_1, right before its insert
+        @event.listens_for(catalog_1.engine, "before_cursor_execute")
+        def inject_concurrent_insert(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            if "INSERT INTO iceberg_tables" in statement:
+                catalog_2.register_table(("ns", "tbl"), metadata_location)
 
-    with pytest.raises(TableAlreadyExistsError):
-        catalog_1.register_table(("ns", "tbl"), metadata_location)
-    assert catalog_1.load_table(("ns", "tbl")).metadata_location == metadata_location
+        with pytest.raises(TableAlreadyExistsError):
+            catalog_1.register_table(("ns", "tbl"), metadata_location)
+        assert catalog_1.load_table(("ns", "tbl")).metadata_location == metadata_location
+    finally:
+        catalog_1.close()
+        catalog_2.close()
 
 
-def test_migration_to_v1_with_property_set(
-    warehouse: Path, create_catalog: Callable[..., SqlCatalog], create_v0_db: Callable[[str], Engine]
-) -> None:
+def test_migration_to_v1_with_property_set(warehouse: Path, create_v0_db: Callable[[str], Engine]) -> None:
     uri = f"sqlite:///{warehouse.as_posix()}/test-v1-migrate"
     engine = create_v0_db(uri)
 
     assert "iceberg_type" not in get_columns(engine)
 
-    catalog = create_catalog(
+    with SqlCatalog(
         name="test",
         uri=uri,
         warehouse=f"file://{warehouse}",
         init_catalog_tables="false",
         schema_version="v1",
-    )
-    assert "iceberg_type" in get_columns(catalog.engine)
+    ) as catalog:
+        assert "iceberg_type" in get_columns(catalog.engine)
 
 
 def test_invalid_schema_version_raises(warehouse: Path) -> None:
@@ -577,15 +548,14 @@ def test_java_jdbc_init_catalog_tables_property(
     catalog_uri: str,
     properties: dict[str, str],
     expect_tables: bool,
-    create_catalog: Callable[..., SqlCatalog],
 ) -> None:
     confirm_no_tables_exist(alchemy_engine)
 
-    catalog = create_catalog(name=catalog_name, engine=None, uri=catalog_uri, **properties)
-    if expect_tables:
-        confirm_all_tables_exist(catalog)
-    else:
-        confirm_no_tables_exist(alchemy_engine)
+    with SqlCatalog(name=catalog_name, engine=None, uri=catalog_uri, **properties) as catalog:
+        if expect_tables:
+            confirm_all_tables_exist(catalog)
+        else:
+            confirm_no_tables_exist(alchemy_engine)
 
 
 @pytest.mark.parametrize(
@@ -602,68 +572,64 @@ def test_java_jdbc_schema_version_property(
     warehouse: Path,
     properties: dict[str, str],
     expected_version: str,
-    create_catalog: Callable[..., SqlCatalog],
     create_v0_db: Callable[[str], Engine],
 ) -> None:
     uri = f"sqlite:///{tmp_path.as_posix()}/test-jdbc-schema-version.db"
     engine = create_v0_db(uri)
     assert "iceberg_type" not in get_columns(engine)
 
-    catalog = create_catalog(
+    with SqlCatalog(
         name="test",
         engine=None,
         uri=uri,
         warehouse=f"file://{warehouse}",
         **{"jdbc.init-catalog-tables": "false", **properties},
-    )
-    assert catalog._schema_version == expected_version
-    assert ("iceberg_type" in get_columns(catalog.engine)) == (expected_version == "v1")
+    ) as catalog:
+        assert catalog._schema_version == expected_version
+        assert ("iceberg_type" in get_columns(catalog.engine)) == (expected_version == "v1")
 
 
-def test_list_tables_works_on_v0_schema(
-    warehouse: Path, create_catalog: Callable[..., SqlCatalog], create_v0_db: Callable[[str], Engine]
-) -> None:
+def test_list_tables_works_on_v0_schema(warehouse: Path, create_v0_db: Callable[[str], Engine]) -> None:
     """list_tables should work on V0 schemas without iceberg_type column."""
     uri = f"sqlite:///{warehouse.as_posix()}/test-v0-list"
     create_v0_db(uri)
 
-    catalog = create_catalog(
+    with SqlCatalog(
         name="test",
         uri=uri,
         warehouse=f"file://{warehouse}",
         init_catalog_tables="false",
-    )
+    ) as catalog:
+        # Create namespace directly
+        with catalog.engine.connect() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO iceberg_namespace_properties "
+                    "(catalog_name, namespace, property_key, property_value) "
+                    "VALUES ('test', 'ns', 'exists', 'true')"
+                )
+            )
+            # Insert rows (all are tables on V0, no iceberg_type column to distinguish)
+            conn.execute(
+                text(
+                    "INSERT INTO iceberg_tables "
+                    "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location) "
+                    "VALUES ('test', 'ns', 'table1', 'loc1', NULL)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO iceberg_tables "
+                    "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location) "
+                    "VALUES ('test', 'ns', 'table2', 'loc2', NULL)"
+                )
+            )
+            conn.commit()
 
-    # Create namespace directly
-    with catalog.engine.connect() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO iceberg_namespace_properties "
-                "(catalog_name, namespace, property_key, property_value) "
-                "VALUES ('test', 'ns', 'exists', 'true')"
-            )
-        )
-        # Insert rows (all are tables on V0, no iceberg_type column to distinguish)
-        conn.execute(
-            text(
-                "INSERT INTO iceberg_tables "
-                "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location) "
-                "VALUES ('test', 'ns', 'table1', 'loc1', NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "INSERT INTO iceberg_tables "
-                "(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location) "
-                "VALUES ('test', 'ns', 'table2', 'loc2', NULL)"
-            )
-        )
-        conn.commit()
-
-    # list_tables should work on V0 (no iceberg_type filtering)
-    tables = [t[-1] for t in catalog.list_tables("ns")]
-    assert "table1" in tables
-    assert "table2" in tables
+        # list_tables should work on V0 (no iceberg_type filtering)
+        tables = [t[-1] for t in catalog.list_tables("ns")]
+        assert "table1" in tables
+        assert "table2" in tables
 
 
 def _create_v0_db(uri: str) -> Engine:
@@ -731,25 +697,23 @@ def test_create_and_load_table_on_v0_schema(v0_catalog: SqlCatalog) -> None:
     assert "iceberg_type" not in get_columns(v0_catalog.engine)
 
 
-def test_namespace_created_with_properties_survives_external_property_removal(
-    warehouse: Path, create_catalog: Callable[..., SqlCatalog]
-) -> None:
-    catalog = create_catalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
-    catalog.create_namespace("ns", {"comment": "this is a test description"})
-    assert catalog.load_namespace_properties("ns") == {"comment": "this is a test description"}
+def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns", {"comment": "this is a test description"})
+        assert catalog.load_namespace_properties("ns") == {"comment": "this is a test description"}
 
-    # Java's JdbcCatalog.removeProperties deletes the rows and relies on the exists marker
-    with catalog.engine.connect() as conn:
-        conn.execute(
-            text(
-                "DELETE FROM iceberg_namespace_properties "
-                "WHERE catalog_name = 'test' AND namespace = 'ns' AND property_key = 'comment'"
+        # Java's JdbcCatalog.removeProperties deletes the rows and relies on the exists marker
+        with catalog.engine.connect() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM iceberg_namespace_properties "
+                    "WHERE catalog_name = 'test' AND namespace = 'ns' AND property_key = 'comment'"
+                )
             )
-        )
-        conn.commit()
+            conn.commit()
 
-    assert catalog.namespace_exists("ns")
-    assert catalog.load_namespace_properties("ns") == {}
+        assert catalog.namespace_exists("ns")
+        assert catalog.load_namespace_properties("ns") == {}
 
 
 def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:

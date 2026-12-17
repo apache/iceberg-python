@@ -889,8 +889,9 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
 class ValidatableTableRequirement(IcebergBaseModel):
     type: str
 
+    # Replaces the deprecated Pydantic classmethod
     @abstractmethod
-    def validate(self, base_metadata: TableMetadata | None) -> None:
+    def validate(self, base_metadata: TableMetadata | None) -> None:  # ty: ignore[incompatible-method-override]
         """Validate the requirement against the base metadata.
 
         Args:

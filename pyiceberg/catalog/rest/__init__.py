@@ -29,6 +29,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     TypedDict,
+    cast,
 )
 from urllib.parse import quote, unquote
 
@@ -547,14 +548,21 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float, float] | tuple[float, None] = None,
+        timeout: None | float | tuple[float | None, float | None] = None,
         verify: bool | str = True,
         cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=proxies)
+        return super().send(
+            request,
+            stream=stream,
+            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+            verify=verify,
+            cert=cert,
+            proxies=proxies,
+        )
 
 
 def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:

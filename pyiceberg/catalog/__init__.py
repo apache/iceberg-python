@@ -28,6 +28,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -68,7 +69,7 @@ from pyiceberg.typedef import (
     RecursiveDict,
     TableVersion,
 )
-from pyiceberg.utils.config import Config, merge_config
+from pyiceberg.utils.config import Config, get_env_config, merge_config
 from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -78,8 +79,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 logger = logging.getLogger(__name__)
-
-_ENV_CONFIG = Config()
 
 TOKEN = "token"
 TYPE = "type"
@@ -296,10 +295,11 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         ValueError: Raises a ValueError in case properties are missing or malformed,
             or if it could not determine the catalog based on the properties.
     """
+    env_config = get_env_config()
     if name is None:
-        name = _ENV_CONFIG.get_default_catalog_name()
+        name = env_config.get_default_catalog_name()
 
-    env = _ENV_CONFIG.get_catalog_config(name)
+    env = env_config.get_catalog_config(name)
     conf: RecursiveDict = merge_config(env or {}, cast(RecursiveDict, properties))
 
     catalog_type: CatalogType | None
@@ -332,7 +332,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
 
 def list_catalogs() -> list[str]:
-    return _ENV_CONFIG.get_known_catalogs()
+    return get_env_config().get_known_catalogs()
 
 
 def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
@@ -962,11 +962,11 @@ class Catalog(ABC):
         Default implementation does nothing. Override in subclasses that need cleanup.
         """
 
-    def __enter__(self) -> Catalog:
+    def __enter__(self) -> Self:
         """Enter the context manager.
 
         Returns:
-            Catalog: The catalog instance.
+            Self: The catalog instance.
         """
         return self
 

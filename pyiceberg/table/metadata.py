@@ -291,7 +291,8 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Get the schema by schema_id."""
         return next((schema for schema in self.schemas if schema.schema_id == schema_id), None)
 
-    def schema(self) -> Schema:
+    # Replaces the deprecated Pydantic classmethod
+    def schema(self) -> Schema:  # ty: ignore[incompatible-method-override]
         """Return the schema for this table."""
         return next(schema for schema in self.schemas if schema.schema_id == self.current_schema_id)
 
@@ -442,7 +443,7 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
         return cleanup_snapshot_id(data)
 
     @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadataV1:
+    def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
     @model_validator(mode="before")
@@ -563,6 +564,15 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Older readers only know the deprecated fields, so write the current schema and partition spec to them, like Java
+    @field_serializer("schema_")
+    def serialize_schema(self, _: Schema) -> Schema:
+        return self.schema()
+
+    @field_serializer("partition_spec")
+    def serialize_partition_spec(self, _: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [field.model_dump() for field in self.spec().fields]
+
 
 class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     """Represents version 2 of the Table Metadata.
@@ -669,7 +679,9 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
             serialized.pop("encryption-keys", None)
         return serialized
 
-    def model_dump_json(self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool = True, **kwargs: Any) -> str:
+    def model_dump_json(
+        self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool | None = True, **kwargs: Any
+    ) -> str:
         raise NotImplementedError("Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551")
 
 
