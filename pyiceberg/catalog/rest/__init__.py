@@ -1514,7 +1514,7 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_table(self, identifier: str | Identifier, referenced_by: Sequence[str | Identifier] | None = None) -> Table:
+    def load_table(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> Table:
         """Load the table.
 
         Args:
@@ -1571,6 +1571,7 @@ class RestCatalog(Catalog):
         self,
         identifier: str | Identifier,
         location: str,
+        *,
         referenced_by: Sequence[str | Identifier] | None = None,
     ) -> Properties:
         """Load vended storage credentials and return the best match for a location."""
@@ -1672,7 +1673,7 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_view(self, identifier: str | Identifier, referenced_by: Sequence[str | Identifier] | None = None) -> View:
+    def load_view(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> View:
         """Load the view.
 
         Args:
