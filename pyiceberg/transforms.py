@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import IntEnum
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
 from typing import Literal as LiteralType
 from uuid import UUID
 
@@ -128,7 +128,7 @@ def _pyiceberg_transform_wrapper(
     def _transform(array: "ArrayLike") -> "ArrayLike":
         def _cast_if_needed(arr: "ArrayLike") -> "ArrayLike":
             if expected_type is not None:
-                return arr.cast(expected_type)
+                return cast("ArrayLike", arr.cast(expected_type))
             else:
                 return arr
 
@@ -138,7 +138,7 @@ def _pyiceberg_transform_wrapper(
             result_chunks = []
             for arr in array.iterchunks():
                 result_chunks.append(_cast_if_needed(transform_func(arr, *args)))
-            return pa.chunked_array(result_chunks)
+            return cast("ArrayLike", pa.chunked_array(result_chunks))
         else:
             raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
 
@@ -413,7 +413,7 @@ class TimeTransform(Transform[S, int], Generic[S], Singleton):
     def granularity(self) -> TimeResolution: ...
 
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
-        return self.granularity <= other.granularity if hasattr(other, "granularity") else False
+        return isinstance(other, TimeTransform) and self.granularity <= other.granularity
 
     def result_type(self, source: IcebergType) -> IntegerType:
         return IntegerType()
@@ -983,6 +983,16 @@ def _(_type: IcebergType, value: int) -> str:
 @_int_to_human_string.register(TimestamptzType)
 def _(_type: IcebergType, value: int) -> str:
     return datetime.to_human_timestamptz(value)
+
+
+@_int_to_human_string.register(TimestampNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamp_ns(value)
+
+
+@_int_to_human_string.register(TimestamptzNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamptz_ns(value)
 
 
 class UnknownTransform(Transform[S, T]):

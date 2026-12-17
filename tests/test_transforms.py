@@ -417,6 +417,9 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
+        (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
+        (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
         (LongType(), -1234567890000, "-1234567890000"),
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
@@ -1823,7 +1826,7 @@ def test_truncate_pyarrow_transforms(
     "transform", [BucketTransform(num_buckets=5), TruncateTransform(width=5), YearTransform(), MonthTransform(), DayTransform()]
 )
 def test_calling_pyarrow_transform_without_pyiceberg_core_installed_correctly_raises_not_imported_error(
-    transform, mocker: MockFixture
+    transform: Transform[Any, Any], mocker: MockFixture
 ) -> None:
     mocker.patch.dict("sys.modules", {"pyiceberg_core": None})
 

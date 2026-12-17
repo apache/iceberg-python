@@ -161,7 +161,9 @@ def test_hive_preserves_hms_specific_properties(catalog: Catalog) -> None:
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
         # Add HMS-specific properties that aren't managed by Iceberg
+        assert hive_table.parameters is not None
         hive_table.parameters["table_category"] = "production"
+        assert hive_table.parameters is not None
         hive_table.parameters["data_owner"] = "data_team"
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -240,6 +242,7 @@ def test_iceberg_metadata_is_source_of_truth(catalog: Catalog) -> None:
     # External tool modifies the same property in HMS
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["my_prop"] = "hms_value"  # Conflicting value
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -281,6 +284,7 @@ def test_hive_critical_properties_always_from_iceberg(catalog: Catalog) -> None:
     # Try to tamper with critical properties via HMS
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["EXTERNAL"] = "FALSE"  # Try to change
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -312,6 +316,7 @@ def test_hive_native_properties_cannot_be_deleted_via_iceberg(catalog: Catalog) 
     # Set an HMS-native property directly (not through Iceberg)
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["hms_native_prop"] = "native_value"
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 

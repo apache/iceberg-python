@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import boto3
@@ -22,6 +23,9 @@ import pyarrow as pa
 import pytest
 from botocore.credentials import AssumeRoleCredentialFetcher
 from moto import mock_aws
+
+if TYPE_CHECKING:
+    from mypy_boto3_glue.client import GlueClient
 
 from pyiceberg.catalog import _get_aws_session_with_assumed_role
 from pyiceberg.catalog.glue import GLUE_CONNECTION_S3_TABLES, GlueCatalog
@@ -62,7 +66,7 @@ def _patch_moto_for_s3tables(monkeypatch: pytest.MonkeyPatch) -> None:
     # Patch 1: Make GetDatabase return FederatedDatabase from the stored input.
     _original_db_as_dict = FakeDatabase.as_dict
 
-    def _db_as_dict_with_federated(self):  # type: ignore
+    def _db_as_dict_with_federated(self: FakeDatabase) -> dict[str, Any]:
         result = _original_db_as_dict(self)
         if federated := self.input.get("FederatedDatabase"):
             result["FederatedDatabase"] = federated
@@ -75,7 +79,14 @@ def _patch_moto_for_s3tables(monkeypatch: pytest.MonkeyPatch) -> None:
     # warehouse location.
     _original_table_init = FakeTable.__init__
 
-    def _table_init_with_location(self, database_name, table_name, table_input, *args, **kwargs):  # type: ignore
+    def _table_init_with_location(
+        self: FakeTable,
+        database_name: str,
+        table_name: str,
+        table_input: dict[str, Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         if table_input.get("Parameters", {}).get("format") == "ICEBERG" and "StorageDescriptor" not in table_input:
             table_input = {
                 **table_input,
@@ -884,7 +895,9 @@ def test_load_empty_namespace_properties(_bucket_initialize: None, moto_endpoint
 
 
 @mock_aws
-def test_load_default_namespace_properties(_glue, _bucket_initialize: None, moto_endpoint_url: str, database_name: str) -> None:  # type: ignore
+def test_load_default_namespace_properties(
+    _glue: "GlueClient", _bucket_initialize: None, moto_endpoint_url: str, database_name: str
+) -> None:
     # simulate creating database with default settings through AWS Glue Web Console
     _glue.create_database(DatabaseInput={"Name": database_name})
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
@@ -1379,6 +1392,27 @@ def test_commit_append_table_snapshot_properties(
     assert test_catalog._parse_metadata_version(table.metadata_location) == 1
     assert summary is not None
     assert summary["snapshot_prop_a"] == "test_prop_a"
+
+
+@mock_aws
+def test_commit_table_without_get_database_permission(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier=identifier, schema=table_schema_simple)
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    # A writer that may call GetTable and UpdateTable, but not GetDatabase
+    access_denied = test_catalog.glue.exceptions.AccessDeniedException(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Not authorized to perform: glue:GetDatabase"}}, "GetDatabase"
+    )
+    with mock.patch.object(test_catalog.glue, "get_database", side_effect=access_denied) as get_database:
+        test_catalog.load_table(identifier).append(df)
+
+    get_database.assert_not_called()
+    assert test_catalog.load_table(identifier).scan().to_arrow() == df
 
 
 @mock_aws
