@@ -1464,6 +1464,37 @@ def test_strict_in_does_not_match_zero_with_other_sign() -> None:
         assert should_read == ROWS_MUST_MATCH, f"Should match: {zero} is in {{{zero}, 5.0}}"
 
 
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        LessThan("x", 5.0),
+        LessThanOrEqual("x", 1.0),
+        GreaterThan("x", 0.0),
+        GreaterThanOrEqual("x", 1.0),
+        EqualTo("x", 1.0),
+        In("x", {1.0, 5.0}),
+    ],
+)
+def test_strict_comparison_without_nan_count(field_type: PrimitiveType, predicate: BooleanExpression) -> None:
+    schema = Schema(NestedField(1, "x", field_type, required=False))
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 0},
+        nan_value_counts=None,
+        lower_bounds={1: to_bytes(field_type, 1.0)},
+        upper_bounds={1: to_bytes(field_type, 1.0)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain NaN"
+
+
 def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))
