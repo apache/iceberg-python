@@ -423,7 +423,10 @@ def _is_schema_repair(current: Schema, target: Schema, format_version: int) -> b
     if not target_ids < current_ids:
         return False
 
-    if not any(_field_format_version_error(current.find_field(i), format_version) for i in current_ids - target_ids):
+    if not any(
+        _field_format_version_error(current.find_field(field_id), format_version) is not None
+        for field_id in current_ids - target_ids
+    ):
         return False
 
     # Project lists and maps through their nested fields.
