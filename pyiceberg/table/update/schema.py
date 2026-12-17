@@ -79,7 +79,7 @@ def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
 def _promote_default_value(default_value: Any, source_type: IcebergType, target_type: IcebergType) -> Any:
     """Convert a default value of `source_type` to `target_type` when update_column changes the column type.
 
-    promote() allows string <-> binary, where the column's bytes stay the same. A default is held as a Python str
+    With allow_incompatible_changes, a column can change between string and binary. A default is held as a Python str
     for string and bytes for binary, so it has to change with the type: passing the str on as a binary default would
     read it as hex.
     """
@@ -518,8 +518,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValidationError(f"Cannot change column type: {field.field_type} is not a primitive")
 
             if not self._allow_incompatible_changes and field.field_type != field_type:
-                # promote() is the one place for the allowed type changes. It also allows string <-> binary and
-                # fixed(16) -> uuid, which are not in the spec, see the comments there.
+                # promote() is the one place for the allowed type changes. It also allows fixed(16) -> uuid, which
+                # is not in the spec, see the comment there.
                 try:
                     promote(field.field_type, field_type)
                 except ResolveError as e:

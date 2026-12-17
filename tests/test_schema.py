@@ -998,10 +998,6 @@ def should_promote(file_type: IcebergType, read_type: IcebergType) -> bool:
         return True
     if isinstance(file_type, FloatType) and isinstance(read_type, DoubleType):
         return True
-    if isinstance(file_type, StringType) and isinstance(read_type, BinaryType):
-        return True
-    if isinstance(file_type, BinaryType) and isinstance(read_type, StringType):
-        return True
     if isinstance(file_type, DecimalType) and isinstance(read_type, DecimalType):
         return can_promote_decimal(file_type, read_type)
     if isinstance(file_type, FixedType) and isinstance(read_type, UUIDType) and len(file_type) == 16:
@@ -1437,16 +1433,26 @@ def test_detect_invalid_promotion_string_to_float(table_v2: Table) -> None:
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
-def test_update_column_allows_non_spec_promotions(table_v2: Table) -> None:
-    # Not valid promotions in the spec, but allowed on purpose, see promote()
-    for current_type, new_type in [(StringType(), BinaryType()), (BinaryType(), StringType()), (FixedType(16), UUIDType())]:
-        current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=current_type, required=False))
-        update = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", new_type)
-        assert update._apply().find_field("aCol").field_type == new_type
+def test_update_column_allows_fixed_to_uuid(table_v2: Table) -> None:
+    # Not a valid promotion in the spec, but allowed on purpose, see promote()
+    current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(16), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+    assert update._apply().find_field("aCol").field_type == UUIDType()
 
     current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(15), required=False))
     with pytest.raises(ValidationError, match=r"^Cannot change column type: aCol: fixed\[15\] -> uuid$"):
         UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+
+
+def test_update_column_rejects_string_binary_change(table_v2: Table) -> None:
+    for current_type, new_type in [(StringType(), BinaryType()), (BinaryType(), StringType())]:
+        current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=current_type, required=False))
+        new_schema = Schema(NestedField(field_id=1, name="aCol", field_type=new_type, required=False))
+        message = f"^Cannot change column type: aCol: {current_type} -> {new_type}$"
+        with pytest.raises(ValidationError, match=message):
+            UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", new_type)
+        with pytest.raises(ValidationError, match=message):
+            UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)
 
 
 @pytest.mark.parametrize(
@@ -1472,7 +1478,11 @@ def test_update_column_keeps_default_value_between_string_and_binary(
         )
     )
 
-    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", new_type)._apply()
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True)
+        .update_column("aCol", new_type)
+        ._apply()
+    )
 
     field = applied.find_field("aCol")
     assert field.field_type == new_type
@@ -1496,7 +1506,7 @@ def test_update_column_keeps_default_value_after_pending_update(
         NestedField(field_id=1, name="aCol", field_type=StringType(), required=True, initial_default="ab", write_default="ab")
     )
 
-    update = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema)
+    update = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True)
     applied = pending_update(update).update_column("aCol", BinaryType())._apply()
 
     field = applied.find_field(1)
@@ -1513,7 +1523,9 @@ def test_update_column_rejects_binary_default_that_is_not_utf8(table_v3: Table) 
     )
 
     with pytest.raises(ValueError, match="is not valid UTF-8"):
-        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).update_column("aCol", StringType())
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True).update_column(
+            "aCol", StringType()
+        )
 
 
 # decimal(P,S) Fixed-point decimal; precision P, scale S -> Scale is fixed [1],

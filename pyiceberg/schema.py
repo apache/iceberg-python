@@ -1716,23 +1716,7 @@ def _(file_type: FloatType, read_type: IcebergType) -> IcebergType:
         raise ResolveError(f"Cannot promote an float to {read_type}")
 
 
-@promote.register(StringType)
-def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, BinaryType):
-        # Not a valid promotion in the spec, but allowed on purpose: strings and binary are both stored as bytes, so one
-        # can be read as the other. See https://github.com/apache/iceberg/pull/5151. Schema updates use this rule too.
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an string to {read_type}")
-
-
-@promote.register(BinaryType)
-def _(file_type: BinaryType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, StringType):
-        # Not a valid promotion in the spec, but allowed on purpose, see string -> binary above
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an binary to {read_type}")
+# String <-> binary has no handler: it is not a valid promotion in the spec.
 
 
 @promote.register(DecimalType)

@@ -1132,7 +1132,7 @@ def test_table_scan_keep_types(catalog: Catalog) -> None:
 
     tbl.append(arrow_table)
 
-    with tbl.update_schema() as update_schema:
+    with tbl.update_schema(allow_incompatible_changes=True) as update_schema:
         update_schema.update_column("string-to-binary", BinaryType())
 
     result_table = tbl.scan().to_arrow()

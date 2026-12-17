@@ -1410,7 +1410,8 @@ def test_row_filter_after_string_binary_change(
     table.append(
         pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "s": pa.array(["abc", "abx", "xyz", None]).cast(file_arrow_type)})
     )
-    with table.update_schema() as update:
+    # The change is not allowed by default, but tables that already have it must stay readable.
+    with table.update_schema(allow_incompatible_changes=True) as update:
         update.update_column("s", table_type)
     table.append(pa.table({"id": pa.array([5, 6], pa.int64()), "s": pa.array(["abc", "zzz"]).cast(table_arrow_type)}))
     table = catalog.load_table(identifier)
@@ -4190,6 +4191,22 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
 
         with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
             catalog.load_table(identifier).add_files([file_loc])
+
+
+def test_add_files_and_append_reject_string_binary_change(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    catalog.create_namespace("default")
+    for table_type, file_type in [(StringType(), pa.binary()), (BinaryType(), pa.string())]:
+        identifier = f"default.reject_{file_type}_into_{table_type}"
+        table = catalog.create_table(identifier, schema=Schema(NestedField(1, "s", table_type, required=False)))
+        data = pa.table({"s": pa.array(["abc"]).cast(file_type)})
+        file_loc = f"{tmp_path}/{file_type}.parquet"
+        pq.write_table(data.cast(pa.schema([pa.field("s", file_type, metadata={"PARQUET:field_id": "1"})])), file_loc)
+
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.add_files([file_loc])
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.append(data)
+        assert catalog.load_table(identifier).current_snapshot() is None
 
 
 def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalog, tmp_path: str) -> None:
