@@ -51,6 +51,7 @@ from typing_extensions import override
 from pyiceberg.catalog import (
     METADATA_LOCATION,
     URI,
+    WAREHOUSE_LOCATION,
     Catalog,
     MetastoreCatalog,
     PropertiesUpdateSummary,
@@ -90,12 +91,16 @@ logger = logging.getLogger(__name__)
 DEFAULT_ECHO_VALUE = "false"
 DEFAULT_POOL_PRE_PING_VALUE = "false"
 DEFAULT_INIT_CATALOG_TABLES = "true"
+DEFAULT_STRICT_MODE = "false"
 ICEBERG_TABLE_TYPE = "TABLE"
 
 SCHEMA_VERSION = "schema_version"
 SCHEMA_VERSION_JAVA = "jdbc.schema-version"
 INIT_CATALOG_TABLES = "init_catalog_tables"
 INIT_CATALOG_TABLES_JAVA = "jdbc.init-catalog-tables"
+# Check if namespace exists when creating a table
+STRICT_MODE = "strict_mode"
+STRICT_MODE_JAVA = "jdbc.strict-mode"
 
 
 class SqlCatalogBaseTable(MappedAsDataclass, DeclarativeBase):
@@ -151,6 +156,8 @@ class SqlCatalog(MetastoreCatalog):
 
             self.engine = create_engine(uri_prop, echo=echo, pool_pre_ping=pool_pre_ping)
 
+        strict_mode_prop = get_first_property_value(self.properties, STRICT_MODE, STRICT_MODE_JAVA)
+        self._strict_mode = strtobool(DEFAULT_STRICT_MODE if strict_mode_prop is None else str(strict_mode_prop))
         self._init_catalog()
 
     def _init_catalog(self) -> None:
@@ -295,8 +302,7 @@ class SqlCatalog(MetastoreCatalog):
 
         namespace_identifier = Catalog.namespace_from(identifier)
         table_name = Catalog.table_name_from(identifier)
-        if not self.namespace_exists(namespace_identifier):
-            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace_identifier}")
+        self._check_namespace_exists_in_strict_mode(namespace_identifier)
 
         namespace = Catalog.namespace_to_string(namespace_identifier)
         location = self._resolve_table_location(location, namespace, table_name)
@@ -331,7 +337,7 @@ class SqlCatalog(MetastoreCatalog):
 
         Raises:
             TableAlreadyExistsError: If the table already exists
-            NoSuchNamespaceError: If namespace does not exist
+            NoSuchNamespaceError: If namespace does not exist in strict mode
         """
         if overwrite:
             raise NotImplementedError("`overwrite` isn't supported")
@@ -339,8 +345,7 @@ class SqlCatalog(MetastoreCatalog):
         namespace_tuple = Catalog.namespace_from(identifier)
         namespace = Catalog.namespace_to_string(namespace_tuple)
         table_name = Catalog.table_name_from(identifier)
-        if not self.namespace_exists(namespace):
-            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+        self._check_namespace_exists_in_strict_mode(namespace)
 
         with Session(self.engine) as session:
             try:
@@ -521,6 +526,7 @@ class SqlCatalog(MetastoreCatalog):
             current_table = self.load_table(table_identifier)
         except NoSuchTableError:
             current_table = None
+            self._check_namespace_exists_in_strict_mode(namespace)
 
         updated_staged_table = self._update_and_stage_table(current_table, table.name(), requirements, updates)
         if current_table and updated_staged_table.metadata == current_table.metadata:
@@ -624,6 +630,19 @@ class SqlCatalog(MetastoreCatalog):
             if result:
                 return True
         return False
+
+    def _check_namespace_exists_in_strict_mode(self, namespace: str | Identifier) -> None:
+        if self._strict_mode and not self.namespace_exists(namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+
+    @override
+    def _get_default_warehouse_location(self, database_name: str, table_name: str) -> str:
+        if self.namespace_exists(database_name):
+            return super()._get_default_warehouse_location(database_name, table_name)
+        # Namespace can be missing when strict mode is disabled
+        if warehouse_path := self.properties.get(WAREHOUSE_LOCATION):
+            return f"{warehouse_path.rstrip('/')}/{database_name}/{table_name}"
+        raise ValueError("No default path is set, please specify a location when creating a table")
 
     @staticmethod
     def _check_for_reserved_properties(properties: Properties) -> None:

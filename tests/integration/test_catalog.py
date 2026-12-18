@@ -72,7 +72,9 @@ def memory_catalog(tmp_path: PosixPath) -> Generator[Catalog, None, None]:
 
 @pytest.fixture(scope="function")
 def sqlite_catalog_memory(warehouse: Path) -> Generator[Catalog, None, None]:
-    test_catalog = SqlCatalog("sqlitememory", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
+    test_catalog = SqlCatalog(
+        "sqlitememory", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{"jdbc.strict-mode": "true"}
+    )
 
     yield test_catalog
 
@@ -82,7 +84,12 @@ def sqlite_catalog_memory(warehouse: Path) -> Generator[Catalog, None, None]:
 
 @pytest.fixture(scope="function")
 def sqlite_catalog_file(warehouse: Path) -> Generator[Catalog, None, None]:
-    test_catalog = SqlCatalog("sqlitefile", uri=f"sqlite:////{warehouse}/sql-catalog.db", warehouse=f"file://{warehouse}")
+    test_catalog = SqlCatalog(
+        "sqlitefile",
+        uri=f"sqlite:////{warehouse}/sql-catalog.db",
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.strict-mode": "true"},
+    )
 
     yield test_catalog
 
