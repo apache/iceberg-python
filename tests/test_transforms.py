@@ -17,7 +17,7 @@
 # under the License.
 # pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
@@ -72,6 +72,7 @@ from pyiceberg.expressions.literals import (
     DateLiteral,
     DecimalLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     literal,
 )
 from pyiceberg.partitioning import _to_partition_representation
@@ -417,6 +418,9 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
+        (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
+        (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
         (LongType(), -1234567890000, "-1234567890000"),
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
@@ -466,6 +470,21 @@ def test_truncate_integer(type_var: PrimitiveType, input_var: int, expected: int
 
 
 @pytest.mark.parametrize(
+    "type_var,input_var,expected",
+    [
+        (IntegerType(), -(2**31), 2147483296),
+        (IntegerType(), -(2**31) + 100, 2147483296),
+        (IntegerType(), -(2**31) + 1000, -2147483000),
+        (LongType(), -(2**63), 9223372036854775616),
+        (LongType(), -(2**63) + 100, 9223372036854775616),
+        (LongType(), -(2**63) + 1000, -9223372036854775000),
+    ],
+)
+def test_truncate_integer_overflow(type_var: PrimitiveType, input_var: int, expected: int) -> None:
+    assert TruncateTransform(1000).transform(type_var)(input_var) == expected  # type: ignore
+
+
+@pytest.mark.parametrize(
     "input_var,expected",
     [
         (Decimal("12.34"), Decimal("12.30")),
@@ -511,6 +530,24 @@ def test_truncate_method(type_var: PrimitiveType, value: Any, expected_human_str
     assert truncate_transform.transform(type_var)(None) is None
     assert truncate_transform.preserves_order
     assert truncate_transform.satisfies_order_of(truncate_transform)
+
+
+# Ported from TestSortOrder#testSatisfiesTruncateFieldOrder in the Java reference implementation:
+# https://github.com/apache/iceberg/blob/main/core/src/test/java/org/apache/iceberg/TestSortOrder.java
+@pytest.mark.parametrize(
+    "transform,other,expected",
+    [
+        (IdentityTransform(), TruncateTransform(2), True),
+        (TruncateTransform(2), IdentityTransform(), False),
+        (TruncateTransform(4), IdentityTransform(), False),
+        (TruncateTransform(4), TruncateTransform(2), True),
+        (TruncateTransform(2), TruncateTransform(4), False),
+        (TruncateTransform(2), TruncateTransform(2), True),
+        (TruncateTransform(3), BucketTransform(3), False),
+    ],
+)
+def test_truncate_satisfies_order_of(transform: Transform[Any, Any], other: Transform[Any, Any], expected: bool) -> None:
+    assert transform.satisfies_order_of(other) is expected
 
 
 def test_unknown_transform() -> None:
@@ -784,6 +821,22 @@ def test_projection_day_literal(bound_reference_timestamp: BoundReference) -> No
     ) == EqualTo(term="name", literal=19)
 
 
+def test_projection_timestamp_ns() -> None:
+    term = BoundReference(
+        field=NestedField(1, "field", TimestampNanoType(), required=False), accessor=Accessor(position=0, inner=None)
+    )
+    # Midnight of 2022-11-06, so one nanosecond earlier is in the previous day and hour
+    midnight = TimestampNanoLiteral(1667692800_000_000_000)
+
+    for transform, ordinal in [(DayTransform(), 19302), (HourTransform(), 463248)]:
+        assert transform.project("name", BoundEqualTo(term, midnight)) == EqualTo("name", ordinal)
+        assert transform.project("name", BoundLessThan(term, midnight)) == LessThanOrEqual("name", ordinal - 1)
+        assert transform.project("name", BoundLessThanOrEqual(term, midnight)) == LessThanOrEqual("name", ordinal)
+        assert transform.project("name", BoundGreaterThan(term, midnight.decrement())) == GreaterThanOrEqual("name", ordinal)
+        assert transform.strict_project("name", BoundGreaterThanOrEqual(term, midnight)) == GreaterThan("name", ordinal - 1)
+        assert transform.strict_project("name", BoundLessThan(term, midnight)) == LessThan("name", ordinal)
+
+
 def test_projection_day_set_same_day(bound_reference_timestamp: BoundReference) -> None:
     assert DayTransform().project(
         "name",
@@ -1024,6 +1077,27 @@ def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) ->
             Decimal("19.24"),
             Decimal("18.14999999999999857891452847979962825775146484374"),
         },
+    )
+
+
+def test_projection_truncate_int_overflow_equal(bound_reference_int: BoundReference) -> None:
+    value = literal(-(2**31)).to(IntegerType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_int, literal=value)) == EqualTo(
+        term="name", literal=2147483296
+    )
+
+
+def test_projection_truncate_int_overflow_in(bound_reference_int: BoundReference) -> None:
+    literals = {literal(-(2**31)).to(IntegerType()), literal(5).to(IntegerType())}
+    assert TruncateTransform(1000).project("name", BoundIn(term=bound_reference_int, literals=literals)) == In(
+        term="name", literals={2147483296, 0}
+    )
+
+
+def test_projection_truncate_long_overflow_equal(bound_reference_long: BoundReference) -> None:
+    value = literal(-(2**63)).to(LongType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_long, literal=value)) == EqualTo(
+        term="name", literal=9223372036854775616
     )
 
 
@@ -1643,11 +1717,20 @@ def test_to_partition_representation_timestamps(source_type: PrimitiveType, valu
     assert _to_partition_representation(source_type, value) == expected
 
 
+def test_to_partition_representation_time() -> None:
+    assert _to_partition_representation(TimeType(), None) is None
+    assert _to_partition_representation(TimeType(), time(22, 31, 8)) == 81068000000
+    # The bucket transform returns an int, which is already the partition representation
+    assert _to_partition_representation(TimeType(), 3) == 3
+
+
 def test_to_partition_representation_unrecognized_type_raises() -> None:
     with pytest.raises(ValueError, match="Type not recognized"):
         _to_partition_representation(TimestampType(), "not-a-datetime-or-int")
     with pytest.raises(ValueError, match="Type not recognized"):
         _to_partition_representation(TimestampNanoType(), "not-a-datetime-or-int")
+    with pytest.raises(ValueError, match="Type not recognized"):
+        _to_partition_representation(TimeType(), "not-a-time-or-int")
 
 
 @pytest.mark.parametrize(
@@ -1701,6 +1784,38 @@ def test_bucket_pyarrow_transforms(
     assert expected == transform.pyarrow_transform(source_type)(input_arr)
 
 
+@pytest.mark.parametrize(
+    "transform, source_type, plain",
+    [
+        pytest.param(IdentityTransform(), StringType(), pa.array(["a", "b", None]), id="identity"),
+        pytest.param(VoidTransform(), StringType(), pa.array(["a", "b", None]), id="void"),
+        pytest.param(BucketTransform(num_buckets=8), StringType(), pa.array(["a", "b", None]), id="bucket"),
+        pytest.param(TruncateTransform(width=2), StringType(), pa.array(["abc", "def", None]), id="truncate"),
+        pytest.param(YearTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="year"),
+        pytest.param(MonthTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="month"),
+        pytest.param(DayTransform(), DateType(), pa.array([date(2020, 1, 1), date(2021, 6, 1), None]), id="day"),
+        pytest.param(
+            HourTransform(),
+            TimestampType(),
+            pa.array([datetime(2020, 1, 1), datetime(2021, 6, 1), None]),
+            id="hour",
+        ),
+    ],
+)
+def test_pyarrow_transform_decodes_dictionary_arrays(
+    transform: Transform[Any, Any], source_type: PrimitiveType, plain: pa.Array
+) -> None:
+    transform_func = transform.pyarrow_transform(source_type)
+    encoded = plain.dictionary_encode()
+
+    assert transform_func(encoded).to_pylist() == transform_func(plain).to_pylist()
+
+    chunked_plain = pa.chunked_array([plain.slice(0, 1), plain.slice(1)])
+    chunked_encoded = pa.chunked_array([chunk.dictionary_encode() for chunk in chunked_plain.iterchunks()])
+
+    assert transform_func(chunked_encoded).to_pylist() == transform_func(chunked_plain).to_pylist()
+
+
 def test_bucket_pyarrow_void_transform() -> None:
     input_arr = pa.chunked_array([pa.array([1, 2], type=pa.int32()), pa.array([3, 4], type=pa.int32())])
     output_arr = pa.array([None, None, None, None], type=pa.int32())
@@ -1728,7 +1843,7 @@ def test_truncate_pyarrow_transforms(
     "transform", [BucketTransform(num_buckets=5), TruncateTransform(width=5), YearTransform(), MonthTransform(), DayTransform()]
 )
 def test_calling_pyarrow_transform_without_pyiceberg_core_installed_correctly_raises_not_imported_error(
-    transform, mocker: MockFixture
+    transform: Transform[Any, Any], mocker: MockFixture
 ) -> None:
     mocker.patch.dict("sys.modules", {"pyiceberg_core": None})
 

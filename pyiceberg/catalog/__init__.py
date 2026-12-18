@@ -28,6 +28,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -68,17 +69,16 @@ from pyiceberg.typedef import (
     RecursiveDict,
     TableVersion,
 )
-from pyiceberg.utils.config import Config, merge_config
+from pyiceberg.utils.config import Config, get_env_config, merge_config
 from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
 if TYPE_CHECKING:
+    import boto3
     import pyarrow as pa
 
 logger = logging.getLogger(__name__)
-
-_ENV_CONFIG = Config()
 
 TOKEN = "token"
 TYPE = "type"
@@ -97,6 +97,54 @@ LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
 BOTOCORE_SESSION = "botocore_session"
 
+DEFAULT_ROLE_SESSION_NAME = "pyiceberg"
+
+
+def _get_aws_session_with_assumed_role(
+    session: boto3.Session,
+    role_arn: str,
+    role_session_name: str | None,
+    region_name: str | None,
+) -> boto3.Session:
+    """Return a boto3 session whose credentials come from assuming an IAM role via STS.
+
+    This mirrors the assume-role behavior already available for the S3 FileIO (``client.role-arn`` /
+    ``client.role-session-name``) so that the AWS catalog clients (Glue, DynamoDB) can honor the same
+    properties. The role is assumed on first use and again before the temporary credentials expire,
+    so a long-lived catalog keeps working past the role session duration.
+
+    Args:
+        session: The base boto3 session whose credentials are used to call STS.
+        role_arn: The ARN of the role to assume.
+        role_session_name: An identifier for the assumed-role session. Defaults to ``pyiceberg``.
+        region_name: The region for the returned session.
+
+    Returns:
+        A new boto3 session authenticated with refreshable assumed-role credentials.
+    """
+    import boto3
+    import botocore.session
+    from botocore.credentials import AssumeRoleCredentialFetcher, DeferredRefreshableCredentials
+
+    source_credentials = session.get_credentials()
+    if source_credentials is None:
+        raise ValueError(f"No AWS credentials found to assume role {role_arn}")
+
+    fetcher = AssumeRoleCredentialFetcher(
+        client_creator=session.client,
+        source_credentials=source_credentials,
+        role_arn=role_arn,
+        extra_args={"RoleSessionName": role_session_name or DEFAULT_ROLE_SESSION_NAME},
+    )
+    botocore_session = botocore.session.Session()
+    # botocore has no public setter for refreshable credentials on a session.
+    botocore_session._credentials = DeferredRefreshableCredentials(
+        refresh_using=fetcher.fetch_credentials,
+        method="assume-role",
+    )
+    return boto3.Session(botocore_session=botocore_session, region_name=region_name)
+
+
 TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     r"""
     (\d+)              # version number
@@ -104,6 +152,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     ([\w-]{36})        # UUID (36 characters, including hyphens)
     (?:\.\w+)?         # optional codec name
     \.metadata\.json   # file extension
+    (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
     re.X,
 )
@@ -246,23 +295,24 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         ValueError: Raises a ValueError in case properties are missing or malformed,
             or if it could not determine the catalog based on the properties.
     """
+    env_config = get_env_config()
     if name is None:
-        name = _ENV_CONFIG.get_default_catalog_name()
+        name = env_config.get_default_catalog_name()
 
-    env = _ENV_CONFIG.get_catalog_config(name)
+    env = env_config.get_catalog_config(name)
     conf: RecursiveDict = merge_config(env or {}, cast(RecursiveDict, properties))
 
     catalog_type: CatalogType | None
     provided_catalog_type = conf.get(TYPE)
 
-    if catalog_impl := properties.get(PY_CATALOG_IMPL):
+    if catalog_impl := conf.get(PY_CATALOG_IMPL):
         if provided_catalog_type:
             raise ValueError(
                 "Must not set both catalog type and py-catalog-impl configurations, "
                 f"but found type {provided_catalog_type} and py-catalog-impl {catalog_impl}"
             )
 
-        if catalog := _import_catalog(name, catalog_impl, properties):
+        if catalog := _import_catalog(name, cast(str, catalog_impl), cast(dict[str, str], conf)):
             logger.info("Loaded Catalog: %s", catalog_impl)
             return catalog
         else:
@@ -282,7 +332,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
 
 def list_catalogs() -> list[str]:
-    return _ENV_CONFIG.get_known_catalogs()
+    return get_env_config().get_known_catalogs()
 
 
 def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
@@ -298,6 +348,10 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
     for file in files_to_delete:
         try:
             io.delete(file)
+        except FileNotFoundError:
+            # The file is already gone, for example because a REST catalog server removed it
+            # during the commit. The desired end state is reached, so don't warn about it.
+            logger.debug(f"{file_type.capitalize()} file {file} was already deleted")
         except OSError:
             logger.warning(f"Failed to delete {file_type} file {file}", exc_info=logger.isEnabledFor(logging.DEBUG))
 
@@ -414,6 +468,9 @@ class Catalog(ABC):
 
         Returns:
             CreateTableTransaction: createTableTransaction instance.
+
+        Raises:
+            TableAlreadyExistsError: If a table with the name already exists.
         """
 
     def create_table_if_not_exists(
@@ -744,6 +801,20 @@ class Catalog(ABC):
             ViewAlreadyExistsError: If a view with the name already exists.
         """
 
+    @abstractmethod
+    def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
+        """Rename a fully qualified view name.
+
+        Args:
+            from_identifier (str | Identifier): Existing view identifier.
+            to_identifier (str | Identifier): New view identifier.
+
+        Raises:
+            NoSuchViewError: If a view with the name does not exist.
+            ViewAlreadyExistsError: If a table or view with the target name already exists.
+            NoSuchNamespaceError: If the source or destination namespace does not exist.
+        """
+
     @staticmethod
     def identifier_to_tuple(identifier: str | Identifier) -> Identifier:
         """Parse an identifier to a tuple.
@@ -891,11 +962,11 @@ class Catalog(ABC):
         Default implementation does nothing. Override in subclasses that need cleanup.
         """
 
-    def __enter__(self) -> Catalog:
+    def __enter__(self) -> Self:
         """Enter the context manager.
 
         Returns:
-            Catalog: The catalog instance.
+            Self: The catalog instance.
         """
         return self
 
@@ -932,6 +1003,8 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
         )
@@ -963,19 +1036,22 @@ class MetastoreCatalog(Catalog, ABC):
     @override
     def purge_table(self, identifier: str | Identifier) -> None:
         table = self.load_table(identifier)
+        encryption_manager = table.encryption_manager
         self.drop_table(identifier)
         io = load_file_io(self.properties, table.metadata_location)
         metadata = table.metadata
         manifest_lists_to_delete = set()
         manifests_to_delete: list[ManifestFile] = []
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io)
+            manifests_to_delete += snapshot.manifests(io, encryption_manager)
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
         prev_metadata_files = {log.metadata_file for log in metadata.metadata_log}
 
-        delete_data_files(io, manifests_to_delete)
+        # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
+        if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
+            delete_data_files(io, manifests_to_delete)
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
@@ -1053,9 +1129,12 @@ class MetastoreCatalog(Catalog, ABC):
             metadata_location=current_table.metadata_location if current_table else None,
         )
 
-        new_metadata_version = self._parse_metadata_version(current_table.metadata_location) + 1 if current_table else 0
-        provider = load_location_provider(updated_metadata.location, updated_metadata.properties)
-        new_metadata_location = provider.new_table_metadata_file_location(new_metadata_version)
+        if current_table and updated_metadata == current_table.metadata:
+            new_metadata_location = current_table.metadata_location
+        else:
+            new_metadata_version = self._parse_metadata_version(current_table.metadata_location) + 1 if current_table else 0
+            provider = load_location_provider(updated_metadata.location, updated_metadata.properties)
+            new_metadata_location = provider.new_table_metadata_file_location(new_metadata_version)
 
         return StagedTable(
             identifier=table_identifier,
@@ -1124,7 +1203,8 @@ class MetastoreCatalog(Catalog, ABC):
 
     @staticmethod
     def _write_metadata(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path))
+        # New metadata locations are unique (the file name includes a random UUID), so skip the existence check.
+        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
 
     @staticmethod
     def _parse_metadata_version(metadata_location: str) -> int:

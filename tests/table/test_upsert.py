@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Generator
 from datetime import datetime
 from pathlib import PosixPath
 
@@ -24,24 +25,25 @@ from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, UpsertResult
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.upsert_util import create_match_filter
+from pyiceberg.table.upsert_util import create_match_filter, get_rows_to_update
 from pyiceberg.transforms import DayTransform
 from pyiceberg.types import IntegerType, NestedField, StringType, StructType, TimestampType
 from tests.catalog.test_base import InMemoryCatalog
 
 
 @pytest.fixture
-def catalog(tmp_path: PosixPath) -> InMemoryCatalog:
+def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     catalog = InMemoryCatalog("test.in_memory.catalog", warehouse=tmp_path.absolute().as_posix())
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 def _drop_table(catalog: Catalog, identifier: str) -> None:
@@ -674,6 +676,51 @@ def test_upsert_with_struct_field_as_join_key(catalog: Catalog) -> None:
         _ = tbl.upsert(update_data, join_cols=["nested_type"])
 
 
+def test_create_match_filter_null_keys() -> None:
+    single = pa.table({"k": pa.array(["a", None], type=pa.string())})
+    assert create_match_filter(single, ["k"]) == Or(IsNull("k"), In("k", ["a"]))
+    assert create_match_filter(pa.table({"k": pa.array([None], type=pa.string())}), ["k"]) == IsNull("k")
+
+    composite = pa.table({"k": pa.array([None], type=pa.string()), "j": [1]})
+    assert create_match_filter(composite, ["k", "j"]) == And(IsNull("k"), EqualTo("j", 1))
+
+
+def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_null_join_keys"
+    _drop_table(catalog, identifier)
+
+    schema = pa.schema([("k", pa.string()), ("j", pa.int64()), ("v", pa.int64())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": None, "j": 2, "v": 2}], schema=schema))
+
+    def rows() -> list[dict[str, object]]:
+        return sorted(table.scan().to_arrow().to_pylist(), key=lambda r: (str(r["k"]), str(r["j"])))
+
+    # single join column: the null key matches and is updated
+    result = table.upsert(pa.Table.from_pylist([{"k": None, "j": 2, "v": 9}], schema=schema), join_cols=["k"])
+    assert (result.rows_updated, result.rows_inserted) == (1, 0)
+
+    # composite key with a null part: unchanged row is skipped, new key is inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": "b", "j": None, "v": 3}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (0, 1)
+
+    # a new null key next to a matched key must still be inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 4}, {"k": None, "j": None, "v": 5}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+    assert rows() == [
+        {"k": None, "j": 2, "v": 9},
+        {"k": None, "j": None, "v": 5},
+        {"k": "a", "j": None, "v": 4},
+        {"k": "b", "j": None, "v": 3},
+    ]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)
@@ -927,3 +974,31 @@ def test_upsert_snapshot_properties(catalog: Catalog) -> None:
     for snapshot in snapshots[initial_snapshot_count:]:
         assert snapshot.summary is not None
         assert snapshot.summary.additional_properties.get("test_prop") == "test_value"
+
+
+def test_get_rows_to_update_returns_changed_rows() -> None:
+    source = pa.table({"pk": [1, 2, 3], "value": [10, 20, 30]})
+    target = pa.table({"pk": [1, 2, 3], "value": [10, 21, 30]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [20]}
+
+
+def test_get_rows_to_update_returns_a_row_once() -> None:
+    source = pa.table({"pk": [1], "a": [1], "b": [2]})
+    target = pa.table({"pk": [1], "a": [9], "b": [9]})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [1], "a": [1], "b": [2]}
+
+
+def test_get_rows_to_update_treats_nulls_as_equal() -> None:
+    source = pa.table({"pk": [1, 2], "value": pa.array([None, 1], type=pa.int64())})
+    target = pa.table({"pk": [1, 2], "value": pa.array([None, 2], type=pa.int64())})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [1]}
+
+
+def test_get_rows_to_update_compares_nested_values() -> None:
+    source = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 2}])})
+    target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}

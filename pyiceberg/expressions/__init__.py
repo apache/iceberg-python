@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import builtins
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
@@ -221,6 +222,7 @@ class BoundReference(BoundTerm):
 
         Args:
             struct (StructProtocol): A row object that abides by the StructProtocol and returns values given a position.
+
         Returns:
             Any: The value at the referenced field's position in `struct`.
         """
@@ -340,7 +342,8 @@ class And(BooleanExpression):
         # De Morgan's law: not (A and B) = (not A) or (not B)
         return Or(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> And:
+    # The And constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the And expression."""
         return And(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -391,7 +394,8 @@ class Or(BooleanExpression):
         # De Morgan's law: not (A or B) = (not A) and (not B)
         return And(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Or:
+    # The Or constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Or expression."""
         return Or(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -437,7 +441,8 @@ class Not(BooleanExpression):
         """Transform the Expression into its negated version."""
         return self.child
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Not:
+    # The Not constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Not expression."""
         return Not(copy.deepcopy(self.child, memo))
 
@@ -542,7 +547,7 @@ class UnaryPredicate(UnboundPredicate, ABC):
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundUnaryPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
         bound_type = self.as_bound
-        return bound_type(bound_term)  # type: ignore[misc]
+        return bound_type(term=bound_term)
 
     def __repr__(self) -> str:
         """Return the string representation of the UnaryPredicate class."""
@@ -550,7 +555,7 @@ class UnaryPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundUnaryPredicate]: ...  # type: ignore
+    def as_bound(self) -> builtins.type[BoundUnaryPredicate]: ...
 
 
 class BoundUnaryPredicate(BoundPredicate, ABC):
@@ -573,7 +578,7 @@ class BoundIsNull(BoundUnaryPredicate):
             return AlwaysFalse()
         return super().__new__(cls)
 
-    def __invert__(self) -> BoundNotNull:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotNull(self.term)
 
@@ -588,7 +593,7 @@ class BoundNotNull(BoundUnaryPredicate):
             return AlwaysTrue()
         return super().__new__(cls)
 
-    def __invert__(self) -> BoundIsNull:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIsNull(self.term)
 
@@ -608,7 +613,7 @@ class IsNull(UnaryPredicate):
         return NotNull(self.term)
 
     @property
-    def as_bound(self) -> type[BoundIsNull]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIsNull]:
         return BoundIsNull
 
 
@@ -623,7 +628,7 @@ class NotNull(UnaryPredicate):
         return IsNull(self.term)
 
     @property
-    def as_bound(self) -> type[BoundNotNull]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotNull]:
         return BoundNotNull
 
 
@@ -634,7 +639,7 @@ class BoundIsNaN(BoundUnaryPredicate):
             return super().__new__(cls)
         return AlwaysFalse()
 
-    def __invert__(self) -> BoundNotNaN:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotNaN(self.term)
 
@@ -650,7 +655,7 @@ class BoundNotNaN(BoundUnaryPredicate):
             return super().__new__(cls)
         return AlwaysTrue()
 
-    def __invert__(self) -> BoundIsNaN:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIsNaN(self.term)
 
@@ -670,7 +675,7 @@ class IsNaN(UnaryPredicate):
         return NotNaN(self.term)
 
     @property
-    def as_bound(self) -> type[BoundIsNaN]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIsNaN]:
         return BoundIsNaN
 
 
@@ -685,7 +690,7 @@ class NotNaN(UnaryPredicate):
         return IsNaN(self.term)
 
     @property
-    def as_bound(self) -> type[BoundNotNaN]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotNaN]:
         return BoundNotNaN
 
 
@@ -709,8 +714,11 @@ class SetPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundSetPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
-        literal_set = self.literals
-        return self.as_bound(bound_term, {lit.to(bound_term.ref().field.field_type) for lit in literal_set})  # type: ignore
+        field_type = bound_term.ref().field.field_type
+        # Drop AboveMax/BelowMin before building the set: sentinels carry the
+        # type max/min as their value and compare equal to the real max/min.
+        converted = (lit.to(field_type) for lit in self.literals)
+        return self.as_bound(bound_term, {lit for lit in converted if not isinstance(lit, (AboveMax, BelowMin))})
 
     def __str__(self) -> str:
         """Return the string representation of the SetPredicate class."""
@@ -734,7 +742,7 @@ class SetPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundSetPredicate]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundSetPredicate]:
         return BoundSetPredicate
 
 
@@ -784,7 +792,7 @@ class BoundIn(BoundSetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> BoundNotIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundNotIn(self.term, self.literals)
 
@@ -811,7 +819,7 @@ class BoundNotIn(BoundSetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> BoundIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return BoundIn(self.term, self.literals)
 
@@ -830,7 +838,7 @@ class In(SetPredicate):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> In:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -846,12 +854,12 @@ class In(SetPredicate):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> NotIn:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return NotIn(self.term, self.literals)
 
     @property
-    def as_bound(self) -> type[BoundIn]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIn]:
         return BoundIn
 
 
@@ -865,7 +873,7 @@ class NotIn(SetPredicate, ABC):
 
     def __new__(  # pylint: disable=W0221
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
-    ) -> NotIn:
+    ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
@@ -881,12 +889,12 @@ class NotIn(SetPredicate, ABC):
         else:
             return super().__new__(cls)
 
-    def __invert__(self) -> In:
+    def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
         return In(self.term, self.literals)
 
     @property
-    def as_bound(self) -> type[BoundNotIn]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotIn]:
         return BoundNotIn
 
 
@@ -906,7 +914,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
     def literal(self) -> LiteralValue:
         return self.value
 
-    def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundLiteralPredicate:
+    def bind(self, schema: Schema, case_sensitive: bool = True) -> BooleanExpression:
         bound_term = self.term.bind(schema, case_sensitive)
         lit = self.literal.to(bound_term.ref().field.field_type)
 
@@ -915,13 +923,17 @@ class LiteralPredicate(UnboundPredicate, ABC):
                 return AlwaysTrue()
             elif isinstance(self, (GreaterThan, GreaterThanOrEqual, EqualTo)):
                 return AlwaysFalse()
+            else:
+                raise ValueError(f"Cannot bind {type(self).__name__} with AboveMax literal")
         elif isinstance(lit, BelowMin):
             if isinstance(self, (GreaterThan, GreaterThanOrEqual, NotEqualTo)):
                 return AlwaysTrue()
             elif isinstance(self, (LessThan, LessThanOrEqual, EqualTo)):
                 return AlwaysFalse()
+            else:
+                raise ValueError(f"Cannot bind {type(self).__name__} with BelowMin literal")
 
-        return self.as_bound(bound_term, lit)  # type: ignore
+        return self.as_bound(bound_term, lit)
 
     def __eq__(self, other: Any) -> bool:
         """Return the equality of two instances of the LiteralPredicate class."""
@@ -939,7 +951,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundLiteralPredicate]: ...  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLiteralPredicate]: ...
 
 
 class BoundLiteralPredicate(BoundPredicate, ABC):
@@ -1058,7 +1070,7 @@ class EqualTo(LiteralPredicate):
         return NotEqualTo(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundEqualTo]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundEqualTo]:
         return BoundEqualTo
 
 
@@ -1073,7 +1085,7 @@ class NotEqualTo(LiteralPredicate):
         return EqualTo(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundNotEqualTo]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotEqualTo]:
         return BoundNotEqualTo
 
 
@@ -1088,7 +1100,7 @@ class LessThan(LiteralPredicate):
         return GreaterThanOrEqual(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundLessThan]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLessThan]:
         return BoundLessThan
 
 
@@ -1103,7 +1115,7 @@ class GreaterThanOrEqual(LiteralPredicate):
         return LessThan(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundGreaterThanOrEqual]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundGreaterThanOrEqual]:
         return BoundGreaterThanOrEqual
 
 
@@ -1118,7 +1130,7 @@ class GreaterThan(LiteralPredicate):
         return LessThanOrEqual(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundGreaterThan]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundGreaterThan]:
         return BoundGreaterThan
 
 
@@ -1133,7 +1145,7 @@ class LessThanOrEqual(LiteralPredicate):
         return GreaterThan(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundLessThanOrEqual]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLessThanOrEqual]:
         return BoundLessThanOrEqual
 
 
@@ -1148,7 +1160,7 @@ class StartsWith(LiteralPredicate):
         return NotStartsWith(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundStartsWith]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundStartsWith]:
         return BoundStartsWith
 
 
@@ -1163,5 +1175,5 @@ class NotStartsWith(LiteralPredicate):
         return StartsWith(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundNotStartsWith]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotStartsWith]:
         return BoundNotStartsWith

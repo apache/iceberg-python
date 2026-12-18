@@ -27,7 +27,8 @@ Run with: uv run pytest tests/benchmark/test_memory_benchmark.py -v -s -m benchm
 
 import gc
 import tracemalloc
-from datetime import datetime, timezone
+from collections.abc import Generator
+from datetime import UTC, datetime
 
 import pyarrow as pa
 import pytest
@@ -45,8 +46,8 @@ def generate_test_dataframe() -> pa.Table:
         {
             "event_type": ["playback"] * n_rows,
             "event_origin": ["origin1"] * n_rows,
-            "event_send_at": [datetime.now(timezone.utc)] * n_rows,
-            "event_saved_at": [datetime.now(timezone.utc)] * n_rows,
+            "event_send_at": [datetime.now(UTC)] * n_rows,
+            "event_saved_at": [datetime.now(UTC)] * n_rows,
             "id": list(range(n_rows)),
             "reference_id": [f"ref-{i}" for i in range(n_rows)],
         }
@@ -54,12 +55,13 @@ def generate_test_dataframe() -> pa.Table:
 
 
 @pytest.fixture
-def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> InMemoryCatalog:
+def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> Generator[InMemoryCatalog, None, None]:
     """Create an in-memory catalog for memory testing."""
     warehouse_path = str(tmp_path_factory.mktemp("warehouse"))
     catalog = InMemoryCatalog("memory_test", warehouse=f"file://{warehouse_path}")
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 @pytest.fixture(autouse=True)

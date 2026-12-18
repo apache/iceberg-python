@@ -39,6 +39,7 @@ from pyiceberg.catalog import (
     TABLE_TYPE,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    _get_aws_session_with_assumed_role,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -50,10 +51,20 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
-from pyiceberg.io import AWS_ACCESS_KEY_ID, AWS_PROFILE_NAME, AWS_REGION, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, FileIO
+from pyiceberg.io import (
+    AWS_ACCESS_KEY_ID,
+    AWS_ASSUME_ROLE_ARN,
+    AWS_ASSUME_ROLE_SESSION_NAME,
+    AWS_PROFILE_NAME,
+    AWS_REGION,
+    AWS_ROLE_ARN,
+    AWS_ROLE_SESSION_NAME,
+    AWS_SECRET_ACCESS_KEY,
+    AWS_SESSION_TOKEN,
+)
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema, SchemaVisitor, visit
-from pyiceberg.serializers import FromInputFile, ToOutputFile
+from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
     Table,
@@ -120,6 +131,10 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
 
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
+GLUE_DESCRIPTION = "comment"
+GLUE_DESCRIPTION_LEGACY = "Description"
+
 ICEBERG_FIELD_ID = "iceberg.field.id"
 ICEBERG_FIELD_OPTIONAL = "iceberg.field.optional"
 ICEBERG_FIELD_CURRENT = "iceberg.field.current"
@@ -131,6 +146,8 @@ GLUE_REGION = "glue.region"
 GLUE_ACCESS_KEY_ID = "glue.access-key-id"
 GLUE_SECRET_ACCESS_KEY = "glue.secret-access-key"
 GLUE_SESSION_TOKEN = "glue.session-token"
+GLUE_ROLE_ARN = "glue.role-arn"
+GLUE_ROLE_SESSION_NAME = "glue.role-session-name"
 GLUE_MAX_RETRIES = "glue.max-retries"
 GLUE_RETRY_MODE = "glue.retry-mode"
 GLUE_CONNECTION_S3_TABLES = "aws:s3tables"
@@ -147,15 +164,22 @@ def _construct_parameters(
     glue_table: Optional["TableTypeDef"] = None,
     prev_metadata_location: str | None = None,
     metadata_properties: Properties | None = None,
+    prev_metadata_properties: Properties | None = None,
 ) -> Properties:
     new_parameters = glue_table.get("Parameters", {}) if glue_table else {}
+    if prev_metadata_properties:
+        for key in prev_metadata_properties:
+            if not metadata_properties or key not in metadata_properties:
+                new_parameters.pop(key, None)
     new_parameters.update({TABLE_TYPE: ICEBERG.upper(), METADATA_LOCATION: metadata_location})
     if prev_metadata_location:
         new_parameters[PREVIOUS_METADATA_LOCATION] = prev_metadata_location
 
     if metadata_properties:
         for key, value in metadata_properties.items():
-            new_parameters[key] = str(value)
+            # Reserved parameters are managed by the catalog and must not be overwritten by table properties
+            if key not in (TABLE_TYPE, METADATA_LOCATION, PREVIOUS_METADATA_LOCATION):
+                new_parameters[key] = str(value)
 
     return new_parameters
 
@@ -201,8 +225,14 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
         return GLUE_PRIMITIVE_TYPES[primitive_type]
 
 
-def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
+def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = None) -> list["ColumnTypeDef"]:
     results: dict[str, ColumnTypeDef] = {}
+    # Keep comments set on the Glue columns, as Java's IcebergToGlueConverter does
+    glue_comments = {
+        column["Name"]: column["Comment"]
+        for column in (glue_table or {}).get("StorageDescriptor", {}).get("Columns", [])
+        if "Comment" in column
+    }
 
     def _append_to_results(field: NestedField, is_current: bool) -> None:
         if field.name in results:
@@ -222,6 +252,8 @@ def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
         )
         if field.doc:
             results[field.name]["Comment"] = field.doc
+        elif field.name in glue_comments:
+            results[field.name]["Comment"] = glue_comments[field.name]
 
     if current_schema := metadata.schema_by_id(metadata.current_schema_id):
         for field in current_schema.columns:
@@ -243,21 +275,44 @@ def _construct_table_input(
     metadata: TableMetadata,
     glue_table: Optional["TableTypeDef"] = None,
     prev_metadata_location: str | None = None,
+    prev_metadata_properties: Properties | None = None,
 ) -> "TableInputTypeDef":
     table_input: TableInputTypeDef = {
         "Name": table_name,
         "TableType": EXTERNAL_TABLE,
-        "Parameters": _construct_parameters(metadata_location, glue_table, prev_metadata_location, properties),
+        "Parameters": _construct_parameters(
+            metadata_location=metadata_location,
+            glue_table=glue_table,
+            prev_metadata_location=prev_metadata_location,
+            metadata_properties=properties,
+            prev_metadata_properties=prev_metadata_properties,
+        ),
         "StorageDescriptor": {
-            "Columns": _to_columns(metadata),
+            "Columns": _to_columns(metadata, glue_table),
             "Location": metadata.location,
         },
     }
 
-    if "Description" in properties:
-        table_input["Description"] = properties["Description"]
+    if (description := _description_from_properties(properties)) is not None:
+        table_input["Description"] = description
 
     return table_input
+
+
+def _description_from_properties(properties: Properties) -> str | None:
+    if GLUE_DESCRIPTION in properties:
+        return properties[GLUE_DESCRIPTION]
+    return properties.get(GLUE_DESCRIPTION_LEGACY)
+
+
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
+        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
+            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -287,10 +342,12 @@ def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef"
 
 def _construct_database_input(database_name: str, properties: Properties) -> "DatabaseInputTypeDef":
     database_input: DatabaseInputTypeDef = {"Name": database_name}
+    if (description := _description_from_properties(properties)) is not None:
+        database_input["Description"] = description
     parameters = {}
     for k, v in properties.items():
-        if k == "Description":
-            database_input["Description"] = v
+        if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
+            continue
         elif k == LOCATION:
             database_input["LocationUri"] = v
         else:
@@ -335,14 +392,24 @@ class GlueCatalog(MetastoreCatalog):
         else:
             retry_mode_prop_value = get_first_property_value(properties, GLUE_RETRY_MODE)
 
+            region_name = get_first_property_value(properties, GLUE_REGION, AWS_REGION)
             session = boto3.Session(
                 profile_name=get_first_property_value(properties, GLUE_PROFILE_NAME, AWS_PROFILE_NAME),
-                region_name=get_first_property_value(properties, GLUE_REGION, AWS_REGION),
+                region_name=region_name,
                 botocore_session=properties.get(BOTOCORE_SESSION),
                 aws_access_key_id=get_first_property_value(properties, GLUE_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
                 aws_secret_access_key=get_first_property_value(properties, GLUE_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
                 aws_session_token=get_first_property_value(properties, GLUE_SESSION_TOKEN, AWS_SESSION_TOKEN),
             )
+            if role_arn := get_first_property_value(properties, GLUE_ROLE_ARN, AWS_ASSUME_ROLE_ARN, AWS_ROLE_ARN):
+                session = _get_aws_session_with_assumed_role(
+                    session=session,
+                    role_arn=role_arn,
+                    role_session_name=get_first_property_value(
+                        properties, GLUE_ROLE_SESSION_NAME, AWS_ASSUME_ROLE_SESSION_NAME, AWS_ROLE_SESSION_NAME
+                    ),
+                    region_name=region_name,
+                )
             self.glue: GlueClient = session.client(
                 "glue",
                 endpoint_url=properties.get(GLUE_CATALOG_ENDPOINT),
@@ -444,10 +511,6 @@ class GlueCatalog(MetastoreCatalog):
         federated = database.get("FederatedDatabase", {})
         return federated.get("ConnectionType", "") == GLUE_CONNECTION_S3_TABLES
 
-    @staticmethod
-    def _write_metadata_no_exist_check(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
-
     def _create_table_s3tables(
         self,
         identifier: str | Identifier,
@@ -506,9 +569,10 @@ class GlueCatalog(MetastoreCatalog):
             )
 
             # Write metadata and update the Glue table with the metadata pointer.
-            # Skip the exist check before writing; S3 Tables doesn't support ListObjectsV2.
-            self._write_metadata_no_exist_check(staged_table.metadata, staged_table.io, staged_table.metadata_location)
-            table_input = _construct_table_input(table_name, staged_table.metadata_location, properties, staged_table.metadata)
+            self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
+            table_input = _construct_table_input(
+                table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
+            )
             version_id = glue_table.get("VersionId")
             if not version_id:
                 raise CommitFailedException(
@@ -592,7 +656,9 @@ class GlueCatalog(MetastoreCatalog):
         )
 
         self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
-        table_input = _construct_table_input(table_name, staged_table.metadata_location, properties, staged_table.metadata)
+        table_input = _construct_table_input(
+            table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
+        )
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
 
         return Table(
@@ -667,11 +733,7 @@ class GlueCatalog(MetastoreCatalog):
         if current_table and updated_staged_table.metadata == current_table.metadata:
             # no changes, do nothing
             return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
-        # S3 Tables managed storage doesn't support ListObjectsV2, so skip the exist check.
-        write_metadata = (
-            self._write_metadata_no_exist_check if self._is_s3tables_database(database_name) else self._write_metadata
-        )
-        write_metadata(
+        self._write_metadata(
             metadata=updated_staged_table.metadata,
             io=updated_staged_table.io,
             metadata_path=updated_staged_table.metadata_location,
@@ -693,6 +755,7 @@ class GlueCatalog(MetastoreCatalog):
                 metadata=updated_staged_table.metadata,
                 glue_table=current_glue_table,
                 prev_metadata_location=current_table.metadata_location,
+                prev_metadata_properties=current_table.properties,
             )
             self._update_glue_table(
                 database_name=database_name,
@@ -940,8 +1003,9 @@ class GlueCatalog(MetastoreCatalog):
         properties = dict(database.get("Parameters", {}))
         if "LocationUri" in database:
             properties["location"] = database["LocationUri"]
+        # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
-            properties["Description"] = database["Description"]
+            properties[GLUE_DESCRIPTION] = database["Description"]
 
         return properties
 
@@ -959,8 +1023,10 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )
@@ -999,6 +1065,10 @@ class GlueCatalog(MetastoreCatalog):
 
     @override
     def load_view(self, identifier: str | Identifier) -> View:
+        raise NotImplementedError
+
+    @override
+    def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
         raise NotImplementedError
 
     @staticmethod

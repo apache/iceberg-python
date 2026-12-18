@@ -33,29 +33,34 @@ You can pass the path to the Catalog using `--uri` and `--credential`. For REST 
 Usage: pyiceberg [OPTIONS] COMMAND [ARGS]...
 
 Options:
+  --version                       Show the version and exit.
   --catalog TEXT
   --verbose BOOLEAN
   --output [text|json]
+  --log-level [debug|info|warning|error|critical]
+                                  Set the logging level
   --ugi TEXT
   --uri TEXT
   --credential TEXT
   --warehouse TEXT
-  --help                Show this message and exit.
+  --help                          Show this message and exit.
 
 Commands:
-  create      Operation to create a namespace.
-  describe    Describe a namespace or a table.
-  drop        Operations to drop a namespace or table.
-  files       List all the files of the table.
-  list        List tables or namespaces.
-  list-refs   List all the refs in the provided table.
-  location    Return the location of the table.
-  properties  Properties on tables/namespaces.
-  rename      Rename a table.
-  schema      Get the schema of the table.
-  spec        Return the partition spec of the table.
-  uuid        Return the UUID of the table.
-  version     Print pyiceberg version.
+  create            Operation to create a namespace.
+  describe          Describe a namespace, a table, or a view.
+  drop              Operations to drop a namespace or table.
+  expire-snapshots  Expire snapshots on a table.
+  files             List all the files of the table.
+  list              List tables or namespaces.
+  list-refs         List all the refs in the provided table.
+  list-views        List all views in a namespace.
+  location          Return the location of the table.
+  properties        Properties on tables/namespaces.
+  rename            Rename a table.
+  schema            Get the schema of the table.
+  spec              Return the partition spec of the table.
+  uuid              Return the UUID of the table.
+  version           Print the installed pyiceberg package version.
 ```
 
 This example assumes that you have a default catalog set. If you want to load another catalog, for example, the rest example above. Then you need to set `--catalog rest`.
@@ -253,4 +258,46 @@ To request purge for the underlying table files through the configured catalog, 
 ```sh
 ➜  pyiceberg drop table nyc.taxis --purge
 Dropped table: nyc.taxis (purge requested)
+```
+
+For catalogs that support views, you can also list, describe, and drop views:
+
+```sh
+➜  pyiceberg list-views nyc
+nyc.taxi_trips
+
+➜  pyiceberg describe --entity view nyc.taxi_trips
+View format version  1
+Metadata location    s3://warehouse/nyc/taxi_trips/metadata/00001-b3a9c6e2-6c1f-4e47-9d4f-2f9a1d0e5c7b.metadata.json
+View UUID            fa6506c3-7681-40c8-86dc-e36561f83385
+Location             s3://warehouse/nyc/taxi_trips
+Current version      1
+Current schema       Schema, id=1
+                     ├── 1: VendorID: optional long
+                     └── 2: trip_distance: optional double
+SQL                  SQL representations
+                     └── spark: SELECT VendorID, trip_distance FROM nyc.taxis
+Properties           comment  Taxi trip distances
+
+➜  pyiceberg drop view nyc.taxi_trips
+Dropped view: nyc.taxi_trips
+```
+
+## Expire snapshots
+
+Expire snapshots from table metadata by snapshot ID, by timestamp, or both (underlying data files are not deleted). `--older-than` skips branch heads and tagged snapshots; passing a protected snapshot ID to `--snapshot-id` raises an error. Timestamps without a timezone offset are interpreted as local time; include an offset or `Z` for UTC.
+
+```sh
+➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207000
+Snapshot with ID 5937117119577207000 is protected and cannot be expired.
+```
+
+To expire older, unprotected snapshots by ID or by timestamp:
+
+```sh
+➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 1111111111111111111 --snapshot-id 2222222222222222222
+Expired snapshots on nyc.taxis
+
+➜  pyiceberg expire-snapshots nyc.taxis --older-than 2024-01-01T00:00:00Z
+Expired snapshots on nyc.taxis
 ```

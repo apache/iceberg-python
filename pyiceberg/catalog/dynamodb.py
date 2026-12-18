@@ -16,12 +16,7 @@
 #  under the License.
 import uuid
 from time import time
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import boto3
 from typing_extensions import override
@@ -34,6 +29,7 @@ from pyiceberg.catalog import (
     TABLE_TYPE,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    _get_aws_session_with_assumed_role,
 )
 from pyiceberg.exceptions import (
     ConditionalCheckFailedException,
@@ -46,7 +42,17 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     TableAlreadyExistsError,
 )
-from pyiceberg.io import AWS_ACCESS_KEY_ID, AWS_REGION, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, load_file_io
+from pyiceberg.io import (
+    AWS_ACCESS_KEY_ID,
+    AWS_ASSUME_ROLE_ARN,
+    AWS_ASSUME_ROLE_SESSION_NAME,
+    AWS_REGION,
+    AWS_ROLE_ARN,
+    AWS_ROLE_SESSION_NAME,
+    AWS_SECRET_ACCESS_KEY,
+    AWS_SESSION_TOKEN,
+    load_file_io,
+)
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromInputFile
@@ -66,6 +72,11 @@ from pyiceberg.view.metadata import ViewVersion
 if TYPE_CHECKING:
     import pyarrow as pa
     from mypy_boto3_dynamodb.client import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import (
+        AttributeDefinitionTypeDef,
+        GlobalSecondaryIndexTypeDef,
+        KeySchemaElementTypeDef,
+    )
 
 
 DYNAMODB_CLIENT = "dynamodb"
@@ -80,6 +91,7 @@ DYNAMODB_NAMESPACE_GSI = "namespace-identifier"
 DYNAMODB_PAY_PER_REQUEST = "PAY_PER_REQUEST"
 
 DYNAMODB_TABLE_NAME = "table-name"
+DYNAMODB_TABLE_NAME_JAVA = "dynamodb.table-name"
 DYNAMODB_TABLE_NAME_DEFAULT = "iceberg"
 
 PROPERTY_KEY_PREFIX = "p."
@@ -92,6 +104,8 @@ DYNAMODB_REGION = "dynamodb.region"
 DYNAMODB_ACCESS_KEY_ID = "dynamodb.access-key-id"
 DYNAMODB_SECRET_ACCESS_KEY = "dynamodb.secret-access-key"
 DYNAMODB_SESSION_TOKEN = "dynamodb.session-token"
+DYNAMODB_ROLE_ARN = "dynamodb.role-arn"
+DYNAMODB_ROLE_SESSION_NAME = "dynamodb.role-session-name"
 
 
 class DynamoDbCatalog(MetastoreCatalog):
@@ -107,17 +121,30 @@ class DynamoDbCatalog(MetastoreCatalog):
         if client is not None:
             self.dynamodb = client
         else:
+            region_name = get_first_property_value(properties, DYNAMODB_REGION, AWS_REGION)
             session = boto3.Session(
                 profile_name=properties.get(DYNAMODB_PROFILE_NAME),
-                region_name=get_first_property_value(properties, DYNAMODB_REGION, AWS_REGION),
+                region_name=region_name,
                 botocore_session=properties.get(BOTOCORE_SESSION),
                 aws_access_key_id=get_first_property_value(properties, DYNAMODB_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
                 aws_secret_access_key=get_first_property_value(properties, DYNAMODB_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
                 aws_session_token=get_first_property_value(properties, DYNAMODB_SESSION_TOKEN, AWS_SESSION_TOKEN),
             )
+            if role_arn := get_first_property_value(properties, DYNAMODB_ROLE_ARN, AWS_ASSUME_ROLE_ARN, AWS_ROLE_ARN):
+                session = _get_aws_session_with_assumed_role(
+                    session=session,
+                    role_arn=role_arn,
+                    role_session_name=get_first_property_value(
+                        properties, DYNAMODB_ROLE_SESSION_NAME, AWS_ASSUME_ROLE_SESSION_NAME, AWS_ROLE_SESSION_NAME
+                    ),
+                    region_name=region_name,
+                )
             self.dynamodb = session.client(DYNAMODB_CLIENT)
 
-        self.dynamodb_table_name = self.properties.get(DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_DEFAULT)
+        self.dynamodb_table_name = (
+            get_first_property_value(self.properties, DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_JAVA)
+            or DYNAMODB_TABLE_NAME_DEFAULT
+        )
         self._ensure_catalog_table_exists_or_create()
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
@@ -203,7 +230,10 @@ class DynamoDbCatalog(MetastoreCatalog):
         try:
             self._put_dynamo_item(
                 item=_get_create_table_item(
-                    database_name=database_name, table_name=table_name, properties=properties, metadata_location=metadata_location
+                    database_name=database_name,
+                    table_name=table_name,
+                    properties=metadata.properties,
+                    metadata_location=metadata_location,
                 ),
                 condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
             )
@@ -584,6 +614,10 @@ class DynamoDbCatalog(MetastoreCatalog):
     def load_view(self, identifier: str | Identifier) -> View:
         raise NotImplementedError
 
+    @override
+    def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
+        raise NotImplementedError
+
     def _get_iceberg_table_item(self, database_name: str, table_name: str) -> dict[str, Any]:
         try:
             return self._get_dynamo_item(identifier=f"{database_name}.{table_name}", namespace=database_name)
@@ -677,7 +711,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             DYNAMODB_COL_NAMESPACE,
             DYNAMODB_COL_CREATED_AT,
         ]:
-            if prop not in table_dict.keys():
+            if prop not in table_dict:
                 raise NoSuchPropertyException(f"Iceberg required property {prop} is missing: {dynamo_table_item}")
 
         table_type = table_dict[_add_property_prefix(TABLE_TYPE)]
@@ -793,7 +827,7 @@ def _get_update_database_item(namespace_item: dict[str, Any], updated_properties
     return _dict
 
 
-CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
+CREATE_CATALOG_ATTRIBUTE_DEFINITIONS: "list[AttributeDefinitionTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "AttributeType": "S",
@@ -804,7 +838,7 @@ CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
     },
 ]
 
-CREATE_CATALOG_KEY_SCHEMA = [
+CREATE_CATALOG_KEY_SCHEMA: "list[KeySchemaElementTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "KeyType": "HASH",
@@ -816,7 +850,7 @@ CREATE_CATALOG_KEY_SCHEMA = [
 ]
 
 
-CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES = [
+CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES: "list[GlobalSecondaryIndexTypeDef]" = [
     {
         "IndexName": DYNAMODB_NAMESPACE_GSI,
         "KeySchema": [

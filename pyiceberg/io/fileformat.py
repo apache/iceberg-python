@@ -33,6 +33,7 @@ from pyiceberg.types import NestedField
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from pyiceberg.encryption.key_metadata import StandardKeyMetadata
     from pyiceberg.io.pyarrow import StatsAggregator
 
 
@@ -75,7 +76,9 @@ class DataFileStatistics:
                 schema=schema,
             )
         )
-        if lower_value != upper_value:
+        # A file holding a value and NULL spans two partitions
+        has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
+        if lower_value != upper_value or (lower_value is not None and has_nulls):
             raise ValueError(
                 f"Cannot infer partition value from parquet metadata as there are more than one partition values "
                 f"for Partition Field: {partition_field.name}. {lower_value=}, {upper_value=}"
@@ -159,7 +162,10 @@ class FileFormatModel(Protocol):
         output_file: OutputFile,
         file_schema: Schema,
         properties: Properties,
-    ) -> FileFormatWriter: ...
+        key_metadata: StandardKeyMetadata | None = None,
+    ) -> FileFormatWriter:
+        """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
+        ...
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         """Add format-specific Arrow field metadata."""
