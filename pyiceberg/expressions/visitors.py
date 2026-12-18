@@ -1222,6 +1222,80 @@ def expression_to_plain_format(
     return [visit(expression, visitor) for expression in expressions]
 
 
+_UNARY_PREDICATE_METHODS: dict[type[Any], str] = {
+    BoundIsNull: "visit_is_null",
+    BoundNotNull: "visit_not_null",
+    BoundIsNaN: "visit_is_nan",
+    BoundNotNaN: "visit_not_nan",
+}
+
+_SET_PREDICATE_METHODS: dict[type[Any], str] = {
+    BoundIn: "visit_in",
+    BoundNotIn: "visit_not_in",
+}
+
+_LITERAL_PREDICATE_METHODS: dict[type[Any], str] = {
+    BoundEqualTo: "visit_equal",
+    BoundNotEqualTo: "visit_not_equal",
+    BoundGreaterThan: "visit_greater_than",
+    BoundGreaterThanOrEqual: "visit_greater_than_or_equal",
+    BoundLessThan: "visit_less_than",
+    BoundLessThanOrEqual: "visit_less_than_or_equal",
+    BoundStartsWith: "visit_starts_with",
+    BoundNotStartsWith: "visit_not_starts_with",
+}
+
+
+_V = TypeVar("_V", bound=BoundBooleanExpressionVisitor[bool])
+
+
+def _compile_bound_boolean_visitor(expr: BooleanExpression, visitor_cls: type[_V]) -> Callable[[_V], bool]:
+    """Pre-compile a bound boolean expression into direct visitor method calls.
+
+    Eliminates repeated singledispatch lookups and short-circuits ``And``/``Or``
+    when evaluating the same bound expression across many data files.
+    """
+    if isinstance(expr, AlwaysTrue):
+        visit_true = visitor_cls.visit_true
+        return lambda visitor: visit_true(visitor)
+    if isinstance(expr, AlwaysFalse):
+        visit_false = visitor_cls.visit_false
+        return lambda visitor: visit_false(visitor)
+    if isinstance(expr, And):
+        left = _compile_bound_boolean_visitor(expr.left, visitor_cls)
+        right = _compile_bound_boolean_visitor(expr.right, visitor_cls)
+        return lambda visitor: left(visitor) and right(visitor)
+    if isinstance(expr, Or):
+        left = _compile_bound_boolean_visitor(expr.left, visitor_cls)
+        right = _compile_bound_boolean_visitor(expr.right, visitor_cls)
+        return lambda visitor: left(visitor) or right(visitor)
+    if isinstance(expr, Not):
+        child = _compile_bound_boolean_visitor(expr.child, visitor_cls)
+        visit_not = visitor_cls.visit_not
+        return lambda visitor: visit_not(visitor, child(visitor))
+    if isinstance(expr, BoundUnaryPredicate):
+        method_name = _UNARY_PREDICATE_METHODS.get(type(expr))
+        if method_name is not None:
+            method = getattr(visitor_cls, method_name)
+            term = expr.term
+            return lambda visitor: method(visitor, term)
+    elif isinstance(expr, BoundSetPredicate):
+        method_name = _SET_PREDICATE_METHODS.get(type(expr))
+        if method_name is not None:
+            method = getattr(visitor_cls, method_name)
+            term = expr.term
+            value_set = expr.value_set
+            return lambda visitor: method(visitor, term, value_set)
+    elif isinstance(expr, BoundLiteralPredicate):
+        method_name = _LITERAL_PREDICATE_METHODS.get(type(expr))
+        if method_name is not None:
+            method = getattr(visitor_cls, method_name)
+            term = expr.term
+            lit = expr.literal
+            return lambda visitor: method(visitor, term, lit)
+    return lambda visitor: visit(expr, visitor)
+
+
 class _MetricsEvaluationVisitor(BoundBooleanExpressionVisitor[bool], ABC):
     value_counts: Mapping[int, int]
     null_counts: Mapping[int, int]
@@ -1230,11 +1304,11 @@ class _MetricsEvaluationVisitor(BoundBooleanExpressionVisitor[bool], ABC):
     upper_bounds: Mapping[int, bytes]
 
     def __init__(self, file: DataFile) -> None:
-        self.value_counts = file.value_counts or EMPTY_DICT
-        self.null_counts = file.null_value_counts or EMPTY_DICT
-        self.nan_counts = file.nan_value_counts or EMPTY_DICT
-        self.lower_bounds = file.lower_bounds or EMPTY_DICT
-        self.upper_bounds = file.upper_bounds or EMPTY_DICT
+        self.value_counts = file.value_counts if file.value_counts is not None else EMPTY_DICT
+        self.null_counts = file.null_value_counts if file.null_value_counts is not None else EMPTY_DICT
+        self.nan_counts = file.nan_value_counts if file.nan_value_counts is not None else EMPTY_DICT
+        self.lower_bounds = file.lower_bounds if file.lower_bounds is not None else EMPTY_DICT
+        self.upper_bounds = file.upper_bounds if file.upper_bounds is not None else EMPTY_DICT
 
     def visit_true(self) -> bool:
         # all rows match
@@ -1277,6 +1351,7 @@ class _InclusiveMetricsEvaluator:
     expr: BooleanExpression
     include_empty_files: bool
     _sorted_literals: Mapping[int, Sequence[Any]]
+    _eval: Callable[["_InclusiveMetricsEvaluationVisitor"], bool]
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
@@ -1284,6 +1359,18 @@ class _InclusiveMetricsEvaluator:
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
         self._sorted_literals = _collect_sorted_in_literals(self.expr)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _InclusiveMetricsEvaluationVisitor)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_eval", None)
+        state.pop("_sorted_literals", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._sorted_literals = _collect_sorted_in_literals(self.expr)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _InclusiveMetricsEvaluationVisitor)
 
     def eval(self, file: DataFile) -> bool:
         """Test whether the file may contain records that match the expression."""
@@ -1296,7 +1383,7 @@ class _InclusiveMetricsEvaluator:
             # be updated once we implemented and set correct record count.
             return ROWS_MIGHT_MATCH
 
-        return visit(self.expr, _InclusiveMetricsEvaluationVisitor(file, self._sorted_literals))
+        return self._eval(_InclusiveMetricsEvaluationVisitor(file, self._sorted_literals))
 
 
 class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
@@ -1623,12 +1710,23 @@ class _StrictMetricsEvaluator:
 
     expr: BooleanExpression
     include_empty_files: bool
+    _eval: Callable[["_StrictMetricsEvaluationVisitor"], bool]
 
     def __init__(
         self, schema: Schema, expr: BooleanExpression, case_sensitive: bool = True, include_empty_files: bool = False
     ) -> None:
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _StrictMetricsEvaluationVisitor)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_eval", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _StrictMetricsEvaluationVisitor)
 
     def eval(self, file: DataFile) -> bool:
         """Test whether all records within the file match the expression.
@@ -1647,7 +1745,7 @@ class _StrictMetricsEvaluator:
             # Treat an unknown count conservatively rather than as an empty file.
             return ROWS_MIGHT_NOT_MATCH
 
-        return visit(self.expr, _StrictMetricsEvaluationVisitor(file))
+        return self._eval(_StrictMetricsEvaluationVisitor(file))
 
 
 class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
