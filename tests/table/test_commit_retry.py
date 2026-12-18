@@ -951,12 +951,12 @@ def test_isolation_level_property_case_insensitive(catalog: Catalog) -> None:
     tbl1 = catalog.load_table("default.iso_case_test")
     tbl2 = catalog.load_table("default.iso_case_test")
 
-    tbl1.append(pa.table({"x": [4, 5]}))
-    # Retries under write.delete.isolation-level="SNAPSHOT" without failing on uppercase.
+    tbl1.append(pa.table({"x": [1, 4]}))
+    # SERIALIZABLE would raise ValidationException here.
     tbl2.delete("x == 1")
 
     refreshed = catalog.load_table("default.iso_case_test")
-    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [2, 3, 4, 5]
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4]
 
 
 def test_overwrite_uses_update_isolation_level(catalog: Catalog) -> None:
