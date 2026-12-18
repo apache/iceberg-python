@@ -130,6 +130,26 @@ def test_get_schema_reuses_conversion_for_identical_schema_strings() -> None:
     assert other_schema_header.get_schema() is not header.get_schema()
 
 
+def test_read_avro_file_with_object_form_null_union() -> None:
+    avro_schema = {
+        "type": "record",
+        "name": "object_null_union_record",
+        "fields": [{"name": "opt_long", "type": [{"type": "null"}, "long"], "default": None, "field-id": 1}],
+    }
+
+    with TemporaryDirectory() as tmpdir:
+        tmp_avro_file = tmpdir + "/object_null_union.avro"
+        with open(tmp_avro_file, "wb") as out:
+            writer(out, avro_schema, [{"opt_long": None}, {"opt_long": 7}])
+
+        with avro.AvroFile[Record](
+            input_file=PyArrowFileIO().new_input(tmp_avro_file),
+            read_types={-1: Record},
+        ) as avro_reader:
+            assert avro_reader.schema == Schema(NestedField(field_id=1, name="opt_long", field_type=LongType(), required=False))
+            assert list(avro_reader) == [Record(None), Record(7)]
+
+
 # helper function to serialize our objects to dicts to enable
 # direct comparison with the dicts returned by fastavro
 def todict(obj: Any) -> Any:

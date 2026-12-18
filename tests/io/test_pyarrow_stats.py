@@ -62,8 +62,6 @@ from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataUtil,
-    TableMetadataV1,
-    TableMetadataV2,
 )
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
@@ -86,7 +84,7 @@ class TestStruct:
 
 def construct_test_table(
     write_statistics: bool | list[str] = True,
-) -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+) -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",
@@ -603,7 +601,7 @@ def test_top_level_column_with_dot_collects_bounds() -> None:
     assert statistics.column_aggregates[1].current_max == "banana"
 
 
-def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",
@@ -757,7 +755,7 @@ def test_metrics_primitive_types() -> None:
     assert not any(key in datafile.upper_bounds.keys() for key in [16, 17, 18])
 
 
-def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",

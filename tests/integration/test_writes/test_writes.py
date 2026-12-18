@@ -2199,7 +2199,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
         assert reader.codec == "deflate"
 
     with tbl.transaction() as tx:
-        tx.set_properties(**{TableProperties.WRITE_AVRO_COMPRESSION: "null"})  #  type: ignore
+        tx.set_properties(**{TableProperties.MANIFEST_COMPRESSION: "null"})  #  type: ignore
 
     tbl.append(arrow_table_with_null)
 

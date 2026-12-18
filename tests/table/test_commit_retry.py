@@ -704,6 +704,34 @@ def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(ca
     assert catalog.load_table(identifier).scan().to_arrow()["id"].to_pylist() == [2]
 
 
+def test_file_overwrite_validates_position_delete_followed_by_another_commit(catalog: Catalog) -> None:
+    """A file replacement must fail on a concurrent delete for that file, also when it is not in the latest snapshot."""
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import _dataframe_to_data_files
+
+    catalog.create_namespace("default")
+    identifier = "default.position_delete_before_head"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={"format-version": "2"})
+    table.append(pa.table({"x": [1, 2]}))
+    file_to_replace = next(task.file for task in table.scan().plan_files())
+    table.append(pa.table({"x": [3, 4]}))
+
+    replacing_table = catalog.load_table(identifier)
+    commit_partition_position_delete(catalog.load_table(identifier), Record(), file_to_replace.file_path, pos=0)
+    # Drops the other file, so the latest snapshot adds neither data files nor delete files
+    catalog.load_table(identifier).delete("x >= 3")
+
+    replacement = pa.table({"x": [1, 20]})
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        with replacing_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+            overwrite.delete_data_file(file_to_replace)
+            for data_file in _dataframe_to_data_files(tx.table_metadata, replacement, replacing_table.io):
+                overwrite.append_data_file(data_file)
+
+    assert catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist() == [2]
+
+
 def test_partial_delete_validates_concurrent_delete_outside_the_filter(catalog: Catalog) -> None:
     """A retried partial delete must fail when a concurrent delete file applies to a rewritten file, whatever its bounds."""
     import pyarrow as pa

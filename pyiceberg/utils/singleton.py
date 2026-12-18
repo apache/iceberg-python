@@ -48,7 +48,7 @@ class Singleton:
             cls._instances[key] = super().__new__(cls)
         return cls._instances[key]
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
         """
         Prevent deep copy operations for singletons.
 

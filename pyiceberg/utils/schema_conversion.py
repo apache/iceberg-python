@@ -177,11 +177,12 @@ class AvroSchemaConversion:
         # This means that null has to come first:
         # https://avro.apache.org/docs/current/spec.html
         # type of the default value must match the first element of the union.
-        if "null" != avro_types[0]:
+        # The null branch may also be written as a schema object, e.g. {"type": "null"}
+        null_type = avro_types[0]
+        if null_type != "null" and not (isinstance(null_type, dict) and null_type.get("type") == "null"):
             raise TypeError("Only null-unions are supported")
 
-        # Filter the null value and return the type
-        return list(filter(lambda t: t != "null", avro_types))[0], False
+        return avro_types[1], False
 
     def _convert_schema(self, avro_type: str | dict[str, Any]) -> IcebergType:
         """
