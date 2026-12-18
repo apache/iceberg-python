@@ -5440,6 +5440,79 @@ def test_initial_value() -> None:
         assert val.as_py() == 22
 
 
+def test_write_default_fills_missing_fields_on_write() -> None:
+    data = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+    input_schema = Schema(NestedField(1, "id", LongType(), required=True))
+    cases = [
+        ("new", "new", "new"),
+        ("new", "pending", "pending"),
+        ("new", None, None),
+        (None, "pending", "pending"),
+    ]
+    for initial_default, write_default, expected in cases:
+        schema = Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "status", StringType(), required=False, initial_default=initial_default, write_default=write_default),
+        )
+        result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+        assert result.column("status").to_pylist() == [expected, expected]
+        # Reads keep using the initial default
+        result = _to_requested_schema(schema, input_schema, data)
+        assert result.column("status").to_pylist() == [initial_default, initial_default]
+
+
+def test_write_default_fills_missing_required_and_nested_fields() -> None:
+    data = pa.record_batch(
+        [pa.array([1], type=pa.int64()), pa.array([{"x": 1}], type=pa.struct([pa.field("x", pa.int64())]))],
+        names=["id", "nested"],
+    )
+    input_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "nested", StructType(NestedField(3, "x", LongType(), required=True)), required=True),
+    )
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "nested",
+            StructType(
+                NestedField(3, "x", LongType(), required=True),
+                NestedField(4, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+            ),
+            required=True,
+        ),
+        NestedField(5, "status", StringType(), required=True, initial_default=None, write_default="pending"),
+    )
+    result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+    assert result.column("status").to_pylist() == ["pending"]
+    assert result.column("nested").to_pylist() == [{"x": 1, "status": "pending"}]
+
+
+def test_write_file_fills_write_default(tmp_path: Path) -> None:
+    from pyiceberg.table import WriteTask
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+    )
+    table_metadata = TableMetadataV2(
+        location=f"file://{tmp_path}",
+        last_column_id=2,
+        format_version=2,
+        schemas=[schema],
+        partition_specs=[PartitionSpec()],
+    )
+    task = WriteTask(
+        write_uuid=uuid.uuid4(),
+        task_id=0,
+        record_batches=pa.table({"id": pa.array([1, 2], type=pa.int64())}).to_batches(),
+        schema=Schema(NestedField(1, "id", LongType(), required=True)),
+    )
+    (data_file,) = write_file(io=PyArrowFileIO(), table_metadata=table_metadata, tasks=iter([task]))
+    result = ds.dataset(data_file.file_path.replace("file://", "")).to_table()
+    assert result.column("status").to_pylist() == ["pending", "pending"]
+
+
 def test__to_requested_schema_timestamp_to_timestamptz_projection() -> None:
     # file is written with timestamp without timezone
     file_schema = Schema(NestedField(1, "ts_field", TimestampType(), required=False))
