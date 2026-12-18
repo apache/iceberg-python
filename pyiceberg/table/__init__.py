@@ -1573,13 +1573,10 @@ class Table:
         Returns:
             An updated instance of the same Iceberg table
         """
-        if self._referenced_by is not None:
-            from pyiceberg.catalog.rest import RestCatalog
+        from pyiceberg.catalog.rest import RestCatalog
 
-            if isinstance(self.catalog, RestCatalog):
-                fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
-            else:
-                fresh = self.catalog.load_table(self._identifier)
+        if self._referenced_by and isinstance(self.catalog, RestCatalog):
+            fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
         else:
             fresh = self.catalog.load_table(self._identifier)
         self._check_uuid(self.metadata, fresh.metadata)
