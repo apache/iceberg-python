@@ -33,6 +33,7 @@ from pyiceberg.catalog.sql import (
 )
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NoSuchNamespaceError,
     NoSuchPropertyException,
     NoSuchTableError,
 )
@@ -693,6 +694,31 @@ def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schem
                 text("SELECT metadata_location, previous_metadata_location, iceberg_type FROM iceberg_tables")
             ).one()
         assert tuple(row) == (view.metadata_location, None, "VIEW")
+
+
+def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
+    # Same default as Java's JdbcCatalog
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        table = catalog.create_table("missing.my_table", table_schema_simple)
+        assert table.metadata_location is not None
+        catalog.register_table("missing.registered_table", table.metadata_location)
+        catalog.create_table_transaction("missing.txn_table", table_schema_simple).commit_transaction()
+        assert sorted(catalog.list_tables("missing")) == [
+            ("missing", "my_table"),
+            ("missing", "registered_table"),
+            ("missing", "txn_table"),
+        ]
+
+    for key in ["strict_mode", "jdbc.strict-mode"]:
+        with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{key: "true"}) as catalog:
+            calls: list[Callable[[], object]] = [
+                lambda: catalog.create_table("missing.my_table", table_schema_simple),
+                lambda: catalog.register_table("missing.my_table", "file:///fake/metadata.json"),
+                lambda: catalog.create_table_transaction("missing.my_table", table_schema_simple).commit_transaction(),
+            ]
+            for call in calls:
+                with pytest.raises(NoSuchNamespaceError):
+                    call()
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
