@@ -80,6 +80,7 @@ from pyiceberg.expressions import (
     NotEqualTo,
     Or,
     StartsWith,
+    parser,
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io import (
@@ -103,6 +104,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _expression_to_complementary_pyarrow,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -8024,3 +8026,44 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 
     # Values must be identical
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
+
+
+def test_complementary_pyarrow_keeps_null_and_false_rows() -> None:
+    import math
+
+    from pyiceberg.expressions.visitors import bind
+
+    schema = Schema(
+        NestedField(1, "x", DoubleType(), required=False),
+        NestedField(2, "y", DoubleType(), required=False),
+    )
+    table = pa.table(
+        {
+            "x": [1.0, None, float("nan"), 1.0],
+            "y": pa.array([1.0, 1.0, None, None], pa.float64()),
+        }
+    )
+    expr = bind(schema, parser.parse("x is not null and (y is not null or y = 1)"), True)
+    result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()
+
+    assert result["x"][0] is None
+    assert math.isnan(result["x"][1])
+    assert result["x"][2] == 1.0
+    assert result["y"] == [1.0, None, None]
+
+
+def test_complementary_pyarrow_keeps_nan_rows() -> None:
+    import math
+
+    from pyiceberg.expressions.visitors import bind
+
+    schema = Schema(NestedField(1, "floats", DoubleType(), required=False))
+    table = pa.table({"floats": pa.array([1.0, float("nan"), 2.0, None], pa.float64())})
+
+    expr = bind(schema, parser.parse("floats != 2.0"), True)
+    result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()["floats"]
+
+    assert 1.0 not in result
+    assert 2.0 in result
+    assert None in result
+    assert any(math.isnan(v) for v in result if v is not None)
