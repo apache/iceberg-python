@@ -927,6 +927,38 @@ def test_concurrent_partial_deletes_on_different_partitions_succeed(catalog: Cat
     assert len(result) == 2
 
 
+def test_isolation_level_property_case_insensitive(catalog: Catalog) -> None:
+    """Verify that isolation-level table properties are matched case-insensitively."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table(
+        "default.iso_case_test",
+        schema=schema,
+        properties={
+            "write.delete.isolation-level": "SNAPSHOT",
+            "write.update.isolation-level": "Serializable",
+        },
+    )
+
+    import pyarrow as pa
+
+    tbl = catalog.load_table("default.iso_case_test")
+    assert tbl.metadata.isolation_level(Operation.DELETE) is IsolationLevel.SNAPSHOT
+    assert tbl.metadata.isolation_level(Operation.OVERWRITE) is IsolationLevel.SERIALIZABLE
+
+    tbl.append(pa.table({"x": [1, 2, 3]}))
+
+    tbl1 = catalog.load_table("default.iso_case_test")
+    tbl2 = catalog.load_table("default.iso_case_test")
+
+    tbl1.append(pa.table({"x": [4, 5]}))
+    # Retries under write.delete.isolation-level="SNAPSHOT" without failing on uppercase.
+    tbl2.delete("x == 1")
+
+    refreshed = catalog.load_table("default.iso_case_test")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [2, 3, 4, 5]
+
+
 def test_overwrite_uses_update_isolation_level(catalog: Catalog) -> None:
     """Verify that overwrite() reads write.update.isolation-level, not write.delete.isolation-level."""
     catalog.create_namespace("default")
