@@ -3678,6 +3678,12 @@ def test_streaming_write_skips_empty_batches(tmp_path: Path) -> None:
         assert [data_file.record_count for data_file in data_files] == expected
 
 
+def test_bin_pack_record_batches_is_deprecated() -> None:
+    with pytest.warns(DeprecationWarning, match="Call to bin_pack_record_batches, deprecated in 0.13.0"):
+        bin_pack_record_batches(iter([]), target_file_size=1024)
+
+
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_single_bin(arrow_table_with_null: pa.Table) -> None:
     batches = arrow_table_with_null.to_batches()
     bins = list(bin_pack_record_batches(iter(batches), target_file_size=arrow_table_with_null.nbytes * 10))
@@ -3686,6 +3692,7 @@ def test_bin_pack_record_batches_single_bin(arrow_table_with_null: pa.Table) -> 
     assert sum(b.num_rows for b in bins[0]) == arrow_table_with_null.num_rows
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_microbatched(arrow_table_with_null: pa.Table) -> None:
     # repeat the per-row batches so we have many small inputs to pack
     batches = list(arrow_table_with_null.to_batches(max_chunksize=1)) * 5
@@ -3698,6 +3705,7 @@ def test_bin_pack_record_batches_microbatched(arrow_table_with_null: pa.Table) -
         assert sum(b.nbytes for b in bin_) <= bin_size
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_splits_oversized_batch() -> None:
     table = pa.table({"x": list(range(10_000))})
     batch = table.to_batches()[0]
@@ -3709,6 +3717,7 @@ def test_bin_pack_record_batches_splits_oversized_batch() -> None:
     assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(table)
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_splits_batch_after_partial_buffer() -> None:
     small = pa.table({"x": list(range(10))}).to_batches()[0]
     table = pa.table({"x": list(range(10_000))})
@@ -3719,6 +3728,7 @@ def test_bin_pack_record_batches_splits_batch_after_partial_buffer() -> None:
         assert sum(b.nbytes for b in bin_) <= table.nbytes // 4
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_exact_target_flushes_without_reading_ahead() -> None:
     table = pa.table({"x": list(range(100))})
     single_row = pa.table({"x": [100]}).to_batches()[0]
@@ -3736,6 +3746,7 @@ def test_bin_pack_record_batches_exact_target_flushes_without_reading_ahead() ->
     assert [sum(b.num_rows for b in bin_) for bin_ in bins_iter] == [1]
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_dictionary_column() -> None:
     # The dictionary alone is larger than the target: sizing slices by
     # slice(...).nbytes would count it in every slice and emit one row per bin.
@@ -3751,10 +3762,12 @@ def test_bin_pack_record_batches_dictionary_column() -> None:
     assert pa.Table.from_batches([b for bin_ in bins for b in bin_]).equals(pa.Table.from_batches([batch]))
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_empty() -> None:
     assert list(bin_pack_record_batches(iter([]), target_file_size=1024)) == []
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_skips_empty_batches() -> None:
     empty = pa.table({"x": ["a"]}).to_batches()[0].slice(0, 0)
     oversized_row = pa.table({"x": ["a" * 1024]}).to_batches()[0]
@@ -3766,6 +3779,7 @@ def test_bin_pack_record_batches_skips_empty_batches() -> None:
     assert list(bin_pack_record_batches(iter([empty]), target_file_size=64)) == []
 
 
+@pytest.mark.filterwarnings("ignore:Call to bin_pack_record_batches:DeprecationWarning")
 def test_bin_pack_record_batches_is_lazy(arrow_table_with_null: pa.Table) -> None:
     # Streams are single-pass: confirm the helper consumes its input batch-by-batch
     # rather than materialising the whole iterator before yielding the first bin.
