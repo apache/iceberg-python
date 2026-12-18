@@ -150,10 +150,11 @@ catalog.create_table(
     schema=schema,
     partition_spec=partition_spec,
     sort_order=sort_order,
+    properties={"comment": "Bid prices per symbol"},
 )
 ```
 
-When the table is created, all IDs in the schema are re-assigned to ensure uniqueness.
+When the table is created, all IDs in the schema are re-assigned to ensure uniqueness. The `comment` property sets the table's description, which engines such as Spark and Trino read as the table comment, and the same property describes a namespace.
 
 To create a table using a pyarrow schema:
 
@@ -282,6 +283,8 @@ To drop a table and purge all data and metadata files:
 catalog.purge_table("docs_example.bids")
 ```
 
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
+
 ## Write to a table
 
 Reading and writing is being done using [Apache Arrow](https://arrow.apache.org/). Arrow is an in-memory columnar format for fast data interchange and in-memory analytics. Let's consider the following Arrow Table:
@@ -367,6 +370,34 @@ for buf in tbl.scan().to_arrow_batch_reader():
     print(f"Buffer contains {len(buf)} rows")
 ```
 
+### Write API modes: `Table` and `Transaction`
+
+Every write operation is available through two APIs.
+
+The **`Table` API** exposes each operation directly on the table object: `tbl.append(...)`, `tbl.overwrite(...)`, `tbl.delete(...)`, `tbl.dynamic_partition_overwrite(...)` and `tbl.upsert(...)`. Each call opens a transaction, applies the operation, and commits atomically. This is the simplest mode and the right default when you only need a single write.
+
+The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together. On failure, none of the operations occur and readers never observe an intermediate state.
+
+```python
+with tbl.transaction() as txn:
+    txn.delete(delete_filter="city == 'Paris'")
+    txn.append(df_new_cities)
+    # both changes commit together when the block exits
+```
+
+A transaction can also combine data and metadata changes, for example evolving the schema and writing in the same commit:
+
+```python
+from pyiceberg.types import LongType
+
+with tbl.transaction() as txn:
+    with txn.update_schema() as update_schema:
+        update_schema.add_column("population", LongType())
+    txn.append(df_with_population)
+```
+
+If any statement inside the block raises, the whole transaction is discarded and the table is left untouched. The examples in the rest of this section use the `Table` API for brevity; each one has an equivalent method on the transaction object.
+
 ### Streaming writes from a `RecordBatchReader`
 
 `tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and microbatches it into Parquet files of approximately `write.target-file-size-bytes` (default 512 MiB), keeping memory usage bounded by the target size. All files are committed in a single snapshot.
@@ -387,6 +418,8 @@ df = pa.Table.from_pylist(
 
 tbl.append(df)
 ```
+
+### Delete
 
 You can delete some of the data from the table by calling `tbl.delete()` with a desired `delete_filter`. This will use the Iceberg metadata to only open up the Parquet files that contain relevant information.
 
@@ -420,7 +453,7 @@ import polars as pl
 tbl.append(pl.DataFrame({"city": ["Groningen"], "lat": [53.21917], "long": [6.56667]}))
 ```
 
-Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one. A streamed batch is never split, so a dataframe that exports one large batch is written as one file.
+Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one.
 
 The stream's schema must match the table's, including nullability. Polars exports every column as optional, so a Polars dataframe cannot be written to a table with required fields.
 
@@ -918,6 +951,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -1178,6 +1217,33 @@ assert tbl.name_mapping() is not None
 # Verify that the snapshot property was set correctly
 assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 ```
+
+## Delete Files
+
+Data files can be removed from the current snapshot by path without rewriting the remaining files. Every path must reference a live data file in the target branch.
+
+| Parameter               | Required? | Type           | Description                                                             |
+| ----------------------- | --------- | -------------- | ----------------------------------------------------------------------- |
+| `file_paths`            | ✔️      | List[str]      | The full paths of the data files to remove                              |
+| `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
+| `branch`                |           | str            | Branch to remove the files from. Defaults to `main`                     |
+
+### Removing files by path
+
+```python
+# Assume an existing Iceberg table object `tbl`
+
+file_paths = [
+    "s3a://warehouse/default/existing-1.parquet",
+]
+
+tbl.delete_files(file_paths=file_paths)
+
+# The files are no longer part of the current snapshot and their rows are not scanned
+```
+
+!!! note "Concurrent changes"
+    A concurrent append is retried against the new snapshot with the same files. If a listed file was removed concurrently, the commit fails with a `ValidationException`; reload the table and retry.
 
 ## Schema evolution
 
@@ -1476,6 +1542,15 @@ table.manage_snapshots().create_tag(
 ).commit()
 ```
 
+Replace an existing tag to point to another snapshot. The max reference age is preserved:
+
+```python
+table.manage_snapshots().replace_tag(
+    tag_name="v1.0.0",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing tag:
 
 ```python
@@ -1505,11 +1580,58 @@ table.manage_snapshots().create_branch(
 ).commit()
 ```
 
+Replace an existing branch to point to another snapshot. The retention settings are preserved:
+
+```python
+table.manage_snapshots().replace_branch(
+    branch_name="dev",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing branch:
 
 ```python
 table.manage_snapshots().remove_branch("dev").commit()
 ```
+
+Rename an existing branch, keeping its snapshot and retention policies (`main` cannot be renamed):
+
+```python
+table.manage_snapshots().rename_branch("dev", "staging").commit()
+```
+
+Set the maximum age of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
+```
+
+Set the maximum age of a branch or tag, preserving its other settings:
+
+```python
+table.manage_snapshots().set_max_ref_age_ms("dev", 259200000).commit()
+```
+
+#### Scanning a branch or tag
+
+Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
+
+```python
+# Scan the latest snapshot of the dev branch
+table.scan().use_ref("dev").to_arrow()
+
+# Scan the snapshot a tag points to
+table.scan().use_ref("v1.0.0").to_arrow()
+```
+
+Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
 
 #### Fast-forwarding a branch
 
@@ -1600,8 +1722,7 @@ table.append(new_rows, branch="audit")
 
 # 2. AUDIT — scan the audit branch and run whatever validation your data-quality contract requires.
 #    Nothing on `main` has changed yet, so readers of `main` still see the pre-write state.
-audit_snapshot_id = table.refs()["audit"].snapshot_id
-audit_data = table.scan(snapshot_id=audit_snapshot_id).to_arrow()
+audit_data = table.scan().use_ref("audit").to_arrow()
 
 assert audit_data.num_rows > 0, "audit branch is empty"
 assert pc.all(pc.greater(audit_data["amount"], 0)).as_py(), \
@@ -1621,7 +1742,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -1650,20 +1771,19 @@ table.maintenance.expire_snapshots().clean_expired_files().older_than(
 ).commit()
 ```
 
-The files are deleted after the expiration has been committed to the catalog. A file is deleted only when no snapshot left in the table references it as a live file:
+The files are deleted after the expiration has been committed to the catalog:
 
-- data files and delete files
-- manifests and manifest lists
+- data files and delete files that no snapshot left in the table references as a live file
+- manifests and manifest lists that no snapshot left in the table uses
+- statistics files and partition statistics files of the expired snapshots that the table metadata after the commit no longer references
 
-Statistics files and partition statistics files of the expired snapshots are deleted unless the table metadata after the commit still references them. Previous metadata files and orphan files that no snapshot referenced are not deleted.
+Previous metadata files and orphan files that no snapshot referenced are not deleted.
 
 To decide which data and delete files to remove, PyIceberg reads the manifest lists of the expired snapshots and of every snapshot left in the table, and the manifests that go away with the expired snapshots. Only if those manifests list any files does it also read the manifests of every snapshot left in the table. When the table has only been written with fast appends, no manifest goes away with the expired snapshots, so only the manifest lists are read.
 
-`clean_expired_files()` cannot be used inside `table.transaction()`, because the files can only be deleted once the expiration has been committed; `commit()` raises a `ValueError` in that case. Before committing, `commit()` loads the latest table metadata from the catalog and raises a `ValueError`, with nothing expired, if `gc.enabled` is `false` there, if a branch or tag there points at a snapshot selected for expiration, or if the table is encrypted and has no key management client. The commit also requires every branch and tag other than `main` to still point where it pointed in that metadata, so if another writer moves or removes one before the commit lands, the commit fails with a `CommitFailedException` and nothing is deleted. Two changes made by another writer between that load and the commit are not detected: creating a branch or tag on a snapshot selected for expiration, and resetting `main` to one. The catalog then removes that branch or tag together with the snapshot, and the snapshot's files are deleted.
+`clean_expired_files()` cannot be used inside `table.transaction()`, because the files can only be deleted once the expiration has been committed; `commit()` raises a `ValueError` in that case. Before committing, `commit()` loads the latest table metadata from the catalog and expires nothing if `gc.enabled` is `false` there (`ValidationException`), if a branch or tag there points at a snapshot selected for expiration (`ValueError`), or if the table is encrypted and has no key management client (`ValueError`). The commit also requires every branch and tag other than `main` to still point where it pointed in that metadata, so if another writer moves or removes one before the commit lands, the commit fails with a `CommitFailedException` and nothing is deleted. If another writer sets `gc.enabled` to `false` between that load and the commit, the expiration stays committed, a warning is logged, and no files are deleted. Two changes made by another writer between that load and the commit are not detected: creating a branch or tag on a snapshot selected for expiration, and resetting `main` to one. The catalog then removes that branch or tag together with the snapshot, and the snapshot's files are deleted.
 
-`gc.enabled` defaults to `true`. When it is `false`, expiring snapshots without `clean_expired_files()` is still allowed, because it only updates the metadata.
-
-A file whose deletion raises an `OSError` is skipped and a warning is logged. If a manifest list or manifest needed for the check cannot be read, no files are deleted; if the cleanup raises any other exception, the files not deleted yet are kept. In both cases a warning with the traceback is logged and the expiration stays committed. The expired snapshots are then gone from the metadata, so the cleanup cannot be run again for them, and the files left behind can only be removed by an orphan file cleanup in another engine, such as Spark's `remove_orphan_files` procedure.
+A file that is already missing is skipped without a warning, and any other deletion `OSError` is skipped and a warning is logged. If a manifest list or manifest needed for the check cannot be read, no files are deleted; if the cleanup raises any other exception, the files not deleted yet are kept. In both cases a warning with the traceback is logged and the expiration stays committed. The expired snapshots are then gone from the metadata, so the cleanup cannot be run again for them, and the files left behind can only be removed by an orphan file cleanup in another engine, such as Spark's `remove_orphan_files` procedure.
 
 #### Real-world Example
 
@@ -1779,6 +1899,14 @@ This returns a `View` that represents an Iceberg view. You can access the SQL re
 sql_representation = view.sql_for("spark")
 print(sql_representation.sql)
 ```
+
+With the REST catalog, pass `referenced_by` when loading a table or view through a view, so the server can authorize access through the view. List the views outermost first:
+
+```python
+table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
+```
+
+Refreshing the returned table does not resend `referenced_by`; load it again instead.
 
 ## Check if a view exists
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import pickle
 import platform
@@ -447,6 +448,22 @@ def test_config_sets_headers(requests_mock: Mocker) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+        pytest.param({"header.authorization": f"Bearer {TEST_TOKEN}"}, f"Bearer {TEST_TOKEN}", id="lower-case-header"),
+    ],
+)
+def test_authorization_header_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    rest_mock.get(f"{TEST_URI}v1/namespaces", json={"namespaces": []}, status_code=200)
+
+    RestCatalog("rest", uri=TEST_URI, **properties).list_namespaces()
+
+    assert [request.headers.get("Authorization") for request in rest_mock.request_history] == [expected_header, expected_header]
+
+
 @pytest.mark.filterwarnings(
     "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
     "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
@@ -732,6 +749,35 @@ def test_sigv4_sign_request_with_body(rest_mock: Mocker) -> None:
     assert prepared.headers["Original-Authorization"] == f"Bearer {existing_token}"
     assert isinstance(prepared.body, str)
     assert prepared.headers["x-amz-content-sha256"] == hashlib.sha256(prepared.body.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "properties, expected_header",
+    [
+        pytest.param({}, None, id="no-auth"),
+        pytest.param({"header.Authorization": "Basic dXNlcjpwYXNzd29yZA=="}, "Basic dXNlcjpwYXNzd29yZA==", id="header"),
+    ],
+)
+def test_sigv4_sign_request_without_token(rest_mock: Mocker, properties: dict[str, str], expected_header: str | None) -> None:
+    catalog = RestCatalog(
+        "rest",
+        **{
+            "uri": TEST_URI,
+            "rest.sigv4-enabled": "true",
+            "rest.signing-region": "us-west-2",
+            "client.access-key-id": "id",
+            "client.secret-access-key": "secret",
+            **properties,
+        },
+    )
+
+    prepared = catalog._session.prepare_request(Request("GET", f"{TEST_URI}v1/config"))
+    adapter = catalog._session.adapters[catalog.uri]
+    assert isinstance(adapter, HTTPAdapter)
+    adapter.add_headers(prepared)
+
+    assert prepared.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+    assert prepared.headers.get("Original-Authorization") == expected_header
 
 
 @pytest.mark.parametrize(
@@ -1680,6 +1726,36 @@ def test_load_table_200_loading_mode(
     assert actual == expected
 
 
+def test_load_table_referenced_by(rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json=example_table_metadata_with_snapshot_v1_rest_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    chain = [("outer_ns", "outer_view"), ("prod", "analytics", "inner_view")]
+    for separator, encoded_separator in [("%1F", "%1F"), ("\x1f", "%1F"), (".", "."), ("#", "%23")]:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_table(("fokko", "table"), referenced_by=chain)
+        expected = f"outer_ns{encoded_separator}outer_view,prod{encoded_separator}analytics{encoded_separator}inner_view"
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
+    for referenced_by, expected in [
+        (["ns with spaces.view/name"], "ns%20with%20spaces%1Fview%2Fname"),
+        ([("ns", "view,name")], "ns%1Fview%2Cname"),
+        ([("a+b", "c*d")], "a%2Bb%1Fc%2Ad"),
+    ]:
+        catalog.load_table(("fokko", "table"), referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"snapshots=refs&referenced-by={expected}"
+
+    catalog.load_table(("fokko", "table"), referenced_by=[])
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+
+    with pytest.raises(NoSuchIdentifierError):
+        catalog.load_table(("fokko", "table"), referenced_by=["view"])
+
+
 def test_load_table_honor_access_delegation(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:
@@ -1963,6 +2039,54 @@ def test_create_staged_table_with_storage_credentials(
     assert txn._table.io.properties["gcs.oauth2.token"] == "vended"
 
 
+def test_load_table_passes_the_remote_signing_properties_to_file_io(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    remote_signing_config = {"properties": {"key": "value"}, "headers": {"X-Custom-Header": ["a", "b"]}}
+    rest_mock.get(
+        f"{TEST_URI}v1/prefix/namespaces/fokko/tables/table",
+        json={**example_table_metadata_with_snapshot_v1_rest_json, "remote-signing-config": remote_signing_config},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
+    cases = [
+        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        # A server that does not list the signing endpoint of the table gets no endpoint property,
+        # so the signer keeps the deprecated default endpoint.
+        (endpoints, None),
+    ]
+
+    for supported_endpoints, expected_endpoint in cases:
+        rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": supported_endpoints})
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, prefix="prefix")
+        table = catalog.load_table(("fokko", "table"))
+
+        assert table.io.properties.get("rest.remote-signing.endpoint") == expected_endpoint
+        assert json.loads(table.io.properties["rest.remote-signing.config"]) == remote_signing_config
+
+
+def test_create_staged_table_passes_the_remote_signing_endpoint_to_file_io(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+    example_table_metadata_no_snapshot_v1: dict[str, Any],
+) -> None:
+    endpoints = [str(endpoint) for endpoint in [*TEST_SUPPORTED_ENDPOINTS, Capability.V1_TABLE_REMOTE_SIGN]]
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": endpoints})
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/tables",
+        json={"metadata": example_table_metadata_no_snapshot_v1, "config": {}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    txn = catalog.create_table_transaction(identifier=("fokko", "fokko2"), schema=table_schema_simple)
+
+    assert txn._table.io.properties["rest.remote-signing.endpoint"] == "v1/namespaces/fokko/tables/fokko2/sign"
+    # The response has no remote signing config, so the FileIO gets none.
+    assert "rest.remote-signing.config" not in txn._table.io.properties
+
+
 def test_create_table_409(rest_mock: Mocker, table_schema_simple: Schema) -> None:
     rest_mock.post(
         f"{TEST_URI}v1/namespaces/fokko/tables",
@@ -2096,6 +2220,24 @@ def test_load_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[
     )
     assert actual == expected
     assert actual.config == example_view_metadata_rest_json["config"]
+
+
+def test_load_view_referenced_by(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/views/view",
+        json=example_view_metadata_rest_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("prod", "analytics", "quarterly_view")], "prod%1Fanalytics%1Fquarterly_view"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_view(("fokko", "view"), referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_view_missing_metadata_location(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -3063,7 +3205,7 @@ def test_catalog_from_environment_variables(catalog_config_mock: mock.Mock, rest
 
 
 @mock.patch.dict(os.environ, EXAMPLE_ENV)
-@mock.patch("pyiceberg.catalog._ENV_CONFIG.get_catalog_config")
+@mock.patch("pyiceberg.catalog.Config.get_catalog_config")
 def test_catalog_from_environment_variables_override(catalog_config_mock: mock.Mock, rest_mock: Mocker) -> None:
     rest_mock.get(
         "https://other-service.io/api/v1/config",
@@ -3075,6 +3217,17 @@ def test_catalog_from_environment_variables_override(catalog_config_mock: mock.M
     catalog_config_mock.return_value = cast(RecursiveDict, env_config.get("catalog")).get("production")
     catalog = cast(RestCatalog, load_catalog("production", uri="https://other-service.io/api"))
     assert catalog.uri == "https://other-service.io/api"
+
+
+def test_catalog_from_environment_variables_with_underscore_in_name(rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_CATALOG__MY_CATALOG__URI", TEST_URI)
+    with mock.patch.object(Config, "_from_configuration_files", return_value=None):
+        config = Config()
+        _ = config.config
+        monkeypatch.setattr("pyiceberg.catalog.get_env_config", lambda: config)
+    catalog = cast(RestCatalog, load_catalog("my_catalog"))
+    assert catalog.name == "my_catalog"
+    assert catalog.uri == TEST_URI
 
 
 def test_catalog_from_parameters_empty_env(rest_mock: Mocker) -> None:
@@ -4061,6 +4214,24 @@ def test_load_credentials_with_longest_prefix(rest_mock: Mocker) -> None:
 
     assert credentials == {"s3.access-key-id": "long-prefix-key", "s3.secret-access-key": "long-prefix-secret"}
     assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/fokko/tables/table/credentials"
+
+
+def test_load_credentials_referenced_by(rest_mock: Mocker) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table/credentials",
+        json={"storage-credentials": []},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("ns", "view")], "ns%1Fview"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_credentials(("fokko", "table"), "s3://warehouse/table", referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_table_without_storage_credentials(

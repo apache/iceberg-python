@@ -17,13 +17,17 @@
 # pylint:disable=redefined-outer-name
 
 
+import gc
+import logging
+import warnings
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PosixPath
 
 import pytest
 from pytest_mock import MockerFixture
 
-from pyiceberg.catalog import Catalog, load_catalog
+from pyiceberg.catalog import Catalog, MetastoreCatalog, load_catalog
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.schema import Schema
@@ -38,7 +42,8 @@ def catalog(tmp_path: PosixPath) -> Generator[Catalog, None, None]:
 
 
 def test_load_catalog_in_memory() -> None:
-    assert load_catalog("catalog", type="in-memory")
+    with load_catalog("catalog", type="in-memory") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
 
 
 def test_load_catalog_impl_not_full_path() -> None:
@@ -56,15 +61,16 @@ def test_load_catalog_impl_does_not_exist() -> None:
 
 
 def test_load_catalog_impl_from_config(mocker: MockerFixture) -> None:
-    mocker.patch(
-        "pyiceberg.catalog._ENV_CONFIG.get_catalog_config",
-        return_value={"py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog", "test.key": "test.value"},
-    )
+    mock_env_config = mocker.MagicMock()
+    mock_env_config.get_catalog_config.return_value = {
+        "py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog",
+        "test.key": "test.value",
+    }
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
-    catalog = load_catalog("catalog")
-
-    assert isinstance(catalog, InMemoryCatalog)
-    assert catalog.properties["test.key"] == "test.value"
+    with load_catalog("catalog") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
+        assert catalog.properties["test.key"] == "test.value"
 
 
 def test_load_catalog_has_type_and_impl() -> None:
@@ -101,3 +107,47 @@ class TestCatalogClose:
 
         # InMemoryCatalog inherits close from SqlCatalog, so engine should be disposed
         assert hasattr(cat, "engine")
+
+    def test_in_memory_catalog_cross_thread_use_and_close(self, tmp_path: PosixPath, caplog: pytest.LogCaptureFixture) -> None:
+        """An InMemoryCatalog created in a worker thread can be used and closed cleanly on the main thread."""
+        gc.collect()
+
+        def create_in_worker() -> InMemoryCatalog:
+            cat = InMemoryCatalog("test", warehouse=tmp_path.absolute().as_posix())
+            cat.create_namespace("ns")
+            return cat
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            catalog = executor.submit(create_in_worker).result()
+            assert executor.submit(catalog.list_namespaces).result() == [("ns",)]
+
+        assert catalog.list_namespaces() == [("ns",)]
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", ResourceWarning)
+            with caplog.at_level(logging.ERROR, logger="sqlalchemy.pool"):
+                catalog.close()
+
+            pool_errors = [
+                (record.exc_info[0], str(record.exc_info[1]))
+                for record in caplog.records
+                if record.exc_info and record.exc_info[0] is not None and record.exc_info[1] is not None
+            ]
+            del catalog
+            gc.collect()
+
+        assert pool_errors == []
+        assert [str(w.message) for w in caught_warnings] == []
+
+
+@pytest.mark.parametrize(
+    "file_name, version",
+    [
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.gz.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json.gz", 1),
+        ("v1.metadata.json", -1),
+    ],
+)
+def test_parse_metadata_version(file_name: str, version: int) -> None:
+    assert MetastoreCatalog._parse_metadata_version(f"s3://bucket/db/tb/metadata/{file_name}") == version

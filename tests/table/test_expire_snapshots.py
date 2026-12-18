@@ -16,6 +16,8 @@
 # under the License.
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -31,7 +33,7 @@ import pytest
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.encryption.manager import EncryptionManager
 from pyiceberg.encryption.stream import _encrypt_ags1
-from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
+from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.manifest import (
     DataFile,
@@ -59,6 +61,12 @@ from pyiceberg.table.update.snapshot import ExpireSnapshots
 from pyiceberg.typedef import Record
 from pyiceberg.types import LongType, NestedField
 from tests.encryption.memory_kms import MemoryKeyManagementClient
+
+
+def test_expire_snapshots_gc_disabled(table_v2: Table) -> None:
+    table_v2.metadata = table_v2.metadata.model_copy(update={"properties": {"gc.enabled": "false"}})
+    with pytest.raises(ValidationException, match="Cannot expire snapshots: GC is disabled"):
+        table_v2.maintenance.expire_snapshots()
 
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
@@ -116,7 +124,7 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -173,8 +181,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
                 "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
             ],
         }
     )
@@ -244,7 +252,7 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -294,8 +302,8 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
 def test_thread_safety_fix() -> None:
     """Test that ExpireSnapshots instances have isolated state."""
     # Create two ExpireSnapshots instances
-    expire1 = ExpireSnapshots(Mock())
-    expire2 = ExpireSnapshots(Mock())
+    expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
+    expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
 
     # Verify they have separate snapshot sets (this was the bug!)
     # Before fix: both would have the same id (shared class attribute)
@@ -318,12 +326,12 @@ def test_concurrent_operations() -> None:
     results: dict[str, set[int]] = {"expire1_snapshots": set(), "expire2_snapshots": set()}
 
     def worker1() -> None:
-        expire1 = ExpireSnapshots(Mock())
+        expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire1._snapshot_ids_to_expire.update([1001, 1002, 1003])
         results["expire1_snapshots"] = expire1._snapshot_ids_to_expire.copy()
 
     def worker2() -> None:
-        expire2 = ExpireSnapshots(Mock())
+        expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire2._snapshot_ids_to_expire.update([2001, 2002, 2003])
         results["expire2_snapshots"] = expire2._snapshot_ids_to_expire.copy()
 
@@ -407,22 +415,24 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
     assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [KEEP_SNAPSHOT]
 
 
-def _expiration_table(path: Path, appends_only: bool = False) -> Table:
-    catalog = InMemoryCatalog("expiration", warehouse=path.as_uri(), **{"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"})
-    catalog.create_namespace("default")
-    table = catalog.create_table("default.expiration", schema=Schema(NestedField(1, "x", LongType(), required=False)))
-    table.append(pa.table({"x": [1]}))
-    table.append(pa.table({"x": [2]}))
-    if appends_only:
-        table.append(pa.table({"x": [3]}))
-    else:
-        table.overwrite(pa.table({"x": [3]}))
-    return table
+@contextmanager
+def _expiration_table(path: Path, appends_only: bool = False) -> Iterator[Table]:
+    with InMemoryCatalog("expiration", warehouse=path.as_uri(), **{"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"}) as catalog:
+        catalog.create_namespace("default")
+        table = catalog.create_table("default.expiration", schema=Schema(NestedField(1, "x", LongType(), required=False)))
+        table.append(pa.table({"x": [1]}))
+        table.append(pa.table({"x": [2]}))
+        if appends_only:
+            table.append(pa.table({"x": [3]}))
+        else:
+            table.overwrite(pa.table({"x": [3]}))
+        yield table
 
 
 @pytest.fixture
-def local_expiration_table(tmp_path: Path) -> Table:
-    return _expiration_table(tmp_path)
+def local_expiration_table(tmp_path: Path) -> Iterator[Table]:
+    with _expiration_table(tmp_path) as table:
+        yield table
 
 
 def _exists(location: str) -> bool:
@@ -520,9 +530,9 @@ def test_expiration_cleans_unreferenced_files(
     assert table.scan().to_arrow().to_pydict() == {"x": [3]}
 
 
-def test_expiration_keeps_files_of_tagged_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expiration_keeps_files_of_tagged_snapshot(local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     # The manifest shared with the tagged snapshot is read once, and only for its live entries.
-    table = _expiration_table(tmp_path)
+    table = local_expiration_table
     first, tagged, deleted, _ = table.snapshots()
     table.manage_snapshots().create_tag(tagged.snapshot_id, "tagged").commit()
     shared = _snapshot_files(table, [first]) - {first.manifest_list}
@@ -552,15 +562,15 @@ def test_expiration_cleans_files_from_deleted_entries(local_expiration_table: Ta
 
 
 def test_expiration_on_append_only_table_reads_no_manifests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    table = _expiration_table(tmp_path, appends_only=True)
-    *expired, current = table.snapshots()
-    reads = _record_manifest_reads(monkeypatch)
+    with _expiration_table(tmp_path, appends_only=True) as table:
+        *expired, current = table.snapshots()
+        reads = _record_manifest_reads(monkeypatch)
 
-    table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
+        table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
 
-    assert reads == []
-    assert not any(_exists(snapshot.manifest_list) for snapshot in expired)
-    assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [1, 2, 3]
+        assert reads == []
+        assert not any(_exists(snapshot.manifest_list) for snapshot in expired)
+        assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [1, 2, 3]
 
 
 class _DeleteManifestWriter(ManifestWriterV2):
@@ -703,19 +713,15 @@ def test_expiration_cleanup_with_no_selected_snapshots(local_expiration_table: T
 
 
 def test_expiration_respects_gc_enabled_in_latest_metadata(local_expiration_table: Table) -> None:
-    # Iceberg spec gc.enabled and issue 2604: gc.enabled=false blocks file deletion while allowing metadata-only expiration.
     table = local_expiration_table
-    *expired, current = table.snapshots()
+    expired = table.snapshots()[:-1]
     paths = _snapshot_files(table, table.snapshots())
     with table.catalog.load_table(table.name()).transaction() as transaction:
         transaction.set_properties({"gc.enabled": "false"})
 
-    with pytest.raises(ValueError, match="gc.enabled is false"):
+    with pytest.raises(ValidationException, match="Cannot expire snapshots: GC is disabled"):
         table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
     assert len(table.catalog.load_table(table.name()).snapshots()) == 4
-
-    table.maintenance.expire_snapshots().by_ids(_ids(expired)).commit()
-    assert _ids(table.snapshots()) == [current.snapshot_id]
     assert all(_exists(path) for path in paths)
 
 
@@ -793,8 +799,9 @@ def test_expiration_keeps_files_of_concurrently_committed_snapshots(local_expira
     assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [1, 3]
 
 
-def _encrypted_expiration_table(path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Table, MemoryKeyManagementClient, Snapshot]:
-    table = _expiration_table(path)
+def _encrypted_expiration_table(
+    table: Table, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Table, MemoryKeyManagementClient, Snapshot]:
     pre_snapshots = list(table.snapshots())
     pre_metadata_dict = table.metadata.model_dump(by_alias=True)
     table.append(pa.table({"x": [4]}))
@@ -842,6 +849,7 @@ def _encrypted_expiration_table(path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         return CommitTableResponse(
             metadata=updated.model_copy(
                 update={
+                    "last_sequence_number": encrypted_concurrent.sequence_number,
                     "snapshots": [*updated.snapshots, encrypted_concurrent],
                     "current_snapshot_id": encrypted_concurrent.snapshot_id,
                     "refs": {
@@ -858,9 +866,9 @@ def _encrypted_expiration_table(path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     return table, kms, encrypted_concurrent
 
 
-def test_expiration_cleans_encrypted_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_expiration_cleans_encrypted_table(local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     # Matches purge_table: missing KMS fails before changing metadata; cleanup decrypts expired and retained manifest lists.
-    table, kms, concurrent = _encrypted_expiration_table(tmp_path, monkeypatch)
+    table, kms, concurrent = _encrypted_expiration_table(local_expiration_table, monkeypatch)
     *expired, current = table.snapshots()
 
     with pytest.raises(ValueError, match="no key management client was provided"):
@@ -879,3 +887,95 @@ def test_expiration_cleans_encrypted_table(tmp_path: Path, monkeypatch: pytest.M
     assert not any(_exists(path) for path in expired_paths)
     assert all(_exists(path) for path in retained_paths | _snapshot_files(table, [concurrent]))
     assert sorted(table.scan().to_arrow().column("x").to_pylist()) == [3, 4]
+
+
+def test_expiration_skips_cleanup_when_gc_disabled_after_reload(
+    local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    table = local_expiration_table
+    *expired, current = table.snapshots()
+    paths = _snapshot_files(table, table.snapshots())
+    _forbid_manifest_list_reads(monkeypatch)
+
+    def disable_gc(other_writer: Table) -> None:
+        with other_writer.transaction() as transaction:
+            transaction.set_properties({"gc.enabled": "false"})
+
+    _run_after_next_load(table, monkeypatch, disable_gc)
+    table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids(expired)).commit()
+
+    assert _ids(table.snapshots()) == [current.snapshot_id]
+    assert all(_exists(path) for path in paths)
+    assert "gc.enabled is false" in caplog.text
+
+
+def test_expiration_cleanup_uses_latest_metadata_for_stats_and_expired_snapshots(local_expiration_table: Table) -> None:
+    table = local_expiration_table
+    first, second, deleted, current = table.snapshots()
+    second_only_paths = _snapshot_files(table, [second, deleted]) - _snapshot_files(table, [current])
+    current_paths = _snapshot_files(table, [current])
+    late_stats = f"{table.location()}/metadata/late.stats"
+    late_partition_stats = f"{table.location()}/metadata/late-partition.stats"
+
+    other_writer = table.catalog.load_table(table.name())
+    _add_statistics(other_writer, second, late_stats)
+    _add_statistics(other_writer, second, late_partition_stats, partition=True)
+    other_writer.maintenance.expire_snapshots().clean_expired_files().by_id(first.snapshot_id).commit()
+    assert not _exists(first.manifest_list)
+
+    table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids([first, second, deleted])).commit()
+
+    assert _ids(table.snapshots()) == [current.snapshot_id]
+    assert not _exists(late_stats)
+    assert not _exists(late_partition_stats)
+    assert not any(_exists(path) for path in second_only_paths)
+    assert all(_exists(path) for path in current_paths)
+
+
+def test_expiration_cleanup_rejects_latest_encrypted_metadata_without_kms(
+    local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = local_expiration_table
+    first = table.snapshots()[0]
+    paths = _snapshot_files(table, table.snapshots())
+    encrypted_metadata = TableMetadataV3(
+        **{
+            **table.metadata.model_dump(by_alias=True),
+            "format-version": 3,
+            "next-row-id": 0,
+            "properties": {**table.metadata.properties, "encryption.key-id": "master-1"},
+        }
+    )
+    monkeypatch.setattr(table.catalog, "load_table", lambda _: Mock(metadata=encrypted_metadata))
+
+    with pytest.raises(ValueError, match="no key management client was provided"):
+        table.maintenance.expire_snapshots().clean_expired_files().by_id(first.snapshot_id).commit()
+
+    assert len(table.snapshots()) == 4
+    assert all(_exists(path) for path in paths)
+
+
+def test_expiration_keeps_shared_manifest_list(local_expiration_table: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    table = local_expiration_table
+    first, second, deleted, current = table.snapshots()
+    original_commit = table.catalog.commit_table
+
+    def commit_with_shared_manifest_list(
+        target: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
+    ) -> CommitTableResponse:
+        response = original_commit(target, requirements, updates)
+        shared_snapshot = current.model_copy(
+            update={"snapshot_id": current.snapshot_id + 1, "manifest_list": first.manifest_list}
+        )
+        return response.model_copy(
+            update={
+                "metadata": response.metadata.model_copy(update={"snapshots": [*response.metadata.snapshots, shared_snapshot]})
+            }
+        )
+
+    monkeypatch.setattr(table.catalog, "commit_table", commit_with_shared_manifest_list)
+    table.maintenance.expire_snapshots().clean_expired_files().by_ids(_ids([first, second, deleted])).commit()
+
+    assert _exists(first.manifest_list)
+    assert not _exists(second.manifest_list)
+    assert not _exists(deleted.manifest_list)
