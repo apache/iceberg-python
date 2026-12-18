@@ -71,7 +71,7 @@ from pyiceberg.table.metadata import (
 )
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
-from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
     Snapshot,
@@ -1068,14 +1068,7 @@ class Transaction:
         if branch in self.table_metadata.refs:
             matched_iceberg_record_batches_scan = matched_iceberg_record_batches_scan.use_ref(branch)
 
-        # use_ref sets snapshot_id, and DataScan.projection() then reads that snapshot's schema.
-        # A schema update does not create a snapshot, so the branch tip can still name the previous
-        # schema. Project the current schema so added columns are null and renames keep current names.
-        matched_iceberg_record_batches = _to_arrow_batch_reader_via_file_scan_tasks(
-            matched_iceberg_record_batches_scan,
-            self.table_metadata.schema(),
-            matched_iceberg_record_batches_scan.plan_files(),
-        )
+        matched_iceberg_record_batches = matched_iceberg_record_batches_scan.to_arrow_batch_reader()
 
         batches_to_overwrite = []
         overwrite_predicates = []
@@ -2440,6 +2433,7 @@ class TableScan(BaseScan):
         table_identifier: Identifier | None = None,
         table_config: Properties = EMPTY_DICT,
         encryption_manager: EncryptionManager | None = None,
+        ref: str | None = None,
     ):
         super().__init__(
             table_metadata=table_metadata,
@@ -2455,6 +2449,7 @@ class TableScan(BaseScan):
         self.catalog = catalog
         self.table_identifier = table_identifier
         self.table_config = table_config
+        self.ref = ref
 
     def snapshot(self) -> Snapshot | None:
         if self.snapshot_id is not None:
@@ -2463,7 +2458,7 @@ class TableScan(BaseScan):
 
     def projection(self) -> Schema:
         current_schema = self.table_metadata.schema()
-        if self.snapshot_id is not None:
+        if self.snapshot_id is not None and not self._reads_branch():
             snapshot = self.table_metadata.snapshot_by_id(self.snapshot_id)
             if snapshot is not None:
                 if snapshot.schema_id is not None:
@@ -2482,9 +2477,14 @@ class TableScan(BaseScan):
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
-            return self.update(snapshot_id=snapshot.snapshot_id)
+            return self.update(snapshot_id=snapshot.snapshot_id, ref=name)
 
         raise ValueError(f"Cannot scan unknown ref={name}")
+
+    def _reads_branch(self) -> bool:
+        # Like Java's SnapshotUtil.schemaFor(table, ref): a branch reads with the table schema, a tag with its snapshot's
+        ref = self.table_metadata.refs.get(self.ref) if self.ref is not None else None
+        return ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH
 
     @abstractmethod
     def count(self) -> int: ...
