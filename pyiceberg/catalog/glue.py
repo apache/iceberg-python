@@ -61,11 +61,10 @@ from pyiceberg.io import (
     AWS_ROLE_SESSION_NAME,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
-    FileIO,
 )
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema, SchemaVisitor, visit
-from pyiceberg.serializers import FromInputFile, ToOutputFile
+from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
     Table,
@@ -131,6 +130,10 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # Configure an alternative endpoint of the Glue service for GlueCatalog to access.
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
+
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
+GLUE_DESCRIPTION = "comment"
+GLUE_DESCRIPTION_LEGACY = "Description"
 
 ICEBERG_FIELD_ID = "iceberg.field.id"
 ICEBERG_FIELD_OPTIONAL = "iceberg.field.optional"
@@ -290,10 +293,26 @@ def _construct_table_input(
         },
     }
 
-    if "Description" in properties:
-        table_input["Description"] = properties["Description"]
+    if (description := _description_from_properties(properties)) is not None:
+        table_input["Description"] = description
 
     return table_input
+
+
+def _description_from_properties(properties: Properties) -> str | None:
+    if GLUE_DESCRIPTION in properties:
+        return properties[GLUE_DESCRIPTION]
+    return properties.get(GLUE_DESCRIPTION_LEGACY)
+
+
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
+        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
+            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -323,10 +342,12 @@ def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef"
 
 def _construct_database_input(database_name: str, properties: Properties) -> "DatabaseInputTypeDef":
     database_input: DatabaseInputTypeDef = {"Name": database_name}
+    if (description := _description_from_properties(properties)) is not None:
+        database_input["Description"] = description
     parameters = {}
     for k, v in properties.items():
-        if k == "Description":
-            database_input["Description"] = v
+        if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
+            continue
         elif k == LOCATION:
             database_input["LocationUri"] = v
         else:
@@ -490,10 +511,6 @@ class GlueCatalog(MetastoreCatalog):
         federated = database.get("FederatedDatabase", {})
         return federated.get("ConnectionType", "") == GLUE_CONNECTION_S3_TABLES
 
-    @staticmethod
-    def _write_metadata_no_exist_check(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
-
     def _create_table_s3tables(
         self,
         identifier: str | Identifier,
@@ -552,8 +569,7 @@ class GlueCatalog(MetastoreCatalog):
             )
 
             # Write metadata and update the Glue table with the metadata pointer.
-            # Skip the exist check before writing; S3 Tables doesn't support ListObjectsV2.
-            self._write_metadata_no_exist_check(staged_table.metadata, staged_table.io, staged_table.metadata_location)
+            self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
             table_input = _construct_table_input(
                 table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
             )
@@ -717,11 +733,7 @@ class GlueCatalog(MetastoreCatalog):
         if current_table and updated_staged_table.metadata == current_table.metadata:
             # no changes, do nothing
             return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
-        # S3 Tables managed storage doesn't support ListObjectsV2, so skip the exist check.
-        write_metadata = (
-            self._write_metadata_no_exist_check if self._is_s3tables_database(database_name) else self._write_metadata
-        )
-        write_metadata(
+        self._write_metadata(
             metadata=updated_staged_table.metadata,
             io=updated_staged_table.io,
             metadata_path=updated_staged_table.metadata_location,
@@ -991,8 +1003,9 @@ class GlueCatalog(MetastoreCatalog):
         properties = dict(database.get("Parameters", {}))
         if "LocationUri" in database:
             properties["location"] = database["LocationUri"]
+        # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
-            properties["Description"] = database["Description"]
+            properties[GLUE_DESCRIPTION] = database["Description"]
 
         return properties
 
@@ -1010,8 +1023,10 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )

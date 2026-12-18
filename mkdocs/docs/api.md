@@ -150,10 +150,11 @@ catalog.create_table(
     schema=schema,
     partition_spec=partition_spec,
     sort_order=sort_order,
+    properties={"comment": "Bid prices per symbol"},
 )
 ```
 
-When the table is created, all IDs in the schema are re-assigned to ensure uniqueness.
+When the table is created, all IDs in the schema are re-assigned to ensure uniqueness. The `comment` property sets the table's description, which engines such as Spark and Trino read as the table comment, and the same property describes a namespace.
 
 To create a table using a pyarrow schema:
 
@@ -281,6 +282,8 @@ To drop a table and purge all data and metadata files:
 ```python
 catalog.purge_table("docs_example.bids")
 ```
+
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
 
 ## Write to a table
 
@@ -948,6 +951,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -1208,6 +1217,33 @@ assert tbl.name_mapping() is not None
 # Verify that the snapshot property was set correctly
 assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 ```
+
+## Delete Files
+
+Data files can be removed from the current snapshot by path without rewriting the remaining files. Every path must reference a live data file in the target branch.
+
+| Parameter               | Required? | Type           | Description                                                             |
+| ----------------------- | --------- | -------------- | ----------------------------------------------------------------------- |
+| `file_paths`            | ✔️      | List[str]      | The full paths of the data files to remove                              |
+| `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
+| `branch`                |           | str            | Branch to remove the files from. Defaults to `main`                     |
+
+### Removing files by path
+
+```python
+# Assume an existing Iceberg table object `tbl`
+
+file_paths = [
+    "s3a://warehouse/default/existing-1.parquet",
+]
+
+tbl.delete_files(file_paths=file_paths)
+
+# The files are no longer part of the current snapshot and their rows are not scanned
+```
+
+!!! note "Concurrent changes"
+    A concurrent append is retried against the new snapshot with the same files. If a listed file was removed concurrently, the commit fails with a `ValidationException`; reload the table and retry.
 
 ## Schema evolution
 
@@ -1506,6 +1542,15 @@ table.manage_snapshots().create_tag(
 ).commit()
 ```
 
+Replace an existing tag to point to another snapshot. The max reference age is preserved:
+
+```python
+table.manage_snapshots().replace_tag(
+    tag_name="v1.0.0",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing tag:
 
 ```python
@@ -1535,10 +1580,37 @@ table.manage_snapshots().create_branch(
 ).commit()
 ```
 
+Replace an existing branch to point to another snapshot. The retention settings are preserved:
+
+```python
+table.manage_snapshots().replace_branch(
+    branch_name="dev",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing branch:
 
 ```python
 table.manage_snapshots().remove_branch("dev").commit()
+```
+
+Rename an existing branch, keeping its snapshot and retention policies (`main` cannot be renamed):
+
+```python
+table.manage_snapshots().rename_branch("dev", "staging").commit()
+```
+
+Set the maximum age of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
 #### Scanning a branch or tag
@@ -1664,7 +1736,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days

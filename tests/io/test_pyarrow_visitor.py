@@ -25,6 +25,7 @@ import pytest
 from pyiceberg.catalog import Catalog
 from pyiceberg.expressions import (
     And,
+    BooleanExpression,
     BoundEqualTo,
     BoundGreaterThan,
     BoundIsNaN,
@@ -35,6 +36,8 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io.pyarrow import (
+    PYARROW_FIELD_DOC_KEY,
+    PYARROW_PARQUET_FIELD_ID_KEY,
     UnsupportedPyArrowTypeException,
     _ConvertToArrowSchema,
     _ConvertToIceberg,
@@ -45,6 +48,7 @@ from pyiceberg.io.pyarrow import (
     _NaNUnmentionedTermsCollector,
     _pyarrow_schema_ensure_large_types,
     _pyarrow_schema_ensure_small_types,
+    _to_requested_schema,
     pyarrow_to_schema,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -541,6 +545,27 @@ def test_every_unsupported_pyarrow_primitive_type_is_rejected() -> None:
             visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3))
 
 
+@pytest.mark.parametrize("doc", [None, "", "Column description"])
+def test_field_docs_round_trip_through_pyarrow(doc: str | None) -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=doc))
+    metadata = {PYARROW_PARQUET_FIELD_ID_KEY: b"1"}
+    if doc is not None:
+        metadata[PYARROW_FIELD_DOC_KEY] = doc.encode()
+    arrow_schema = pa.schema([pa.field("col", pa.int64(), metadata=metadata)])
+
+    assert schema_to_pyarrow(schema).equals(arrow_schema, check_metadata=True)
+    assert pyarrow_to_schema(arrow_schema).find_field(1).doc == doc
+
+
+def test_pyarrow_projection_preserves_empty_field_doc() -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=""))
+    batch = pa.record_batch([[1]], names=["col"])
+
+    projected = _to_requested_schema(schema, schema, batch)
+
+    assert projected.schema.field("col").metadata == {PYARROW_FIELD_DOC_KEY: b""}
+
+
 def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
     """Every primitive Iceberg type maps to the expected Arrow type and back."""
     cases: list[tuple[IcebergType, pa.DataType]] = [
@@ -1005,7 +1030,7 @@ def bound_greater_than_float_field(bound_reference_float: BoundReference) -> Bou
 
 
 @pytest.fixture
-def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BoundIsNaN:
+def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BooleanExpression:
     return BoundIsNaN(bound_reference_float)
 
 
@@ -1015,21 +1040,23 @@ def bound_eq_double_field(bound_reference_double: BoundReference) -> BoundEqualT
 
 
 @pytest.fixture
-def bound_is_null_double_field(bound_reference_double: BoundReference) -> BoundIsNull:
+def bound_is_null_double_field(bound_reference_double: BoundReference) -> BooleanExpression:
     return BoundIsNull(bound_reference_double)
 
 
 def test_collect_nan_unmentioned_terms(
-    bound_eq_str_field: BoundEqualTo, bound_is_nan_float_field: BoundIsNaN, bound_is_null_double_field: BoundIsNull
+    bound_eq_str_field: BoundEqualTo,
+    bound_is_nan_float_field: BooleanExpression,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(And(bound_eq_str_field, bound_is_nan_float_field), bound_is_null_double_field), Not(bound_is_nan_float_field)
     )
     collector = _NaNUnmentionedTermsCollector()
     collector.collect(bound_expr)
+    # double_field only appears in is_null, which already decides its NaN rows
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
     }
     assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
 
@@ -1037,9 +1064,9 @@ def test_collect_nan_unmentioned_terms(
 def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     """Test a single term appears multiple places in the expression tree"""
     bound_expr = And(
@@ -1062,9 +1089,9 @@ def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term
 def test_expression_to_complementary_pyarrow(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(

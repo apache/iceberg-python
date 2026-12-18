@@ -233,6 +233,49 @@ def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) 
         tbl2.delete("x == 1")
 
 
+def test_concurrent_append_delete_files_retries_successfully(catalog: Catalog) -> None:
+    """A path-based delete retries after an unrelated concurrent append."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.app_del_files_test", schema=schema)
+
+    tbl = catalog.load_table("default.app_del_files_test")
+    tbl.append(pa.table({"x": [1, 2, 3]}))
+    file_path = next(f["file_path"] for f in tbl.inspect.files().to_pylist() if f["record_count"] == 3)
+
+    deleting = catalog.load_table("default.app_del_files_test")
+    appending = catalog.load_table("default.app_del_files_test")
+
+    appending.append(pa.table({"x": [4]}))
+    deleting.delete_files([file_path])
+
+    refreshed = catalog.load_table("default.app_del_files_test")
+    assert refreshed.scan().to_arrow()["x"].to_pylist() == [4]
+
+
+def test_concurrent_delete_of_target_files_raises_validation_exception(catalog: Catalog) -> None:
+    """A path-based delete fails when a target file was removed concurrently."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.del_del_files_test", schema=schema)
+
+    tbl = catalog.load_table("default.del_del_files_test")
+    tbl.append(pa.table({"x": [1, 2, 3]}))
+    file_path = next(f["file_path"] for f in tbl.inspect.files().to_pylist() if f["record_count"] == 3)
+
+    first = catalog.load_table("default.del_del_files_test")
+    second = catalog.load_table("default.del_del_files_test")
+
+    first.delete_files([file_path])
+
+    with pytest.raises(ValidationException, match="concurrently deleted"):
+        second.delete_files([file_path])
+
+
 def test_concurrent_append_case_insensitive_delete_retries_successfully(catalog: Catalog) -> None:
     """A case-insensitive delete that does not conflict with a concurrent append retries and commits."""
     catalog.create_namespace("default")
@@ -659,6 +702,34 @@ def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(ca
         replacing_transaction.commit_transaction()
 
     assert catalog.load_table(identifier).scan().to_arrow()["id"].to_pylist() == [2]
+
+
+def test_file_overwrite_validates_position_delete_followed_by_another_commit(catalog: Catalog) -> None:
+    """A file replacement must fail on a concurrent delete for that file, also when it is not in the latest snapshot."""
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import _dataframe_to_data_files
+
+    catalog.create_namespace("default")
+    identifier = "default.position_delete_before_head"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={"format-version": "2"})
+    table.append(pa.table({"x": [1, 2]}))
+    file_to_replace = next(task.file for task in table.scan().plan_files())
+    table.append(pa.table({"x": [3, 4]}))
+
+    replacing_table = catalog.load_table(identifier)
+    commit_partition_position_delete(catalog.load_table(identifier), Record(), file_to_replace.file_path, pos=0)
+    # Drops the other file, so the latest snapshot adds neither data files nor delete files
+    catalog.load_table(identifier).delete("x >= 3")
+
+    replacement = pa.table({"x": [1, 20]})
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        with replacing_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+            overwrite.delete_data_file(file_to_replace)
+            for data_file in _dataframe_to_data_files(tx.table_metadata, replacement, replacing_table.io):
+                overwrite.append_data_file(data_file)
+
+    assert catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist() == [2]
 
 
 def test_partial_delete_validates_concurrent_delete_outside_the_filter(catalog: Catalog) -> None:

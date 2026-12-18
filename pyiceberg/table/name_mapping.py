@@ -30,7 +30,7 @@ from collections.abc import Iterator
 from functools import cached_property, singledispatch
 from typing import Any, Generic, TypeVar
 
-from pydantic import Field, conlist, field_validator, model_serializer
+from pydantic import Field, field_validator, model_serializer
 
 from pyiceberg.schema import P, PartnerAccessor, Schema, SchemaVisitor, SchemaWithPartnerVisitor, visit, visit_with_partner
 from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel
@@ -39,7 +39,7 @@ from pyiceberg.types import IcebergType, ListType, MapType, NestedField, Primiti
 
 class MappedField(IcebergBaseModel):
     field_id: int | None = Field(alias="field-id", default=None)
-    names: list[str] = conlist(str)
+    names: list[str] = Field(default_factory=list)
     fields: list[MappedField] = Field(default_factory=list)
 
     @field_validator("fields", mode="before")
@@ -81,7 +81,8 @@ class NameMapping(IcebergRootModel[list[MappedField]]):
         """Return the number of mappings."""
         return len(self.root)
 
-    def __iter__(self) -> Iterator[MappedField]:
+    # Iterates over the mapped fields instead of the Pydantic fields
+    def __iter__(self) -> Iterator[MappedField]:  # ty: ignore[incompatible-method-override]
         """Iterate over the mapped fields."""
         return iter(self.root)
 
@@ -237,7 +238,7 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
     def field(self, field: MappedField, field_result: list[MappedField]) -> MappedField:
         if field.field_id is None:
             return field
-        field_names = field.names
+        field_names = list(field.names)
         if (update := self._updates.get(field.field_id)) is not None and update.name not in field_names:
             field_names.append(update.name)
 
@@ -291,7 +292,8 @@ class NameMappingAccessor(PartnerAccessor[MappedField]):
         return None
 
 
-class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, IcebergType]):
+# The result type depends on the kind of node that is visited
+class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Any]):
     current_path: builtins.list[str]
 
     def __init__(self) -> None:
@@ -322,7 +324,7 @@ class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Iceberg
     def after_map_value(self, value: NestedField, value_partner: P | None) -> None:
         self.current_path.pop()
 
-    def schema(self, schema: Schema, schema_partner: MappedField | None, struct_result: StructType) -> IcebergType:
+    def schema(self, schema: Schema, schema_partner: MappedField | None, struct_result: StructType) -> Schema:
         return Schema(*struct_result.fields, schema_id=schema.schema_id)
 
     def struct(
@@ -375,4 +377,4 @@ class NameMappingProjectionVisitor(SchemaWithPartnerVisitor[MappedField, Iceberg
 
 
 def apply_name_mapping(schema_without_ids: Schema, name_mapping: NameMapping) -> Schema:
-    return visit_with_partner(schema_without_ids, name_mapping, NameMappingProjectionVisitor(), NameMappingAccessor())  # type: ignore
+    return visit_with_partner(schema_without_ids, name_mapping, NameMappingProjectionVisitor(), NameMappingAccessor())

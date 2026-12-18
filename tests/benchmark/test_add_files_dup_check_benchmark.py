@@ -32,6 +32,7 @@ from __future__ import annotations
 import gc
 import tempfile
 import tracemalloc
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -45,11 +46,12 @@ from pyiceberg.types import IntegerType, NestedField, StringType
 
 
 @pytest.fixture
-def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> InMemoryCatalog:
+def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> Generator[InMemoryCatalog, None, None]:
     warehouse_path = str(tmp_path_factory.mktemp("warehouse"))
     catalog = InMemoryCatalog("memory_test", warehouse=f"file://{warehouse_path}")
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 def _wide_schema(num_columns: int = 30) -> tuple[Schema, pa.Schema]:
