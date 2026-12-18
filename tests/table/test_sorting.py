@@ -178,6 +178,18 @@ def test_incompatible_non_primitive_type() -> None:
     assert "Cannot sort by non-primitive source field: 1: foo: optional struct<>" in str(exc.value)
 
 
+def test_compatible_unknown_transform() -> None:
+    from pyiceberg.transforms import UnknownTransform
+
+    schema = Schema(NestedField(1, "foo", IntegerType()), NestedField(2, "bar", IntegerType()))
+
+    # Like Java, a transform this version does not know is assumed valid for its source
+    SortOrder(SortField(source_id=1, transform=UnknownTransform("zorder[3]"))).check_compatible(schema)
+
+    with pytest.raises(ValidationError, match="Cannot find source column for sort field"):
+        SortOrder(SortField(source_id=9, transform=UnknownTransform("zorder[3]"))).check_compatible(schema)
+
+
 def test_incompatible_transform_source_type() -> None:
     schema = Schema(NestedField(1, "foo", IntegerType()), NestedField(2, "bar", IntegerType()))
 

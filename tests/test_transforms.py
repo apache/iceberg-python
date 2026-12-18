@@ -610,6 +610,8 @@ def test_unknown_transform_deserialize() -> None:
 
 def test_unknown_transform_str() -> None:
     assert str(UnknownTransform("unknown")) == "unknown"
+    # The original name is kept, so that it is written back unchanged
+    assert str(UnknownTransform("zorder[3]")) == "zorder[3]"
 
 
 def test_unknown_transform_repr() -> None:
