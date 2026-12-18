@@ -3679,20 +3679,19 @@ def _parquet_stats_disabled_field_ids(file_schema: Schema, table_properties: Pro
     from pyiceberg.table import TableProperties
 
     prefix = f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}."
+    # Only the canonical full name counts, not the short forms that Schema.find_field also accepts (points.lat)
+    leaf_ids = {pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())}
+    leaf_name_to_id = {file_schema.find_column_name(field_id): field_id for field_id in leaf_ids}
     disabled_ids: set[int] = set()
     for key in table_properties:
         if not key.startswith(prefix):
             continue
         column_name = key[len(prefix) :]
-        try:
-            field = file_schema.find_field(column_name)
-        except ValueError:
-            field = None
-        if field is None or not field.field_type.is_primitive:
+        if (field_id := leaf_name_to_id.get(column_name)) is None:
             logger.warning("Skipping column statistics config for missing field: %s", column_name)
             continue
         if not property_as_bool(table_properties, key, True):
-            disabled_ids.add(field.field_id)
+            disabled_ids.add(field_id)
     return disabled_ids
 
 
