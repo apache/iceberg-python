@@ -396,10 +396,10 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
     def schema(self, schema: Schema, expected_schema: IcebergType | None, result: Reader) -> Reader:
         return result
 
-    def before_field(self, field: NestedField, field_partner: NestedField | None) -> None:
+    def before_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.append(field.field_id)
 
-    def after_field(self, field: NestedField, field_partner: NestedField | None) -> None:
+    def after_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.pop()
 
     def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: list[Reader]) -> Reader:

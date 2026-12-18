@@ -46,7 +46,9 @@ from pyiceberg.expressions.literals import (
     StringLiteral,
     TimeLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     TimestamptzLiteral,
+    TimestamptzNanoLiteral,
     literal,
 )
 from pyiceberg.types import (
@@ -61,7 +63,9 @@ from pyiceberg.types import (
     LongType,
     PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -459,6 +463,94 @@ def test_timestamptz_literal() -> None:
     assert tstz.decrement().value == micros - 1
 
     assert type(literal(utc.replace(tzinfo=None))) is TimestampLiteral
+
+
+@pytest.mark.parametrize(
+    "lit, literal_class, expected_json",
+    [
+        (
+            literal("2017-08-18T14:21:01.919234567").to(TimestampNanoType()),
+            TimestampNanoLiteral,
+            '"2017-08-18T14:21:01.919234567"',
+        ),
+        (
+            literal("2017-08-18T07:21:01.919234567-07:00").to(TimestamptzNanoType()),
+            TimestamptzNanoLiteral,
+            '"2017-08-18T14:21:01.919234567+00:00"',
+        ),
+    ],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_timestamp_nano_literal(lit: Literal[int], literal_class: type[Literal[int]], expected_json: str) -> None:
+    nanos = 1503066061919234567
+    assert type(lit) is literal_class
+    assert lit.value == nanos
+    assert lit.model_dump_json() == expected_json
+
+    assert type(lit.to(TimestampNanoType())) is TimestampNanoLiteral
+    assert type(lit.to(TimestamptzNanoType())) is TimestamptzNanoLiteral
+    assert lit.to(TimestampNanoType()).value == lit.to(TimestamptzNanoType()).value == nanos
+    assert type(lit.to(TimestampType())) is TimestampLiteral
+    assert type(lit.to(TimestamptzType())) is TimestamptzLiteral
+    assert lit.to(TimestampType()).value == lit.to(TimestamptzType()).value == 1503066061919234
+    assert lit.to(DateType()) == literal(datetime.date(2017, 8, 18))
+    assert type(lit.increment()) is type(lit.decrement()) is literal_class
+    assert (lit.decrement().value, lit.increment().value) == (nanos - 1, nanos + 1)
+
+
+def test_timestamp_nano_literal_before_epoch_rounds_down() -> None:
+    assert TimestampNanoLiteral(-1).to(TimestampType()).value == -1
+    assert TimestampNanoLiteral(-1).to(DateType()).value == -1
+
+
+@pytest.mark.parametrize(
+    "lit",
+    [
+        # A long is assumed to be in microseconds, like for timestamp
+        literal(1503066061919234),
+        TimestampLiteral(1503066061919234),
+        TimestamptzLiteral(1503066061919234),
+        literal(datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)),
+    ],
+    ids=["long", "timestamp", "timestamptz", "datetime"],
+)
+@pytest.mark.parametrize(
+    "target_type, literal_class",
+    [(TimestampNanoType(), TimestampNanoLiteral), (TimestamptzNanoType(), TimestamptzNanoLiteral)],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_micros_to_timestamp_nano_literal(
+    lit: Literal[int], target_type: PrimitiveType, literal_class: type[Literal[int]]
+) -> None:
+    converted = lit.to(target_type)
+    assert type(converted) is literal_class
+    assert converted.value == 1503066061919234000
+
+
+def test_timestamp_nano_literal_out_of_range() -> None:
+    assert literal("2262-04-11T23:47:16.854775807").to(TimestampNanoType()).value == LongType.max
+    assert literal("1677-09-21T00:12:43.145224192").to(TimestampNanoType()).value == LongType.min
+
+    for lit in (
+        literal("2262-04-11T23:47:16.854775808"),
+        literal("1677-09-21T00:12:43.145224191"),
+        literal(datetime.datetime(2300, 1, 1)),
+        literal(LongType.max),
+    ):
+        with pytest.raises(ValueError, match="into a nanosecond timestamp, value is out of range"):
+            lit.to(TimestampNanoType())
+    with pytest.raises(ValueError, match="into a nanosecond timestamp, value is out of range"):
+        literal("2300-01-01T00:00:00+00:00").to(TimestamptzNanoType())
+
+    # The limit does not apply to microseconds
+    assert literal("2300-01-01T00:00:00").to(TimestampType()).value == 10413792000000000
+
+
+def test_timestamp_nano_literal_zone_mismatch() -> None:
+    with pytest.raises(ValueError, match="Missing zone offset"):
+        literal("2017-08-18T14:21:01.919234567").to(TimestamptzNanoType())
+    with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+        literal("2017-08-18T14:21:01.919234567+00:00").to(TimestampNanoType())
 
 
 def test_invalid_timestamp_in_literal() -> None:

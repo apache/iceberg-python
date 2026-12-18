@@ -18,7 +18,7 @@ from datetime import date
 
 import pytest
 
-from pyiceberg.typedef import FrozenDict, KeyDefaultDict, Record
+from pyiceberg.typedef import FrozenDict, IcebergBaseModel, KeyDefaultDict, Record
 from pyiceberg.types import DateType, IntegerType, NestedField, StructType
 
 
@@ -106,3 +106,18 @@ def test_record_equality_compares_nested_records_once() -> None:
         calls = 0
         assert left != right
         assert calls <= depth, suffix
+
+
+def test_model_dump_nested_exclude() -> None:
+    class Inner(IcebergBaseModel):
+        a: int = 1
+        b: int = 2
+
+    class Outer(IcebergBaseModel):
+        inner: Inner = Inner()
+        c: int = 3
+
+    assert Outer().model_dump(exclude={"inner": {"a"}}) == {"inner": {"b": 2}, "c": 3}
+    assert Outer().model_dump_json(exclude={"inner": {"a"}}) == '{"inner":{"b":2},"c":3}'
+    assert Outer().model_dump(exclude={"inner": True}) == {"c": 3}
+    assert Outer().model_dump(exclude={"inner"}) == {"c": 3}

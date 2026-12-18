@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -38,13 +38,13 @@ if TYPE_CHECKING:
 ALWAYS_TRUE = AlwaysTrue()
 
 
-def _readable_bound(field_type: PrimitiveType, bound: bytes | None) -> Any | None:
+def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
     from pyiceberg.io.pyarrow import _to_arrow_value
 
-    return _to_arrow_value(from_bytes(field_type, bound)) if bound is not None else None
+    return _to_arrow_value(from_bytes(field_type, bound)) if bound is not None and isinstance(field_type, PrimitiveType) else None
 
 
-def _from_pylist(rows: Iterable[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+def _from_pylist(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
     """Build a table from Python rows, typed by the given schema.
 
     PyArrow cannot convert Python values into an extension type nested in a struct, list or map, such as the
@@ -197,7 +197,7 @@ class InspectTable:
 
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -211,9 +211,7 @@ class InspectTable:
             )
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
@@ -444,7 +442,7 @@ class InspectTable:
                 partitions_map, entry.data_file, partition_record_dict, entry_snapshot
             )
 
-        return _from_pylist(partitions_map.values(), table_schema)
+        return _from_pylist(list(partitions_map.values()), table_schema)
 
     def _update_partitions_map_from_manifest_entry(
         self,
@@ -651,15 +649,22 @@ class InspectTable:
             schema=self._get_all_manifests_schema() if is_all_manifests_table else self._get_manifests_schema(),
         )
 
-    def manifests(self) -> pa.Table:
-        """Return the manifest files for the current snapshot as a PyArrow Table.
+    def manifests(self, snapshot_id: int | None = None) -> pa.Table:
+        """Return the manifest files for a snapshot as a PyArrow Table.
+
+        Args:
+            snapshot_id: The snapshot to inspect. Defaults to the current snapshot.
 
         Returns:
-            pa.Table: Manifest metadata for the current snapshot, or an empty
-                table if the table has no snapshots.
+            pa.Table: Manifest metadata for the specified snapshot, or an empty
+                table if the table has no snapshots and snapshot_id is None.
                 See ``_get_manifests_schema`` for the full column list.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
-        return self._generate_manifests_table(self.tbl.current_snapshot())
+        snapshot = self._get_snapshot(snapshot_id) if snapshot_id is not None else self.tbl.current_snapshot()
+        return self._generate_manifests_table(snapshot)
 
     def metadata_log_entries(self) -> pa.Table:
         """Return the metadata log of the table as a PyArrow Table.
@@ -841,10 +846,9 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        schema = self.tbl.metadata.schema()
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -861,9 +865,7 @@ class InspectTable:
         pa_record_struct = schema_to_pyarrow(partition_record)
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         files_schema = pa.schema(
             [

@@ -23,13 +23,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property, partial, singledispatch
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Generic,
-    Literal,
-    TypeVar,
-)
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
 from pydantic import Field, PrivateAttr, model_validator
 
@@ -1342,12 +1336,23 @@ def build_position_accessors(schema_or_type: Schema | IcebergType) -> dict[int, 
     return visit(schema_or_type, _BuildPositionAccessors())
 
 
-def assign_fresh_schema_ids(schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None) -> Schema:
+@overload
+def assign_fresh_schema_ids(schema_or_type: Schema, next_id: Callable[[], int] | None = None) -> Schema: ...
+
+
+@overload
+def assign_fresh_schema_ids(schema_or_type: IcebergType, next_id: Callable[[], int] | None = None) -> IcebergType: ...
+
+
+def assign_fresh_schema_ids(
+    schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None
+) -> Schema | IcebergType:
     """Traverses the schema, and sets new IDs."""
     return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id))
 
 
-class _SetFreshIDs(PreOrderSchemaVisitor[IcebergType]):
+# The result type depends on the kind of node that is visited
+class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
     """Traverses the schema and assigns monotonically increasing ids."""
 
     old_id_to_new_id: dict[int, int]
@@ -1500,7 +1505,7 @@ class _SanitizeColumnsVisitor(SchemaVisitor[IcebergType | None]):
         )
 
     def struct(self, struct: StructType, field_results: builtins.list[IcebergType | None]) -> IcebergType | None:
-        return StructType(*[field for field in field_results if field is not None])
+        return StructType(*[cast(NestedField, field) for field in field_results if field is not None])
 
     def list(self, list_type: ListType, element_result: IcebergType | None) -> IcebergType | None:
         return ListType(element_id=list_type.element_id, element_type=element_result, element_required=list_type.element_required)
@@ -1651,13 +1656,11 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
 
     @staticmethod
     def _project_selected_struct(projected_field: IcebergType | None) -> StructType:
-        if projected_field and not isinstance(projected_field, StructType):
-            raise ValueError("Expected a struct")
-
         if projected_field is None:
             return StructType()
-        else:
-            return projected_field
+        if not isinstance(projected_field, StructType):
+            raise ValueError("Expected a struct")
+        return projected_field
 
     @staticmethod
     def _project_list(list_type: ListType, element_result: IcebergType) -> ListType:

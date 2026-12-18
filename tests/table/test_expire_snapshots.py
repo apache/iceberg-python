@@ -22,10 +22,17 @@ from uuid import uuid4
 
 import pytest
 
+from pyiceberg.exceptions import ValidationException
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
+
+
+def test_expire_snapshots_gc_disabled(table_v2: Table) -> None:
+    table_v2.metadata = table_v2.metadata.model_copy(update={"properties": {"gc.enabled": "false"}})
+    with pytest.raises(ValidationException, match="Cannot expire snapshots: GC is disabled"):
+        table_v2.maintenance.expire_snapshots()
 
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
@@ -261,8 +268,8 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
 def test_thread_safety_fix() -> None:
     """Test that ExpireSnapshots instances have isolated state."""
     # Create two ExpireSnapshots instances
-    expire1 = ExpireSnapshots(Mock())
-    expire2 = ExpireSnapshots(Mock())
+    expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
+    expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
 
     # Verify they have separate snapshot sets (this was the bug!)
     # Before fix: both would have the same id (shared class attribute)
@@ -285,12 +292,12 @@ def test_concurrent_operations() -> None:
     results: dict[str, set[int]] = {"expire1_snapshots": set(), "expire2_snapshots": set()}
 
     def worker1() -> None:
-        expire1 = ExpireSnapshots(Mock())
+        expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire1._snapshot_ids_to_expire.update([1001, 1002, 1003])
         results["expire1_snapshots"] = expire1._snapshot_ids_to_expire.copy()
 
     def worker2() -> None:
-        expire2 = ExpireSnapshots(Mock())
+        expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire2._snapshot_ids_to_expire.update([2001, 2002, 2003])
         results["expire2_snapshots"] = expire2._snapshot_ids_to_expire.copy()
 

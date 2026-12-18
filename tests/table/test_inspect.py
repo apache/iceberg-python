@@ -428,3 +428,87 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
     assert getattr(tbl.inspect, method)().num_rows == 0
     with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
         getattr(tbl.inspect, method)(snapshot_id=0)
+
+
+def test_inspect_manifests_by_snapshot_id(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.manifests_by_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    tbl.append(pa.table({"x": [1]}))
+    s1 = tbl.current_snapshot()
+    assert s1 is not None
+
+    tbl.append(pa.table({"x": [2]}))
+    s2 = tbl.current_snapshot()
+    assert s2 is not None
+
+    current_manifests = tbl.inspect.manifests()
+    assert current_manifests.num_rows == 2
+    assert current_manifests.equals(tbl.inspect.manifests(snapshot_id=s2.snapshot_id))
+
+    s1_manifests = tbl.inspect.manifests(snapshot_id=s1.snapshot_id)
+    assert s1_manifests.num_rows == 1
+    assert s1_manifests.to_pydict()["added_snapshot_id"] == [s1.snapshot_id]
+
+
+def test_inspect_manifests_empty_and_missing_snapshot(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.manifests_missing_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
+
+    empty_manifests = tbl.inspect.manifests()
+    assert empty_manifests.num_rows == 0
+    assert empty_manifests.schema == tbl.inspect._get_manifests_schema()
+
+    for bad_id in (0, 999):
+        with pytest.raises(ValueError, match=f"Cannot find snapshot with ID {bad_id}"):
+            tbl.inspect.manifests(snapshot_id=bad_id)
+
+    tbl.append(pa.table({"x": [1]}))
+    for bad_id in (0, 999):
+        with pytest.raises(ValueError, match=f"Cannot find snapshot with ID {bad_id}"):
+            tbl.inspect.manifests(snapshot_id=bad_id)
+
+
+def test_inspect_manifests_historical_snapshot_after_schema_and_spec_evolution(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "p", StringType(), required=False),
+        NestedField(3, "q", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+    tbl = catalog.create_table("default.manifests_historical_evolution", schema, partition_spec=spec)
+
+    tbl.append(pa.table({"id": [1, 2], "p": ["a", "b"], "q": ["x", "y"]}))
+    s1 = tbl.current_snapshot()
+    assert s1 is not None
+
+    with tbl.update_spec() as spec_update:
+        spec_update.rename_field("p", "p_renamed")
+    tbl.append(pa.table({"id": [3], "p": ["c"], "q": ["z"]}))
+    s2 = tbl.current_snapshot()
+    assert s2 is not None
+
+    with tbl.update_spec() as spec_update:
+        spec_update.remove_field("p_renamed")
+        spec_update.add_identity("q")
+    with tbl.update_schema() as schema_update:
+        schema_update.delete_column("p")
+    with tbl.update_schema() as schema_update:
+        schema_update.add_column("p", IntegerType())
+    with tbl.update_spec() as spec_update:
+        spec_update.add_identity("p")
+    tbl.append(pa.table({"id": pa.array([4], pa.int64()), "q": ["w"], "p": pa.array([10], pa.int32())}))
+
+    s1_manifests = tbl.inspect.manifests(snapshot_id=s1.snapshot_id).to_pydict()
+    assert s1_manifests["added_snapshot_id"] == [s1.snapshot_id]
+    assert s1_manifests["partition_summaries"] == [
+        [{"contains_null": False, "contains_nan": False, "lower_bound": "a", "upper_bound": "b"}]
+    ]
+
+    s2_manifests = tbl.inspect.manifests(snapshot_id=s2.snapshot_id).to_pydict()
+    assert len(s2_manifests["added_snapshot_id"]) == 2
+    summaries_by_snapshot = dict(zip(s2_manifests["added_snapshot_id"], s2_manifests["partition_summaries"], strict=True))
+    assert summaries_by_snapshot[s1.snapshot_id] == [
+        {"contains_null": False, "contains_nan": False, "lower_bound": "a", "upper_bound": "b"}
+    ]
+    assert summaries_by_snapshot[s2.snapshot_id] == [
+        {"contains_null": False, "contains_nan": False, "lower_bound": "c", "upper_bound": "c"}
+    ]
