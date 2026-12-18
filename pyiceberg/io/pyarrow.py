@@ -53,7 +53,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -414,6 +414,19 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
+def _file_system_path(uri: ParseResult) -> str:
+    """Return the path of a file system URI, including what urlparse splits off as query and fragment.
+
+    Like Java's HadoopFileIO, "?" and "#" are part of a file or HDFS path, for example in a table named "a#b".
+    """
+    path = uri.path
+    if uri.query:
+        path += f"?{uri.query}"
+    if uri.fragment:
+        path += f"#{uri.fragment}"
+    return path
+
+
 class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
@@ -450,7 +463,7 @@ class PyArrowFileIO(FileIO):
             default_netloc = properties.get("DEFAULT_NETLOC", "")
             return default_scheme, default_netloc, os.path.abspath(location)
         elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
+            return uri.scheme, uri.netloc, _file_system_path(uri)
         elif uri.scheme in ADLS_SCHEMES and uri.username:
             # Azure locations are <container>@<account>.<host>/<path>. The account is
             # configured on the AzureFileSystem itself, which expects paths of the form
@@ -458,7 +471,9 @@ class PyArrowFileIO(FileIO):
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
         elif uri.scheme == "file" and _is_local_path(uri.path[1:]):
             # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
-            return uri.scheme, uri.netloc, uri.path[1:]
+            return uri.scheme, uri.netloc, _file_system_path(uri)[1:]
+        elif uri.scheme == "file":
+            return uri.scheme, uri.netloc, f"{uri.netloc}{_file_system_path(uri)}"
         else:
             return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
