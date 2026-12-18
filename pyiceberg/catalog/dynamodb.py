@@ -32,6 +32,7 @@ from pyiceberg.catalog import (
     _get_aws_session_with_assumed_role,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     ConditionalCheckFailedException,
     GenericDynamoDbError,
     NamespaceAlreadyExistsError,
@@ -277,7 +278,58 @@ class DynamoDbCatalog(MetastoreCatalog):
             NoSuchTableError: If a table with the given identifier does not exist.
             CommitFailedException: Requirement not met, or a conflict with a concurrent commit.
         """
-        raise NotImplementedError
+        table_identifier = table.name()
+        database_name, table_name = self.identifier_to_database_and_table(table_identifier, NoSuchTableError)
+
+        current_item: dict[str, Any] | None
+        current_table: Table | None
+        try:
+            current_item = self._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+            current_table = self._convert_dynamo_table_item_to_iceberg_table(dynamo_table_item=current_item)
+        except NoSuchTableError:
+            current_item = None
+            current_table = None
+
+        updated_staged_table = self._update_and_stage_table(current_table, table_identifier, requirements, updates)
+        if current_table and updated_staged_table.metadata == current_table.metadata:
+            # no changes, do nothing
+            return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
+        self._write_metadata(
+            metadata=updated_staged_table.metadata,
+            io=updated_staged_table.io,
+            metadata_path=updated_staged_table.metadata_location,
+        )
+
+        item = _get_create_table_item(
+            database_name=database_name,
+            table_name=table_name,
+            properties=updated_staged_table.properties,
+            metadata_location=updated_staged_table.metadata_location,
+        )
+        try:
+            if current_item is not None and current_table is not None:
+                # Like Java, the item is only replaced if its version is unchanged since it was read,
+                # so a concurrent commit makes this one fail instead of being overwritten
+                item[DYNAMODB_COL_CREATED_AT] = current_item[DYNAMODB_COL_CREATED_AT]
+                item[_add_property_prefix(PREVIOUS_METADATA_LOCATION)] = {"S": current_table.metadata_location}
+                self._put_dynamo_item(
+                    item=item,
+                    condition_expression="#version = :version",
+                    expression_attribute_names={"#version": DYNAMODB_COL_VERSION},
+                    expression_attribute_values={":version": current_item[DYNAMODB_COL_VERSION]},
+                )
+            else:
+                # A staged create, as from create_table_transaction
+                self._ensure_namespace_exists(database_name=database_name)
+                self._put_dynamo_item(item=item, condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})")
+        except ConditionalCheckFailedException as e:
+            if current_item is None:
+                raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists") from e
+            raise CommitFailedException(f"Cannot commit {database_name}.{table_name}: concurrent update detected") from e
+
+        return CommitTableResponse(
+            metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
+        )
 
     @override
     def load_table(self, identifier: str | Identifier) -> Table:
@@ -660,9 +712,22 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(e.message) from e
 
-    def _put_dynamo_item(self, item: dict[str, Any], condition_expression: str) -> None:
+    def _put_dynamo_item(
+        self,
+        item: dict[str, Any],
+        condition_expression: str,
+        expression_attribute_names: dict[str, str] | None = None,
+        expression_attribute_values: dict[str, Any] | None = None,
+    ) -> None:
+        kwargs: dict[str, Any] = {}
+        if expression_attribute_names:
+            kwargs["ExpressionAttributeNames"] = expression_attribute_names
+        if expression_attribute_values:
+            kwargs["ExpressionAttributeValues"] = expression_attribute_values
         try:
-            self.dynamodb.put_item(TableName=self.dynamodb_table_name, Item=item, ConditionExpression=condition_expression)
+            self.dynamodb.put_item(
+                TableName=self.dynamodb_table_name, Item=item, ConditionExpression=condition_expression, **kwargs
+            )
         except self.dynamodb.exceptions.ConditionalCheckFailedException as e:
             raise ConditionalCheckFailedException(f"Condition expression check failed: {condition_expression} - {item}") from e
         except (
