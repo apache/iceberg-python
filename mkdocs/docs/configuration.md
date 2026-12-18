@@ -831,7 +831,7 @@ catalog:
 | hive.kerberos-authentication | true    | Using authentication via Kerberos    |
 | hive.kerberos-service-name   | hive    | Kerberos service name (default hive) |
 | hive.kerberos-service-host   | hive-host | Kerberos service host (default URI host) |
-| ugi                 | t-1234:secret                    | Hadoop UGI for Hive client.                                                                        |
+| ugi                 | alice:staff                      | Hive user followed by optional colon-separated group names.                                        |
 
 Hive 3 and newer need no extra configuration. When using a Hive 2.x metastore, set the compatibility flag:
 

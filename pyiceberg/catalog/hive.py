@@ -171,7 +171,7 @@ class _HiveClient:
     """Helper class to nicely open and close the transport."""
 
     _transport: TTransport.TTransportBase
-    _ugi: list[str] | None
+    _ugi: tuple[str, list[str]] | None
     _was_opened: bool
 
     def __init__(
@@ -186,7 +186,13 @@ class _HiveClient:
         self._kerberos_auth = kerberos_auth
         self._kerberos_service_name = kerberos_service_name
         self._kerberos_service_host = kerberos_service_host or urlparse(uri).hostname
-        self._ugi = ugi.split(":") if ugi else None
+        if ugi:
+            user, *groups = ugi.split(":")
+            if not user:
+                raise ValueError(f"Invalid ugi {ugi!r}: the user name must not be empty")
+            self._ugi = (user, [group for group in groups if group])
+        else:
+            self._ugi = None
         self._transport = self._init_thrift_transport()
         self._was_opened = False
 
