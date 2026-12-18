@@ -20,6 +20,7 @@ import json
 import re
 import sys
 import uuid
+import warnings
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,7 @@ from pyiceberg.table import (
     StaticTable,
     Table,
     TableIdentifier,
+    TableProperties,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -3873,3 +3875,33 @@ def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Ca
     result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
     assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
     assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
+
+
+def test_manifest_compression_codec(catalog: Catalog) -> None:
+    import fastavro
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    df = pa.table({"x": pa.array([1], pa.int64())})
+
+    for i, (properties, expected_codec) in enumerate(
+        [
+            ({}, "deflate"),
+            ({TableProperties.MANIFEST_COMPRESSION: "zstd"}, "zstandard"),
+            ({TableProperties.MANIFEST_COMPRESSION: "zstd", TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "zstandard"),
+            ({TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "null"),
+        ]
+    ):
+        table = catalog.create_table(f"default.manifest_compression_{i}", schema=schema, properties=properties)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table.append(df)
+        deprecated = TableProperties.MANIFEST_COMPRESSION not in properties and bool(properties)
+        assert any(TableProperties.MANIFEST_COMPRESSION in str(w.message) for w in caught) == deprecated
+
+        snapshot = table.current_snapshot()
+        assert snapshot is not None
+        for path in [snapshot.manifest_list, *(m.manifest_path for m in snapshot.manifests(table.io))]:
+            with table.io.new_input(path).open() as f:
+                assert fastavro.reader(f).codec == expected_codec

@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
@@ -31,7 +31,7 @@ from typing import (
     TypedDict,
     cast,
 )
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 from requests import HTTPError, PreparedRequest, Response, Session
@@ -330,6 +330,7 @@ _CONNECTION_RETRY_ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", 
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 OAUTH2_SERVER_URI = "oauth2-server-uri"
 SNAPSHOT_LOADING_MODE = "snapshot-loading-mode"
+REFERENCED_BY = "referenced-by"
 AUTH = "auth"
 CUSTOM = "custom"
 SCAN_PLANNING_MODE = "scan-planning-mode"
@@ -560,8 +561,8 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
             stream=stream,
             timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
             verify=verify,
-            cert=cert,
-            proxies=proxies,
+            cert=cast(str | tuple[str, str] | None, cert),
+            proxies=cast(dict[str, str] | None, proxies),
         )
 
 
@@ -1166,6 +1167,19 @@ class RestCatalog(Catalog):
             raise NoSuchIdentifierError(f"Missing namespace or invalid identifier: {'.'.join(identifier_tuple)}")
         return identifier_tuple
 
+    def _encode_referenced_by(self, referenced_by: Sequence[str | Identifier]) -> str:
+        """Encode a view chain, outermost view first, as the percent-encoded `referenced-by` value."""
+        separator = quote(self._namespace_separator, safe="")
+        return ",".join(
+            separator.join(quote(part, safe="") for part in self._identifier_to_validated_tuple(view)) for view in referenced_by
+        )
+
+    def _read_params(self, params: dict[str, str], referenced_by: Sequence[str | Identifier] | None) -> dict[str, str] | str:
+        if not referenced_by:
+            return params
+        # Pass a query string so requests keeps the pre-encoded value and its separating commas intact
+        return "&".join(filter(None, [urlencode(params), f"{REFERENCED_BY}={self._encode_referenced_by(referenced_by)}"]))
+
     def _split_identifier_for_path(
         self, identifier: str | Identifier | TableIdentifier, kind: IdentifierKind = IdentifierKind.TABLE
     ) -> Properties:
@@ -1500,9 +1514,22 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_table(self, identifier: str | Identifier) -> Table:
+    def load_table(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> Table:
+        """Load the table.
+
+        Args:
+            identifier (str | Identifier): Table identifier.
+            referenced_by (Sequence[str | Identifier] | None): Chain of views, outermost first, through which the
+                table is loaded. Sent as the `referenced-by` query parameter.
+
+        Returns:
+            Table: the table instance with its metadata.
+
+        Raises:
+            NoSuchTableError: If a table with the name does not exist.
+        """
         self._check_endpoint(Capability.V1_LOAD_TABLE)
-        params = {}
+        params: dict[str, str] = {}
         if mode := self.properties.get(SNAPSHOT_LOADING_MODE):
             if mode in {"all", "refs"}:
                 params["snapshots"] = mode
@@ -1510,7 +1537,8 @@ class RestCatalog(Catalog):
                 raise ValueError("Invalid snapshot-loading-mode: {}")
 
         response = self._session.get(
-            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)), params=params
+            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
+            params=self._read_params(params, referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1524,11 +1552,13 @@ class RestCatalog(Catalog):
     def _load_credentials(
         self,
         identifier: str | Identifier,
+        referenced_by: Sequence[str | Identifier] | None = None,
     ) -> LoadCredentialsResponse:
         """Load raw vended storage credentials for a table."""
         self._check_endpoint(Capability.V1_LOAD_CREDENTIALS)
         response = self._session.get(
             self.url(Endpoints.load_credentials, prefixed=True, **self._split_identifier_for_path(identifier)),
+            params=self._read_params({}, referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1541,9 +1571,11 @@ class RestCatalog(Catalog):
         self,
         identifier: str | Identifier,
         location: str,
+        *,
+        referenced_by: Sequence[str | Identifier] | None = None,
     ) -> Properties:
         """Load vended storage credentials and return the best match for a location."""
-        credentials_response = self._load_credentials(identifier)
+        credentials_response = self._load_credentials(identifier, referenced_by)
         return self._resolve_storage_credentials(credentials_response.storage_credentials, location)
 
     @retry(**_RETRY_ARGS)
@@ -1641,10 +1673,24 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_view(self, identifier: str | Identifier) -> View:
+    def load_view(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> View:
+        """Load the view.
+
+        Args:
+            identifier (str | Identifier): View identifier.
+            referenced_by (Sequence[str | Identifier] | None): Chain of views, outermost first, through which the
+                view is loaded. Sent as the `referenced-by` query parameter.
+
+        Returns:
+            View: the view instance with its metadata.
+
+        Raises:
+            NoSuchViewError: If a view with the name does not exist.
+        """
         self._check_endpoint(Capability.V1_LOAD_VIEW)
         response = self._session.get(
-            self.url(Endpoints.load_view, prefixed=True, **self._split_identifier_for_path(identifier, IdentifierKind.VIEW))
+            self.url(Endpoints.load_view, prefixed=True, **self._split_identifier_for_path(identifier, IdentifierKind.VIEW)),
+            params=self._read_params({}, referenced_by),
         )
         try:
             response.raise_for_status()

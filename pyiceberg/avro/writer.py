@@ -24,6 +24,7 @@ to decouple the writing implementation from the schema.
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclassfield
 from typing import (
@@ -219,8 +220,22 @@ class ListWriter(Writer):
 class MapWriter(Writer):
     key_writer: Writer
     value_writer: Writer
+    _is_int_int: bool = dataclassfield(init=False, repr=False, compare=False)
+    _is_int_bytes: bool = dataclassfield(init=False, repr=False, compare=False)
 
-    def write(self, encoder: BinaryEncoder, val: dict[Any, Any]) -> None:
+    def __post_init__(self) -> None:
+        """Cache specialized fast-path flags for common int-keyed map schemas."""
+        is_int_key = type(self.key_writer) is IntegerWriter
+        object.__setattr__(self, "_is_int_int", is_int_key and type(self.value_writer) is IntegerWriter)
+        object.__setattr__(self, "_is_int_bytes", is_int_key and type(self.value_writer) is BinaryWriter)
+
+    def write(self, encoder: BinaryEncoder, val: Mapping[Any, Any]) -> None:
+        if self._is_int_int:
+            encoder.write_int_int_map(val)
+            return
+        if self._is_int_bytes:
+            encoder.write_int_bytes_map(val)
+            return
         encoder.write_int(len(val))
         for k, v in val.items():
             self.key_writer.write(encoder, k)

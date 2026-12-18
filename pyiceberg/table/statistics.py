@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import Field
 
@@ -47,8 +47,11 @@ class PartitionStatisticsFile(StatisticsCommonFields):
     pass
 
 
+_StatisticsFileT = TypeVar("_StatisticsFileT", bound=StatisticsCommonFields)
+
+
 def filter_statistics_by_snapshot_id(
-    statistics: list[StatisticsFile | PartitionStatisticsFile],
+    statistics: list[_StatisticsFileT],
     reject_snapshot_id: int,
-) -> list[StatisticsFile | PartitionStatisticsFile]:
+) -> list[_StatisticsFileT]:
     return [stat for stat in statistics if stat.snapshot_id != reject_snapshot_id]

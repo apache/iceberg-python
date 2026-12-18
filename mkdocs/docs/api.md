@@ -283,6 +283,8 @@ To drop a table and purge all data and metadata files:
 catalog.purge_table("docs_example.bids")
 ```
 
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
+
 ## Write to a table
 
 Reading and writing is being done using [Apache Arrow](https://arrow.apache.org/). Arrow is an in-memory columnar format for fast data interchange and in-memory analytics. Let's consider the following Arrow Table:
@@ -1611,6 +1613,12 @@ Set the minimum number of snapshots to keep for a branch, preserving its other r
 table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
+Set the maximum age of a branch or tag, preserving its other settings:
+
+```python
+table.manage_snapshots().set_max_ref_age_ms("dev", 259200000).commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
@@ -1734,7 +1742,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -1867,6 +1875,14 @@ This returns a `View` that represents an Iceberg view. You can access the SQL re
 sql_representation = view.sql_for("spark")
 print(sql_representation.sql)
 ```
+
+With the REST catalog, pass `referenced_by` when loading a table or view through a view, so the server can authorize access through the view. List the views outermost first:
+
+```python
+table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
+```
+
+Refreshing the returned table does not resend `referenced_by`; load it again instead.
 
 ## Check if a view exists
 

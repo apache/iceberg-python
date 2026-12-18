@@ -41,10 +41,12 @@ from pyiceberg.exceptions import ValidationError
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -737,13 +739,13 @@ class PartitionFieldSummary(Record):
 
 
 class PartitionFieldStats:
-    _type: PrimitiveType
+    _type: IcebergType
     _contains_null: bool
     _contains_nan: bool
-    _min: Any | None
-    _max: Any | None
+    _min: Any
+    _max: Any
 
-    def __init__(self, iceberg_type: PrimitiveType) -> None:
+    def __init__(self, iceberg_type: IcebergType) -> None:
         self._type = iceberg_type
         self._contains_null = False
         self._contains_nan = False
@@ -751,12 +753,13 @@ class PartitionFieldStats:
         self._max = None
 
     def to_summary(self) -> PartitionFieldSummary:
-        return PartitionFieldSummary(
-            self._contains_null,
-            self._contains_nan,
-            to_bytes(self._type, self._min) if self._min is not None else None,
-            to_bytes(self._type, self._max) if self._max is not None else None,
-        )
+        if isinstance(self._type, PrimitiveType):
+            lower_bound = to_bytes(self._type, self._min) if self._min is not None else None
+            upper_bound = to_bytes(self._type, self._max) if self._max is not None else None
+        else:
+            lower_bound = None
+            upper_bound = None
+        return PartitionFieldSummary(self._contains_null, self._contains_nan, lower_bound, upper_bound)
 
     def update(self, value: Any) -> None:
         if value is None:
@@ -784,9 +787,11 @@ def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partition
     for partition_keys in partitions:
         for i, field_type in enumerate(types):
             if not isinstance(field_type, PrimitiveType):
+                if isinstance(spec.fields[i].transform, VoidTransform):
+                    field_stats[i].update(None)
+                    continue
                 raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
-            partition_key = partition_keys[i]
-            field_stats[i].update(partition_key)
+            field_stats[i].update(partition_keys[i])
     return [field.to_summary() for field in field_stats]
 
 
@@ -853,7 +858,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_SCHEMAS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
 
     @property
     def manifest_path(self) -> str:

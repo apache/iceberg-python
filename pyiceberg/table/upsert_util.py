@@ -16,7 +16,7 @@
 # under the License.
 import functools
 import operator
-from typing import cast
+from typing import Any, cast
 
 import pyarrow as pa
 from pyarrow import Table as pyarrow_table
@@ -77,7 +77,7 @@ def _values_differ(
 ) -> pa.Array | pa.ChunkedArray:
     """Return a mask of the positions where the values are not equal, treating two nulls as equal."""
     try:
-        equal = pc.fill_null(pc.equal(source_values, target_values), False)
+        equal = pc.fill_null(pc.equal(source_values, target_values), cast(Any, False))
     except (pa.ArrowNotImplementedError, pa.ArrowInvalid, pa.ArrowTypeError):
         # PyArrow has no comparison kernel for nested types
         source_list = source_values.to_pylist()

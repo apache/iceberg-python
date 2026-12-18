@@ -38,8 +38,8 @@ if TYPE_CHECKING:
 ALWAYS_TRUE = AlwaysTrue()
 
 
-def _readable_bound(field_type: PrimitiveType, bound: bytes | None) -> Any | None:
-    return from_bytes(field_type, bound) if bound is not None else None
+def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
+    return from_bytes(field_type, bound) if bound is not None and isinstance(field_type, PrimitiveType) else None
 
 
 class InspectTable:
@@ -175,7 +175,7 @@ class InspectTable:
 
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -189,9 +189,7 @@ class InspectTable:
             )
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
@@ -426,7 +424,7 @@ class InspectTable:
             )
 
         return pa.Table.from_pylist(
-            partitions_map.values(),
+            list(partitions_map.values()),
             schema=table_schema,
         )
 
@@ -835,10 +833,9 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        schema = self.tbl.metadata.schema()
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -855,9 +852,7 @@ class InspectTable:
         pa_record_struct = schema_to_pyarrow(partition_record)
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         files_schema = pa.schema(
             [
