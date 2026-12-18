@@ -3161,6 +3161,7 @@ def data_file_statistics_from_parquet_metadata(
     stats_columns: dict[int, StatisticsCollector],
     parquet_column_mapping: dict[str, int],
     nan_value_counts: dict[int, int] | None = None,
+    stats_disabled_field_ids: set[int] | None = None,
 ) -> DataFileStatistics:
     """
     Compute and return DataFileStatistics that includes the following.
@@ -3179,6 +3180,8 @@ def data_file_statistics_from_parquet_metadata(
             set the mode for column metrics collection
         parquet_column_mapping (Dict[str, int]): The mapping of the parquet file name to the field ID
         nan_value_counts (dict[int, int] | None): The NaN value counts computed from the data, if available
+        stats_disabled_field_ids (set[int] | None): Field IDs whose Parquet statistics were deliberately not written,
+            which are not reported as missing
     """
     column_sizes: dict[int, int] = {}
     value_counts: dict[int, int] = {}
@@ -3268,7 +3271,8 @@ def data_file_statistics_from_parquet_metadata(
                     logger.warning(e)
             else:
                 invalidate_col.add(field_id)
-                logger.warning("PyArrow statistics missing for column %d when writing file", pos)
+                if field_id not in (stats_disabled_field_ids or ()):
+                    logger.warning("PyArrow statistics missing for column %d when writing file", pos)
 
     split_offsets.sort()
 
@@ -3309,6 +3313,11 @@ class ParquetFormatWriter(FileFormatWriter):
         self._fos: OutputStream | None = None
         self._parquet_writer_kwargs = _get_parquet_writer_kwargs(properties)
         self._parquet_writer_kwargs["encryption_properties"] = _parquet_encryption_properties(key_metadata)
+        self._stats_disabled_field_ids = _parquet_stats_disabled_field_ids(file_schema, properties)
+        if self._stats_disabled_field_ids:
+            self._parquet_writer_kwargs["write_statistics"] = _parquet_write_statistics(
+                file_schema, self._stats_disabled_field_ids
+            )
         self._stats_columns = compute_statistics_plan(file_schema, properties)
         self._nan_value_counts: dict[int, int] = {}
         self._row_group_size = property_as_int(
@@ -3347,6 +3356,7 @@ class ParquetFormatWriter(FileFormatWriter):
                 stats_columns=self._stats_columns,
                 parquet_column_mapping=parquet_path_to_id_mapping(self._file_schema),
                 nan_value_counts=self._nan_value_counts,
+                stats_disabled_field_ids=self._stats_disabled_field_ids,
             )
         return self._result
 
@@ -3384,9 +3394,13 @@ def _metrics_properties_for_file_schema(properties: Properties, table_schema: Sc
     file_properties = dict(properties)
     for field_id in file_schema.field_ids:
         table_column_name = table_schema.find_column_name(field_id)
+        file_column_name = file_schema.find_column_name(field_id)
         if col_mode := properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{table_column_name}"):
-            file_column_name = file_schema.find_column_name(field_id)
             file_properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{file_column_name}"] = col_mode
+        stats_key = f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}.{table_column_name}"
+        if stats_key in properties and table_column_name != file_column_name:
+            file_properties.pop(stats_key, None)
+            file_properties[f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}.{file_column_name}"] = properties[stats_key]
     return file_properties
 
 
@@ -3654,6 +3668,40 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+
+
+def _parquet_stats_disabled_field_ids(file_schema: Schema, table_properties: Properties) -> set[int]:
+    """Resolve the write.parquet.stats-enabled.column.* properties to the field IDs of the leaf columns without statistics.
+
+    As in Java, a property names a leaf column by its full Iceberg name (e.g. ``a.b``, ``tags.element``,
+    ``m.key``); any other name is skipped with a warning.
+    """
+    from pyiceberg.table import TableProperties
+
+    prefix = f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}."
+    # Only the canonical full name counts, not the short forms that Schema.find_field also accepts (points.lat)
+    leaf_ids = {pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())}
+    leaf_name_to_id = {file_schema.find_column_name(field_id): field_id for field_id in leaf_ids}
+    disabled_ids: set[int] = set()
+    for key in table_properties:
+        if not key.startswith(prefix):
+            continue
+        column_name = key[len(prefix) :]
+        if (field_id := leaf_name_to_id.get(column_name)) is None:
+            logger.warning("Skipping column statistics config for missing field: %s", column_name)
+            continue
+        if not property_as_bool(table_properties, key, True):
+            disabled_ids.add(field_id)
+    return disabled_ids
+
+
+def _parquet_write_statistics(file_schema: Schema, disabled_field_ids: set[int]) -> bool | list[str]:
+    """Return the PyArrow write_statistics option, which takes the Parquet paths of the columns to keep."""
+    return [
+        pair.parquet_path
+        for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())
+        if pair.field_id not in disabled_field_ids
+    ] or False
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
