@@ -613,7 +613,7 @@ class _IdempotencyKeyLifetimeRetry(Retry):
             # Same as running out of retries: urllib3 returns the last response (raise_on_status=False)
             # so `_handle_non_200_response` raises the typed error, or re-raises the connection error.
             reason = error or ResponseError(f"next retry would exceed the {IDEMPOTENCY_KEY_HEADER} lifetime")
-            raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+            raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
         return new_retry
 
     def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
