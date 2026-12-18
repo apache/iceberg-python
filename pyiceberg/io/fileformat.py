@@ -48,7 +48,8 @@ class DataFileStatistics:
     split_offsets: list[int]
 
     def _partition_value(self, partition_field: PartitionField, schema: Schema) -> Any:
-        if partition_field.source_id not in self.column_aggregates:
+        has_nans = self.nan_value_counts.get(partition_field.source_id, 0) > 0
+        if partition_field.source_id not in self.column_aggregates and not has_nans:
             return None
 
         source_field = schema.find_field(partition_field.source_id)
@@ -61,6 +62,17 @@ class DataFileStatistics:
             )
 
         transform_func = iceberg_transform.transform(source_field.field_type)
+        # A file holding a value and NULL spans two partitions
+        has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
+
+        if partition_field.source_id not in self.column_aggregates:
+            # Parquet bounds leave out NaN, so a column holding only NaN and NULL has none
+            if has_nulls:
+                raise ValueError(
+                    f"Cannot infer partition value from parquet metadata as there are more than one partition values "
+                    f"for Partition Field: {partition_field.name}. The column holds NaN and NULL"
+                )
+            return transform_func(float("nan"))
 
         lower_value = transform_func(
             partition_record_value(
@@ -76,9 +88,8 @@ class DataFileStatistics:
                 schema=schema,
             )
         )
-        # A file holding a value and NULL spans two partitions
-        has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
-        if lower_value != upper_value or (lower_value is not None and has_nulls):
+        # Parquet bounds leave out NaN, so a file holding NaN and another value spans two partitions as well
+        if lower_value != upper_value or (lower_value is not None and (has_nulls or has_nans)):
             raise ValueError(
                 f"Cannot infer partition value from parquet metadata as there are more than one partition values "
                 f"for Partition Field: {partition_field.name}. {lower_value=}, {upper_value=}"
