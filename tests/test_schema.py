@@ -2314,22 +2314,28 @@ def test_set_identifier_fields_after_reusing_renamed_column_name(table_v2: Table
     assert applied.identifier_field_names() == {"b"}
 
 
-def test_set_identifier_fields_between_overlapping_renames(table_v2: Table) -> None:
+def test_set_identifier_fields_surfaces_pending_duplicate_column_name(table_v2: Table) -> None:
     schema = Schema(
         NestedField(field_id=1, name="a", field_type=LongType(), required=True),
         NestedField(field_id=2, name="b", field_type=LongType(), required=True),
     )
 
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for name b"):
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema).rename_column("a", "b").set_identifier_fields("b")
+
+
+def test_set_identifier_fields_before_add_column(table_v2: Table) -> None:
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True))
+
     applied = (
-        UpdateSchema(transaction=Transaction(table_v2), schema=schema)
-        .rename_column("a", "b")
-        .set_identifier_fields("b")
-        .rename_column("b", "b_legacy")
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema, allow_incompatible_changes=True)
+        .set_identifier_fields("id", "new_field")
+        .add_column("new_field", StringType(), required=True)
         ._apply()
     )
 
-    assert applied.identifier_field_ids == [1]
-    assert applied.identifier_field_names() == {"b"}
+    assert applied.identifier_field_ids == [1, 2]
+    assert applied.identifier_field_names() == {"id", "new_field"}
 
 
 def test_set_identifier_fields_after_deleting_and_replacing_column(table_v2: Table) -> None:
@@ -2343,7 +2349,7 @@ def test_set_identifier_fields_after_deleting_and_replacing_column(table_v2: Tab
         ._apply()
     )
 
-    assert applied.identifier_field_ids != [1]
+    assert applied.identifier_field_ids == [2]
     assert applied.identifier_field_names() == {"id"}
 
 

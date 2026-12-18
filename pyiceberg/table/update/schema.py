@@ -425,10 +425,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         current_schema: Schema | None = self._schema
         if self._adds or self._updates or self._deletes:
             struct = visit(self._schema, _ApplyChanges(self._adds, self._updates, self._deletes, {}))
-            try:
-                current_schema = Schema(*struct.fields) if isinstance(struct, StructType) else None
-            except ValueError:
-                current_schema = None
+            current_schema = Schema(*struct.fields) if isinstance(struct, StructType) else None
 
         for field_name in fields:
             if current_schema is not None:
