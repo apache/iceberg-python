@@ -127,7 +127,7 @@ from pyiceberg.io.pyarrow import (
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestEntry, ManifestEntryStatus
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, make_compatible_name, visit
-from pyiceberg.table import FileScanTask, TableProperties, WriteTask
+from pyiceberg.table import FileScanTask, Table, TableProperties, WriteTask
 from pyiceberg.table.delete_file_index import DeleteFileIndex
 from pyiceberg.table.deletion_vector import (
     _DV_BLOB_MAGIC_NUMBER,
@@ -5492,6 +5492,71 @@ def test_column_stats_enabled_skips_unknown_and_non_leaf_columns(
         ValueError, match=r"Could not parse table property write\.parquet\.stats-enabled\.column\.id to a boolean"
     ):
         table.append(arrow_table)
+
+
+def test_column_stats_enabled_resolves_only_full_leaf_names(catalog: InMemoryCatalog, caplog: pytest.LogCaptureFixture) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(
+            id=2,
+            name="points",
+            field_type=ListType(
+                element_id=3,
+                element_type=StructType(
+                    NestedField(id=4, name="lat", field_type=DoubleType(), required=False),
+                    NestedField(id=5, name="lon", field_type=DoubleType(), required=False),
+                ),
+                element_required=False,
+            ),
+            required=False,
+        ),
+        NestedField(id=6, name="a b", field_type=StringType(), required=False),
+    )
+    catalog.create_namespace("default")
+    prefix = TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX
+    rows = [{"id": i, "points": [{"lat": float(i), "lon": float(-i)}], "a b": f"v{i}"} for i in range(10)]
+
+    def stats_by_column(table: Table) -> dict[str, bool]:
+        chunks = _column_chunks(next(iter(table.scan().plan_files())).file.file_path)
+        return {path: all(c.statistics is not None and c.statistics.has_min_max for c in group) for path, group in chunks.items()}
+
+    # points.lat is the short form of points.element.lat, so only the full name counts
+    cases = {
+        "short_false_full_true": ({"points.lat": "false", "points.element.lat": "true"}, True, True),
+        "short_true_full_false": ({"points.lat": "true", "points.element.lat": "false"}, False, False),
+        # A rename of the column promotes a lone short key to the full name, which is outside of the writer
+        "short_only": ({"points.lat": "false"}, True, None),
+        "full_only": ({"points.element.lat": "false"}, False, False),
+    }
+    for case, (columns, lat_before, lat_after) in cases.items():
+        caplog.clear()
+        properties = {f"{prefix}.{name}": value for name, value in columns.items()}
+        properties[f"{prefix}.a b"] = "false"
+        table = catalog.create_table(f"default.test_stats_full_names_{case}", schema=schema, properties=properties)
+        table.append(pa.Table.from_pylist(rows, schema=schema_to_pyarrow(table.schema(), include_field_ids=False)))
+        stats = stats_by_column(table)
+        assert stats["points.list.element.lat"] is lat_before, case
+        assert stats["points.list.element.lon"] is True, case
+        assert stats["a_x20b"] is False, case
+        assert ("Skipping column statistics config for missing field: points.lat" in caplog.text) is ("points.lat" in columns), (
+            case
+        )
+
+        with table.update_schema() as update:
+            update.rename_column("points.element.lat", "latitude")
+        table.append(
+            pa.Table.from_pylist(
+                [{"id": 1, "points": [{"latitude": 1.0, "lon": -1.0}], "a b": "x"}],
+                schema=schema_to_pyarrow(table.schema(), include_field_ids=False),
+            )
+        )
+        for task in table.scan().plan_files():
+            chunks = _column_chunks(task.file.file_path)
+            lat_path = "points.list.element.latitude" if "points.list.element.latitude" in chunks else "points.list.element.lat"
+            assert all(c.statistics.has_min_max for c in chunks["points.list.element.lon"]), case
+            if lat_path == "points.list.element.latitude" and lat_after is not None:
+                assert all(c.statistics is not None and c.statistics.has_min_max for c in chunks[lat_path]) is lat_after, case
+        assert table.scan(row_filter="id >= 5").to_arrow().num_rows == 5, case
 
 
 def test_column_stats_enabled_follows_schema_changes_and_write_paths(catalog: InMemoryCatalog) -> None:
