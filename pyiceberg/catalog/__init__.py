@@ -28,6 +28,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -68,7 +69,7 @@ from pyiceberg.typedef import (
     RecursiveDict,
     TableVersion,
 )
-from pyiceberg.utils.config import Config, merge_config
+from pyiceberg.utils.config import Config, get_env_config, merge_config
 from pyiceberg.utils.properties import property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -78,8 +79,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 logger = logging.getLogger(__name__)
-
-_ENV_CONFIG = Config()
 
 TOKEN = "token"
 TYPE = "type"
@@ -153,6 +152,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     ([\w-]{36})        # UUID (36 characters, including hyphens)
     (?:\.\w+)?         # optional codec name
     \.metadata\.json   # file extension
+    (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
     re.X,
 )
@@ -295,10 +295,11 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         ValueError: Raises a ValueError in case properties are missing or malformed,
             or if it could not determine the catalog based on the properties.
     """
+    env_config = get_env_config()
     if name is None:
-        name = _ENV_CONFIG.get_default_catalog_name()
+        name = env_config.get_default_catalog_name()
 
-    env = _ENV_CONFIG.get_catalog_config(name)
+    env = env_config.get_catalog_config(name)
     conf: RecursiveDict = merge_config(env or {}, cast(RecursiveDict, properties))
 
     catalog_type: CatalogType | None
@@ -331,7 +332,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
 
 def list_catalogs() -> list[str]:
-    return _ENV_CONFIG.get_known_catalogs()
+    return get_env_config().get_known_catalogs()
 
 
 def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
@@ -347,6 +348,10 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
     for file in files_to_delete:
         try:
             io.delete(file)
+        except FileNotFoundError:
+            # The file is already gone, for example because a REST catalog server removed it
+            # during the commit. The desired end state is reached, so don't warn about it.
+            logger.debug(f"{file_type.capitalize()} file {file} was already deleted")
         except OSError:
             logger.warning(f"Failed to delete {file_type} file {file}", exc_info=logger.isEnabledFor(logging.DEBUG))
 
@@ -463,6 +468,9 @@ class Catalog(ABC):
 
         Returns:
             CreateTableTransaction: createTableTransaction instance.
+
+        Raises:
+            TableAlreadyExistsError: If a table with the name already exists.
         """
 
     def create_table_if_not_exists(
@@ -954,11 +962,11 @@ class Catalog(ABC):
         Default implementation does nothing. Override in subclasses that need cleanup.
         """
 
-    def __enter__(self) -> Catalog:
+    def __enter__(self) -> Self:
         """Enter the context manager.
 
         Returns:
-            Catalog: The catalog instance.
+            Self: The catalog instance.
         """
         return self
 
@@ -995,6 +1003,8 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
         )
@@ -1039,7 +1049,9 @@ class MetastoreCatalog(Catalog, ABC):
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
         prev_metadata_files = {log.metadata_file for log in metadata.metadata_log}
 
-        delete_data_files(io, manifests_to_delete)
+        # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
+        if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
+            delete_data_files(io, manifests_to_delete)
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
@@ -1191,7 +1203,8 @@ class MetastoreCatalog(Catalog, ABC):
 
     @staticmethod
     def _write_metadata(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path))
+        # New metadata locations are unique (the file name includes a random UUID), so skip the existence check.
+        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
 
     @staticmethod
     def _parse_metadata_version(metadata_location: str) -> int:

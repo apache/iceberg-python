@@ -38,8 +38,8 @@ if TYPE_CHECKING:
 ALWAYS_TRUE = AlwaysTrue()
 
 
-def _readable_bound(field_type: PrimitiveType, bound: bytes | None) -> Any | None:
-    return from_bytes(field_type, bound) if bound is not None else None
+def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
+    return from_bytes(field_type, bound) if bound is not None and isinstance(field_type, PrimitiveType) else None
 
 
 class InspectTable:
@@ -138,7 +138,7 @@ class InspectTable:
                     "committed_at": datetime.fromtimestamp(snapshot.timestamp_ms / 1000.0, tz=UTC),
                     "snapshot_id": snapshot.snapshot_id,
                     "parent_id": snapshot.parent_snapshot_id,
-                    "operation": str(operation),
+                    "operation": operation,
                     "manifest_list": snapshot.manifest_list,
                     "summary": additional_properties,
                 }
@@ -175,7 +175,7 @@ class InspectTable:
 
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -189,9 +189,7 @@ class InspectTable:
             )
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
@@ -426,7 +424,7 @@ class InspectTable:
             )
 
         return pa.Table.from_pylist(
-            partitions_map.values(),
+            list(partitions_map.values()),
             schema=table_schema,
         )
 
@@ -635,15 +633,22 @@ class InspectTable:
             schema=self._get_all_manifests_schema() if is_all_manifests_table else self._get_manifests_schema(),
         )
 
-    def manifests(self) -> pa.Table:
-        """Return the manifest files for the current snapshot as a PyArrow Table.
+    def manifests(self, snapshot_id: int | None = None) -> pa.Table:
+        """Return the manifest files for a snapshot as a PyArrow Table.
+
+        Args:
+            snapshot_id: The snapshot to inspect. Defaults to the current snapshot.
 
         Returns:
-            pa.Table: Manifest metadata for the current snapshot, or an empty
-                table if the table has no snapshots.
+            pa.Table: Manifest metadata for the specified snapshot, or an empty
+                table if the table has no snapshots and snapshot_id is None.
                 See ``_get_manifests_schema`` for the full column list.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
-        return self._generate_manifests_table(self.tbl.current_snapshot())
+        snapshot = self._get_snapshot(snapshot_id) if snapshot_id is not None else self.tbl.current_snapshot()
+        return self._generate_manifests_table(snapshot)
 
     def metadata_log_entries(self) -> pa.Table:
         """Return the metadata log of the table as a PyArrow Table.
@@ -828,10 +833,9 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        schema = self.tbl.metadata.schema()
         readable_metrics_struct = []
 
-        def _readable_metrics_struct(bound_type: PrimitiveType) -> pa.StructType:
+        def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
             return pa.struct(
                 [
@@ -848,9 +852,7 @@ class InspectTable:
         pa_record_struct = schema_to_pyarrow(partition_record)
 
         for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(
-                pa.field(schema.find_column_name(field.field_id), _readable_metrics_struct(field.field_type), nullable=False)
-            )
+            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
 
         files_schema = pa.schema(
             [
@@ -890,10 +892,13 @@ class InspectTable:
 
         Returns:
             pa.Table: Concatenated file metadata from all manifests in the snapshot.
+
+        Raises:
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
-        if not snapshot_id and not self.tbl.metadata.current_snapshot():
+        if snapshot_id is None and not self.tbl.metadata.current_snapshot():
             return self._get_files_schema().empty_table()
 
         snapshot = self._get_snapshot(snapshot_id)
@@ -906,6 +911,8 @@ class InspectTable:
                 snapshot.manifests(io, self.tbl.encryption_manager),
             )
         )
+        if not results:
+            return self._get_files_schema().empty_table()
         return pa.concat_tables(results)
 
     def files(self, snapshot_id: int | None = None) -> pa.Table:
@@ -986,15 +993,13 @@ class InspectTable:
         """
         import pyarrow as pa
 
-        snapshots = self.tbl.snapshots()
-        if not snapshots:
-            return pa.Table.from_pylist([], schema=self._get_files_schema())
-
         executor = ExecutorFactory.get_or_create()
         encryption_manager = self.tbl.encryption_manager
-        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), snapshots)
+        manifest_lists = executor.map(lambda snapshot: snapshot.manifests(self.tbl.io, encryption_manager), self.tbl.snapshots())
 
         unique_manifests = {(manifest.manifest_path, manifest) for manifest_list in manifest_lists for manifest in manifest_list}
+        if not unique_manifests:
+            return self._get_files_schema().empty_table()
 
         file_lists = executor.map(
             lambda args: self._get_files_from_manifest(*args), [(manifest, data_file_filter) for _, manifest in unique_manifests]

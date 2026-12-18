@@ -44,7 +44,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ matrix.python }}
     - name: Install UV
@@ -61,6 +61,9 @@ jobs:
     - name: Run linters
       if: matrix.python == '3.11'
       run: make lint
+    - name: Run type checker
+      if: matrix.python == '3.11'
+      run: make typecheck
     - name: Run unit tests with coverage
       run: COVERAGE=1 make test
     - name: Generate coverage report (85%) # Coverage threshold should only increase over time — never decrease it!
@@ -78,7 +81,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ matrix.python }}
     - name: Install UV
@@ -91,12 +94,12 @@ jobs:
       run: uv run python -m pytest tests/ -m unit --ignore=tests/integration -v -x
 
   cibw-dev-env-smoke-test:
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.12'
     - name: Install UV
@@ -121,10 +124,29 @@ jobs:
     runs-on: ubuntu-slim
     steps:
     - name: Verify Python CI jobs succeeded
+      shell: python
       env:
-        RESULTS: ${{ join(needs.*.result, ' ') }}
+        NEEDS: ${{ toJSON(needs) }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        read -ra results <<< "$RESULTS"
-        for result in "${results[@]}"; do
-          test "$result" = "success"
-        done
+        import json
+        import os
+        import sys
+
+        needs = json.loads(os.environ["NEEDS"])
+        if not needs:
+            print("::error::No required jobs found")
+            sys.exit(1)
+
+        failed = []
+        for job, info in needs.items():
+            result = info["result"]
+            print(f"{job}: {result}")
+            if result != "success":
+                failed.append(f"{job} ({result})")
+
+        if failed:
+            failed_jobs = ", ".join(failed)
+            run_url = os.environ["RUN_URL"]
+            print(f"::error::Required jobs did not succeed: {failed_jobs}. See {run_url}")
+            sys.exit(1)
