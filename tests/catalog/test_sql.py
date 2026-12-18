@@ -699,15 +699,12 @@ def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schem
 def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
     # Same default as Java's JdbcCatalog
     with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
-        table = catalog.create_table("missing.my_table", table_schema_simple)
+        table = catalog.create_table("missing_create.my_table", table_schema_simple)
         assert table.metadata_location is not None
-        catalog.register_table("missing.registered_table", table.metadata_location)
-        catalog.create_table_transaction("missing.txn_table", table_schema_simple).commit_transaction()
-        assert sorted(catalog.list_tables("missing")) == [
-            ("missing", "my_table"),
-            ("missing", "registered_table"),
-            ("missing", "txn_table"),
-        ]
+        catalog.register_table("missing_register.my_table", table.metadata_location)
+        catalog.create_table_transaction("missing_txn.my_table", table_schema_simple).commit_transaction()
+        for namespace in ["missing_create", "missing_register", "missing_txn"]:
+            assert catalog.list_tables(namespace) == [(namespace, "my_table")]
 
     for key in ["strict_mode", "jdbc.strict-mode"]:
         with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{key: "true"}) as catalog:
