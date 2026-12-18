@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -30,7 +31,7 @@ from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
+from pyiceberg.types import BinaryType, DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -325,6 +326,28 @@ def test_inspect_after_promoting_then_dropping_partition_column(catalog: InMemor
     assert tbl.inspect.manifests().to_pydict()["partition_summaries"][0] == [
         {"contains_null": False, "contains_nan": False, "lower_bound": "10", "upper_bound": "20"}
     ]
+
+
+@pytest.mark.parametrize(
+    "file_type, file_value, table_type, table_value",
+    [(StringType(), "abx", BinaryType(), b"abx"), (BinaryType(), b"abx", StringType(), "abx")],
+)
+def test_inspect_partitions_after_changing_partition_column_type(
+    catalog: InMemoryCatalog, file_type: PrimitiveType, file_value: Any, table_type: PrimitiveType, table_value: Any
+) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "v", file_type, required=False))
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "v"))
+    tbl = catalog.create_table("default.partition_column_type_changed", schema, partition_spec=spec)
+    tbl.append(pa.table({"id": pa.array([1], pa.int64()), "v": pa.array([file_value], schema_to_pyarrow(file_type))}))
+
+    with tbl.update_schema() as schema_update:
+        schema_update.update_column("v", field_type=table_type)
+    tbl.append(pa.table({"id": pa.array([2], pa.int64()), "v": pa.array([table_value], schema_to_pyarrow(table_type))}))
+
+    partitions = tbl.inspect.partitions().to_pydict()
+    assert partitions["partition"] == [{"v": table_value}]
+    assert partitions["record_count"] == [2]
+    assert partitions["file_count"] == [2]
 
 
 @pytest.mark.parametrize("method", ["files", "data_files", "delete_files"])
