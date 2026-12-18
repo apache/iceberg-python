@@ -25,6 +25,7 @@ from pyiceberg.io import InputFile, InputStream, OutputFile
 from pyiceberg.table.metadata import TableMetadata, TableMetadataUtil
 from pyiceberg.typedef import UTF8
 from pyiceberg.utils.config import Config
+from pyiceberg.view.metadata import ViewMetadata
 
 GZIP = "gzip"
 NONE = "none"
@@ -137,5 +138,18 @@ class ToOutputFile:
             exclude_none = False if Config().get_bool("legacy-current-snapshot-id") else True
 
             json_bytes = metadata.model_dump_json(exclude_none=exclude_none).encode(UTF8)
+            json_bytes = Compressor.get_compressor(output_file.location).bytes_compressor()(json_bytes)
+            output_stream.write(json_bytes)
+
+    @staticmethod
+    def view_metadata(metadata: ViewMetadata, output_file: OutputFile, overwrite: bool = False) -> None:
+        """Write a ViewMetadata instance to an output file.
+
+        Args:
+            output_file (OutputFile): A custom implementation of the iceberg.io.file.OutputFile abstract base class.
+            overwrite (bool): Where to overwrite the file if it already exists. Defaults to `False`.
+        """
+        with output_file.create(overwrite=overwrite) as output_stream:
+            json_bytes = metadata.model_dump_json().encode(UTF8)
             json_bytes = Compressor.get_compressor(output_file.location).bytes_compressor()(json_bytes)
             output_stream.write(json_bytes)

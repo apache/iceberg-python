@@ -41,6 +41,7 @@ from pyiceberg.exceptions import (
     NoSuchNamespaceError,
     NoSuchTableError,
     TableAlreadyExistsError,
+    ViewAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
@@ -67,6 +68,7 @@ from pyiceberg.types import (
     TimestampType,
     UnknownType,
 )
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 
 # Name parsing tests
@@ -2481,3 +2483,62 @@ def test_delete_float_column_by_value(catalog: Catalog, partitioned: bool, delet
     tbl.delete(delete_filter)
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining
+
+
+# View tests
+def _view_version(*dialects: str) -> ViewVersion:
+    return ViewVersion(
+        schema_id=7,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect=dialect)) for dialect in dialects],
+        default_namespace=("default",),
+    )
+
+
+def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"), properties={"key": "value"})
+
+    assert view.name() == ("default", "my_view")
+    assert view.metadata_location is not None
+    assert view.metadata_location.endswith(".gz.metadata.json")
+    assert view.location().endswith("/default/my_view")
+    assert view.properties == {"key": "value"}
+    assert view.current_version().version_id == 1
+    assert view.current_version().schema_id == view.schema().schema_id == 0
+    assert view.sql_for("spark") is not None
+    assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
+    assert catalog.view_exists("default.my_view")
+    assert catalog.list_tables("default") == []
+    assert not catalog.table_exists("default.my_view")
+
+
+def test_create_view_with_uncompressed_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view",
+        table_schema_simple,
+        _view_version("spark"),
+        properties={TableProperties.METADATA_COMPRESSION: "none"},
+    )
+
+    assert view.metadata_location is not None
+    assert not view.metadata_location.endswith(".gz.metadata.json")
+
+
+def test_create_view_conflicts(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_view("default.my_table", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table("default.my_view", table_schema_simple)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.create_view("missing.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version("spark", "Spark"))
+    with pytest.raises(ValueError, match="Cannot create view without specifying a query"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version())
