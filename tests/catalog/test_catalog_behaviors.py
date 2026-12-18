@@ -46,7 +46,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
-from pyiceberg.io import FileIO, InputFile, OutputFile
+from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -2561,3 +2561,51 @@ def test_load_view_does_not_exist(catalog: Catalog, table_schema_simple: Schema)
 def test_list_views_namespace_does_not_exist(catalog: Catalog) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.list_views("missing")
+
+
+def test_drop_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    io = load_file_io(location=view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert not io.new_input(view.metadata_location).exists()
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_view")
+
+
+def test_drop_view_keeps_metadata_when_gc_disabled(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view", table_schema_simple, _view_version("spark"), properties={TableProperties.GC_ENABLED: "false"}
+    )
+    assert view.metadata_location is not None
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert load_file_io(location=view.metadata_location).new_input(view.metadata_location).exists()
+
+
+def test_drop_view_does_not_drop_table(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_table")
+    assert catalog.table_exists("default.my_table")
+
+
+def test_drop_namespace_with_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NamespaceNotEmptyError, match="1 views exist"):
+        catalog.drop_namespace("default")
+
+    catalog.drop_view("default.my_view")
+    catalog.drop_namespace("default")
+    assert not catalog.namespace_exists("default")
