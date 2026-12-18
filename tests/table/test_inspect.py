@@ -336,6 +336,67 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
         getattr(tbl.inspect, method)(snapshot_id=0)
 
 
+def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table(
+        "default.entries_partitions_no_snapshots",
+        Schema(NestedField(1, "x", LongType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x")),
+    )
+
+    entries = tbl.inspect.entries()
+    assert entries.num_rows == 0
+    assert entries.column_names == [
+        "status",
+        "snapshot_id",
+        "sequence_number",
+        "file_sequence_number",
+        "data_file",
+        "readable_metrics",
+    ]
+
+    partitions = tbl.inspect.partitions()
+    assert partitions.num_rows == 0
+    assert partitions.column_names == [
+        "partition",
+        "spec_id",
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
+
+    tbl.append(pa.table({"x": pa.array([1], pa.int64())}))
+    partitions_after_append = tbl.inspect.partitions()
+    assert partitions_after_append.num_rows == 1
+    assert partitions.schema.equals(partitions_after_append.schema)
+
+    unpartitioned_tbl = catalog.create_table(
+        "default.unpartitioned_no_snapshots", Schema(NestedField(1, "x", LongType(), required=False))
+    )
+    unpartitioned_partitions = unpartitioned_tbl.inspect.partitions()
+    assert unpartitioned_partitions.num_rows == 0
+    assert unpartitioned_partitions.column_names == [
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
+
+    for method in ("entries", "partitions"):
+        with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+            getattr(tbl.inspect, method)(snapshot_id=0)
+
+
 def test_inspect_manifests_by_snapshot_id(catalog: InMemoryCatalog) -> None:
     tbl = catalog.create_table("default.manifests_by_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
 
