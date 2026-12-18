@@ -541,6 +541,9 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     The adapter applies `self._timeout` whenever a per-call timeout is not set.
     """
 
+    # HTTPAdapter pickles only the attributes listed in `__attrs__`.
+    __attrs__ = [*HTTPAdapter.__attrs__, "_timeout"]
+
     def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
         self._timeout = timeout
         super().__init__(max_retries=max_retries)
@@ -593,10 +596,10 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
         return None
 
     # requests uses a single timeout and cannot split connect vs socket, so follow the Java client
-    # and sum the two (milliseconds), flooring to whole seconds.
+    # and sum the two (milliseconds), converted to fractional seconds.
     timeout: float | None = None
     if connection_timeout_ms is not None or socket_timeout_ms is not None:
-        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) // 1000
+        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) / 1000
 
     return _RetryTimeoutHTTPAdapter(
         timeout=timeout,
