@@ -1222,19 +1222,19 @@ def expression_to_plain_format(
     return [visit(expression, visitor) for expression in expressions]
 
 
-_UNARY_PREDICATE_METHODS: dict[type[BoundUnaryPredicate], str] = {
+_UNARY_PREDICATE_METHODS: dict[type[Any], str] = {
     BoundIsNull: "visit_is_null",
     BoundNotNull: "visit_not_null",
     BoundIsNaN: "visit_is_nan",
     BoundNotNaN: "visit_not_nan",
 }
 
-_SET_PREDICATE_METHODS: dict[type[BoundSetPredicate], str] = {
+_SET_PREDICATE_METHODS: dict[type[Any], str] = {
     BoundIn: "visit_in",
     BoundNotIn: "visit_not_in",
 }
 
-_LITERAL_PREDICATE_METHODS: dict[type[BoundLiteralPredicate], str] = {
+_LITERAL_PREDICATE_METHODS: dict[type[Any], str] = {
     BoundEqualTo: "visit_equal",
     BoundNotEqualTo: "visit_not_equal",
     BoundGreaterThan: "visit_greater_than",
