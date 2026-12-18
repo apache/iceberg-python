@@ -400,7 +400,7 @@ If any statement inside the block raises, the whole transaction is discarded and
 
 #### Multiple snapshots in one commit
 
-A single atomic commit can publish multiple snapshots. A delete that drops an entire data file and rewrites another can publish a `delete` snapshot followed by an `overwrite` snapshot. An upsert that updates and inserts rows can also publish multiple snapshots. The commit advances the table's current snapshot directly to the final one. After the commit, readers can still query an intermediate snapshot by ID while it remains in the table's history.
+A single atomic commit can publish multiple snapshots. A delete that drops an entire data file and rewrites another can publish a `delete` snapshot followed by an `overwrite` snapshot. An upsert that updates and inserts rows can also publish multiple snapshots. The commit advances the table's current snapshot directly to the final one. After the commit, readers can still query an intermediate snapshot by ID while it remains in table metadata.
 
 This example creates a new table in an existing `default` namespace and appends two batches separately. The delete drops the file with `[1, 2]` and rewrites the file with `[2, 3]` to keep `[3]`.
 
