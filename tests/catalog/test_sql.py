@@ -663,6 +663,7 @@ def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema)
 
     calls: list[Callable[[], object]] = [
         lambda: v0_catalog.create_view("ns.view", table_schema_simple, view_version),
+        lambda: v0_catalog.load_view("ns.view"),
         lambda: v0_catalog.view_exists("ns.view"),
     ]
     for call in calls:
