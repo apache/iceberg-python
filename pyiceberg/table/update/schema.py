@@ -405,14 +405,27 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         self._set_column_requirement(path, required=False)
         return self
 
-    def set_identifier_fields(self, *fields: str) -> None:
+    def set_identifier_fields(self, *fields: str) -> UpdateSchema:
         self._identifier_field_ids = set()
         self._identifier_field_names = set()
-        for field_name in fields:
+
+        current_schema: Schema | None = self._schema
+        if self._adds or self._updates or self._deletes:
+            struct = visit(self._schema, _ApplyChanges(self._adds, self._updates, self._deletes, {}))
             try:
-                self._identifier_field_ids.add(self._schema.find_field(field_name, self._case_sensitive).field_id)
+                current_schema = Schema(*struct.fields) if isinstance(struct, StructType) else None
             except ValueError:
-                self._identifier_field_names.add(field_name)
+                current_schema = None
+
+        for field_name in fields:
+            if current_schema is not None:
+                try:
+                    self._identifier_field_ids.add(current_schema.find_field(field_name, self._case_sensitive).field_id)
+                    continue
+                except ValueError:
+                    pass
+            self._identifier_field_names.add(field_name)
+        return self
 
     def _is_deleted(self, field_id: int) -> bool:
         # A field is also deleted when a column that contains it is deleted
