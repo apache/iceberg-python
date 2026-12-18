@@ -415,6 +415,17 @@ def _insert_view_row(catalog: SqlCatalog, namespace: str, table_name: str) -> No
         conn.commit()
 
 
+def test_view_exists_detects_view_rows(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        catalog.create_table("ns.a_table", table_schema_simple)
+        _insert_view_row(catalog, "ns", "a_view")
+
+        assert catalog.view_exists("ns.a_view")
+        assert not catalog.view_exists("ns.a_table")
+        assert not catalog.view_exists("ns.missing")
+
+
 def test_load_table_ignores_view_rows(warehouse: Path) -> None:
     with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         catalog.create_namespace("ns")
@@ -639,6 +650,19 @@ def test_create_and_load_table_on_v0_schema(v0_catalog: SqlCatalog) -> None:
 
     # iceberg_type column must still be absent from the DB (no migration occurred)
     assert "iceberg_type" not in get_columns(v0_catalog.engine)
+
+
+def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema) -> None:
+    v0_catalog.create_namespace("ns")
+
+    calls: list[Callable[[], object]] = [
+        lambda: v0_catalog.view_exists("ns.view"),
+    ]
+    for call in calls:
+        with pytest.raises(NotImplementedError, match="schema_version='v1'"):
+            call()
+
+    v0_catalog.drop_namespace("ns")
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:

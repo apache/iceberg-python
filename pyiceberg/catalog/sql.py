@@ -92,6 +92,10 @@ DEFAULT_ECHO_VALUE = "false"
 DEFAULT_POOL_PRE_PING_VALUE = "false"
 DEFAULT_INIT_CATALOG_TABLES = "true"
 ICEBERG_TABLE_TYPE = "TABLE"
+ICEBERG_VIEW_TYPE = "VIEW"
+VIEW_NOT_SUPPORTED_MESSAGE = (
+    "SqlCatalog is initialized without view support. To migrate the catalog schema and enable views, set schema_version='v1'"
+)
 
 SCHEMA_VERSION = "schema_version"
 SCHEMA_VERSION_JAVA = "jdbc.schema-version"
@@ -878,6 +882,18 @@ class SqlCatalog(MetastoreCatalog):
             session.commit()
         return properties_update_summary
 
+    def _check_view_support(self) -> None:
+        if self._schema_version != "v1":
+            raise NotImplementedError(VIEW_NOT_SUPPORTED_MESSAGE)
+
+    def _view_row_filter(self, namespace: str, view_name: str) -> tuple[ColumnElement[bool], ...]:
+        return (
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.table_name == view_name,
+            IcebergTables.iceberg_type == ICEBERG_VIEW_TYPE,
+        )
+
     @override
     def create_view(
         self,
@@ -906,7 +922,12 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def view_exists(self, identifier: str | Identifier) -> bool:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
+        view_name = Catalog.table_name_from(identifier)
+        stmt = select(IcebergTables.table_name).where(*self._view_row_filter(namespace, view_name)).limit(1)
+        with Session(self.engine) as session:
+            return session.scalar(stmt) is not None
 
     @override
     def register_view(self, identifier: str | Identifier, metadata_location: str) -> View:
