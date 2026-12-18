@@ -17,19 +17,13 @@
 # pylint: disable=keyword-arg-before-vararg
 from collections.abc import Callable
 from enum import Enum
-from typing import Annotated, Any
+from typing import Any
 
-from pydantic import (
-    BeforeValidator,
-    Field,
-    PlainSerializer,
-    WithJsonSchema,
-    model_validator,
-)
+from pydantic import Field
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import IdentityTransform, Transform, parse_transform
+from pyiceberg.transforms import IdentityTransform, SerializedTransform, SingleSourceField, Transform
 from pyiceberg.typedef import IcebergBaseModel
 from pyiceberg.types import IcebergType
 
@@ -60,7 +54,7 @@ class NullOrder(Enum):
         return f"NullOrder.{self.name}"
 
 
-class SortField(IcebergBaseModel):
+class SortField(SingleSourceField):
     """Sort order field.
 
     Args:
@@ -90,37 +84,14 @@ class SortField(IcebergBaseModel):
             data["null-order"] = null_order
         super().__init__(**data)
 
-    @model_validator(mode="before")
-    def set_null_order(cls, values: dict[str, Any]) -> dict[str, Any]:
-        values["direction"] = SortDirection(values["direction"]) if values.get("direction") else SortDirection.ASC
-        if not values.get("null-order"):
-            values["null-order"] = NullOrder.NULLS_FIRST if values["direction"] == SortDirection.ASC else NullOrder.NULLS_LAST
-        return values
-
-    @model_validator(mode="before")
-    @classmethod
-    def map_source_ids_onto_source_id(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "source-ids" in data:
-            if "source-id" in data:
-                raise ValueError("source-id and source-ids are mutually exclusive")
-            source_ids = data["source-ids"]
-            if isinstance(source_ids, list):
-                if len(source_ids) == 0:
-                    raise ValueError("Empty source-ids is not allowed")
-                if len(source_ids) > 1:
-                    raise ValueError("Multi argument transforms are not yet supported")
-                data["source-id"] = source_ids[0]
-        return data
-
-    source_id: int = Field(alias="source-id")
-    transform: Annotated[  # type: ignore
-        Transform,
-        BeforeValidator(parse_transform),
-        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
-        WithJsonSchema({"type": "string"}, mode="serialization"),
-    ] = Field(default=IdentityTransform())
-    direction: SortDirection = Field()
-    null_order: NullOrder = Field(alias="null-order")
+    transform: SerializedTransform = Field(default=IdentityTransform())
+    direction: SortDirection = Field(default=SortDirection.ASC)
+    null_order: NullOrder = Field(
+        alias="null-order",
+        default_factory=lambda data: (
+            NullOrder.NULLS_FIRST if data.get("direction") == SortDirection.ASC else NullOrder.NULLS_LAST
+        ),
+    )
 
     def __str__(self) -> str:
         """Return the string representation of the SortField class."""
