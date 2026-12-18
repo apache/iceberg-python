@@ -47,4 +47,13 @@ KNOWN_CODECS: dict[AvroCompressionCodec, type[Codec] | None] = {
 }
 
 # Map to convert the naming from Iceberg to Avro
-CODEC_MAPPING_ICEBERG_TO_AVRO: dict[str, str] = {"gzip": "deflate", "zstd": "zstandard"}
+CODEC_MAPPING_ICEBERG_TO_AVRO: dict[str, str] = {"gzip": "deflate", "zstd": "zstandard", "uncompressed": "null"}
+
+
+def avro_codec_name(codec_name: str) -> str:
+    """Return the Avro name of a codec given by its Iceberg or Avro name.
+
+    Like Java, the Iceberg names gzip, zstd, snappy and uncompressed are matched case-insensitively.
+    """
+    lowered = codec_name.lower()
+    return CODEC_MAPPING_ICEBERG_TO_AVRO.get(lowered, lowered)

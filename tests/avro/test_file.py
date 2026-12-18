@@ -614,6 +614,38 @@ def test_compression_codec_interop_with_fastavro(codec: str) -> None:
             assert list(fastavro_reader) == rows
 
 
+@pytest.mark.parametrize(
+    "codec, avro_codec",
+    [
+        ("gzip", "deflate"),
+        ("GZIP", "deflate"),
+        ("zstd", "zstandard"),
+        ("Zstd", "zstandard"),
+        ("snappy", "snappy"),
+        ("SNAPPY", "snappy"),
+        ("uncompressed", "null"),
+        ("UNCOMPRESSED", "null"),
+    ],
+)
+def test_iceberg_codec_names(codec: str, avro_codec: str) -> None:
+    """Like Java, the Iceberg codec names are matched case-insensitively."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+    records = [Record(idx) for idx in range(10)]
+
+    with TemporaryDirectory() as tmpdir:
+        iceberg_file = tmpdir + "/iceberg.avro"
+        with avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(iceberg_file), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out:
+            out.write_block(records)
+
+        with open(iceberg_file, "rb") as fo:
+            assert reader(fo).codec == avro_codec
+
+        with avro.AvroFile[Record](PyArrowFileIO().new_input(iceberg_file), schema, {-1: Record}) as avro_reader:
+            assert list(avro_reader) == records
+
+
 def manifest_entry(index: int) -> ManifestEntry:
     return ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
