@@ -1876,6 +1876,14 @@ sql_representation = view.sql_for("spark")
 print(sql_representation.sql)
 ```
 
+With the REST catalog, pass `referenced_by` when loading a table or view through a view, so the server can authorize access through the view. List the views outermost first:
+
+```python
+table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
+```
+
+Refreshing the returned table does not resend `referenced_by`; load it again instead.
+
 ## Check if a view exists
 
 To check whether the `some_view` view exists:
