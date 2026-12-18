@@ -17,43 +17,18 @@
 from __future__ import annotations
 
 import logging
-import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 
 from pyiceberg.typedef import IcebergBaseModel
 
 logger = logging.getLogger(__name__)
 
-# Snapshot summary property keys (kept local so pyiceberg.metrics has no table imports).
-_SUMMARY_ADDED_DATA_FILES = "added-data-files"
-_SUMMARY_DELETED_DATA_FILES = "deleted-data-files"
-_SUMMARY_TOTAL_DATA_FILES = "total-data-files"
-_SUMMARY_ADDED_DELETE_FILES = "added-delete-files"
-_SUMMARY_ADDED_EQ_DELETE_FILES = "added-equality-delete-files"
-_SUMMARY_ADDED_POS_DELETE_FILES = "added-position-delete-files"
-_SUMMARY_ADDED_DVS = "added-dvs"
-_SUMMARY_REMOVED_DELETE_FILES = "removed-delete-files"
-_SUMMARY_REMOVED_EQ_DELETE_FILES = "removed-equality-delete-files"
-_SUMMARY_REMOVED_POS_DELETE_FILES = "removed-position-delete-files"
-_SUMMARY_REMOVED_DVS = "removed-dvs"
-_SUMMARY_TOTAL_DELETE_FILES = "total-delete-files"
-_SUMMARY_ADDED_RECORDS = "added-records"
-_SUMMARY_DELETED_RECORDS = "deleted-records"
-_SUMMARY_TOTAL_RECORDS = "total-records"
-_SUMMARY_ADDED_FILE_SIZE = "added-files-size"
-_SUMMARY_REMOVED_FILE_SIZE = "removed-files-size"
-_SUMMARY_TOTAL_FILE_SIZE = "total-files-size"
-_SUMMARY_ADDED_POS_DELETES = "added-position-deletes"
-_SUMMARY_REMOVED_POS_DELETES = "removed-position-deletes"
-_SUMMARY_TOTAL_POS_DELETES = "total-position-deletes"
-_SUMMARY_ADDED_EQ_DELETES = "added-equality-deletes"
-_SUMMARY_REMOVED_EQ_DELETES = "removed-equality-deletes"
-_SUMMARY_TOTAL_EQ_DELETES = "total-equality-deletes"
+# Snapshot summary keys not yet defined in pyiceberg.table.snapshots.
 _SUMMARY_CREATED_MANIFESTS_COUNT = "manifests-created"
 _SUMMARY_REPLACED_MANIFESTS_COUNT = "manifests-replaced"
 _SUMMARY_KEPT_MANIFESTS_COUNT = "manifests-kept"
@@ -155,6 +130,33 @@ class CommitMetricsResult(IcebergBaseModel):
         attempts: int | None = None,
     ) -> CommitMetricsResult:
         """Build a CommitMetricsResult from a snapshot summary mapping and commit timing."""
+        from pyiceberg.table.snapshots import (
+            ADDED_DATA_FILES,
+            ADDED_DELETE_FILES,
+            ADDED_DVS,
+            ADDED_EQUALITY_DELETE_FILES,
+            ADDED_EQUALITY_DELETES,
+            ADDED_FILE_SIZE,
+            ADDED_POSITION_DELETE_FILES,
+            ADDED_POSITION_DELETES,
+            ADDED_RECORDS,
+            DELETED_DATA_FILES,
+            DELETED_RECORDS,
+            REMOVED_DELETE_FILES,
+            REMOVED_DVS,
+            REMOVED_EQUALITY_DELETE_FILES,
+            REMOVED_EQUALITY_DELETES,
+            REMOVED_FILE_SIZE,
+            REMOVED_POSITION_DELETE_FILES,
+            REMOVED_POSITION_DELETES,
+            TOTAL_DATA_FILES,
+            TOTAL_DELETE_FILES,
+            TOTAL_EQUALITY_DELETES,
+            TOTAL_FILE_SIZE,
+            TOTAL_POSITION_DELETES,
+            TOTAL_RECORDS,
+        )
+
         return cls(
             total_duration=(
                 TimerResult(count=1, time_unit=TimeUnit.NANOSECONDS, total_duration=total_duration_ns)
@@ -162,30 +164,30 @@ class CommitMetricsResult(IcebergBaseModel):
                 else None
             ),
             attempts=CounterResult(unit=Unit.COUNT, value=attempts) if attempts is not None else None,
-            added_data_files=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_DATA_FILES),
-            removed_data_files=cls._counter_from(snapshot_summary, _SUMMARY_DELETED_DATA_FILES),
-            total_data_files=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_DATA_FILES),
-            added_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_DELETE_FILES),
-            added_equality_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_EQ_DELETE_FILES),
-            added_positional_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_POS_DELETE_FILES),
-            added_dvs=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_DVS),
-            removed_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_DELETE_FILES),
-            removed_equality_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_EQ_DELETE_FILES),
-            removed_positional_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_POS_DELETE_FILES),
-            removed_dvs=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_DVS),
-            total_delete_files=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_DELETE_FILES),
-            added_records=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_RECORDS),
-            removed_records=cls._counter_from(snapshot_summary, _SUMMARY_DELETED_RECORDS),
-            total_records=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_RECORDS),
-            added_files_size_in_bytes=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_FILE_SIZE, Unit.BYTES),
-            removed_files_size_in_bytes=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_FILE_SIZE, Unit.BYTES),
-            total_files_size_in_bytes=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_FILE_SIZE, Unit.BYTES),
-            added_positional_deletes=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_POS_DELETES),
-            removed_positional_deletes=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_POS_DELETES),
-            total_positional_deletes=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_POS_DELETES),
-            added_equality_deletes=cls._counter_from(snapshot_summary, _SUMMARY_ADDED_EQ_DELETES),
-            removed_equality_deletes=cls._counter_from(snapshot_summary, _SUMMARY_REMOVED_EQ_DELETES),
-            total_equality_deletes=cls._counter_from(snapshot_summary, _SUMMARY_TOTAL_EQ_DELETES),
+            added_data_files=cls._counter_from(snapshot_summary, ADDED_DATA_FILES),
+            removed_data_files=cls._counter_from(snapshot_summary, DELETED_DATA_FILES),
+            total_data_files=cls._counter_from(snapshot_summary, TOTAL_DATA_FILES),
+            added_delete_files=cls._counter_from(snapshot_summary, ADDED_DELETE_FILES),
+            added_equality_delete_files=cls._counter_from(snapshot_summary, ADDED_EQUALITY_DELETE_FILES),
+            added_positional_delete_files=cls._counter_from(snapshot_summary, ADDED_POSITION_DELETE_FILES),
+            added_dvs=cls._counter_from(snapshot_summary, ADDED_DVS),
+            removed_delete_files=cls._counter_from(snapshot_summary, REMOVED_DELETE_FILES),
+            removed_equality_delete_files=cls._counter_from(snapshot_summary, REMOVED_EQUALITY_DELETE_FILES),
+            removed_positional_delete_files=cls._counter_from(snapshot_summary, REMOVED_POSITION_DELETE_FILES),
+            removed_dvs=cls._counter_from(snapshot_summary, REMOVED_DVS),
+            total_delete_files=cls._counter_from(snapshot_summary, TOTAL_DELETE_FILES),
+            added_records=cls._counter_from(snapshot_summary, ADDED_RECORDS),
+            removed_records=cls._counter_from(snapshot_summary, DELETED_RECORDS),
+            total_records=cls._counter_from(snapshot_summary, TOTAL_RECORDS),
+            added_files_size_in_bytes=cls._counter_from(snapshot_summary, ADDED_FILE_SIZE, Unit.BYTES),
+            removed_files_size_in_bytes=cls._counter_from(snapshot_summary, REMOVED_FILE_SIZE, Unit.BYTES),
+            total_files_size_in_bytes=cls._counter_from(snapshot_summary, TOTAL_FILE_SIZE, Unit.BYTES),
+            added_positional_deletes=cls._counter_from(snapshot_summary, ADDED_POSITION_DELETES),
+            removed_positional_deletes=cls._counter_from(snapshot_summary, REMOVED_POSITION_DELETES),
+            total_positional_deletes=cls._counter_from(snapshot_summary, TOTAL_POSITION_DELETES),
+            added_equality_deletes=cls._counter_from(snapshot_summary, ADDED_EQUALITY_DELETES),
+            removed_equality_deletes=cls._counter_from(snapshot_summary, REMOVED_EQUALITY_DELETES),
+            total_equality_deletes=cls._counter_from(snapshot_summary, TOTAL_EQUALITY_DELETES),
             manifests_created=cls._counter_from(snapshot_summary, _SUMMARY_CREATED_MANIFESTS_COUNT),
             manifests_replaced=cls._counter_from(snapshot_summary, _SUMMARY_REPLACED_MANIFESTS_COUNT),
             manifests_kept=cls._counter_from(snapshot_summary, _SUMMARY_KEPT_MANIFESTS_COUNT),
@@ -203,30 +205,13 @@ class CommitReport(MetricsReport):
     commit_metrics: CommitMetricsResult = Field(alias="metrics")
     metadata: dict[str, str] = Field(default_factory=dict)
 
-    def _exclude_empty_metadata(self, exclude: set[str] | None = None) -> set[str] | None:
+    @model_serializer(mode="wrap")
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Leave out `metadata` when it is empty."""
+        serialized: dict[str, Any] = handler(self)
         if not self.metadata:
-            return (exclude or set()) | {"metadata"}
-        return exclude
-
-    def model_dump(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
-    ) -> dict[str, Any]:
-        return super().model_dump(
-            exclude_none=exclude_none,
-            exclude=self._exclude_empty_metadata(exclude),
-            by_alias=by_alias,
-            **kwargs,
-        )
-
-    def model_dump_json(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
-    ) -> str:
-        return super().model_dump_json(
-            exclude_none=exclude_none,
-            exclude=self._exclude_empty_metadata(exclude),
-            by_alias=by_alias,
-            **kwargs,
-        )
+            serialized.pop("metadata", None)
+        return serialized
 
 
 class MetricsReporter(ABC):
@@ -244,29 +229,10 @@ class LoggingMetricsReporter(MetricsReporter):
         logger.info("Received metrics report: %s", report)
 
 
-class InMemoryMetricsReporter(MetricsReporter):
-    """Thread-safe MetricsReporter that retains reports in memory."""
-
-    def __init__(self) -> None:
-        self._reports: list[MetricsReport] = []
-        self._lock = threading.Lock()
-
-    def report(self, report: MetricsReport) -> None:
-        with self._lock:
-            self._reports.append(report)
-
-    @property
-    def reports(self) -> list[MetricsReport]:
-        """Return a copy of all collected metrics reports."""
-        with self._lock:
-            return list(self._reports)
-
-
 __all__ = [
     "CommitMetricsResult",
     "CommitReport",
     "CounterResult",
-    "InMemoryMetricsReporter",
     "LoggingMetricsReporter",
     "MetricsReport",
     "MetricsReporter",

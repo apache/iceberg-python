@@ -17,19 +17,17 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
-from pyiceberg.catalog.memory import InMemoryCatalog
+from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions import EqualTo
 from pyiceberg.metrics import (
     CommitReport,
-    InMemoryMetricsReporter,
     LoggingMetricsReporter,
     MetricsReport,
     MetricsReporter,
@@ -40,15 +38,17 @@ from pyiceberg.table import Table
 from pyiceberg.types import LongType, NestedField, StringType
 
 
+class _RecordingMetricsReporter(MetricsReporter):
+    def __init__(self) -> None:
+        self.reports: list[MetricsReport] = []
+
+    def report(self, report: MetricsReport) -> None:
+        self.reports.append(report)
+
+
 class _ExplodingReporter(MetricsReporter):
     def report(self, report: MetricsReport) -> None:
         raise RuntimeError("metrics backend unavailable")
-
-
-def _new_catalog(tmp_path: Path) -> InMemoryCatalog:
-    catalog = InMemoryCatalog("test_cat", warehouse=f"file://{tmp_path}")
-    catalog.create_namespace("ns")
-    return catalog
 
 
 def _sample_schema() -> Schema:
@@ -70,8 +70,8 @@ def _with_reporter(table: Table, reporter: MetricsReporter) -> Table:
     )
 
 
-def test_default_logging_reporter_logs_commit_report(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    catalog = _new_catalog(tmp_path)
+def test_default_logging_reporter_logs_commit_report(catalog: Catalog, caplog: pytest.LogCaptureFixture) -> None:
+    catalog.create_namespace("ns")
     table = catalog.create_table("ns.logged", schema=_sample_schema())
     assert isinstance(table.metrics_reporter, LoggingMetricsReporter)
 
@@ -79,12 +79,12 @@ def test_default_logging_reporter_logs_commit_report(tmp_path: Path, caplog: pyt
         table.append(pa.table({"id": [1, 2], "name": ["a", "b"]}))
 
     assert "Received metrics report:" in caplog.text
-    assert "test_cat.ns.logged" in caplog.text
+    assert f"{catalog.name}.ns.logged" in caplog.text
 
 
-def test_commit_report_on_append_overwrite_and_delete(tmp_path: Path) -> None:
-    catalog = _new_catalog(tmp_path)
-    reporter = InMemoryMetricsReporter()
+def test_commit_report_on_append_overwrite_and_delete(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    reporter = _RecordingMetricsReporter()
     table = _with_reporter(catalog.create_table("ns.tbl", schema=_sample_schema()), reporter)
     assert table.metrics_reporter is reporter
     assert reporter.reports == []
@@ -95,7 +95,7 @@ def test_commit_report_on_append_overwrite_and_delete(tmp_path: Path) -> None:
     assert len(reporter.reports) == 1
     append_report = reporter.reports[0]
     assert isinstance(append_report, CommitReport)
-    assert append_report.table_name == "test_cat.ns.tbl"
+    assert append_report.table_name == f"{catalog.name}.ns.tbl"
     assert append_report.operation == "append"
     assert append_report.snapshot_id == table.current_snapshot().snapshot_id  # type: ignore[union-attr]
     assert append_report.sequence_number == 1
@@ -143,9 +143,9 @@ def test_commit_report_on_append_overwrite_and_delete(tmp_path: Path) -> None:
     assert full_delete.commit_metrics.total_records.value == 0
 
 
-def test_metadata_only_transaction_does_not_emit_commit_report(tmp_path: Path) -> None:
-    catalog = _new_catalog(tmp_path)
-    reporter = InMemoryMetricsReporter()
+def test_metadata_only_transaction_does_not_emit_commit_report(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    reporter = _RecordingMetricsReporter()
     table = _with_reporter(catalog.create_table("ns.meta_only", schema=_sample_schema()), reporter)
 
     with table.transaction() as tx:
@@ -154,9 +154,9 @@ def test_metadata_only_transaction_does_not_emit_commit_report(tmp_path: Path) -
     assert reporter.reports == []
 
 
-def test_multi_snapshot_transaction_emits_report_per_snapshot(tmp_path: Path) -> None:
-    catalog = _new_catalog(tmp_path)
-    reporter = InMemoryMetricsReporter()
+def test_multi_snapshot_transaction_emits_report_per_snapshot(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    reporter = _RecordingMetricsReporter()
     table = _with_reporter(catalog.create_table("ns.multi_tx", schema=_sample_schema()), reporter)
 
     with table.transaction() as tx:
@@ -170,20 +170,21 @@ def test_multi_snapshot_transaction_emits_report_per_snapshot(tmp_path: Path) ->
     assert r1.snapshot_id != r2.snapshot_id
 
 
-def test_failed_commit_does_not_emit_commit_report(tmp_path: Path) -> None:
-    catalog = _new_catalog(tmp_path)
-    reporter = InMemoryMetricsReporter()
-    table = _with_reporter(catalog.create_table("ns.failing_commit", schema=_sample_schema()), reporter)
+def test_failed_commit_does_not_emit_commit_report(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    reporter = _RecordingMetricsReporter()
+    table = catalog.create_table("ns.failing_commit", schema=_sample_schema(), properties={"commit.retry.num-retries": "0"})
+    stale = _with_reporter(catalog.load_table("ns.failing_commit"), reporter)
+    table.append(pa.table({"id": [1], "name": ["a"]}))
 
-    with patch.object(catalog, "commit_table", side_effect=CommitFailedException("conflict")):
-        with pytest.raises(CommitFailedException):
-            table.append(pa.table({"id": [1], "name": ["a"]}))
+    with pytest.raises(CommitFailedException, match="branch main was created concurrently"):
+        stale.append(pa.table({"id": [2], "name": ["b"]}))
 
     assert reporter.reports == []
 
 
-def test_failing_reporter_does_not_fail_commit(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    catalog = _new_catalog(tmp_path)
+def test_failing_reporter_does_not_fail_commit(catalog: Catalog, caplog: pytest.LogCaptureFixture) -> None:
+    catalog.create_namespace("ns")
     table = _with_reporter(catalog.create_table("ns.exploding", schema=_sample_schema()), _ExplodingReporter())
 
     with caplog.at_level(logging.WARNING, logger="pyiceberg.table"):
@@ -191,3 +192,22 @@ def test_failing_reporter_does_not_fail_commit(tmp_path: Path, caplog: pytest.Lo
 
     assert table.current_snapshot() is not None
     assert "Failed to report commit metrics" in caplog.text
+    assert "RuntimeError: metrics backend unavailable" in caplog.text
+
+
+def test_full_table_name_formatting(table_v2: Table) -> None:
+    cases = [
+        ("my_catalog", ("ns", "tbl"), "my_catalog.ns.tbl"),
+        ("thrift://host:9083", ("ns", "tbl"), "thrift://host:9083/ns.tbl"),
+        ("thrift://host:9083/", ("ns", "tbl"), "thrift://host:9083/ns.tbl"),
+        ("http://localhost:8181/catalog", ("a", "b", "tbl"), "http://localhost:8181/catalog/a.b.tbl"),
+    ]
+    for catalog_name, identifier, expected in cases:
+        table = Table(
+            identifier=identifier,
+            metadata=table_v2.metadata,
+            metadata_location=table_v2.metadata_location,
+            io=table_v2.io,
+            catalog=NoopCatalog(catalog_name),
+        )
+        assert table._full_table_name() == expected
