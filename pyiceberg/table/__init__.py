@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -194,6 +194,9 @@ class TableProperties:
     WRITE_AVRO_COMPRESSION = "write.avro.compression-codec"
     WRITE_AVRO_COMPRESSION_DEFAULT = "gzip"
 
+    MANIFEST_COMPRESSION = "write.manifest.compression-codec"
+    MANIFEST_COMPRESSION_DEFAULT = "gzip"
+
     DEFAULT_WRITE_METRICS_MODE = "write.metadata.metrics.default"
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
@@ -260,6 +263,9 @@ class TableProperties:
 
     METADATA_DELETE_AFTER_COMMIT_ENABLED = "write.metadata.delete-after-commit.enabled"
     METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT = False
+
+    GC_ENABLED = "gc.enabled"
+    GC_ENABLED_DEFAULT = True
 
     MAX_SNAPSHOT_AGE_MS = "history.expire.max-snapshot-age-ms"
     MAX_SNAPSHOT_AGE_MS_DEFAULT = 5 * 24 * 60 * 60 * 1000  # 5 days
@@ -1057,7 +1063,7 @@ class Transaction:
 
                 # Filter rows per batch.
                 # a null match result means no match
-                rows_to_insert = rows_to_insert.filter(~pc.coalesce(expr_match_arrow, False))
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1132,7 +1138,7 @@ class Transaction:
 
         if self.table_metadata.name_mapping() is None:
             self.set_properties(
-                **{TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
+                {TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
             )
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
             if check_duplicate_files:
@@ -2617,7 +2623,7 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
                     field.with_type(first_batch.schema.field(field.name).type) if field.name in dict_col_set else field
                     for field in target_schema
                 ],
-                metadata=target_schema.metadata,
+                metadata=cast(dict[bytes | str, bytes | str] | None, target_schema.metadata),
             )
 
     return pa.RecordBatchReader.from_batches(target_schema, batches).cast(target_schema)

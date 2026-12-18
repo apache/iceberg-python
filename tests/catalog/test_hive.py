@@ -78,6 +78,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, visit
+from pyiceberg.table import CreateTableTransaction
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -864,6 +865,38 @@ def test_load_table(hive_table: HiveTable) -> None:
     assert expected == table.metadata
 
 
+@pytest.mark.parametrize("table_type", ["non_iceberg", None])
+def test_create_table_transaction_table_already_exists(
+    table_schema_simple: Schema, hive_table: HiveTable, table_type: str | None
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    if table_type is None:
+        hive_table.parameters.pop("table_type")
+    else:
+        hive_table.parameters["table_type"] = table_type
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        catalog.create_table_transaction(("default", "new_table"), schema=table_schema_simple)
+
+    assert "Table default.new_table already exists" in str(exc_info.value)
+
+
+def test_create_table_transaction(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.side_effect = NoSuchObjectException(message="hive.default.table table not found")
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    txn = catalog.create_table_transaction(("default", "table"), schema=table_schema_simple)
+
+    assert isinstance(txn, CreateTableTransaction)
+    catalog._client.__enter__().create_table.assert_not_called()
+
+
 def test_load_table_from_self_identifier(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1035,6 +1068,22 @@ def test_rename_table_from_self_identifier(hive_table: HiveTable) -> None:
         new_tbl=renamed_table,
         environment_context=EnvironmentContext(properties={DO_NOT_UPDATE_STATS: DO_NOT_UPDATE_STATS_DEFAULT}),
     )
+
+
+def test_rename_table_to_non_iceberg_table_already_exists(hive_table: HiveTable) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
+        message="new table default.new_table already exists"
+    )
+
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        catalog.rename_table(("default", "some_table"), ("default", "New_Table"))
+
+    assert "Table already exists: New_Table" in str(exc_info.value)
 
 
 def test_rename_table_from_does_not_exists() -> None:
@@ -1648,6 +1697,11 @@ def test_hive_lock_check_native_properties_take_precedence() -> None:
 
     assert catalog._lock_check_min_wait_time == 1.5
     assert catalog._lock_check_max_wait_time == 2.5
+
+
+def test_hive_lock_check_retries_must_be_integer() -> None:
+    with pytest.raises(ValueError, match="Could not parse table property lock-check-retries to an integer: 4.0"):
+        HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{LOCK_CHECK_RETRIES: "4.0"})
 
 
 def test_create_hive_client_success() -> None:

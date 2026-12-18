@@ -28,6 +28,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     cast,
 )
 
@@ -961,11 +962,11 @@ class Catalog(ABC):
         Default implementation does nothing. Override in subclasses that need cleanup.
         """
 
-    def __enter__(self) -> Catalog:
+    def __enter__(self) -> Self:
         """Enter the context manager.
 
         Returns:
-            Catalog: The catalog instance.
+            Self: The catalog instance.
         """
         return self
 
@@ -1048,7 +1049,9 @@ class MetastoreCatalog(Catalog, ABC):
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
         prev_metadata_files = {log.metadata_file for log in metadata.metadata_log}
 
-        delete_data_files(io, manifests_to_delete)
+        # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
+        if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
+            delete_data_files(io, manifests_to_delete)
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
