@@ -392,6 +392,26 @@ def test_table_scan_ref_does_not_exists(table_v2: Table) -> None:
     assert "Cannot scan unknown ref=boom" in str(exc_info.value)
 
 
+def test_table_scan_ref_projects_branch_with_table_schema_and_tag_with_snapshot_schema(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.refs", schema=Schema(NestedField(1, "x", LongType(), required=False)))
+    table.append(pa.table({"x": pa.array([1], pa.int64())}))
+    snapshot_id = table.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    table.manage_snapshots().create_branch(snapshot_id, "b").create_tag(snapshot_id, "t").commit()
+
+    with table.update_schema() as update:
+        update.add_column("y", StringType())
+
+    # A schema change does not create a snapshot, so the branch tip still names the old schema
+    assert table.scan().use_ref("b").to_arrow().to_pylist() == [{"x": 1, "y": None}]
+    assert table.scan().use_ref(MAIN_BRANCH).to_arrow().to_pylist() == [{"x": 1, "y": None}]
+    assert table.scan().use_ref("t").to_arrow().to_pylist() == [{"x": 1}]
+    assert table.scan(snapshot_id=snapshot_id).to_arrow().to_pylist() == [{"x": 1}]
+
+
 def test_table_scan_projection_full_schema(table_v2: Table) -> None:
     scan = table_v2.scan()
     projection_schema = scan.select("x", "y", "z").projection()
