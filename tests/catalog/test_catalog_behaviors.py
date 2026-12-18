@@ -2599,6 +2599,40 @@ def test_drop_view_does_not_drop_table(catalog: Catalog, table_schema_simple: Sc
     assert catalog.table_exists("default.my_table")
 
 
+def test_rename_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_namespace("other")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    catalog.rename_view("default.my_view", "other.renamed_view")
+
+    assert not catalog.view_exists("default.my_view")
+    renamed = catalog.load_view("other.renamed_view")
+    assert renamed.name() == ("other", "renamed_view")
+    assert renamed.metadata == view.metadata
+
+
+def test_rename_view_errors(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    catalog.create_view("default.other_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.missing", "default.new_view")
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.my_table", "default.new_view")
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.rename_view("default.my_view", "missing.new_view")
+    with pytest.raises(ViewAlreadyExistsError, match="Table already exists"):
+        catalog.rename_view("default.my_view", "default.my_table")
+    with pytest.raises(ViewAlreadyExistsError, match="View already exists"):
+        catalog.rename_view("default.my_view", "default.other_view")
+
+    catalog.rename_view("default.my_view", "default.my_view")
+    assert catalog.view_exists("default.my_view")
+
+
 def test_drop_namespace_with_view(catalog: Catalog, table_schema_simple: Schema) -> None:
     catalog.create_namespace("default")
     catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
