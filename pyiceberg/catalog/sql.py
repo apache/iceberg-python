@@ -1058,7 +1058,43 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
-        raise NotImplementedError
+        self._check_view_support()
+        from_namespace = Catalog.namespace_to_string(Catalog.namespace_from(from_identifier))
+        from_view_name = Catalog.table_name_from(from_identifier)
+        to_namespace = Catalog.namespace_to_string(Catalog.namespace_from(to_identifier))
+        to_view_name = Catalog.table_name_from(to_identifier)
+        if (from_namespace, from_view_name) == (to_namespace, to_view_name):
+            return
+
+        if not self.namespace_exists(to_namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {to_namespace}")
+        if not self.view_exists(from_identifier):
+            raise NoSuchViewError(f"View does not exist: {from_namespace}.{from_view_name}")
+        if self.table_exists(to_identifier):
+            raise ViewAlreadyExistsError(
+                f"Cannot rename {from_namespace}.{from_view_name} to {to_namespace}.{to_view_name}. Table already exists"
+            )
+        if self.view_exists(to_identifier):
+            raise ViewAlreadyExistsError(
+                f"Cannot rename {from_namespace}.{from_view_name} to {to_namespace}.{to_view_name}. View already exists"
+            )
+
+        with Session(self.engine) as session:
+            try:
+                try:
+                    row = (
+                        session.query(IcebergTables)
+                        .with_for_update(of=IcebergTables)
+                        .filter(*self._view_row_filter(from_namespace, from_view_name))
+                        .one()
+                    )
+                except NoResultFound as e:
+                    raise NoSuchViewError(f"View does not exist: {from_namespace}.{from_view_name}") from e
+                row.table_namespace = to_namespace
+                row.table_name = to_view_name
+                session.commit()
+            except IntegrityError as e:
+                raise ViewAlreadyExistsError(f"View {to_namespace}.{to_view_name} already exists") from e
 
     def close(self) -> None:
         """Close the catalog and release database connections.
