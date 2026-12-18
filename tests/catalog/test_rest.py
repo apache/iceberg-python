@@ -62,6 +62,7 @@ from pyiceberg.catalog.rest import (
     ViewResponse,
     _RetryTimeoutHTTPAdapter,
 )
+from pyiceberg.catalog.rest.signer import S3V4RestSigner
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     CommitFailedException,
@@ -78,7 +79,15 @@ from pyiceberg.exceptions import (
     TableAlreadyExistsError,
     ViewAlreadyExistsError,
 )
-from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, load_file_io
+from pyiceberg.io import (
+    _S3_REQUEST_SIGNER,
+    ARROW_FILE_IO,
+    FSSPEC_FILE_IO,
+    PY_IO_IMPL,
+    REMOTE_SIGNING_ENDPOINT,
+    load_file_io,
+)
+from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -4081,6 +4090,51 @@ def test_resolve_storage_credentials_no_match() -> None:
 def test_resolve_storage_credentials_empty() -> None:
     assert RestCatalog._resolve_storage_credentials([], "s3://warehouse/foo") == {}
     assert RestCatalog._resolve_storage_credentials([], None) == {}
+
+
+def test_load_table_passes_signer_factory(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    endpoints = [str(endpoint) for endpoint in [*TEST_SUPPORTED_ENDPOINTS, Capability.V1_TABLE_REMOTE_SIGN]]
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": endpoints})
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={
+            **example_table_metadata_with_snapshot_v1_rest_json,
+            "config": {"s3.signer": "S3V4RestSigner", PY_IO_IMPL: FSSPEC_FILE_IO},
+        },
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    table = catalog.load_table(("fokko", "table"))
+
+    signer_factory = table.io.properties[_S3_REQUEST_SIGNER]
+    first = signer_factory()
+    second = signer_factory()
+    assert isinstance(first, S3V4RestSigner)
+    assert isinstance(second, S3V4RestSigner)
+    assert first is not second
+    assert first.properties["uri"] == TEST_URI
+    assert first.properties[REMOTE_SIGNING_ENDPOINT] == "v1/namespaces/fokko/tables/table/sign"
+
+
+def test_load_table_does_not_build_signer_for_pyarrow_io(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    endpoints = [str(endpoint) for endpoint in [*TEST_SUPPORTED_ENDPOINTS, Capability.V1_TABLE_REMOTE_SIGN]]
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}, "endpoints": endpoints})
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json={**example_table_metadata_with_snapshot_v1_rest_json, "config": {"s3.signer": "CustomSigner"}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PY_IO_IMPL: ARROW_FILE_IO})
+    table = catalog.load_table(("fokko", "table"))
+
+    assert isinstance(table.io, PyArrowFileIO)
+    assert _S3_REQUEST_SIGNER not in table.io.properties
 
 
 def test_load_table_with_storage_credentials(rest_mock: Mocker, example_table_metadata_with_snapshot_v1: dict[str, Any]) -> None:
