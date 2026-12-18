@@ -668,6 +668,7 @@ def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema)
         lambda: v0_catalog.list_views("ns"),
         lambda: v0_catalog.drop_view("ns.view"),
         lambda: v0_catalog.rename_view("ns.view", "ns.other"),
+        lambda: v0_catalog.register_view("ns.view", "s3://fake/metadata.json"),
     ]
     for call in calls:
         with pytest.raises(NotImplementedError, match="schema_version='v1'"):
