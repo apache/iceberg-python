@@ -580,6 +580,8 @@ def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
         table.scan().update(limit=-3)
     with pytest.raises(ValueError, match="Limit must be non-negative"):
         table.incremental_append_scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan().update(limit=-3)
 
     assert table.scan(limit=0).count() == 0
     assert table.scan(limit=2).count() == 2
