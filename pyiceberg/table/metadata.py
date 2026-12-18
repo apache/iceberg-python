@@ -423,8 +423,10 @@ class TableMetadataV1(TableMetadataCommonFields):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Keep default_factory=list so model_construct() starts empty (e.g. _empty_table_metadata),
+    # while validated V1 metadata still defaults missing/empty sort-orders to [UNSORTED_SORT_ORDER].
     sort_orders: Annotated[list[SortOrder], BeforeValidator(lambda v: v or [UNSORTED_SORT_ORDER])] = Field(
-        alias="sort-orders", default_factory=lambda: [UNSORTED_SORT_ORDER]
+        alias="sort-orders", default_factory=list, validate_default=True
     )
     """A list of sort orders, stored as full sort order objects."""
 
