@@ -4758,6 +4758,246 @@ def test_append_writes_parquet_page_index(catalog: InMemoryCatalog) -> None:
         assert column_chunk.has_offset_index is page_index_enabled
 
 
+def _column_chunks(file_path: str) -> dict[str, list[pq.ColumnChunkMetaData]]:
+    metadata = pq.read_metadata(file_path)
+    chunks: dict[str, list[pq.ColumnChunkMetaData]] = {}
+    for row_group in range(metadata.num_row_groups):
+        for column in range(metadata.num_columns):
+            chunk = metadata.row_group(row_group).column(column)
+            chunks.setdefault(chunk.path_in_schema, []).append(chunk)
+    return chunks
+
+
+def test_append_writes_parquet_column_stats_enabled(catalog: InMemoryCatalog, caplog: pytest.LogCaptureFixture) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(id=2, name="big", field_type=StringType(), required=False),
+        NestedField(
+            id=3,
+            name="s",
+            field_type=StructType(
+                NestedField(id=4, name="a", field_type=StringType(), required=False),
+                NestedField(id=5, name="b", field_type=LongType(), required=False),
+            ),
+            required=False,
+        ),
+        NestedField(
+            id=6,
+            name="tags",
+            field_type=ListType(element_id=7, element_type=StringType(), element_required=False),
+            required=False,
+        ),
+        NestedField(
+            id=8,
+            name="items",
+            field_type=ListType(
+                element_id=9,
+                element_type=StructType(
+                    NestedField(id=10, name="x", field_type=LongType(), required=False),
+                    NestedField(id=11, name="y", field_type=LongType(), required=False),
+                ),
+                element_required=False,
+            ),
+            required=False,
+        ),
+        NestedField(
+            id=12,
+            name="m",
+            field_type=MapType(key_id=13, key_type=StringType(), value_id=14, value_type=StringType(), value_required=False),
+            required=False,
+        ),
+    )
+    rows = [
+        {
+            "id": i,
+            "big": None if i % 7 == 0 else f"{i:05d}" * 200,
+            "s": {"a": f"a{i}", "b": i},
+            "tags": [f"t{i}", f"u{i}"],
+            "items": [{"x": i, "y": -i}],
+            "m": [(f"k{i}", f"v{i}")],
+        }
+        for i in range(250)
+    ]
+    leaf_paths = {
+        "id": "id",
+        "big": "big",
+        "s.a": "s.a",
+        "s.b": "s.b",
+        "tags.element": "tags.list.element",
+        "items.element.x": "items.list.element.x",
+        "items.element.y": "items.list.element.y",
+        "m.key": "m.key_value.key",
+        "m.value": "m.key_value.value",
+    }
+    catalog.create_namespace("default")
+
+    def append(identifier: str, properties: dict[str, str]) -> pa.Table:
+        table = catalog.create_table(
+            identifier, schema=schema, properties={TableProperties.PARQUET_ROW_GROUP_LIMIT: "100", **properties}
+        )
+        table.append(pa.Table.from_pylist(rows, schema=schema_to_pyarrow(table.schema(), include_field_ids=False)))
+        return table
+
+    prefix = TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX
+    cases = {
+        "default": ({}, set()),
+        "all_true": ({f"{prefix}.{name}": "true" for name in leaf_paths}, set()),
+        "leaves": (
+            {
+                f"{prefix}.big": "false",
+                f"{prefix}.s.a": "false",
+                f"{prefix}.tags.element": "false",
+                f"{prefix}.items.element.x": "false",
+                f"{prefix}.m.value": "false",
+                f"{prefix}.s.b": "true",
+            },
+            {"big", "s.a", "tags.element", "items.element.x", "m.value"},
+        ),
+        "all_false": ({f"{prefix}.{name}": "false" for name in leaf_paths}, set(leaf_paths)),
+    }
+    for case, (properties, disabled) in cases.items():
+        caplog.clear()
+        table = append(f"default.test_column_stats_{case}", properties)
+        data_file = next(iter(table.scan().plan_files())).file
+        chunks = _column_chunks(data_file.file_path)
+        assert {chunk.path_in_schema for group in chunks.values() for chunk in group} == set(leaf_paths.values())
+        for name, parquet_path in leaf_paths.items():
+            assert len(chunks[parquet_path]) == 3, case
+            for chunk in chunks[parquet_path]:
+                has_stats = chunk.statistics is not None and chunk.statistics.has_min_max
+                assert has_stats is (name not in disabled), (case, name)
+                # The column index needs the statistics, the offset index does not
+                assert chunk.has_column_index is (name not in disabled), (case, name)
+                assert chunk.has_offset_index, (case, name)
+        assert data_file.record_count == 250
+        assert "Skipping column statistics config" not in caplog.text
+        # Disabled columns are not reported as missing statistics and keep their value counts
+        assert "PyArrow statistics missing" not in caplog.text
+
+        # Non-target columns keep their bounds and filters on them still prune and match
+        field_ids = {name: table.schema().find_field(name).field_id for name in leaf_paths}
+        assert (field_ids["id"] in data_file.lower_bounds) is ("id" not in disabled)
+        assert (field_ids["big"] in data_file.lower_bounds) is ("big" not in disabled)
+        assert (field_ids["s.a"] in data_file.lower_bounds) is ("s.a" not in disabled)
+        assert (field_ids["s.a"] in data_file.null_value_counts) is ("s.a" not in disabled)
+        assert all(field_id in data_file.value_counts for field_id in field_ids.values())
+        assert table.scan(row_filter="id >= 200").to_arrow().num_rows == 50
+        assert table.scan(row_filter="big IS NULL").to_arrow().num_rows == 36
+        assert table.scan(row_filter="s.a = 'a42'").to_arrow().num_rows == 1
+
+
+def test_column_stats_enabled_with_metrics_modes_and_missing_statistics(
+    catalog: InMemoryCatalog, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(id=2, name="big", field_type=StringType(), required=False),
+    )
+    catalog.create_namespace("default")
+    arrow_table = pa.table({"id": pa.array([1, 2], type=pa.int64()), "big": pa.array(["a", None], type=pa.large_string())})
+    properties = {f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}.big": "false"}
+
+    table = catalog.create_table("default.test_stats_default_metrics", schema=schema, properties=properties)
+    table.append(arrow_table)
+    data_file = next(iter(table.scan().plan_files())).file
+    # The deliberately disabled column is not reported and keeps its value count, without bounds or null count
+    assert "PyArrow statistics missing" not in caplog.text
+    assert 2 in data_file.value_counts
+    assert 2 not in data_file.null_value_counts and 2 not in data_file.lower_bounds
+    assert 1 in data_file.lower_bounds and 1 in data_file.null_value_counts
+
+    properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.big"] = "none"
+    table = catalog.create_table("default.test_stats_metrics_none", schema=schema, properties=properties)
+    table.append(arrow_table)
+    data_file = next(iter(table.scan().plan_files())).file
+    assert "PyArrow statistics missing" not in caplog.text
+    assert 2 not in data_file.value_counts and 2 in data_file.column_sizes
+
+    # Statistics that are missing without the property, such as in a file added from outside, are still reported
+    table = catalog.create_table("default.test_stats_external_file", schema=schema)
+    file_path = str(tmp_path / "no-stats.parquet")
+    pq.write_table(arrow_table, file_path, write_statistics=False)
+    table.add_files([file_path])
+    assert "PyArrow statistics missing" in caplog.text
+    assert table.scan(row_filter="id = 2").to_arrow().num_rows == 1
+
+
+def test_column_stats_enabled_skips_unknown_and_non_leaf_columns(
+    catalog: InMemoryCatalog, caplog: pytest.LogCaptureFixture
+) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(
+            id=2,
+            name="tags",
+            field_type=ListType(element_id=3, element_type=StringType(), element_required=False),
+            required=False,
+        ),
+        NestedField(
+            id=4,
+            name="s",
+            field_type=StructType(NestedField(id=5, name="a", field_type=LongType(), required=False)),
+            required=False,
+        ),
+    )
+    catalog.create_namespace("default")
+    prefix = TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX
+    arrow_table = pa.Table.from_pylist(
+        [{"id": 1, "tags": ["x"], "s": {"a": 1}}], schema=schema_to_pyarrow(schema, include_field_ids=False)
+    )
+
+    # Only leaf columns are addressable by their full Iceberg name, like in Java
+    names = ["missing", "tags", "s", "tags.list.element"]
+    table = catalog.create_table(
+        "default.test_stats_unknown", schema=schema, properties={f"{prefix}.{name}": "false" for name in names}
+    )
+    table.append(arrow_table)
+    for name in names:
+        assert f"Skipping column statistics config for missing field: {name}" in caplog.text
+    chunks = _column_chunks(next(iter(table.scan().plan_files())).file.file_path)
+    assert all(chunk.statistics.has_min_max for group in chunks.values() for chunk in group)
+
+    table = catalog.create_table("default.test_stats_invalid", schema=schema, properties={f"{prefix}.id": "maybe"})
+    with pytest.raises(ValueError, match="Could not parse table property write.parquet.stats-enabled.column.id to a boolean"):
+        table.append(arrow_table)
+
+
+def test_column_stats_enabled_follows_schema_changes_and_write_paths(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(id=2, name="a b", field_type=StringType(), required=False),
+        NestedField(id=3, name="old", field_type=StringType(), required=False),
+    )
+    catalog.create_namespace("default")
+    prefix = TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX
+    table = catalog.create_table(
+        "default.test_stats_write_paths", schema=schema, properties={f"{prefix}.a b": "false", f"{prefix}.old": "false"}
+    )
+    with table.update_schema() as update:
+        update.rename_column("old", "new")
+    assert table.properties[f"{prefix}.new"] == "false"
+    arrow_schema = pa.schema([pa.field("id", pa.int64()), pa.field("a b", pa.large_string()), pa.field("new", pa.large_string())])
+
+    def batch(start: int) -> pa.Table:
+        return pa.table({"id": [start, start + 1], "a b": ["x", "y"], "new": ["p", "q"]}, schema=arrow_schema)
+
+    def assert_stats(files: list[str]) -> None:
+        assert files
+        for file_path in files:
+            for parquet_path, group in _column_chunks(file_path).items():
+                assert all(
+                    (chunk.statistics is not None and chunk.statistics.has_min_max) is (parquet_path == "id") for chunk in group
+                )
+
+    table.append(batch(0))
+    table.overwrite(batch(10))
+    table.append(pa.RecordBatchReader.from_batches(arrow_schema, batch(20).to_batches()))
+    table.delete("id = 10")
+    table.upsert(batch(30), join_cols=["id"])
+    assert_stats([task.file.file_path for task in table.scan().plan_files()])
+    assert table.scan(row_filter="id >= 20").to_arrow().num_rows == 4
+
+
 def test_append_counts_nan_values(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(id=1, name="f", field_type=FloatType(), required=False),
