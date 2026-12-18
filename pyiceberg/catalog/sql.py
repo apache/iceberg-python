@@ -985,7 +985,19 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def list_views(self, namespace: str | Identifier) -> list[Identifier]:
-        raise NotImplementedError
+        self._check_view_support()
+        if namespace and not self.namespace_exists(namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+
+        namespace = Catalog.namespace_to_string(namespace)
+        stmt = select(IcebergTables).where(
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.iceberg_type == ICEBERG_VIEW_TYPE,
+        )
+        with Session(self.engine) as session:
+            result = session.scalars(stmt)
+            return [(Catalog.identifier_to_tuple(view.table_namespace) + (view.table_name,)) for view in result]
 
     @override
     def view_exists(self, identifier: str | Identifier) -> bool:

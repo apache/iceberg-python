@@ -2510,6 +2510,7 @@ def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
     assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
     assert catalog.load_view("default.my_view") == view
     assert catalog.view_exists("default.my_view")
+    assert catalog.list_views("default") == [("default", "my_view")]
     assert catalog.list_tables("default") == []
     assert not catalog.table_exists("default.my_view")
 
@@ -2555,3 +2556,8 @@ def test_load_view_does_not_exist(catalog: Catalog, table_schema_simple: Schema)
         assert not catalog.view_exists(identifier)
         with pytest.raises(NoSuchViewError):
             catalog.load_view(identifier)
+
+
+def test_list_views_namespace_does_not_exist(catalog: Catalog) -> None:
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.list_views("missing")

@@ -665,6 +665,7 @@ def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema)
         lambda: v0_catalog.create_view("ns.view", table_schema_simple, view_version),
         lambda: v0_catalog.load_view("ns.view"),
         lambda: v0_catalog.view_exists("ns.view"),
+        lambda: v0_catalog.list_views("ns"),
     ]
     for call in calls:
         with pytest.raises(NotImplementedError, match="schema_version='v1'"):
