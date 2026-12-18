@@ -73,6 +73,7 @@ from pyiceberg.types import (
     StructType,
     TimestampType,
 )
+from pyiceberg.utils.lazydict import LazyDict
 
 INT_MIN_VALUE = 30
 INT_MAX_VALUE = 79
@@ -2202,3 +2203,68 @@ def test_strict_metrics_eval_bounds_after_promotion(
 
     evaluator = _StrictMetricsEvaluator(schema, op("col", lit))
     assert evaluator.eval(data_file) == expected
+
+
+def test_metrics_evaluator_preserves_lazy_dicts_and_short_circuits() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "score", DoubleType(), required=False),
+    )
+
+    def _make_lazy_file() -> tuple[DataFile, dict[str, LazyDict[int, Any]]]:
+        vc: LazyDict[int, int] = LazyDict([[1, 100, 2, 100]])
+        nc: LazyDict[int, int] = LazyDict([[1, 0, 2, 0]])
+        nanc: LazyDict[int, int] = LazyDict([[2, 0]])
+        lb_id = to_bytes(LongType(), 10)
+        lb_score = to_bytes(DoubleType(), 1.0)
+        ub_id = to_bytes(LongType(), 20)
+        ub_score = to_bytes(DoubleType(), 5.0)
+        assert lb_id is not None and lb_score is not None and ub_id is not None and ub_score is not None
+        lb: LazyDict[int, bytes] = LazyDict([[1, lb_id, 2, lb_score]])
+        ub: LazyDict[int, bytes] = LazyDict([[1, ub_id, 2, ub_score]])
+        df = DataFile.from_args(
+            file_path="file_lazy.parquet",
+            file_format=FileFormat.PARQUET,
+            partition={},
+            record_count=100,
+            file_size_in_bytes=1024,
+            value_counts=vc,
+            null_value_counts=nc,
+            nan_value_counts=nanc,
+            lower_bounds=lb,
+            upper_bounds=ub,
+        )
+        return df, {"vc": vc, "nc": nc, "nanc": nanc, "lb": lb, "ub": ub}
+
+    # Inclusive: IsNull("id") is False (null_count=0) and short-circuits And before reading bounds
+    df1, dicts1 = _make_lazy_file()
+    ev_and = _InclusiveMetricsEvaluator(schema, And(IsNull("id"), GreaterThan("score", 2.0)))
+    assert ev_and.eval(df1) is ROWS_CANNOT_MATCH
+    assert dicts1["nc"]._dict is not None
+    assert dicts1["vc"]._dict is None
+    assert dicts1["nanc"]._dict is None
+    assert dicts1["lb"]._dict is None
+    assert dicts1["ub"]._dict is None
+
+    # Inclusive: Or short-circuits when left side matches
+    df2, dicts2 = _make_lazy_file()
+    ev_or = _InclusiveMetricsEvaluator(schema, Or(NotNull("id"), LessThan("score", 0.0)))
+    assert ev_or.eval(df2) is ROWS_MIGHT_MATCH
+    assert dicts2["lb"]._dict is None
+    assert dicts2["ub"]._dict is None
+
+    # Strict: Or short-circuits when NotNull("id") proves ROWS_MUST_MATCH
+    df3, dicts3 = _make_lazy_file()
+    ev_strict_or = _StrictMetricsEvaluator(schema, Or(NotNull("id"), GreaterThan("score", 10.0)))
+    assert ev_strict_or.eval(df3) is ROWS_MUST_MATCH
+    assert dicts3["nc"]._dict is not None
+    assert dicts3["lb"]._dict is None
+    assert dicts3["ub"]._dict is None
+
+    # Strict: And short-circuits when IsNull("id") proves ROWS_MIGHT_NOT_MATCH
+    df4, dicts4 = _make_lazy_file()
+    ev_strict_and = _StrictMetricsEvaluator(schema, And(IsNull("id"), GreaterThan("score", 0.0)))
+    assert ev_strict_and.eval(df4) is ROWS_MIGHT_NOT_MATCH
+    assert dicts4["nc"]._dict is not None
+    assert dicts4["lb"]._dict is None
+    assert dicts4["ub"]._dict is None
