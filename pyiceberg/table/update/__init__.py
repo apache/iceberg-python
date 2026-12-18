@@ -284,12 +284,22 @@ class _TableMetadataUpdateContext:
     def is_added_schema(self, schema_id: int) -> bool:
         return any(update.schema_.schema_id == schema_id for update in self._updates if isinstance(update, AddSchemaUpdate))
 
-    def is_added_partition_spec(self, spec_id: int) -> bool:
-        return any(update.spec.spec_id == spec_id for update in self._updates if isinstance(update, AddPartitionSpecUpdate))
+    def last_added_schema_id(self) -> int | None:
+        return next(
+            (update.schema_.schema_id for update in reversed(self._updates) if isinstance(update, AddSchemaUpdate)),
+            None,
+        )
 
-    def is_added_sort_order(self, sort_order_id: int) -> bool:
-        return any(
-            update.sort_order.order_id == sort_order_id for update in self._updates if isinstance(update, AddSortOrderUpdate)
+    def last_added_partition_spec_id(self) -> int | None:
+        return next(
+            (update.spec.spec_id for update in reversed(self._updates) if isinstance(update, AddPartitionSpecUpdate)),
+            None,
+        )
+
+    def last_added_sort_order_id(self) -> int | None:
+        return next(
+            (update.sort_order.order_id for update in reversed(self._updates) if isinstance(update, AddSortOrderUpdate)),
+            None,
         )
 
     def intermediate_snapshot_ids(self, current_snapshot_id: int | None) -> set[int]:
@@ -425,10 +435,10 @@ def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMeta
 def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     new_schema_id = update.schema_id
     if new_schema_id == -1:
-        # The last added schema should be in base_metadata.schemas at this point
-        new_schema_id = max(schema.schema_id for schema in base_metadata.schemas)
-        if not context.is_added_schema(new_schema_id):
+        last_added_schema_id = context.last_added_schema_id()
+        if last_added_schema_id is None:
             raise ValueError("Cannot set current schema to last added schema when no schema has been added")
+        new_schema_id = last_added_schema_id
 
     if new_schema_id == base_metadata.current_schema_id:
         return base_metadata
@@ -472,9 +482,10 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
 def _(update: SetDefaultSpecUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     new_spec_id = update.spec_id
     if new_spec_id == -1:
-        new_spec_id = max(spec.spec_id for spec in base_metadata.partition_specs)
-        if not context.is_added_partition_spec(new_spec_id):
+        last_added_spec_id = context.last_added_partition_spec_id()
+        if last_added_spec_id is None:
             raise ValueError("Cannot set current partition spec to last added one when no partition spec has been added")
+        new_spec_id = last_added_spec_id
     if new_spec_id == base_metadata.default_spec_id:
         return base_metadata
     found_spec_id = False
@@ -690,10 +701,10 @@ def _(
 ) -> TableMetadata:
     new_sort_order_id = update.sort_order_id
     if new_sort_order_id == -1:
-        # The last added sort order should be in base_metadata.sort_orders at this point
-        new_sort_order_id = max(sort_order.order_id for sort_order in base_metadata.sort_orders)
-        if not context.is_added_sort_order(new_sort_order_id):
+        last_added_sort_order_id = context.last_added_sort_order_id()
+        if last_added_sort_order_id is None:
             raise ValueError("Cannot set current sort order to the last added one when no sort order has been added")
+        new_sort_order_id = last_added_sort_order_id
 
     if new_sort_order_id == base_metadata.default_sort_order_id:
         return base_metadata
