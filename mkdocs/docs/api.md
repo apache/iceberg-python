@@ -1882,7 +1882,7 @@ With the REST catalog, pass `referenced_by` when loading a table or view through
 table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
 ```
 
-Refreshing the returned table does not resend `referenced_by`; load it again instead.
+Calling `table.refresh()` resends the same `referenced_by` chain.
 
 ## Check if a view exists
 

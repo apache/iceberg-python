@@ -24,7 +24,7 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
@@ -1498,6 +1498,7 @@ class Table:
     config: dict[str, str]
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
+    _referenced_by: tuple[Identifier, ...] | None
 
     def __init__(
         self,
@@ -1509,6 +1510,7 @@ class Table:
         config: dict[str, str] = EMPTY_DICT,
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
+        referenced_by: Sequence[Identifier] | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1518,6 +1520,7 @@ class Table:
         self.config = config
         self._kms_client = kms_client
         self.labels = labels if labels is not None else Labels()
+        self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
 
     @property
@@ -1570,7 +1573,15 @@ class Table:
         Returns:
             An updated instance of the same Iceberg table
         """
-        fresh = self.catalog.load_table(self._identifier)
+        if self._referenced_by is not None:
+            from pyiceberg.catalog.rest import RestCatalog
+
+            if isinstance(self.catalog, RestCatalog):
+                fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
+            else:
+                fresh = self.catalog.load_table(self._identifier)
+        else:
+            fresh = self.catalog.load_table(self._identifier)
         self._check_uuid(self.metadata, fresh.metadata)
         self.metadata = fresh.metadata
         self.io = fresh.io
