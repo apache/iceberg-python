@@ -2296,6 +2296,90 @@ def test_delete_identifier_field(table_v2: Table) -> None:
     assert "Cannot find identifier field foo. In case of deletion, update the identifier fields first." in str(exc_info)
 
 
+def test_set_identifier_fields_after_reusing_renamed_column_name(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="a", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="b", field_type=LongType(), required=True),
+    )
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+        .rename_column("b", "b_legacy")
+        .rename_column("a", "b")
+        .set_identifier_fields("b")
+        ._apply()
+    )
+
+    assert applied.identifier_field_ids == [1]
+    assert applied.identifier_field_names() == {"b"}
+
+
+def test_set_identifier_fields_between_overlapping_renames(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="a", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="b", field_type=LongType(), required=True),
+    )
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+        .rename_column("a", "b")
+        .set_identifier_fields("b")
+        .rename_column("b", "b_legacy")
+        ._apply()
+    )
+
+    assert applied.identifier_field_ids == [1]
+    assert applied.identifier_field_names() == {"b"}
+
+
+def test_set_identifier_fields_after_deleting_and_replacing_column(table_v2: Table) -> None:
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), identifier_field_ids=[1])
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema, allow_incompatible_changes=True)
+        .delete_column("id")
+        .add_column("id", LongType(), required=True)
+        .set_identifier_fields("id")
+        ._apply()
+    )
+
+    assert applied.identifier_field_ids != [1]
+    assert applied.identifier_field_names() == {"id"}
+
+
+def test_set_identifier_fields_on_added_nested_column_before_struct_rename(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            field_id=1,
+            name="user",
+            field_type=StructType(NestedField(field_id=2, name="name", field_type=StringType(), required=False)),
+            required=True,
+        )
+    )
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema, allow_incompatible_changes=True)
+        .add_column(("user", "id"), LongType(), required=True)
+        .set_identifier_fields("user.id")
+        .rename_column("user", "account")
+        ._apply()
+    )
+
+    assert applied.identifier_field_names() == {"account.id"}
+
+
+def test_set_identifier_fields_rejects_stale_pre_rename_name(table_v2: Table) -> None:
+    schema = Schema(NestedField(field_id=1, name="a", field_type=LongType(), required=True))
+
+    with pytest.raises(ValueError, match="Cannot find identifier field a"):
+        (
+            UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+            .rename_column("a", "b")
+            .set_identifier_fields("a")
+            ._apply()
+        )
+
+
 def test_arrow_schema() -> None:
     base_schema = Schema(
         NestedField(field_id=1, name="foo", field_type=StringType(), required=True),
