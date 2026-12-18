@@ -231,6 +231,27 @@ def test_inspect_partitions_and_files_after_rename_field(catalog: InMemoryCatalo
     assert sorted(df["partition"]["p_renamed"] for df in entries["data_file"]) == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize("field_type, arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
+def test_inspect_partitions_groups_float_partition_values(
+    catalog: InMemoryCatalog, field_type: PrimitiveType, arrow_type: pa.DataType
+) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "f", field_type, required=False),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "f"))
+    tbl = catalog.create_table("default.float_partitions", schema, partition_spec=spec)
+    data = pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "f": pa.array([float("nan"), -0.0, 0.0, 1.5], arrow_type)})
+    tbl.append(data)
+    tbl.append(data)
+
+    # Like Java's PartitionsTable: NaN equals NaN, and -0.0 and 0.0 are different partitions
+    partitions = tbl.inspect.partitions().to_pylist()
+    assert len(partitions) == 4
+    counts = {str(row["partition"]["f"]): (row["record_count"], row["file_count"]) for row in partitions}
+    assert counts == {"nan": (2, 2), "-0.0": (2, 2), "0.0": (2, 2), "1.5": (2, 2)}
+
+
 def test_inspect_files_after_v1_partition_field_readd(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(1, "id", LongType(), required=False),
