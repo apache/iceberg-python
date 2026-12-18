@@ -3673,7 +3673,8 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
         property_name=TableProperties.PARQUET_COMPRESSION_LEVEL,
         default=TableProperties.PARQUET_COMPRESSION_LEVEL_DEFAULT,
     )
-    if compression_codec == ICEBERG_UNCOMPRESSED_CODEC:
+    # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
+    if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
 
     kwargs: dict[str, Any] = {

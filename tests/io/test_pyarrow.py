@@ -8024,3 +8024,25 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 
     # Values must be identical
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
+
+
+@pytest.mark.parametrize(
+    "codec, expected",
+    [
+        ("uncompressed", "UNCOMPRESSED"),
+        ("UNCOMPRESSED", "UNCOMPRESSED"),
+        ("Uncompressed", "UNCOMPRESSED"),
+        ("zstd", "ZSTD"),
+        ("ZSTD", "ZSTD"),
+        ("Snappy", "SNAPPY"),
+    ],
+)
+def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: str) -> None:
+    """Like Java, write.parquet.compression-codec is matched case-insensitively."""
+    from pyiceberg.io.pyarrow import _get_parquet_writer_kwargs
+
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec})
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+
+    assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
