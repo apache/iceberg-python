@@ -25,6 +25,15 @@ from pyiceberg.typedef import UTF8
 _SINGLE_BYTES: tuple[bytes, ...] = tuple(bytes([i]) for i in range(128))
 
 
+def _append_varint(buf: bytearray, integer: int) -> None:
+    """Append a variable-length zig-zag encoded integer to buf."""
+    datum = (integer << 1) ^ (integer >> 63)
+    while (datum & ~0x7F) != 0:
+        buf.append((datum & 0x7F) | 0x80)
+        datum >>= 7
+    buf.append(datum)
+
+
 class BinaryEncoder:
     """Encodes Python physical types into bytes."""
 
@@ -46,15 +55,11 @@ class BinaryEncoder:
 
     def write_int(self, integer: int) -> None:
         """Integer and long values are written using variable-length zig-zag coding."""
-        datum = (integer << 1) ^ (integer >> 63)
-        if (datum & ~0x7F) == 0:
-            self.write(_SINGLE_BYTES[datum])
+        if -64 <= integer <= 63:
+            self.write(_SINGLE_BYTES[(integer << 1) ^ (integer >> 63)])
             return
         buf = bytearray()
-        while (datum & ~0x7F) != 0:
-            buf.append((datum & 0x7F) | 0x80)
-            datum >>= 7
-        buf.append(datum)
+        _append_varint(buf, integer)
         self.write(bytes(buf))
 
     def write_int_int_map(self, val: Mapping[int, int]) -> None:
@@ -64,25 +69,11 @@ class BinaryEncoder:
             self.write(_SINGLE_BYTES[0])
             return
         buf = bytearray()
-        append = buf.append
-        # Zig-zag varint encoding is inlined below to avoid per-element Python call overhead.
-        datum = (n << 1) ^ (n >> 63)
-        while (datum & ~0x7F) != 0:
-            append((datum & 0x7F) | 0x80)
-            datum >>= 7
-        append(datum)
+        _append_varint(buf, n)
         for k, v in val.items():
-            datum = (k << 1) ^ (k >> 63)
-            while (datum & ~0x7F) != 0:
-                append((datum & 0x7F) | 0x80)
-                datum >>= 7
-            append(datum)
-            datum = (v << 1) ^ (v >> 63)
-            while (datum & ~0x7F) != 0:
-                append((datum & 0x7F) | 0x80)
-                datum >>= 7
-            append(datum)
-        append(0)
+            _append_varint(buf, k)
+            _append_varint(buf, v)
+        buf.append(0)
         self.write(bytes(buf))
 
     def write_int_bytes_map(self, val: Mapping[int, bytes]) -> None:
@@ -92,27 +83,12 @@ class BinaryEncoder:
             self.write(_SINGLE_BYTES[0])
             return
         buf = bytearray()
-        append = buf.append
-        extend = buf.extend
-        datum = (n << 1) ^ (n >> 63)
-        while (datum & ~0x7F) != 0:
-            append((datum & 0x7F) | 0x80)
-            datum >>= 7
-        append(datum)
+        _append_varint(buf, n)
         for k, v in val.items():
-            datum = (k << 1) ^ (k >> 63)
-            while (datum & ~0x7F) != 0:
-                append((datum & 0x7F) | 0x80)
-                datum >>= 7
-            append(datum)
-            lv = len(v)
-            datum = (lv << 1) ^ (lv >> 63)
-            while (datum & ~0x7F) != 0:
-                append((datum & 0x7F) | 0x80)
-                datum >>= 7
-            append(datum)
-            extend(v)
-        append(0)
+            _append_varint(buf, k)
+            _append_varint(buf, len(v))
+            buf.extend(v)
+        buf.append(0)
         self.write(bytes(buf))
 
     def write_float(self, f: float) -> None:
