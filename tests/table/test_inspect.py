@@ -336,6 +336,33 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
         getattr(tbl.inspect, method)(snapshot_id=0)
 
 
+def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table(
+        "default.entries_partitions_no_snapshots",
+        Schema(NestedField(1, "x", LongType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x")),
+    )
+
+    entries = tbl.inspect.entries()
+    assert entries.num_rows == 0
+    assert entries.column_names == [
+        "status",
+        "snapshot_id",
+        "sequence_number",
+        "file_sequence_number",
+        "data_file",
+        "readable_metrics",
+    ]
+
+    partitions = tbl.inspect.partitions()
+    assert partitions.num_rows == 0
+    assert "record_count" in partitions.column_names
+
+    for method in ("entries", "partitions"):
+        with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+            getattr(tbl.inspect, method)(snapshot_id=0)
+
+
 def test_inspect_manifests_by_snapshot_id(catalog: InMemoryCatalog) -> None:
     tbl = catalog.create_table("default.manifests_by_snapshot", Schema(NestedField(1, "x", LongType(), required=False)))
 
