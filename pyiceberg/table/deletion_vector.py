@@ -17,7 +17,7 @@
 import math
 import struct
 import zlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pyroaring import BitMap, FrozenBitMap
 
@@ -45,17 +45,23 @@ _DV_BLOB_MIN_SIZE_BYTES = _DV_BLOB_LENGTH.size + _DV_BLOB_MAGIC.size + _ROARING_
 
 class DeletionVector:
     referenced_data_file: str
-    _bitmaps: list[BitMap]
+    _bitmaps: list[BitMap | FrozenBitMap]
 
-    def __init__(self, referenced_data_file: str, bitmaps: list[BitMap]) -> None:
+    def __init__(self, referenced_data_file: str, bitmaps: list[BitMap | FrozenBitMap]) -> None:
         self.referenced_data_file = referenced_data_file
         self._bitmaps = bitmaps
 
     @staticmethod
-    def _deserialize_bitmap(payload: bytes) -> list[BitMap]:
+    def _deserialize_bitmap(payload: bytes) -> list[BitMap | FrozenBitMap]:
         payload_view = memoryview(payload)
         offset = _ROARING_BITMAP_COUNT_SIZE_BYTES
         number_of_bitmaps = int.from_bytes(payload_view[:offset], byteorder="little")
+
+        # Every bitmap contributes at least a 4-byte key, so a count that cannot fit
+        # in the remaining payload is invalid and must not be used as a loop bound.
+        remaining = len(payload_view) - offset
+        if number_of_bitmaps * _ROARING_BITMAP_KEY_SIZE_BYTES > remaining:
+            raise ValueError(f"Payload declares {number_of_bitmaps} bitmaps, but only holds {remaining} bytes")
 
         bitmaps = []
         last_key = -1
@@ -74,7 +80,7 @@ class DeletionVector:
                 bitmaps.append(EMPTY_BITMAP)
                 last_key += 1
 
-            bitmap = BitMap.deserialize(payload_view[offset:])
+            bitmap = BitMap.deserialize(cast(bytes, payload_view[offset:]))
             # PyRoaring's __sizeof__ returns the portable serialized size.
             offset += bitmap.__sizeof__()
             bitmaps.append(bitmap)
@@ -84,16 +90,19 @@ class DeletionVector:
         return bitmaps
 
     @staticmethod
-    def _bitmaps_to_chunked_array(bitmaps: list[BitMap]) -> "pa.ChunkedArray":
+    def _bitmaps_to_chunked_array(bitmaps: list[BitMap | FrozenBitMap]) -> "pa.ChunkedArray":
         import pyarrow as pa
 
-        return pa.chunked_array([(key_pos << 32) + pos for pos in bitmap] for key_pos, bitmap in enumerate(bitmaps))
+        # Use int64 even when the first bitmap is empty or there are no bitmaps.
+        return pa.chunked_array(
+            ([(key_pos << 32) + pos for pos in bitmap] for key_pos, bitmap in enumerate(bitmaps)), type=pa.int64()
+        )
 
     def to_vector(self) -> "pa.ChunkedArray":
         return self._bitmaps_to_chunked_array(self._bitmaps)
 
 
-def _deserialize_dv_blob(blob: bytes, record_count: int | None = None) -> list[BitMap]:
+def _deserialize_dv_blob(blob: bytes, record_count: int | None = None) -> list[BitMap | FrozenBitMap]:
     # The DV blob encoding matches Iceberg Java's BitmapPositionDeleteIndex:
     # 4-byte big-endian bitmap-data length, 4-byte little-endian magic number,
     # portable Roaring bitmap data, and 4-byte big-endian CRC-32.

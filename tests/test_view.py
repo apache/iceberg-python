@@ -14,14 +14,16 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import json
 from typing import Any
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 
 from pyiceberg.schema import Schema
 from pyiceberg.view import View
-from pyiceberg.view.metadata import SQLViewRepresentation, ViewHistoryEntry, ViewMetadata, ViewVersion
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewHistoryEntry, ViewMetadata, ViewRepresentation, ViewVersion
 
 
 @pytest.fixture
@@ -137,3 +139,32 @@ def test_view_version_unknown_id(view: View) -> None:
 
 def test_view_sql_for_unknown_dialect(view: View) -> None:
     assert not view.sql_for("trino")
+
+
+def test_sql_view_representation_default_type() -> None:
+    rep = SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    assert rep.type == "sql"
+    assert rep.sql == "SELECT 1"
+    assert rep.dialect == "spark"
+    assert json.loads(rep.model_dump_json())["type"] == "sql"
+
+
+def test_sql_view_representation_explicit_and_invalid_type() -> None:
+    rep = SQLViewRepresentation(type="sql", sql="SELECT 1", dialect="spark")
+    assert rep.type == "sql"
+
+    with pytest.raises(ValidationError):
+        SQLViewRepresentation.model_validate({"type": "other", "sql": "SELECT 1", "dialect": "spark"})
+
+
+def test_view_version_with_default_sql_representation() -> None:
+    rep = SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    view_rep = ViewRepresentation(rep)
+    version = ViewVersion(
+        version_id=1,
+        schema_id=1,
+        representations=[view_rep],
+        default_namespace=("default",),
+    )
+    assert version.representations[0].root.type == "sql"
+    assert json.loads(version.model_dump_json())["representations"][0]["type"] == "sql"

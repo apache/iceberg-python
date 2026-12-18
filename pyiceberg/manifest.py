@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from copy import copy
 from enum import Enum, StrEnum
+from io import BytesIO
 from types import TracebackType
 from typing import (
     Any,
@@ -37,13 +38,15 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.io import EncryptedInputFile
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.io import FileIO, InputFile, OutputFile
+from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -60,6 +63,31 @@ DEFAULT_BLOCK_SIZE = 67108864  # 64 * 1024 * 1024
 DEFAULT_READ_VERSION: Literal[3] = 3
 
 INITIAL_SEQUENCE_NUMBER = 0
+
+
+class _MemoryInputFile(InputFile):
+    """An InputFile that serves bytes already read from the file at the location."""
+
+    def __init__(self, location: str, data: bytes) -> None:
+        super().__init__(location)
+        self._data = data
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def exists(self) -> bool:
+        return True
+
+    def open(self, seekable: bool = True) -> InputStream:
+        return BytesIO(self._data)
+
+
+def _open_metadata_file(io: FileIO, location: str) -> InputFile:
+    """Open a metadata file, reading its bytes through the content cache when the FileIO has one."""
+    if io._read_cached is None:
+        return io.new_input(location)
+
+    return _MemoryInputFile(location, io._read_cached(location))
 
 
 class DataFileContent(int, Enum):
@@ -711,13 +739,13 @@ class PartitionFieldSummary(Record):
 
 
 class PartitionFieldStats:
-    _type: PrimitiveType
+    _type: IcebergType
     _contains_null: bool
     _contains_nan: bool
-    _min: Any | None
-    _max: Any | None
+    _min: Any
+    _max: Any
 
-    def __init__(self, iceberg_type: PrimitiveType) -> None:
+    def __init__(self, iceberg_type: IcebergType) -> None:
         self._type = iceberg_type
         self._contains_null = False
         self._contains_nan = False
@@ -725,12 +753,13 @@ class PartitionFieldStats:
         self._max = None
 
     def to_summary(self) -> PartitionFieldSummary:
-        return PartitionFieldSummary(
-            self._contains_null,
-            self._contains_nan,
-            to_bytes(self._type, self._min) if self._min is not None else None,
-            to_bytes(self._type, self._max) if self._max is not None else None,
-        )
+        if isinstance(self._type, PrimitiveType):
+            lower_bound = to_bytes(self._type, self._min) if self._min is not None else None
+            upper_bound = to_bytes(self._type, self._max) if self._max is not None else None
+        else:
+            lower_bound = None
+            upper_bound = None
+        return PartitionFieldSummary(self._contains_null, self._contains_nan, lower_bound, upper_bound)
 
     def update(self, value: Any) -> None:
         if value is None:
@@ -758,9 +787,11 @@ def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partition
     for partition_keys in partitions:
         for i, field_type in enumerate(types):
             if not isinstance(field_type, PrimitiveType):
+                if isinstance(spec.fields[i].transform, VoidTransform):
+                    field_stats[i].update(None)
+                    continue
                 raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
-            partition_key = partition_keys[i]
-            field_stats[i].update(partition_key)
+            field_stats[i].update(partition_keys[i])
     return [field.to_summary() for field in field_stats]
 
 
@@ -827,7 +858,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_SCHEMAS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
 
     @property
     def manifest_path(self) -> str:
@@ -924,7 +955,7 @@ class ManifestFile(Record):
         Returns:
             An Iterator of manifest entries.
         """
-        input_file = io.new_input(self.manifest_path)
+        input_file = _open_metadata_file(io, self.manifest_path)
         if self.key_metadata is not None:
             input_file = EncryptedInputFile(input_file, StandardKeyMetadata.from_bytes(self.key_metadata))
         with AvroFile[ManifestEntry](
@@ -1050,7 +1081,7 @@ def _manifests(io: FileIO, manifest_list: str, key_metadata: StandardKeyMetadata
     Returns:
         A tuple of ManifestFile objects.
     """
-    file = io.new_input(manifest_list)
+    file = _open_metadata_file(io, manifest_list)
     if key_metadata is not None:
         file = EncryptedInputFile(file, key_metadata)
     manifest_files = list(read_manifest_list(file))

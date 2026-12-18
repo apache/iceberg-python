@@ -16,12 +16,7 @@
 #  under the License.
 import uuid
 from time import time
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import boto3
 from typing_extensions import override
@@ -77,6 +72,11 @@ from pyiceberg.view.metadata import ViewVersion
 if TYPE_CHECKING:
     import pyarrow as pa
     from mypy_boto3_dynamodb.client import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import (
+        AttributeDefinitionTypeDef,
+        GlobalSecondaryIndexTypeDef,
+        KeySchemaElementTypeDef,
+    )
 
 
 DYNAMODB_CLIENT = "dynamodb"
@@ -91,6 +91,7 @@ DYNAMODB_NAMESPACE_GSI = "namespace-identifier"
 DYNAMODB_PAY_PER_REQUEST = "PAY_PER_REQUEST"
 
 DYNAMODB_TABLE_NAME = "table-name"
+DYNAMODB_TABLE_NAME_JAVA = "dynamodb.table-name"
 DYNAMODB_TABLE_NAME_DEFAULT = "iceberg"
 
 PROPERTY_KEY_PREFIX = "p."
@@ -140,7 +141,10 @@ class DynamoDbCatalog(MetastoreCatalog):
                 )
             self.dynamodb = session.client(DYNAMODB_CLIENT)
 
-        self.dynamodb_table_name = self.properties.get(DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_DEFAULT)
+        self.dynamodb_table_name = (
+            get_first_property_value(self.properties, DYNAMODB_TABLE_NAME, DYNAMODB_TABLE_NAME_JAVA)
+            or DYNAMODB_TABLE_NAME_DEFAULT
+        )
         self._ensure_catalog_table_exists_or_create()
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
@@ -226,7 +230,10 @@ class DynamoDbCatalog(MetastoreCatalog):
         try:
             self._put_dynamo_item(
                 item=_get_create_table_item(
-                    database_name=database_name, table_name=table_name, properties=properties, metadata_location=metadata_location
+                    database_name=database_name,
+                    table_name=table_name,
+                    properties=metadata.properties,
+                    metadata_location=metadata_location,
                 ),
                 condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
             )
@@ -820,7 +827,7 @@ def _get_update_database_item(namespace_item: dict[str, Any], updated_properties
     return _dict
 
 
-CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
+CREATE_CATALOG_ATTRIBUTE_DEFINITIONS: "list[AttributeDefinitionTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "AttributeType": "S",
@@ -831,7 +838,7 @@ CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
     },
 ]
 
-CREATE_CATALOG_KEY_SCHEMA = [
+CREATE_CATALOG_KEY_SCHEMA: "list[KeySchemaElementTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "KeyType": "HASH",
@@ -843,7 +850,7 @@ CREATE_CATALOG_KEY_SCHEMA = [
 ]
 
 
-CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES = [
+CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES: "list[GlobalSecondaryIndexTypeDef]" = [
     {
         "IndexName": DYNAMODB_NAMESPACE_GSI,
         "KeySchema": [
