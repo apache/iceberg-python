@@ -1697,7 +1697,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1715,7 +1717,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1733,7 +1737,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1755,7 +1761,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when: <-------X---Min----Max---------->
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1780,7 +1788,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # is tracked in https://github.com/apache/iceberg-python/issues/4763.
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1834,7 +1844,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(field_id, term.ref().field.required) or self._can_contain_nans(
+            field_id, term.ref().field.field_type
+        ):
             return ROWS_MIGHT_NOT_MATCH
 
         field = term.ref().field
@@ -1909,8 +1921,12 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_starts_with(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_NOT_MATCH
 
-    def _can_contain_nulls(self, field_id: int) -> bool:
-        return (null_count := self.null_counts.get(field_id)) is not None and null_count > 0
+    def _can_contain_nulls(self, field_id: int, required: bool) -> bool:
+        # A missing null count means the count is unknown, so an optional column may contain nulls.
+        if required:
+            return False
+        null_count = self.null_counts.get(field_id)
+        return null_count is None or null_count > 0
 
     def _can_contain_nans(self, field_id: int, field_type: IcebergType) -> bool:
         # A missing NaN count means the count is unknown, so a float or double column may contain NaN.
