@@ -208,7 +208,11 @@ def test_create_v1_table(
     assert storage_descriptor["Location"] == f"s3://{BUCKET_NAME}/{database_name}.db/{table_name}"
 
 
-@pytest.mark.parametrize("doc", [None, "", "Column description"], ids=["missing", "empty", "nonempty"])
+@pytest.mark.parametrize(
+    ("doc", "expected_comment"),
+    [(None, None), ("", None), ("Column description", "Column description")],
+    ids=["missing", "empty", "nonempty"],
+)
 @mock_aws
 def test_create_table_preserves_column_description(
     _glue: boto3.client,
@@ -217,6 +221,7 @@ def test_create_table_preserves_column_description(
     database_name: str,
     table_name: str,
     doc: str | None,
+    expected_comment: str | None,
 ) -> None:
     catalog = GlueCatalog("glue", client=_glue, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
     identifier = (database_name, table_name)
@@ -226,8 +231,8 @@ def test_create_table_preserves_column_description(
     assert catalog.load_table(identifier).schema().find_field(1).doc == doc
 
     column = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"][0]
-    assert ("Comment" in column) is (doc is not None)
-    assert column.get("Comment") == doc
+    assert ("Comment" in column) is (expected_comment is not None)
+    assert column.get("Comment") == expected_comment
 
 
 @mock_aws
@@ -1319,14 +1324,15 @@ def test_commit_table_prunes_removed_properties(
     assert "test_b" not in table_info["Table"]["Parameters"]
 
 
+@pytest.mark.parametrize("doc", [None, ""], ids=["missing", "empty"])
 @mock_aws
 def test_commit_table_keeps_glue_column_comments(
     _glue: boto3.client,
     _bucket_initialize: None,
     moto_endpoint_url: str,
-    table_schema_nested: Schema,
     database_name: str,
     table_name: str,
+    doc: str | None,
 ) -> None:
     catalog_name = "glue"
     identifier = (database_name, table_name)
@@ -1334,7 +1340,8 @@ def test_commit_table_keeps_glue_column_comments(
         catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
     )
     test_catalog.create_namespace(namespace=database_name)
-    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested)
+    schema = Schema(NestedField(1, "foo", IntegerType(), doc=doc))
+    table = test_catalog.create_table(identifier=identifier, schema=schema)
 
     glue_table = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
     glue_table["StorageDescriptor"]["Columns"][0]["Comment"] = "comment set in Glue"
