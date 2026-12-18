@@ -825,16 +825,17 @@ class Catalog(ABC):
         Args:
             identifier (str | Identifier): View identifier.
             schema (Schema): View's schema.
-            view_version (ViewVersion): The format version for the view.
+            view_version (ViewVersion): The view version to replace with.
             location (str | None): Location for the view. Optional Argument.
             properties (Properties): View properties that can be a string based dictionary.
 
         Returns:
-            View: the created view instance.
+            View: the replaced view instance.
 
         Raises:
             TableAlreadyExistsError: If a table with the same name already exists.
             NoSuchViewError: If a view with the name does not exist.
+            CommitFailedException: If the view was concurrently modified.
         """
 
     @staticmethod

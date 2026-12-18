@@ -58,6 +58,7 @@ from pyiceberg.types import (
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
+from pyiceberg.view.metadata import ViewVersion
 
 if TYPE_CHECKING:
     from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
@@ -241,7 +242,7 @@ class RemoveEncryptionKeyUpdate(IcebergBaseModel):
 
 class AddViewVersionUpdate(IcebergBaseModel):
     action: Literal["add-view-version"] = Field(default="add-view-version")
-    view_version: Any = Field(alias="view-version")
+    view_version: ViewVersion = Field(alias="view-version")
 
 
 class SetCurrentViewVersionUpdate(IcebergBaseModel):
@@ -927,17 +928,11 @@ class AssertTableUUID(ValidatableTableRequirement):
             raise CommitFailedException(f"Table UUID does not match: {self.uuid} != {base_metadata.table_uuid}")
 
 
-class AssertViewUUID(ValidatableTableRequirement):
+class AssertViewUUID(IcebergBaseModel):
     """The view UUID must match the requirement's `uuid`."""
 
     type: Literal["assert-view-uuid"] = Field(default="assert-view-uuid")
     uuid: uuid.UUID
-
-    def validate(self, base_metadata: TableMetadata | None) -> None:
-        if base_metadata is None:
-            raise CommitFailedException("Requirement failed: current view metadata is missing")
-        elif self.uuid != base_metadata.table_uuid:
-            raise CommitFailedException(f"View UUID does not match: {self.uuid} != {base_metadata.table_uuid}")
 
 
 class AssertRefSnapshotId(ValidatableTableRequirement):

@@ -1405,8 +1405,6 @@ class RestCatalog(Catalog):
         namespace_and_view = self._split_identifier_for_path(identifier, IdentifierKind.VIEW)
         if self.table_exists(identifier):
             raise TableAlreadyExistsError(f"Table with same name already exists: {identifier}")
-        if not self.view_exists(identifier):
-            raise NoSuchViewError(f"View does not exist: {identifier}")
 
         current_view = self.load_view(identifier)
 
@@ -1416,7 +1414,7 @@ class RestCatalog(Catalog):
         # Check if schema already exists in view metadata by comparing structure
         schema_id = None
         for existing_schema in current_view.metadata.schemas:
-            if existing_schema.as_struct() == iceberg_schema.as_struct():
+            if existing_schema == iceberg_schema:
                 schema_id = existing_schema.schema_id
                 break
 
@@ -1428,32 +1426,43 @@ class RestCatalog(Catalog):
             updates.append(AddSchemaUpdate(schema_=schema_to_add))
             schema_id = next_schema_id
 
-        fresh_view_version = view_version.model_copy(update={"schema_id": schema_id})
+        next_version_id = max((v.version_id for v in current_view.metadata.versions), default=0) + 1
+        fresh_view_version = view_version.model_copy(update={"version_id": next_version_id, "schema_id": schema_id})
         updates.append(AddViewVersionUpdate(view_version=fresh_view_version))
-        updates.append(SetCurrentViewVersionUpdate(view_version_id=fresh_view_version.version_id))
-
-        updates_tuple: tuple[ViewUpdate, ...] = tuple(updates)
+        # -1 refers to the last added version
+        updates.append(SetCurrentViewVersionUpdate(view_version_id=-1))
         if location:
-            updates_tuple = updates_tuple + (SetLocationUpdate(location=location),)
+            updates.append(SetLocationUpdate(location=location))
         if properties:
-            updates_tuple = updates_tuple + (SetPropertiesUpdate(updates=properties),)
+            updates.append(SetPropertiesUpdate(updates=properties))
 
         requirements: tuple[ViewRequirement, ...] = (AssertViewUUID(uuid=current_view.metadata.view_uuid),)
 
         identifier = current_view.name()
         view_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
-        request = CommitViewRequest(identifier=view_identifier, requirements=requirements, updates=updates_tuple)
+        request = CommitViewRequest(identifier=view_identifier, requirements=requirements, updates=tuple(updates))
 
         serialized_json = request.model_dump_json().encode(UTF8)
         response = self._session.post(
             self.url(Endpoints.update_view, **namespace_and_view),
             data=serialized_json,
+            headers=self._mutation_headers(),
         )
 
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: CommitFailedException, 404: NoSuchViewError})
+            _handle_non_200_response(
+                exc,
+                {
+                    404: NoSuchViewError,
+                    409: CommitFailedException,
+                    500: CommitStateUnknownException,
+                    502: CommitStateUnknownException,
+                    503: CommitStateUnknownException,
+                    504: CommitStateUnknownException,
+                },
+            )
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
