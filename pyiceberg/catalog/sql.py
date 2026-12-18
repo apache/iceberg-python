@@ -51,11 +51,13 @@ from sqlalchemy.orm import (
 from typing_extensions import override
 
 from pyiceberg.catalog import (
+    METADATA,
     METADATA_LOCATION,
     URI,
     Catalog,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    delete_files,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -82,7 +84,7 @@ from pyiceberg.table.update import (
 )
 from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.types import strtobool
-from pyiceberg.utils.properties import get_first_property_value
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewHistoryEntry, ViewMetadata, ViewVersion
 
@@ -700,6 +702,9 @@ class SqlCatalog(MetastoreCatalog):
         if tables := self.list_tables(namespace):
             raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(tables)} tables exist.")
 
+        if self._schema_version == "v1" and (views := self.list_views(namespace)):
+            raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(views)} views exist.")
+
         with Session(self.engine) as session:
             session.execute(
                 delete(IcebergNamespaceProperties).where(
@@ -1014,7 +1019,37 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def drop_view(self, identifier: str | Identifier) -> None:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
+        view_name = Catalog.table_name_from(identifier)
+
+        view: View | None = None
+        try:
+            view = self.load_view(identifier)
+        except FileNotFoundError:
+            logger.warning(f"Failed to load view metadata for view: {namespace}.{view_name}", exc_info=True)
+
+        with Session(self.engine) as session:
+            try:
+                row = (
+                    session.query(IcebergTables)
+                    .with_for_update(of=IcebergTables)
+                    .filter(*self._view_row_filter(namespace, view_name))
+                    .one()
+                )
+            except NoResultFound as e:
+                raise NoSuchViewError(f"View does not exist: {namespace}.{view_name}") from e
+            session.delete(row)
+            session.commit()
+
+        # Same as Java's CatalogUtil.dropViewMetadata
+        if (
+            view is not None
+            and view.metadata_location
+            and property_as_bool(view.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT)
+        ):
+            io = load_file_io(properties=self.properties, location=view.metadata_location)
+            delete_files(io, {view.metadata_location}, METADATA)
 
     @override
     def load_view(self, identifier: str | Identifier) -> View:
