@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -63,11 +64,12 @@ from pyiceberg.exceptions import (
     NoSuchPropertyException,
     NoSuchTableError,
     TableAlreadyExistsError,
+    ViewAlreadyExistsError,
 )
 from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
-from pyiceberg.schema import Schema
-from pyiceberg.serializers import FromInputFile
+from pyiceberg.schema import Schema, assign_fresh_schema_ids
+from pyiceberg.serializers import GZIP, METADATA_FILE_EXTENSIONS, FromInputFile, ToOutputFile
 from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import new_table_metadata
@@ -80,7 +82,7 @@ from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.properties import get_first_property_value
 from pyiceberg.view import View
-from pyiceberg.view.metadata import ViewVersion
+from pyiceberg.view.metadata import ViewHistoryEntry, ViewMetadata, ViewVersion
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -224,7 +226,9 @@ class SqlCatalog(MetastoreCatalog):
     def destroy_tables(self) -> None:
         SqlCatalogBaseTable.metadata.drop_all(self.engine)
 
-    def _create_table_row(self, namespace: str, table_name: str, metadata_location: str | None) -> dict[str, Any]:
+    def _create_table_row(
+        self, namespace: str, table_name: str, metadata_location: str | None, iceberg_type: str = ICEBERG_TABLE_TYPE
+    ) -> dict[str, Any]:
         row: dict[str, Any] = {
             "catalog_name": self.name,
             "table_namespace": namespace,
@@ -233,7 +237,7 @@ class SqlCatalog(MetastoreCatalog):
             "previous_metadata_location": None,
         }
         if self._schema_version == "v1":
-            row["iceberg_type"] = ICEBERG_TABLE_TYPE
+            row["iceberg_type"] = iceberg_type
         return row
 
     def _iceberg_type_filter(self) -> ColumnElement[bool] | None:
@@ -890,6 +894,26 @@ class SqlCatalog(MetastoreCatalog):
             IcebergTables.iceberg_type == ICEBERG_VIEW_TYPE,
         )
 
+    def _insert_view_row(self, namespace: str, view_name: str, metadata_location: str) -> None:
+        with Session(self.engine) as session:
+            try:
+                row = self._create_table_row(namespace, view_name, metadata_location, ICEBERG_VIEW_TYPE)
+                session.execute(insert(IcebergTables).values(**row))
+                session.commit()
+            except IntegrityError as e:
+                raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists") from e
+
+    @staticmethod
+    def _new_view_metadata_location(metadata: ViewMetadata) -> str:
+        # Unlike tables, views default to gzip, see Java's ViewProperties
+        codec = metadata.properties.get(TableProperties.METADATA_COMPRESSION, GZIP)
+        if (extension := METADATA_FILE_EXTENSIONS.get(codec.lower())) is None:
+            raise ValueError(
+                f"Invalid {TableProperties.METADATA_COMPRESSION}: {codec}, expected one of {', '.join(METADATA_FILE_EXTENSIONS)}"
+            )
+        metadata_path = metadata.properties.get(TableProperties.WRITE_METADATA_PATH) or f"{metadata.location}/metadata"
+        return f"{metadata_path.rstrip('/')}/00000-{uuid.uuid4()}{extension}.metadata.json"
+
     @override
     def create_view(
         self,
@@ -899,7 +923,49 @@ class SqlCatalog(MetastoreCatalog):
         location: str | None = None,
         properties: Properties = EMPTY_DICT,
     ) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace_identifier = Catalog.namespace_from(identifier)
+        view_name = Catalog.table_name_from(identifier)
+        if not self.namespace_exists(namespace_identifier):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace_identifier}")
+
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {namespace}.{view_name}")
+        if self.view_exists(identifier):
+            raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
+
+        if not view_version.representations:
+            raise ValueError("Cannot create view without specifying a query")
+        dialects: set[str] = set()
+        for representation in view_version.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+
+        fresh_schema = assign_fresh_schema_ids(self._convert_schema_if_needed(schema))
+        version = view_version.model_copy(update={"version_id": 1, "schema_id": fresh_schema.schema_id})
+        metadata = ViewMetadata(
+            view_uuid=str(uuid.uuid4()),
+            format_version=1,
+            location=self._resolve_table_location(location, namespace, view_name),
+            schemas=[fresh_schema],
+            current_version_id=version.version_id,
+            versions=[version],
+            version_log=[ViewHistoryEntry(timestamp_ms=version.timestamp_ms, version_id=version.version_id)],
+            properties=properties,
+        )
+        metadata_location = self._new_view_metadata_location(metadata)
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        ToOutputFile.view_metadata(metadata, io.new_output(metadata_location), overwrite=True)
+
+        self._insert_view_row(namespace, view_name, metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=metadata,
+            metadata_location=metadata_location,
+        )
 
     @override
     def list_views(self, namespace: str | Identifier) -> list[Identifier]:

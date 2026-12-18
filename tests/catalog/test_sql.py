@@ -40,6 +40,7 @@ from pyiceberg.exceptions import (
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL
 from pyiceberg.schema import Schema
 from pyiceberg.types import NestedField, StringType, strtobool
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 CATALOG_TABLES = [c.__tablename__ for c in SqlCatalogBaseTable.__subclasses__()]
 
@@ -655,8 +656,14 @@ def test_create_and_load_table_on_v0_schema(v0_catalog: SqlCatalog) -> None:
 
 def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema) -> None:
     v0_catalog.create_namespace("ns")
+    view_version = ViewVersion(
+        schema_id=0,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+        default_namespace=("ns",),
+    )
 
     calls: list[Callable[[], object]] = [
+        lambda: v0_catalog.create_view("ns.view", table_schema_simple, view_version),
         lambda: v0_catalog.view_exists("ns.view"),
     ]
     for call in calls:
@@ -664,6 +671,24 @@ def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema)
             call()
 
     v0_catalog.drop_namespace("ns")
+
+
+def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        view = catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        # Same row layout as Java's JdbcViewOperations
+        with catalog.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT metadata_location, previous_metadata_location, iceberg_type FROM iceberg_tables")
+            ).one()
+        assert tuple(row) == (view.metadata_location, None, "VIEW")
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
