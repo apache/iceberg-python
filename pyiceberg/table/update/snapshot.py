@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
+import weakref
 from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
@@ -81,10 +82,11 @@ from pyiceberg.table.update import (
     UpdatesAndRequirements,
     UpdateTableMetadata,
 )
-from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Record
+from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.datetime import datetime_to_millis
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -130,6 +132,22 @@ class CommitWindow:
         return self.head is None or (self.base_id is not None and self.base_id == self.head.snapshot_id)
 
 
+def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
+    from pyiceberg.table import TableProperties
+
+    if TableProperties.MANIFEST_COMPRESSION not in properties and TableProperties.WRITE_AVRO_COMPRESSION in properties:
+        deprecation_message(
+            deprecated_in="0.13.0",
+            removed_in="0.14.0",
+            help_message=f"Using {TableProperties.WRITE_AVRO_COMPRESSION} for manifests is deprecated. "
+            f"Set {TableProperties.MANIFEST_COMPRESSION} instead.",
+        )
+    return properties.get(  # type: ignore
+        TableProperties.MANIFEST_COMPRESSION,
+        properties.get(TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.MANIFEST_COMPRESSION_DEFAULT),
+    )
+
+
 class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     commit_uuid: uuid.UUID
     _io: FileIO
@@ -172,11 +190,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._written_manifests = []
         self._uncommitted_manifests = []
         self._written_manifest_lists = []
-        from pyiceberg.table import TableProperties
-
-        self._compression = self._transaction.table_metadata.properties.get(  # type: ignore
-            TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT
-        )
+        self._compression = _manifest_compression(self._transaction.table_metadata.properties)
         self._target_branch = self._validate_target_branch(branch=branch)
         self._parent_snapshot_id = self._current_branch_head_id()
         self._starting_snapshot_id = self._parent_snapshot_id
@@ -328,7 +342,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return update_snapshot_summaries(
             summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
-            previous_summary=previous_snapshot.summary if previous_snapshot is not None else None,
+            previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
     def _commit(self) -> UpdatesAndRequirements:
@@ -543,7 +557,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     @cached_property
     def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+        """Cache partition projections by spec ID with a weak reference to the producer."""
+        producer = weakref.proxy(self)
+        return KeyDefaultDict(lambda spec_id: producer._build_partition_projection(spec_id))
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
@@ -792,12 +808,12 @@ class _MergeAppendFiles(_FastAppendFiles):
             table_properties,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES_DEFAULT,
-        )  # type: ignore
+        )
         self._min_count_to_merge = property_as_int(
             table_properties,
             TableProperties.MANIFEST_MIN_MERGE_COUNT,
             TableProperties.MANIFEST_MIN_MERGE_COUNT_DEFAULT,
-        )  # type: ignore
+        )
         self._merge_enabled = property_as_bool(
             table_properties,
             TableProperties.MANIFEST_MERGE_ENABLED,
@@ -1210,6 +1226,76 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
         return self._remove_ref_snapshot(ref_name=tag_name)
 
+    def replace_tag(self, tag_name: str, snapshot_id: int) -> ManageSnapshots:
+        """
+        Replace the tag with the given name to point to the specified snapshot.
+
+        The tag max ref age is preserved.
+
+        Args:
+            tag_name (str): Tag to replace
+            snapshot_id (int): new snapshot id for the given tag
+
+        Returns:
+            This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the tag does not exist.
+            SnapshotRefTypeError: If the name belongs to a branch.
+        """
+        # Stage pending updates so that the transaction metadata reflects earlier operations in the chain
+        self._commit_if_ref_updates_exist()
+
+        ref = self._transaction.table_metadata.refs.get(tag_name)
+        if ref is None:
+            raise NoSuchSnapshotRefError(f"Tag does not exist: {tag_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.TAG:
+            raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=snapshot_id,
+            ref_name=tag_name,
+            type=SnapshotRefType.TAG,
+            max_ref_age_ms=ref.max_ref_age_ms,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def replace_branch(self, branch_name: str, snapshot_id: int) -> ManageSnapshots:
+        """
+        Replace the branch with the given name to point to the specified snapshot.
+
+        The branch retention settings are preserved.
+
+        Args:
+            branch_name (str): Branch to replace
+            snapshot_id (int): new snapshot id for the given branch
+
+        Returns:
+            This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
     def create_branch(
         self,
         snapshot_id: int,
@@ -1269,6 +1355,112 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
             raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
         return self._remove_ref_snapshot(ref_name=branch_name)
+
+    def rename_branch(self, name: str, new_name: str) -> ManageSnapshots:
+        """
+        Rename a branch.
+
+        Args:
+            name (str): name of branch to rename
+            new_name (str): the desired new name of the branch
+        Returns:
+            This for method chaining
+
+        Raises:
+            ValueError: If the branch is main, or a ref with the new name already exists.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if name == MAIN_BRANCH:
+            raise ValueError("Cannot rename main branch")
+
+        refs = self._effective_refs()
+        if (ref := refs.get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {name} is a tag, not a branch")
+        if new_name in refs:
+            raise ValueError(f"Ref {new_name} already exists")
+
+        return self.create_branch(
+            snapshot_id=ref.snapshot_id,
+            branch_name=new_name,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        ).remove_branch(name)
+
+    def set_max_snapshot_age_ms(self, branch_name: str, max_snapshot_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of snapshots to keep for a branch.
+
+        Other branch settings are preserved.
+
+        Args:
+            branch_name: Branch to update.
+            max_snapshot_age_ms: Maximum snapshot age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_snapshot_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if max_snapshot_age_ms <= 0:
+            raise ValueError(f"Max snapshot age must be greater than 0 ms: {max_snapshot_age_ms}")
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def set_min_snapshots_to_keep(self, branch_name: str, min_snapshots_to_keep: int) -> ManageSnapshots:
+        """Set the minimum number of snapshots to keep for a branch.
+
+        Other branch settings are preserved.
+
+        Args:
+            branch_name: Branch to update.
+            min_snapshots_to_keep: Minimum number of snapshots to keep, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If min_snapshots_to_keep is not greater than 0.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if min_snapshots_to_keep <= 0:
+            raise ValueError(f"Min snapshots to keep must be greater than 0: {min_snapshots_to_keep}")
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
 
     def set_current_snapshot(self, snapshot_id: int | None = None, ref_name: str | None = None) -> ManageSnapshots:
         """Set the current snapshot to a specific snapshot ID or ref.
@@ -1434,7 +1626,13 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _snapshot_ids_to_expire: set[int]
 
     def __init__(self, transaction: Transaction) -> None:
+        from pyiceberg.table import TableProperties
+
         super().__init__(transaction)
+        if not property_as_bool(
+            transaction.table_metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT
+        ):
+            raise ValidationException("Cannot expire snapshots: GC is disabled (deleting files may corrupt other tables)")
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()

@@ -41,6 +41,7 @@ from pyiceberg.utils.datetime import (
     nanos_to_time,
     nanos_to_timestamp,
     nanos_to_years,
+    time_str_to_micros,
     time_str_to_nanos,
     time_to_nanos,
     timestamp_to_micros,
@@ -106,6 +107,12 @@ def test_datetime_tz_to_millis(tz: tzinfo) -> None:
 
 def test_millis_to_datetime() -> None:
     assert millis_to_datetime(1690971805918) == datetime(2023, 8, 2, 10, 23, 25, 918000)
+
+
+def test_time_str_to_micros_rejects_zone_offsets() -> None:
+    for value in ("12:00:00Z", "12:00:00+02:00"):
+        with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+            time_str_to_micros(value)
 
 
 @pytest.mark.parametrize("time_str, nanos", [("00:00:00+00:00", 0), ("20:21:44.375612-05:00", 73304375612000)])

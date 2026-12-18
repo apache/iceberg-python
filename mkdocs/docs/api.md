@@ -283,6 +283,8 @@ To drop a table and purge all data and metadata files:
 catalog.purge_table("docs_example.bids")
 ```
 
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
+
 ## Write to a table
 
 Reading and writing is being done using [Apache Arrow](https://arrow.apache.org/). Arrow is an in-memory columnar format for fast data interchange and in-memory analytics. Let's consider the following Arrow Table:
@@ -949,6 +951,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -1534,6 +1542,15 @@ table.manage_snapshots().create_tag(
 ).commit()
 ```
 
+Replace an existing tag to point to another snapshot. The max reference age is preserved:
+
+```python
+table.manage_snapshots().replace_tag(
+    tag_name="v1.0.0",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing tag:
 
 ```python
@@ -1563,10 +1580,37 @@ table.manage_snapshots().create_branch(
 ).commit()
 ```
 
+Replace an existing branch to point to another snapshot. The retention settings are preserved:
+
+```python
+table.manage_snapshots().replace_branch(
+    branch_name="dev",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing branch:
 
 ```python
 table.manage_snapshots().remove_branch("dev").commit()
+```
+
+Rename an existing branch, keeping its snapshot and retention policies (`main` cannot be renamed):
+
+```python
+table.manage_snapshots().rename_branch("dev", "staging").commit()
+```
+
+Set the maximum age of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
 #### Scanning a branch or tag
@@ -1692,7 +1736,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days

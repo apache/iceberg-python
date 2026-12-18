@@ -22,7 +22,13 @@ from uuid import UUID
 import pytest
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec, partition_record_value
+from pyiceberg.partitioning import (
+    UNPARTITIONED_PARTITION_SPEC,
+    PartitionField,
+    PartitionSpec,
+    partition_record_value,
+    validate_partition_name,
+)
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import (
     BucketTransform,
@@ -31,6 +37,7 @@ from pyiceberg.transforms import (
     IdentityTransform,
     MonthTransform,
     TruncateTransform,
+    VoidTransform,
     YearTransform,
 )
 from pyiceberg.typedef import Record
@@ -45,7 +52,9 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -228,6 +237,31 @@ def test_partition_type_missing_source_field(table_schema_simple: Schema) -> Non
     )
 
 
+def test_validate_partition_name_with_dropped_source_column() -> None:
+    # Columns 2 and 3 were dropped, and columns 4 and 5 reuse the names of the partition fields sourced from them
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(4, "category", StringType(), required=False),
+        NestedField(5, "ts_day", DateType(), required=False),
+        NestedField(6, "loc", StructType(NestedField(7, "city", StringType(), required=False)), required=False),
+    )
+    validate_partition_name("category", IdentityTransform(), 2, schema, set())
+    validate_partition_name("category", VoidTransform(), 2, schema, set())
+    validate_partition_name("ts_day", DayTransform(), 3, schema, set())
+
+    # The checks that do not look at the schema still apply
+    with pytest.raises(ValueError, match="Undefined name"):
+        validate_partition_name("", IdentityTransform(), 2, schema, set())
+    with pytest.raises(ValueError, match="Partition name has to be unique: category"):
+        validate_partition_name("category", IdentityTransform(), 2, schema, {"category"})
+
+    # A field whose source column still exists, also a nested one, cannot take the name of another column
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        validate_partition_name("category", IdentityTransform(), 1, schema, set())
+    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: ts_day"):
+        validate_partition_name("ts_day", BucketTransform(16), 7, schema, set())
+
+
 def test_uuid_identity_partition_record_value_and_path() -> None:
     schema = Schema(NestedField(field_id=1, name="u", field_type=UUIDType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="u"))
@@ -236,6 +270,23 @@ def test_uuid_identity_partition_record_value_and_path() -> None:
         assert partition_record_value(spec.fields[0], raw, schema) == value, raw
     # The partition path holds the uuid string, as in Java
     assert spec.partition_to_path(Record(value), schema) == "u=00000000-0000-0000-0000-000000000001"
+
+
+def test_timestamp_ns_identity_partition_path() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="ts", field_type=TimestampNanoType(), required=False),
+        NestedField(field_id=2, name="tstz", field_type=TimestamptzNanoType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="ts"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="tstz"),
+    )
+    value = 1512151975038194789
+    # The partition path holds the ISO timestamp, as in Java
+    assert (
+        spec.partition_to_path(Record(value, value), schema)
+        == "ts=2017-12-01T18%3A12%3A55.038194789/tstz=2017-12-01T18%3A12%3A55.038194789%2B00%3A00"
+    )
 
 
 @pytest.mark.parametrize(

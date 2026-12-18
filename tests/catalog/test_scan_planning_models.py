@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from pyiceberg.catalog.rest.scan_planning import (
     PlanningResponse,
     PlanSubmitted,
     PlanTableScanRequest,
+    RESTContentFile,
     RESTDataFile,
     RESTDeleteFile,
     RESTEqualityDeleteFile,
@@ -46,6 +48,7 @@ from pyiceberg.expressions import AlwaysTrue, EqualTo, Reference
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.manifest import FileFormat
 from pyiceberg.table import FileScanTask
+from pyiceberg.typedef import Record
 
 TEST_URI = "https://iceberg-test-catalog/"
 
@@ -1036,3 +1039,42 @@ def test_scan_load_table_override_survives_invalid_catalog_mode(
     assert scan._should_use_server_side_planning() is True
     assert [task.file.file_path for task in scan.plan_files()] == ["s3://bucket/tbl/data/file1.parquet"]
     assert plan_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "model,build_data",
+    [
+        (RESTDataFile, _rest_data_file),
+        (RESTPositionDeleteFile, _rest_position_delete_file),
+        (RESTEqualityDeleteFile, lambda: _rest_equality_delete_file(equality_ids=[1])),
+    ],
+    ids=["data", "position-deletes", "equality-deletes"],
+)
+@pytest.mark.parametrize("partition", [[None], [1, None, "a"]], ids=["all-null", "mixed"])
+def test_content_files_with_null_partition_values(
+    model: type[RESTContentFile], build_data: Callable[[], dict[str, Any]], partition: list[int | str | None]
+) -> None:
+    content_file = model.model_validate({**build_data(), "partition": partition})
+    assert content_file.partition == partition
+    assert content_file.model_dump(by_alias=True)["partition"] == partition
+
+
+@pytest.mark.parametrize("partition", [[None], [1, None, "a"]])
+def test_plan_scan_with_null_partition_values(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, partition: list[int | str | None]
+) -> None:
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={
+            "status": "completed",
+            "delete-files": [{**_rest_position_delete_file(), "partition": partition}],
+            "file-scan-tasks": [{"data-file": {**_rest_data_file(), "partition": partition}, "delete-file-references": [0]}],
+        },
+    )
+
+    tasks = rest_scan_catalog.plan_scan(("db", "tbl"), PlanTableScanRequest())
+
+    assert len(tasks) == 1
+    assert tasks[0].file.partition == Record(*partition)
+    assert len(tasks[0].delete_files) == 1
+    assert next(iter(tasks[0].delete_files)).partition == Record(*partition)
