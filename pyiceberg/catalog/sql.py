@@ -63,6 +63,7 @@ from pyiceberg.exceptions import (
     NoSuchNamespaceError,
     NoSuchPropertyException,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
     ViewAlreadyExistsError,
 )
@@ -990,7 +991,23 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def load_view(self, identifier: str | Identifier) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace_identifier = Catalog.namespace_from(identifier)
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        view_name = Catalog.table_name_from(identifier)
+        with Session(self.engine) as session:
+            metadata_location = session.scalar(
+                select(IcebergTables.metadata_location).where(*self._view_row_filter(namespace, view_name))
+            )
+        if not metadata_location:
+            raise NoSuchViewError(f"View does not exist: {namespace}.{view_name}")
+
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=FromInputFile.view_metadata(io.new_input(metadata_location)),
+            metadata_location=metadata_location,
+        )
 
     @override
     def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:

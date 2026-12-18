@@ -40,6 +40,7 @@ from pyiceberg.exceptions import (
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
     ViewAlreadyExistsError,
 )
@@ -2507,6 +2508,7 @@ def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
     assert view.current_version().schema_id == view.schema().schema_id == 0
     assert view.sql_for("spark") is not None
     assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
+    assert catalog.load_view("default.my_view") == view
     assert catalog.view_exists("default.my_view")
     assert catalog.list_tables("default") == []
     assert not catalog.table_exists("default.my_view")
@@ -2523,6 +2525,7 @@ def test_create_view_with_uncompressed_metadata(catalog: Catalog, table_schema_s
 
     assert view.metadata_location is not None
     assert not view.metadata_location.endswith(".gz.metadata.json")
+    assert catalog.load_view("default.my_view") == view
 
 
 def test_create_view_conflicts(catalog: Catalog, table_schema_simple: Schema) -> None:
@@ -2542,3 +2545,13 @@ def test_create_view_conflicts(catalog: Catalog, table_schema_simple: Schema) ->
         catalog.create_view("default.other_view", table_schema_simple, _view_version("spark", "Spark"))
     with pytest.raises(ValueError, match="Cannot create view without specifying a query"):
         catalog.create_view("default.other_view", table_schema_simple, _view_version())
+
+
+def test_load_view_does_not_exist(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    for identifier in ["default.missing", "default.my_table"]:
+        assert not catalog.view_exists(identifier)
+        with pytest.raises(NoSuchViewError):
+            catalog.load_view(identifier)
