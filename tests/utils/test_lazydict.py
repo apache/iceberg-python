@@ -76,5 +76,26 @@ def test_lazy_dict_empty_builds_once() -> None:
 
 def test_lazy_dict_odd_length_raises() -> None:
     lazy_dict = LazyDict[int, int]([[1, 2, 3]])
-    with pytest.raises(ValueError, match="even number of elements"):
+    with pytest.raises(ValueError):
         _ = lazy_dict[1]
+    assert lazy_dict._dict is None
+
+    # Failure on a later chunk must not leave partial state cached on _dict
+    partial = LazyDict[int, int]([[1, 2], [3]])
+    with pytest.raises(ValueError):
+        _ = partial[1]
+    assert partial._dict is None
+
+
+def test_lazy_dict_wide_and_edge_cases() -> None:
+    wide_data = tuple(range(2000))
+    wide = LazyDict[int, int]([wide_data])
+    assert wide._dict is None
+    assert len(wide) == 1000
+    assert wide[0] == 1
+    assert wide[1998] == 1999
+    assert wide.get(1999) is None
+
+    # Duplicate keys within a single chunk and empty chunks
+    dups = LazyDict[int, str]([[], [1, "a", 1, "b", 2, "c"], []])
+    assert dict(dups) == {1: "b", 2: "c"}

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import pickle
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
@@ -28,8 +29,11 @@ import pytest
 from pyiceberg.catalog import Catalog
 from pyiceberg.conversions import to_bytes
 from pyiceberg.expressions import (
+    AlwaysFalse,
+    AlwaysTrue,
     And,
     BooleanExpression,
+    BoundIn,
     EqualTo,
     GreaterThan,
     GreaterThanOrEqual,
@@ -2268,3 +2272,123 @@ def test_metrics_evaluator_preserves_lazy_dicts_and_short_circuits() -> None:
     assert dicts4["nc"]._dict is not None
     assert dicts4["lb"]._dict is None
     assert dicts4["ub"]._dict is None
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_metrics_evaluators_pickle_round_trip(protocol: int) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "name", StringType(), required=False),
+        NestedField(3, "score", DoubleType(), required=False),
+    )
+
+    matching_file = DataFile.from_args(
+        file_path="matching.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=1024,
+        value_counts={1: 100, 2: 100, 3: 100},
+        null_value_counts={1: 0, 2: 0, 3: 0},
+        nan_value_counts={3: 0},
+        lower_bounds={
+            1: _to_byte_buffer(LongType(), 10),
+            2: _to_byte_buffer(StringType(), "alpha"),
+            3: _to_byte_buffer(DoubleType(), 1.5),
+        },
+        upper_bounds={
+            1: _to_byte_buffer(LongType(), 20),
+            2: _to_byte_buffer(StringType(), "alphanumeric"),
+            3: _to_byte_buffer(DoubleType(), 4.5),
+        },
+    )
+    non_matching_file = DataFile.from_args(
+        file_path="non_matching.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=1024,
+        value_counts={1: 100, 2: 100, 3: 100},
+        null_value_counts={1: 0, 2: 0, 3: 0},
+        nan_value_counts={3: 0},
+        lower_bounds={
+            1: _to_byte_buffer(LongType(), 100),
+            2: _to_byte_buffer(StringType(), "zeta"),
+            3: _to_byte_buffer(DoubleType(), 10.0),
+        },
+        upper_bounds={
+            1: _to_byte_buffer(LongType(), 200),
+            2: _to_byte_buffer(StringType(), "zz"),
+            3: _to_byte_buffer(DoubleType(), 20.0),
+        },
+    )
+    empty_file = DataFile.from_args(
+        file_path="empty.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=0,
+        file_size_in_bytes=128,
+    )
+
+    expr = And(
+        In("id", [15, 25, 5]),
+        Or(
+            And(StartsWith("name", "alp"), GreaterThan("score", 1.0)),
+            IsNull("name"),
+        ),
+    )
+
+    inclusive = _InclusiveMetricsEvaluator(schema, expr)
+    inclusive_state = inclusive.__getstate__()
+    assert "_eval" not in inclusive_state
+    assert "_sorted_literals" not in inclusive_state
+
+    unpickled_inclusive = pickle.loads(pickle.dumps(inclusive, protocol=protocol))
+    assert unpickled_inclusive.eval(matching_file) is ROWS_MIGHT_MATCH
+    assert unpickled_inclusive.eval(non_matching_file) is ROWS_CANNOT_MATCH
+    assert unpickled_inclusive.eval(empty_file) is ROWS_CANNOT_MATCH
+
+    assert isinstance(unpickled_inclusive.expr, And)
+    assert isinstance(unpickled_inclusive.expr.left, BoundIn)
+    assert id(unpickled_inclusive.expr.left.value_set) in unpickled_inclusive._sorted_literals
+    assert unpickled_inclusive._sorted_literals[id(unpickled_inclusive.expr.left.value_set)] == [5, 15, 25]
+
+    inclusive_with_empty = _InclusiveMetricsEvaluator(schema, AlwaysTrue(), include_empty_files=True)
+    unpickled_inclusive_with_empty = pickle.loads(pickle.dumps(inclusive_with_empty, protocol=protocol))
+    assert unpickled_inclusive_with_empty.eval(empty_file) is ROWS_MIGHT_MATCH
+
+    strict_expr = And(
+        NotNull("id"),
+        Or(
+            And(GreaterThanOrEqual("id", 10), LessThanOrEqual("id", 20)),
+            AlwaysFalse(),
+        ),
+    )
+    strict = _StrictMetricsEvaluator(schema, strict_expr)
+    strict_state = strict.__getstate__()
+    assert "_eval" not in strict_state
+
+    unpickled_strict = pickle.loads(pickle.dumps(strict, protocol=protocol))
+    assert unpickled_strict.eval(matching_file) is ROWS_MUST_MATCH
+    assert unpickled_strict.eval(non_matching_file) is ROWS_MIGHT_NOT_MATCH
+    assert unpickled_strict.eval(empty_file) is ROWS_MUST_MATCH
+
+    # Re-pickling an already-unpickled evaluator and unpickling a legacy main-era state dict
+    repickled_inclusive = pickle.loads(pickle.dumps(unpickled_inclusive, protocol=protocol))
+    assert repickled_inclusive.eval(matching_file) is ROWS_MIGHT_MATCH
+    assert repickled_inclusive.eval(non_matching_file) is ROWS_CANNOT_MATCH
+
+    legacy_inclusive = _InclusiveMetricsEvaluator.__new__(_InclusiveMetricsEvaluator)
+    legacy_inclusive.__setstate__(
+        {
+            "include_empty_files": False,
+            "expr": inclusive.expr,
+            "_sorted_literals": {-1: [999]},
+        }
+    )
+    assert isinstance(legacy_inclusive.expr, And)
+    assert isinstance(legacy_inclusive.expr.left, BoundIn)
+    assert -1 not in legacy_inclusive._sorted_literals
+    assert legacy_inclusive._sorted_literals[id(legacy_inclusive.expr.left.value_set)] == [5, 15, 25]
+    assert legacy_inclusive.eval(matching_file) is ROWS_MIGHT_MATCH
+    assert legacy_inclusive.eval(non_matching_file) is ROWS_CANNOT_MATCH

@@ -1361,6 +1361,17 @@ class _InclusiveMetricsEvaluator:
         self._sorted_literals = _collect_sorted_in_literals(self.expr)
         self._eval = _compile_bound_boolean_visitor(self.expr, _InclusiveMetricsEvaluationVisitor)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_eval", None)
+        state.pop("_sorted_literals", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._sorted_literals = _collect_sorted_in_literals(self.expr)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _InclusiveMetricsEvaluationVisitor)
+
     def eval(self, file: DataFile) -> bool:
         """Test whether the file may contain records that match the expression."""
         if not self.include_empty_files and file.record_count == 0:
@@ -1706,6 +1717,15 @@ class _StrictMetricsEvaluator:
     ) -> None:
         self.include_empty_files = include_empty_files
         self.expr = bind(schema, rewrite_not(expr), case_sensitive)
+        self._eval = _compile_bound_boolean_visitor(self.expr, _StrictMetricsEvaluationVisitor)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_eval", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
         self._eval = _compile_bound_boolean_visitor(self.expr, _StrictMetricsEvaluationVisitor)
 
     def eval(self, file: DataFile) -> bool:

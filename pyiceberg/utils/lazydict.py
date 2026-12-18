@@ -17,8 +17,8 @@
 
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence, ValuesView
 from typing import (
+    Any,
     TypeVar,
-    cast,
     overload,
 )
 
@@ -43,15 +43,12 @@ class LazyDict(Mapping[K, V]):
         self._dict: dict[K, V] | None = None
 
     def _build_dict(self) -> dict[K, V]:
-        result: dict[K, V] = {}
+        result: dict[Any, Any] = {}
         for item in self._contents:
-            if len(item) % 2 != 0:
-                raise ValueError("LazyDict contents sequence must have an even number of elements")
             it = iter(item)
-            for k in it:
-                result[cast(K, k)] = cast(V, next(it))
+            result.update(zip(it, it, strict=True))
         self._dict = result
-        return result
+        return self._dict
 
     def __getitem__(self, key: K, /) -> V:
         """Return the value for the given key."""
