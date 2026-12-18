@@ -385,11 +385,14 @@ class InspectTable:
             ]
         )
 
-        if snapshot_id is None and self.tbl.metadata.current_snapshot() is None:
-            return table_schema.empty_table()
-
-        snapshot = self._get_snapshot(snapshot_id)
-        spec_ids = {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+        snapshot = (
+            None if snapshot_id is None and self.tbl.metadata.current_snapshot() is None else self._get_snapshot(snapshot_id)
+        )
+        spec_ids = (
+            {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+            if snapshot is not None
+            else None
+        )
         partition_record = self.tbl.metadata.specs_struct(spec_ids=spec_ids)
         has_partitions = len(partition_record.fields) > 0
         id_to_name = {field.field_id: field.name for field in partition_record.fields}
@@ -404,6 +407,9 @@ class InspectTable:
             )
 
             table_schema = pa.unify_schemas([partitions_schema, table_schema])
+
+        if snapshot is None:
+            return table_schema.empty_table()
 
         scan = DataScan(
             table_metadata=self.tbl.metadata,

@@ -356,7 +356,41 @@ def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMe
 
     partitions = tbl.inspect.partitions()
     assert partitions.num_rows == 0
-    assert "record_count" in partitions.column_names
+    assert partitions.column_names == [
+        "partition",
+        "spec_id",
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
+
+    tbl.append(pa.table({"x": pa.array([1], pa.int64())}))
+    partitions_after_append = tbl.inspect.partitions()
+    assert partitions_after_append.num_rows == 1
+    assert partitions.schema.equals(partitions_after_append.schema)
+
+    unpartitioned_tbl = catalog.create_table(
+        "default.unpartitioned_no_snapshots", Schema(NestedField(1, "x", LongType(), required=False))
+    )
+    unpartitioned_partitions = unpartitioned_tbl.inspect.partitions()
+    assert unpartitioned_partitions.num_rows == 0
+    assert unpartitioned_partitions.column_names == [
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
 
     for method in ("entries", "partitions"):
         with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
