@@ -2090,11 +2090,13 @@ class Table:
             raise ValueError(f"Table UUID does not match: current={current} != refreshed={refreshed}")
 
     def _full_table_name(self) -> str:
+        # Mirrors CatalogUtil.fullTableName in Java, URI-like catalog names use / as separator
         ident_str = ".".join(self._identifier)
-        catalog_name = getattr(self.catalog, "name", None)
-        if catalog_name and isinstance(catalog_name, str) and "/" not in catalog_name and ":" not in catalog_name:
-            return f"{catalog_name}.{ident_str}"
-        return ident_str
+        catalog_name = self.catalog.name
+        if "/" in catalog_name or ":" in catalog_name:
+            separator = "" if catalog_name.endswith("/") else "/"
+            return f"{catalog_name}{separator}{ident_str}"
+        return f"{catalog_name}.{ident_str}"
 
     def _report_commit_metrics(self, updates: tuple[TableUpdate, ...], total_duration_ns: int, attempts: int) -> None:
         for update in updates:
@@ -2117,11 +2119,7 @@ class Table:
                     )
                     self._metrics_reporter.report(report)
                 except Exception:
-                    logger.warning(
-                        "Failed to report commit metrics for table %s",
-                        self._full_table_name(),
-                        exc_info=logger.isEnabledFor(logging.DEBUG),
-                    )
+                    logger.warning("Failed to report commit metrics for table %s", self._full_table_name(), exc_info=True)
 
     def _do_commit(self, updates: tuple[TableUpdate, ...], requirements: tuple[TableRequirement, ...]) -> None:
         start_ns = time.perf_counter_ns()

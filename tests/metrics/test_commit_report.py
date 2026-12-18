@@ -25,7 +25,6 @@ from pyiceberg.metrics import (
     CommitMetricsResult,
     CommitReport,
     CounterResult,
-    InMemoryMetricsReporter,
     LoggingMetricsReporter,
     TimerResult,
     TimeUnit,
@@ -136,9 +135,7 @@ def test_commit_report_round_trip() -> None:
         ),
     )
 
-    payload = json.loads(report.model_dump_json())
-    assert "metadata" not in payload
-    assert payload == {
+    expected = {
         "table-name": "catalog.db.tbl",
         "snapshot-id": 23,
         "sequence-number": 4,
@@ -151,23 +148,23 @@ def test_commit_report_round_trip() -> None:
             "added-files-size-bytes": {"unit": "bytes", "value": 128},
         },
     }
+    assert "metadata" not in report.model_dump()
+    assert report.model_dump() == expected
+    assert json.loads(report.model_dump_json()) == expected
     assert CommitReport.model_validate_json(report.model_dump_json()) == report
 
 
-def test_builtin_reporters(caplog: pytest.LogCaptureFixture) -> None:
+def test_logging_metrics_reporter_and_metadata(caplog: pytest.LogCaptureFixture) -> None:
     report = CommitReport(
         table_name="catalog.db.tbl",
         snapshot_id=99,
         sequence_number=1,
         operation="overwrite",
         commit_metrics=CommitMetricsResult(),
-        metadata={"pyiceberg-version": "0.11.0"},
+        metadata={"engine-name": "pyiceberg", "engine-version": "0.12.0"},
     )
-    assert json.loads(report.model_dump_json())["metadata"] == {"pyiceberg-version": "0.11.0"}
-
-    in_memory = InMemoryMetricsReporter()
-    in_memory.report(report)
-    assert in_memory.reports == [report]
+    assert report.model_dump()["metadata"] == {"engine-name": "pyiceberg", "engine-version": "0.12.0"}
+    assert json.loads(report.model_dump_json())["metadata"] == {"engine-name": "pyiceberg", "engine-version": "0.12.0"}
 
     logging_reporter = LoggingMetricsReporter()
     with caplog.at_level(logging.INFO, logger="pyiceberg.metrics"):
