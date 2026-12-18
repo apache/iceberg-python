@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 from typing import Literal
 
-from pydantic import Field, RootModel, field_validator
+from pydantic import Field, RootModel, field_validator, model_validator
 
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import IcebergBaseModel, Identifier, Properties
@@ -60,6 +60,17 @@ class ViewVersion(IcebergBaseModel):
     default_namespace: Identifier = Field(alias="default-namespace")
     """Namespace to use when a reference in the SELECT is a single identifier"""
 
+    @model_validator(mode="after")
+    def check_dialects(self) -> ViewVersion:
+        """Like Java, a version holds at most one SQL representation per dialect, compared case-insensitively."""
+        dialects: set[str] = set()
+        for representation in self.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+        return self
+
 
 class ViewHistoryEntry(IcebergBaseModel):
     """A log entry of a view version change."""
@@ -93,3 +104,15 @@ class ViewMetadata(IcebergBaseModel):
     @field_validator("properties", mode="before")
     def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
         return transform_dict_value_to_str(properties)
+
+    @model_validator(mode="after")
+    def check_current_version(self) -> ViewMetadata:
+        """Like Java, the current version and its schema must be known."""
+        version_ids = [version.version_id for version in self.versions]
+        current_version = next((version for version in self.versions if version.version_id == self.current_version_id), None)
+        if current_version is None:
+            raise ValueError(f"Cannot find current version {self.current_version_id} in view versions: {version_ids}")
+        schema_ids = [schema.schema_id for schema in self.schemas]
+        if current_version.schema_id not in schema_ids:
+            raise ValueError(f"Cannot find current schema with id {current_version.schema_id} in schemas: {schema_ids}")
+        return self

@@ -168,3 +168,32 @@ def test_view_version_with_default_sql_representation() -> None:
     )
     assert version.representations[0].root.type == "sql"
     assert json.loads(version.model_dump_json())["representations"][0]["type"] == "sql"
+
+
+def test_view_metadata_rejects_unknown_current_version(example_view_metadata_v1: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match=r"Cannot find current version 2 in view versions: \[1\]"):
+        ViewMetadata.model_validate({**example_view_metadata_v1, "current-version-id": 2})
+
+
+def test_view_metadata_rejects_unknown_current_schema(example_view_metadata_v1: dict[str, Any]) -> None:
+    version = {**example_view_metadata_v1["versions"][0], "schema-id": 2}
+    with pytest.raises(ValidationError, match=r"Cannot find current schema with id 2 in schemas: \[1\]"):
+        ViewMetadata.model_validate({**example_view_metadata_v1, "versions": [version]})
+
+
+def test_view_metadata_allows_unknown_schema_of_old_version(example_view_metadata_v1_multiple_versions: dict[str, Any]) -> None:
+    """Like Java, only the schema of the current version is checked when metadata is read."""
+    schemas = [schema for schema in example_view_metadata_v1_multiple_versions["schemas"] if schema["schema-id"] != 1]
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1_multiple_versions, "schemas": schemas})
+    assert metadata.current_version_id == 2
+    assert [version.schema_id for version in metadata.versions] == [1, 2]
+
+
+def test_view_version_rejects_multiple_queries_for_one_dialect() -> None:
+    representations = [
+        ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark")),
+        ViewRepresentation(SQLViewRepresentation(sql="SELECT 2", dialect="Spark")),
+    ]
+    # Like Java, dialects are compared case-insensitively
+    with pytest.raises(ValidationError, match="Cannot add multiple queries for dialect spark"):
+        ViewVersion(version_id=1, schema_id=1, representations=representations, default_namespace=("default",))
