@@ -2633,6 +2633,27 @@ def test_rename_view_errors(catalog: Catalog, table_schema_simple: Schema) -> No
     assert catalog.view_exists("default.my_view")
 
 
+def test_register_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+
+    registered = catalog.register_view("default.registered_view", view.metadata_location)
+
+    assert registered.name() == ("default", "registered_view")
+    assert registered.metadata == view.metadata
+    assert catalog.load_view("default.registered_view") == registered
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.register_view("default.my_view", view.metadata_location)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.register_view("default.my_table", view.metadata_location)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.register_view("missing.my_view", view.metadata_location)
+    with pytest.raises(ValueError, match="Cannot register an empty metadata file location as a view"):
+        catalog.register_view("default.other_view", "")
+
+
 def test_drop_namespace_with_view(catalog: Catalog, table_schema_simple: Schema) -> None:
     catalog.create_namespace("default")
     catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))

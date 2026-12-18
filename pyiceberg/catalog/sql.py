@@ -1000,7 +1000,28 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def register_view(self, identifier: str | Identifier, metadata_location: str) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        if not metadata_location:
+            raise ValueError("Cannot register an empty metadata file location as a view")
+        namespace_identifier = Catalog.namespace_from(identifier)
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        view_name = Catalog.table_name_from(identifier)
+        if not self.namespace_exists(namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+        if self.view_exists(identifier):
+            raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {namespace}.{view_name}")
+
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        metadata = FromInputFile.view_metadata(io.new_input(metadata_location))
+
+        self._insert_view_row(namespace, view_name, metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=metadata,
+            metadata_location=metadata_location,
+        )
 
     @override
     def drop_view(self, identifier: str | Identifier) -> None:
