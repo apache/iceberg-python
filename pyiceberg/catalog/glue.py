@@ -97,7 +97,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
-from pyiceberg.utils.properties import get_first_property_value, property_as_bool
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -384,6 +384,9 @@ class GlueCatalog(MetastoreCatalog):
             name: Name to identify the catalog.
             client: An optional boto3 glue client.
             properties: Properties for glue client construction and configuration.
+
+        Raises:
+            ValueError: If no client is given and glue.max-retries is a non-empty string that is not an integer.
         """
         super().__init__(name, **properties)
 
@@ -415,7 +418,7 @@ class GlueCatalog(MetastoreCatalog):
                 endpoint_url=properties.get(GLUE_CATALOG_ENDPOINT),
                 config=Config(
                     retries={
-                        "max_attempts": properties.get(GLUE_MAX_RETRIES, MAX_RETRIES),
+                        "max_attempts": property_as_int(properties, GLUE_MAX_RETRIES, MAX_RETRIES),
                         "mode": retry_mode_prop_value if retry_mode_prop_value in EXISTING_RETRY_MODES else STANDARD_RETRY_MODE,
                     }
                 ),
