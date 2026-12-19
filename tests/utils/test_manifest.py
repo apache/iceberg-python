@@ -1659,3 +1659,47 @@ def test_negative_manifest_cache_size_raises_value_error(monkeypatch: pytest.Mon
 
     with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
         manifest_module._ManifestCache()
+
+
+def test_write_delete_manifest() -> None:
+    io = load_file_io()
+    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
+
+    with TemporaryDirectory() as tmpdir:
+        output_file = io.new_output(f"{tmpdir}/delete-manifest.avro")
+        with manifest_module._write_delete_manifest(
+            format_version=2,
+            spec=UNPARTITIONED_PARTITION_SPEC,
+            schema=test_schema,
+            output_file=output_file,
+            snapshot_id=1,
+            avro_compression="null",
+        ) as writer:
+            writer.add_entry(
+                ManifestEntry.from_args(
+                    status=ManifestEntryStatus.ADDED,
+                    snapshot_id=1,
+                    data_file=DataFile.from_args(
+                        content=DataFileContent.POSITION_DELETES,
+                        file_path=f"{tmpdir}/delete.parquet",
+                        file_format=FileFormat.PARQUET,
+                        partition=Record(),
+                        record_count=1,
+                        file_size_in_bytes=10,
+                    ),
+                )
+            )
+        manifest = writer.to_manifest_file()
+
+        assert manifest.content == manifest_module.ManifestContent.DELETES
+        assert [entry.data_file.content for entry in manifest.fetch_manifest_entry(io)] == [DataFileContent.POSITION_DELETES]
+
+        with pytest.raises(ValueError, match="Cannot write delete manifest for table version: 1"):
+            manifest_module._write_delete_manifest(
+                format_version=1,
+                spec=UNPARTITIONED_PARTITION_SPEC,
+                schema=test_schema,
+                output_file=output_file,
+                snapshot_id=1,
+                avro_compression="null",
+            )
