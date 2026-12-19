@@ -566,6 +566,27 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
 
 
+def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.negative_limit", schema=schema)
+    table.append(pa.Table.from_pylist([{"id": i} for i in range(5)], schema=schema.as_arrow()))
+
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan().update(limit=-3)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan().update(limit=-3)
+
+    assert table.scan(limit=0).count() == 0
+    assert table.scan(limit=2).count() == 2
+
+
 def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     data_file = DataFile.from_args(
         file_path="s3://bucket/data.parquet",

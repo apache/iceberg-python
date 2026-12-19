@@ -2280,6 +2280,8 @@ class BaseScan(ABC):
         self.selected_fields = selected_fields
         self.case_sensitive = case_sensitive
         self.options = options
+        if limit is not None and limit < 0:
+            raise ValueError(f"Limit must be non-negative, got: {limit}")
         self.limit = limit
         self.encryption_manager = encryption_manager
 
