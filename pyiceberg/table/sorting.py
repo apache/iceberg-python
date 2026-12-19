@@ -17,9 +17,9 @@
 # pylint: disable=keyword-arg-before-vararg
 from collections.abc import Callable
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field, ValidationInfo
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.schema import Schema
@@ -54,6 +54,14 @@ class NullOrder(Enum):
         return f"NullOrder.{self.name}"
 
 
+def _default_null_order(direction: Any) -> NullOrder:
+    return NullOrder.NULLS_FIRST if direction == SortDirection.ASC else NullOrder.NULLS_LAST
+
+
+def _coerce_null_order(v: Any, info: ValidationInfo) -> Any:
+    return v or _default_null_order(info.data.get("direction"))
+
+
 class SortField(SingleSourceField):
     """Sort order field.
 
@@ -85,12 +93,10 @@ class SortField(SingleSourceField):
         super().__init__(**data)
 
     transform: SerializedTransform = Field(default=IdentityTransform())
-    direction: SortDirection = Field(default=SortDirection.ASC)
-    null_order: NullOrder = Field(
+    direction: Annotated[SortDirection, BeforeValidator(lambda v: v or SortDirection.ASC)] = Field(default=SortDirection.ASC)
+    null_order: Annotated[NullOrder, BeforeValidator(_coerce_null_order)] = Field(
         alias="null-order",
-        default_factory=lambda data: (
-            NullOrder.NULLS_FIRST if data.get("direction") == SortDirection.ASC else NullOrder.NULLS_LAST
-        ),
+        default_factory=lambda data: _default_null_order(data.get("direction")),
     )
 
     def __str__(self) -> str:

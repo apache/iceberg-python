@@ -1194,3 +1194,11 @@ def test_v1_sort_orders_default_and_model_construct(example_table_metadata_v1: d
         metadata.update(override)
         parsed = TableMetadataUtil.parse_obj(metadata)
         assert parsed.sort_orders == [UNSORTED_SORT_ORDER]
+
+
+def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v2)
+    metadata["schemas"][0]["fields"][0]["type"] = "bogus_type"
+
+    with pytest.raises(PydanticValidationError, match="bogus_type"):
+        TableMetadataUtil.parse_obj(metadata)

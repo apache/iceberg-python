@@ -152,6 +152,9 @@ def test_id_in_validator() -> None:
     with pytest.raises(ValidationError, match="selected_id 99 can't be found in items"):
         Container(items=[Item(item_id=1)], selected_id=99)
 
+    with pytest.raises(PydanticValidationError, match="items.0.item_id"):
+        Container.model_validate({"items": [{"item_id": "not-an-int"}], "selected_id": 1})
+
 
 def test_serialize_by_alias_default_and_override() -> None:
     class Model(IcebergBaseModel):
