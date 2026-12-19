@@ -37,6 +37,7 @@ from pyiceberg.transforms import (
     IdentityTransform,
     MonthTransform,
     TruncateTransform,
+    UnknownTransform,
     VoidTransform,
     YearTransform,
 )
@@ -368,6 +369,19 @@ def test_incompatible_non_primitive_type() -> None:
         spec.check_compatible(schema)
 
     assert "Cannot partition by non-primitive source field: 1: foo: optional struct<>" in str(exc.value)
+
+
+def test_compatible_unknown_transform() -> None:
+    schema = Schema(NestedField(1, "foo", IntegerType()), NestedField(2, "bar", StructType(NestedField(3, "baz", IntegerType()))))
+
+    # Like Java, a transform this version does not know is assumed valid for its source
+    PartitionSpec(PartitionField(1, 1000, UnknownTransform("zorder[3]"), "some_partition")).check_compatible(schema)
+
+    # but the source must still exist and be primitive
+    with pytest.raises(ValidationError, match="Cannot find source column for partition field"):
+        PartitionSpec(PartitionField(9, 1000, UnknownTransform("zorder[3]"), "some_partition")).check_compatible(schema)
+    with pytest.raises(ValidationError, match="Cannot partition by non-primitive source field"):
+        PartitionSpec(PartitionField(2, 1000, UnknownTransform("zorder[3]"), "some_partition")).check_compatible(schema)
 
 
 def test_incompatible_transform_source_type() -> None:
