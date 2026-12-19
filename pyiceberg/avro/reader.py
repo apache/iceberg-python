@@ -277,7 +277,7 @@ class DecimalReader(Reader):
         return bytes_to_decimal(decoder.read(self._length), self.scale)
 
     def skip(self, decoder: BinaryDecoder) -> None:
-        decoder.skip_bytes()
+        decoder.skip(self._length)
 
     def __repr__(self) -> str:
         """Return the string representation of the DecimalReader class."""
@@ -432,6 +432,7 @@ class MapReader(Reader):
         else:
             self._is_int_int = False
             self._is_int_bytes = False
+        if not (self._is_int_int or self._is_int_bytes):
             self._key_reader = self.key.read
             self._value_reader = self.value.read
         self._hash = hash((self.key, self.value))

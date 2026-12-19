@@ -66,11 +66,12 @@ DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
 
-# Regex patterns for parsing geometry and geography type strings
-# Matches: geometry, geometry('CRS'), geometry('crs'), geometry("CRS")
-GEOMETRY_REGEX = re.compile(r"geometry(?:\(\s*['\"]([^'\"]+)['\"]\s*\))?$")
-# Matches: geography, geography('CRS'), geography('crs', 'algo')
-GEOGRAPHY_REGEX = re.compile(r"geography(?:\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\))?$")
+# Accept Java's unquoted parameters and the existing quoted forms.
+_GEOSPATIAL_PARAMETER = r"""('[^']+'|"[^"]+"|[^'",()\s][^'",()]*?)"""
+GEOMETRY_REGEX = re.compile(rf"geometry\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*\))?", re.IGNORECASE)
+GEOGRAPHY_REGEX = re.compile(
+    rf"geography\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*(?:,\s*{_GEOSPATIAL_PARAMETER}\s*)?\))?", re.IGNORECASE
+)
 
 
 def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
@@ -105,6 +106,12 @@ def _parse_fixed_type(fixed: Any) -> int:
         return fixed
 
 
+def _parse_geospatial_parameter(value: str | None, default: str) -> str:
+    if value is None:
+        return default
+    return value[1:-1] if value.startswith(("'", '"')) else value.strip()
+
+
 def _parse_geometry_type(geometry: Any) -> str:
     """Parse geometry type string and return CRS.
 
@@ -115,10 +122,9 @@ def _parse_geometry_type(geometry: Any) -> str:
         The CRS string (defaults to DEFAULT_GEOMETRY_CRS if not specified).
     """
     if isinstance(geometry, str):
-        match = GEOMETRY_REGEX.match(geometry)
+        match = GEOMETRY_REGEX.fullmatch(geometry.strip())
         if match:
-            crs = match.group(1)
-            return crs if crs else DEFAULT_GEOMETRY_CRS
+            return _parse_geospatial_parameter(match.group(1), DEFAULT_GEOMETRY_CRS)
         else:
             raise ValidationError(f"Could not parse {geometry} into a GeometryType")
     elif isinstance(geometry, dict):
@@ -137,10 +143,10 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
         Tuple of (CRS, algorithm) with defaults applied where not specified.
     """
     if isinstance(geography, str):
-        match = GEOGRAPHY_REGEX.match(geography)
+        match = GEOGRAPHY_REGEX.fullmatch(geography.strip())
         if match:
-            crs = match.group(1) if match.group(1) else DEFAULT_GEOGRAPHY_CRS
-            algorithm = match.group(2) if match.group(2) else DEFAULT_GEOGRAPHY_ALGORITHM
+            crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
+            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM).lower()
             return crs, algorithm
         else:
             raise ValidationError(f"Could not parse {geography} into a GeographyType")
@@ -168,6 +174,52 @@ def strtobool(val: str) -> bool:
         raise ValueError(f"Invalid truth value: {val!r}")
 
 
+def _parse_primitive_type(v: str) -> PrimitiveType:
+    if v == "boolean":
+        return BooleanType()
+    elif v == "string":
+        return StringType()
+    elif v == "int":
+        return IntegerType()
+    elif v == "long":
+        return LongType()
+    if v == "float":
+        return FloatType()
+    if v == "double":
+        return DoubleType()
+    if v == "timestamp":
+        return TimestampType()
+    if v == "timestamptz":
+        return TimestamptzType()
+    if v == "timestamp_ns":
+        return TimestampNanoType()
+    if v == "timestamptz_ns":
+        return TimestamptzNanoType()
+    if v == "date":
+        return DateType()
+    if v == "time":
+        return TimeType()
+    if v == "uuid":
+        return UUIDType()
+    if v == "binary":
+        return BinaryType()
+    if v == "unknown":
+        return UnknownType()
+    if v.startswith("fixed"):
+        return FixedType(_parse_fixed_type(v))
+    if v.startswith("decimal"):
+        precision, scale = _parse_decimal_type(v)
+        return DecimalType(precision, scale)
+    if v.lstrip().lower().startswith("geometry"):
+        crs = _parse_geometry_type(v)
+        return GeometryType(crs)
+    if v.lstrip().lower().startswith("geography"):
+        crs, algorithm = _parse_geography_type(v)
+        return GeographyType(crs, algorithm)
+    else:
+        raise ValueError(f"Type not recognized: {v}")
+
+
 class IcebergType(IcebergBaseModel):
     """Base type for all Iceberg Types.
 
@@ -188,54 +240,12 @@ class IcebergType(IcebergBaseModel):
             # a CRS string (or CRS, algorithm tuple). If we try to parse those as type
             # strings here, we'd re-enter this validator (or raise) instead of letting
             # pydantic validate the raw root values.
-            if cls.__name__ == "GeometryType" and not v.startswith("geometry"):
+            if cls.__name__ == "GeometryType" and not v.lstrip().lower().startswith("geometry"):
                 return handler(v)
-            if cls.__name__ == "GeographyType" and not v.startswith("geography"):
+            if cls.__name__ == "GeographyType" and not v.lstrip().lower().startswith("geography"):
                 return handler(v)
 
-            if v == "boolean":
-                return BooleanType()
-            elif v == "string":
-                return StringType()
-            elif v == "int":
-                return IntegerType()
-            elif v == "long":
-                return LongType()
-            if v == "float":
-                return FloatType()
-            if v == "double":
-                return DoubleType()
-            if v == "timestamp":
-                return TimestampType()
-            if v == "timestamptz":
-                return TimestamptzType()
-            if v == "timestamp_ns":
-                return TimestampNanoType()
-            if v == "timestamptz_ns":
-                return TimestamptzNanoType()
-            if v == "date":
-                return DateType()
-            if v == "time":
-                return TimeType()
-            if v == "uuid":
-                return UUIDType()
-            if v == "binary":
-                return BinaryType()
-            if v == "unknown":
-                return UnknownType()
-            if v.startswith("fixed"):
-                return FixedType(_parse_fixed_type(v))
-            if v.startswith("decimal"):
-                precision, scale = _parse_decimal_type(v)
-                return DecimalType(precision, scale)
-            if v.startswith("geometry"):
-                crs = _parse_geometry_type(v)
-                return GeometryType(crs)
-            if v.startswith("geography"):
-                crs, algorithm = _parse_geography_type(v)
-                return GeographyType(crs, algorithm)
-            else:
-                raise ValueError(f"Type not recognized: {v}")
+            return _parse_primitive_type(v)
         if isinstance(v, dict) and cls == IcebergType:
             complex_type = v.get("type")
             if complex_type == "list":
@@ -261,7 +271,8 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[str], IcebergType):
+# The keyword-only arguments of RootModel.model_dump are positional in IcebergBaseModel
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):  # ty: ignore[incompatible-method-override]
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()
@@ -385,7 +396,11 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
     if v is not None:
         from pyiceberg.conversions import from_json
 
-        return from_json(context.data.get("field_type"), v)
+        field_type = context.data.get("field_type")
+        # The spec does not allow non-null defaults for these types
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+            raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
+        return from_json(field_type, v)
     else:
         return None
 
@@ -431,16 +446,24 @@ class NestedField(IcebergType):
     doc: str | None = Field(default=None, repr=False)
     initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)  # type: ignore
     write_default: DefaultValue | None = Field(alias="write-default", default=None, repr=True)  # type: ignore
+    # The initial-default as bound literals hold it: days or microseconds for temporal types
+    _initial_default_value: Any = PrivateAttr()
 
     @field_validator("field_type", mode="before")
     def convert_field_type(cls, v: Any) -> IcebergType:
         """Convert string values into IcebergType instances."""
         if isinstance(v, str):
             try:
-                return IcebergType.handle_primitive_type(v, None)
+                return _parse_primitive_type(v)
             except ValueError as e:
                 raise ValueError(f"Unsupported field type: '{v}'") from e
         return v
+
+    @model_validator(mode="after")
+    def check_unknown_optional(self) -> NestedField:
+        if self.required and isinstance(self.field_type, UnknownType):
+            raise ValueError(f"Cannot create required field with unknown type: {self.name}")
+        return self
 
     def __init__(
         self,
@@ -463,6 +486,21 @@ class NestedField(IcebergType):
         data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
         data["write-default"] = data["write-default"] if "write-default" in data else write_default
         super().__init__(**data)
+        self._initial_default_value = None
+        if self.initial_default is not None:
+            from pyiceberg.expressions.literals import TimestampNanoLiteral, literal
+
+            default_literal = (
+                TimestampNanoLiteral(self.initial_default)
+                if isinstance(self.field_type, (TimestampNanoType, TimestamptzNanoType))
+                else literal(self.initial_default)
+            )
+            self._initial_default_value = default_literal.to(self.field_type).value
+
+    @property
+    def initial_default_value(self) -> Any:
+        """The initial-default as bound literals hold it: days or microseconds for temporal types."""
+        return self._initial_default_value
 
     @model_serializer()
     def serialize_model(self) -> dict[str, Any]:
@@ -543,15 +581,24 @@ class StructType(IcebergType):
         return None
 
     def field_by_name(self, name: str, case_sensitive: bool = True) -> NestedField | None:
+        """Return the field with the given name, or None when there is no such field.
+
+        Raises:
+            ValueError: When case_sensitive is False and two fields have names that differ only by case.
+        """
         if case_sensitive:
             for field in self.fields:
                 if field.name == name:
                     return field
         else:
-            name_lower = name.lower()
+            # Index every field first, as Java's caseInsensitiveField does, so any lookup fails on a collision
+            fields_by_lower_name: dict[str, NestedField] = {}
             for field in self.fields:
-                if field.name.lower() == name_lower:
-                    return field
+                lower_name = field.name.lower()
+                if (existing := fields_by_lower_name.get(lower_name)) is not None:
+                    raise ValueError(f"Cannot build lower case index: {existing.name} and {field.name} collide")
+                fields_by_lower_name[lower_name] = field
+            return fields_by_lower_name.get(name.lower())
         return None
 
     def __str__(self) -> str:
@@ -990,7 +1037,7 @@ class GeometryType(PrimitiveType):
         >>> GeometryType("EPSG:4326")
         GeometryType(crs='EPSG:4326')
         >>> str(GeometryType("EPSG:4326"))
-        "geometry('EPSG:4326')"
+        'geometry(EPSG:4326)'
     """
 
     root: str = Field(default=DEFAULT_GEOMETRY_CRS)
@@ -1001,9 +1048,7 @@ class GeometryType(PrimitiveType):
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
-        return f"geometry('{self.crs}')"
+        return f"geometry({self.crs})"
 
     @property
     def crs(self) -> str:
@@ -1018,9 +1063,7 @@ class GeometryType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
-        return f"geometry('{self.crs}')"
+        return f"geometry({self.crs})"
 
     def __hash__(self) -> int:
         """Return the hash of the CRS."""
@@ -1056,10 +1099,10 @@ class GeographyType(PrimitiveType):
         'OGC:CRS84'
         >>> column_foo.algorithm
         'spherical'
-        >>> GeographyType("EPSG:4326", "planar")
-        GeographyType(crs='EPSG:4326', algorithm='planar')
-        >>> str(GeographyType("EPSG:4326", "planar"))
-        "geography('EPSG:4326', 'planar')"
+        >>> GeographyType("EPSG:4326", "spherical")
+        GeographyType(crs='EPSG:4326')
+        >>> str(GeographyType("EPSG:4326", "spherical"))
+        'geography(EPSG:4326, spherical)'
     """
 
     root: tuple[str, str] = Field(default=(DEFAULT_GEOGRAPHY_CRS, DEFAULT_GEOGRAPHY_ALGORITHM))
@@ -1070,11 +1113,7 @@ class GeographyType(PrimitiveType):
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography('{self.crs}')"
-        return f"geography('{self.crs}', '{self.algorithm}')"
+        return f"geography({self.crs}, {self.algorithm})"
 
     @property
     def crs(self) -> str:
@@ -1096,11 +1135,7 @@ class GeographyType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography('{self.crs}')"
-        return f"geography('{self.crs}', '{self.algorithm}')"
+        return f"geography({self.crs}, {self.algorithm})"
 
     def __hash__(self) -> int:
         """Return the hash of the tuple."""

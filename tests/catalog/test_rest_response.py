@@ -106,7 +106,8 @@ def test_empty_body_bypasses_pydantic() -> None:
 
 def test_empty_body_falls_back_to_http_status_phrase() -> None:
     exc = _make_http_error(503, body="")
-    exc.response.reason = None
+    assert exc.response is not None
+    exc.response.reason = None  # ty: ignore[invalid-assignment]
 
     with pytest.raises(ServiceUnavailableError, match="ServiceUnavailableError: RestError: Service Unavailable"):
         _handle_non_200_response(exc, {})

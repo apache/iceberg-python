@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=redefined-outer-name,arguments-renamed,fixme
-import importlib
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,7 +56,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import DoubleType, FloatType, IntegerType, ListType, LongType, NestedField, StructType
 from tests.encryption.memory_kms import MemoryKeyManagementClient
@@ -235,6 +234,14 @@ def test_fetch_manifest_entry_with_filter(generated_manifest_entry_file: str) ->
         entry_filter=lambda e: e.data_file.partition[1] == 9999,
     )
     assert len(no_match) == 0
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [(ManifestEntryStatus.ADDED, True), (ManifestEntryStatus.EXISTING, True), (ManifestEntryStatus.DELETED, False)],
+)
+def test_manifest_entry_is_live(status: ManifestEntryStatus, expected: bool) -> None:
+    assert ManifestEntry.from_args(status=status).is_live() is expected
 
 
 def test_fetch_manifest_entry_inherits_first_row_id(tmp_path: Path) -> None:
@@ -1446,6 +1453,25 @@ def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None
             assert summaries == [expected], (field_type, values)
 
 
+def test_construct_partition_summaries_void_non_primitive() -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "x", IntegerType(), required=False)), required=False))
+    void_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="s_null"))
+
+    assert construct_partition_summaries(void_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    assert construct_partition_summaries(void_spec, schema, [Record(None)]) == [
+        PartitionFieldSummary.from_args(contains_null=True, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+
+    identity_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="s"))
+    assert construct_partition_summaries(identity_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    with pytest.raises(ValueError, match="Expected a primitive type for the partition field"):
+        construct_partition_summaries(identity_spec, schema, [Record(None)])
+
+
 def test_inherit_from_manifest_snapshot_id() -> None:
     entry = ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
@@ -1553,53 +1579,45 @@ def test_clear_manifest_cache() -> None:
 def test_manifest_cache_can_be_disabled_with_size_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that manifest-cache-size=0 disables caching."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "0")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 0
+    assert manifest_module._manifest_cache.maxsize == 0
+    assert len(manifest_module._manifest_cache) == 0
+
+    io = PyArrowFileIO()
+
+    with TemporaryDirectory() as tmp_dir:
+        list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
+
+        manifests_first_call = manifest_module._manifests(io, list_path)
+        manifests_second_call = manifest_module._manifests(io, list_path)
+
         assert len(manifest_module._manifest_cache) == 0
-
-        io = PyArrowFileIO()
-
-        with TemporaryDirectory() as tmp_dir:
-            list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
-
-            manifests_first_call = manifest_module._manifests(io, list_path)
-            manifests_second_call = manifest_module._manifests(io, list_path)
-
-            assert len(manifest_module._manifest_cache) == 0
-            assert manifests_first_call[0] is not manifests_second_call[0]
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert manifests_first_call[0] is not manifests_second_call[0]
 
 
 def test_manifest_cache_respects_positive_env_size(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a positive manifest-cache-size enables a bounded cache."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "1")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 1
+    assert manifest_module._manifest_cache.maxsize == 1
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
 
-            manifests_first_call = manifest_module._manifests(io, first_list_path)
-            manifests_second_call = manifest_module._manifests(io, first_list_path)
+        manifests_first_call = manifest_module._manifests(io, first_list_path)
+        manifests_second_call = manifest_module._manifests(io, first_list_path)
 
-            assert manifests_first_call[0] is manifests_second_call[0]
-            assert len(manifest_module._manifest_cache) == 1
+        assert manifests_first_call[0] is manifests_second_call[0]
+        assert len(manifest_module._manifest_cache) == 1
 
-            manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, second_list_path)
 
-            assert len(manifest_module._manifest_cache) == 1
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 1
 
 
 def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1610,50 +1628,38 @@ def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.M
 
     monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
     monkeypatch.setenv("PYICEBERG_HOME", str(config_dir))
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 2
+    assert manifest_module._manifest_cache.maxsize == 2
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
-            third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+        third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
 
-            manifest_module._manifests(io, first_list_path)
-            manifest_module._manifests(io, second_list_path)
-            manifest_module._manifests(io, third_list_path)
+        manifest_module._manifests(io, first_list_path)
+        manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, third_list_path)
 
-            assert len(manifest_module._manifest_cache) == 2
-    finally:
-        monkeypatch.delenv("PYICEBERG_HOME", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 2
 
 
 def test_invalid_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that invalid manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "not-an-int")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
+        manifest_module._ManifestCache()
 
 
 def test_negative_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that negative manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "-1")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
+        manifest_module._ManifestCache()
 
 
 @pytest.mark.parametrize("content", [ManifestContent.DATA, ManifestContent.DELETES])

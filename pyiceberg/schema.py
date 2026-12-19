@@ -23,13 +23,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property, partial, singledispatch
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Generic,
-    Literal,
-    TypeVar,
-)
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
 from pydantic import Field, PrivateAttr, model_validator
 
@@ -159,9 +153,22 @@ class Schema(IcebergBaseModel):
     def _lazy_name_to_id_lower(self) -> dict[str, int]:
         """Return an index of lower-case field names to field IDs.
 
+        Raises:
+            ValueError: When two fields have names that differ only by case.
+
         This is calculated once when called for the first time. Subsequent calls to this method will use a cached index.
         """
-        return {name.lower(): field_id for name, field_id in self._name_to_id.items()}
+        index: dict[str, int] = {}
+        for name, field_id in self._name_to_id.items():
+            lower_name = name.lower()
+            # Names that map to the same field ID (for example, short names of list element structs) are not collisions
+            if lower_name in index and index[lower_name] != field_id:
+                raise ValueError(
+                    f"Cannot build lower case index: {self._lazy_id_to_name[index[lower_name]]} and "
+                    f"{self._lazy_id_to_name[field_id]} collide"
+                )
+            index[lower_name] = field_id
+        return index
 
     @cached_property
     def _lazy_id_to_name(self) -> dict[int, str]:
@@ -197,7 +204,8 @@ class Schema(IcebergBaseModel):
             case_sensitive (bool, optional): Whether to perform a case-sensitive lookup using a field name. Defaults to True.
 
         Raises:
-            ValueError: When the value cannot be found.
+            ValueError: When the value cannot be found, or when case_sensitive is False and two fields have names
+                that differ only by case.
 
         Returns:
             NestedField: The matched NestedField.
@@ -207,13 +215,25 @@ class Schema(IcebergBaseModel):
                 raise ValueError(f"Could not find field with id: {name_or_id}")
             return self._lazy_id_to_field[name_or_id]
 
+        field = self._find_field_or_none(name_or_id, case_sensitive)
+        if field is None:
+            raise ValueError(f"Could not find field with name {name_or_id}, case_sensitive={case_sensitive}")
+
+        return field
+
+    def _find_field_or_none(self, name: str, case_sensitive: bool) -> NestedField | None:
+        """Return the field with the given name, or None when no field has that name.
+
+        Raises:
+            ValueError: When case_sensitive is False and two fields have names that differ only by case.
+        """
         if case_sensitive:
-            field_id = self._name_to_id.get(name_or_id)
+            field_id = self._name_to_id.get(name)
         else:
-            field_id = self._lazy_name_to_id_lower.get(name_or_id.lower())
+            field_id = self._lazy_name_to_id_lower.get(name.lower())
 
         if field_id is None:
-            raise ValueError(f"Could not find field with name {name_or_id}, case_sensitive={case_sensitive}")
+            return None
 
         return self._lazy_id_to_field[field_id]
 
@@ -308,7 +328,8 @@ class Schema(IcebergBaseModel):
             Schema: A new schema with pruned columns.
 
         Raises:
-            ValueError: If a column is selected that doesn't exist.
+            ValueError: If a column is selected that doesn't exist, or when case_sensitive is False and two fields
+                have names that differ only by case.
         """
         try:
             if case_sensitive:
@@ -375,6 +396,11 @@ class Schema(IcebergBaseModel):
             if format_version < field.field_type.minimum_format_version():
                 raise ValueError(
                     f"{field.field_type} is only supported in {field.field_type.minimum_format_version()} or higher. "
+                    f"Current format version is: {format_version}"
+                )
+            if format_version < 3 and field.initial_default is not None:
+                raise ValueError(
+                    f"Non-null initial-default for {field.name} is only supported in 3 or higher. "
                     f"Current format version is: {format_version}"
                 )
 
@@ -1310,12 +1336,23 @@ def build_position_accessors(schema_or_type: Schema | IcebergType) -> dict[int, 
     return visit(schema_or_type, _BuildPositionAccessors())
 
 
-def assign_fresh_schema_ids(schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None) -> Schema:
+@overload
+def assign_fresh_schema_ids(schema_or_type: Schema, next_id: Callable[[], int] | None = None) -> Schema: ...
+
+
+@overload
+def assign_fresh_schema_ids(schema_or_type: IcebergType, next_id: Callable[[], int] | None = None) -> IcebergType: ...
+
+
+def assign_fresh_schema_ids(
+    schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None
+) -> Schema | IcebergType:
     """Traverses the schema, and sets new IDs."""
     return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id))
 
 
-class _SetFreshIDs(PreOrderSchemaVisitor[IcebergType]):
+# The result type depends on the kind of node that is visited
+class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
     """Traverses the schema and assigns monotonically increasing ids."""
 
     old_id_to_new_id: dict[int, int]
@@ -1468,7 +1505,7 @@ class _SanitizeColumnsVisitor(SchemaVisitor[IcebergType | None]):
         )
 
     def struct(self, struct: StructType, field_results: builtins.list[IcebergType | None]) -> IcebergType | None:
-        return StructType(*[field for field in field_results if field is not None])
+        return StructType(*[cast(NestedField, field) for field in field_results if field is not None])
 
     def list(self, list_type: ListType, element_result: IcebergType | None) -> IcebergType | None:
         return ListType(element_id=list_type.element_id, element_type=element_result, element_required=list_type.element_required)
@@ -1495,13 +1532,23 @@ def prune_columns(schema: Schema, selected: set[int], select_full_types: bool = 
         select_full_types: Return the full struct when a subset is recorded
 
     Returns:
-        The pruned schema.
+        The pruned schema. Identifier fields that are pruned away are dropped
+        from ``identifier_field_ids``, so the pruned schema may no longer
+        identify rows.
     """
     result = visit(schema.as_struct(), _PruneColumnsVisitor(selected, select_full_types))
+    pruned = result or StructType()
+    if schema.identifier_field_ids:
+        retained_field_ids = index_by_id(pruned)
+        identifier_field_ids = list(
+            dict.fromkeys(field_id for field_id in schema.identifier_field_ids if field_id in retained_field_ids)
+        )
+    else:
+        identifier_field_ids = []
     return Schema(
-        *(result or StructType()).fields,
+        *pruned.fields,
         schema_id=schema.schema_id,
-        identifier_field_ids=list(selected.intersection(schema.identifier_field_ids)),
+        identifier_field_ids=identifier_field_ids,
     )
 
 
@@ -1609,13 +1656,11 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
 
     @staticmethod
     def _project_selected_struct(projected_field: IcebergType | None) -> StructType:
-        if projected_field and not isinstance(projected_field, StructType):
-            raise ValueError("Expected a struct")
-
         if projected_field is None:
             return StructType()
-        else:
-            return projected_field
+        if not isinstance(projected_field, StructType):
+            raise ValueError("Expected a struct")
+        return projected_field
 
     @staticmethod
     def _project_list(list_type: ListType, element_result: IcebergType) -> ListType:
@@ -1678,6 +1723,8 @@ def _(file_type: FloatType, read_type: IcebergType) -> IcebergType:
 @promote.register(StringType)
 def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, BinaryType):
+        # Not a valid promotion in the spec, but allowed on purpose: strings and binary are both stored as bytes, so one
+        # can be read as the other. See https://github.com/apache/iceberg/pull/5151. Schema updates use this rule too.
         return read_type
     else:
         raise ResolveError(f"Cannot promote an string to {read_type}")
@@ -1686,6 +1733,7 @@ def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
 @promote.register(BinaryType)
 def _(file_type: BinaryType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, StringType):
+        # Not a valid promotion in the spec, but allowed on purpose, see string -> binary above
         return read_type
     else:
         raise ResolveError(f"Cannot promote an binary to {read_type}")
@@ -1705,7 +1753,9 @@ def _(file_type: DecimalType, read_type: IcebergType) -> IcebergType:
 @promote.register(FixedType)
 def _(file_type: FixedType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, UUIDType) and len(file_type) == 16:
-        # Since pyarrow reads parquet UUID as fixed 16-byte binary, the promotion is needed to ensure read compatibility
+        # Not a valid promotion in the spec, but allowed on purpose: older PyArrow versions had no UUID type and read
+        # Parquet UUIDs as fixed 16-byte binary. This keeps such columns readable as UUID, and lets update_column()
+        # turn them into UUID.
         return read_type
     else:
         raise ResolveError(f"Cannot promote {file_type} to {read_type}")
