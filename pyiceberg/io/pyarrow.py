@@ -414,16 +414,15 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
-def _file_system_path(uri: ParseResult) -> str:
-    """Return the path of a file system URI, including what urlparse splits off as query and fragment.
+def _file_system_path(location: str, uri: ParseResult) -> str:
+    """Return the path of a file system location, including what urlparse splits off as query and fragment.
 
-    Like Java's HadoopFileIO, "?" and "#" are part of a file or HDFS path, for example in a table named "a#b".
+    Like Java's HadoopFileIO, "?" and "#" are part of a file or HDFS path, for example in a table named "a#b". The path
+    is taken from the location itself, since the ParseResult does not record an empty query or fragment.
     """
-    path = uri.path
-    if uri.query:
-        path += f"?{uri.query}"
-    if uri.fragment:
-        path += f"#{uri.fragment}"
+    path = location[len(uri.scheme) + 1 :]
+    if path.startswith("//"):
+        path = path[2 + len(uri.netloc) :]
     return path
 
 
@@ -463,7 +462,7 @@ class PyArrowFileIO(FileIO):
             default_netloc = properties.get("DEFAULT_NETLOC", "")
             return default_scheme, default_netloc, os.path.abspath(location)
         elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, _file_system_path(uri)
+            return uri.scheme, uri.netloc, _file_system_path(location, uri)
         elif uri.scheme in ADLS_SCHEMES and uri.username:
             # Azure locations are <container>@<account>.<host>/<path>. The account is
             # configured on the AzureFileSystem itself, which expects paths of the form
@@ -471,9 +470,9 @@ class PyArrowFileIO(FileIO):
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
         elif uri.scheme == "file" and _is_local_path(uri.path[1:]):
             # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
-            return uri.scheme, uri.netloc, _file_system_path(uri)[1:]
+            return uri.scheme, uri.netloc, _file_system_path(location, uri)[1:]
         elif uri.scheme == "file":
-            return uri.scheme, uri.netloc, f"{uri.netloc}{_file_system_path(uri)}"
+            return uri.scheme, uri.netloc, f"{uri.netloc}{_file_system_path(location, uri)}"
         else:
             return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
