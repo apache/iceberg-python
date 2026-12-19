@@ -56,14 +56,26 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
     ManifestFile,
 )
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.partitioning import (
+    PARTITION_FIELD_ID_START,
+    UNPARTITIONED_PARTITION_SPEC,
+    PartitionField,
+    PartitionKey,
+    PartitionSpec,
+    assign_fresh_partition_spec_ids,
+)
+from pyiceberg.schema import Schema, assign_fresh_schema_ids_for_replace
 from pyiceberg.table.delete_file_index import DeleteFileIndex
 from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.maintenance import MaintenanceTable
-from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
+from pyiceberg.table.metadata import (
+    INITIAL_SEQUENCE_NUMBER,
+    SUPPORTED_TABLE_FORMAT_VERSION,
+    TableMetadata,
+    _check_properties_format_version_compatibility,
+)
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
@@ -75,17 +87,20 @@ from pyiceberg.table.snapshots import (
     is_ancestor_of,
     is_parent_ancestor_of,
 )
-from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder, assign_fresh_sort_order_ids
 from pyiceberg.table.update import (
     AddPartitionSpecUpdate,
     AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
+    AssertLastAssignedFieldId,
+    AssertLastAssignedPartitionId,
     AssertRefSnapshotId,
     AssertTableUUID,
     AssignUUIDUpdate,
     RemovePropertiesUpdate,
+    RemoveSnapshotRefUpdate,
     SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
     SetDefaultSpecUpdate,
@@ -1442,6 +1457,149 @@ class CreateTableTransaction(Transaction):
                 updates=self._updates,
                 requirements=(AssertCreate(),),
             )
+
+        self._updates = ()
+        self._requirements = ()
+
+        return self._table
+
+
+class ReplaceTableTransaction(Transaction):
+    """A transaction that atomically replaces the definition and data of an existing table.
+
+    Mirrors Java's TableMetadata.buildReplacement: the UUID, snapshots and history are kept, the main
+    branch is removed, field IDs are reused by name, and properties are merged into the existing ones.
+    """
+
+    def __init__(
+        self,
+        table: Table,
+        schema: Schema,
+        location: str | None = None,
+        partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
+        sort_order: SortOrder = UNSORTED_SORT_ORDER,
+        properties: Properties = EMPTY_DICT,
+    ):
+        super().__init__(table, autocommit=False)
+        base = table.metadata
+        properties = dict(properties)
+        format_version = int(properties.pop(TableProperties.FORMAT_VERSION, base.format_version))
+        if format_version < base.format_version:
+            raise ValueError(f"Cannot downgrade v{base.format_version} table to v{format_version}")
+        if format_version > base.format_version and format_version > SUPPORTED_TABLE_FORMAT_VERSION:
+            raise ValueError(f"Unsupported table format version: {format_version}")
+        if base.format_version == 1 and not base.spec().is_unpartitioned():
+            # TODO: support Java's v1 path, which keeps the current partition fields (as void transforms if dropped)
+            raise ValueError(
+                "Replacing a partitioned v1 table is not supported, upgrade it to format version 2 before the replace"
+            )
+        if format_version == 1 and not partition_spec.is_unpartitioned():
+            raise ValueError("Partitioning a v1 table in a replace is not supported, set format-version to 2")
+        schema.check_format_version_compatibility(format_version)
+        _check_properties_format_version_compatibility(properties, format_version)
+
+        fresh_schema = assign_fresh_schema_ids_for_replace(schema, base.schema(), base.last_column_id)
+        fresh_spec = assign_fresh_partition_spec_ids(partition_spec, schema, fresh_schema)
+        fresh_sort_order = assign_fresh_sort_order_ids(sort_order, schema, fresh_schema)
+
+        if format_version > base.format_version:
+            self._updates += (UpgradeFormatVersionUpdate(format_version=format_version),)
+        # Unlike Java, also sent when there is no main yet, so a concurrent first append does not survive the replace.
+        # Removing a missing ref is a no-op.
+        self._updates += (RemoveSnapshotRefUpdate(ref_name=MAIN_BRANCH),)
+
+        # Reuse partition field IDs by (source, transform), new fields get IDs above last_partition_id. Like Java, a v1
+        # table only reuses the IDs of its current spec, since its historical specs can share IDs
+        reused_specs = base.partition_specs if base.format_version > 1 else [base.spec()]
+        existing_fields = sorted((f for s in reused_specs for f in s.fields), key=lambda f: f.field_id)
+        field_ids = {(f.source_id, str(f.transform)): f.field_id for f in existing_fields}  # highest ID wins, like Java
+        next_field_id = itertools.count((base.last_partition_id or PARTITION_FIELD_ID_START - 1) + 1)
+        reused_fields: list[PartitionField] = []
+        for f in fresh_spec.fields:
+            field_id = field_ids.get((f.source_id, str(f.transform)))
+            # Specs of a table upgraded from v1 can share IDs, so two fields could otherwise get the same one
+            if field_id is None or any(r.field_id == field_id for r in reused_fields):
+                field_id = next(next_field_id)
+            reused_fields.append(PartitionField(source_id=f.source_id, field_id=field_id, transform=f.transform, name=f.name))
+        fresh_spec = PartitionSpec(*reused_fields)
+
+        # Reuse an existing schema, spec or sort order when identical, otherwise add it and make it the default
+        if (schema_id := next((s.schema_id for s in base.schemas if s == fresh_schema), None)) is not None:
+            self._updates += (SetCurrentSchemaUpdate(schema_id=schema_id),)
+        else:
+            new_schema_id = max(s.schema_id for s in base.schemas) + 1
+            self._updates += (
+                AddSchemaUpdate(schema_=fresh_schema.model_copy(update={"schema_id": new_schema_id})),
+                SetCurrentSchemaUpdate(schema_id=-1),
+            )
+
+        if (spec_id := next((s.spec_id for s in base.partition_specs if s.fields == fresh_spec.fields), None)) is not None:
+            self._updates += (SetDefaultSpecUpdate(spec_id=spec_id),)
+        else:
+            new_spec_id = max(s.spec_id for s in base.partition_specs) + 1
+            self._updates += (
+                AddPartitionSpecUpdate(spec=PartitionSpec(*fresh_spec.fields, spec_id=new_spec_id)),
+                SetDefaultSpecUpdate(spec_id=-1),
+            )
+
+        if (order_id := next((o.order_id for o in base.sort_orders if o.fields == fresh_sort_order.fields), None)) is not None:
+            self._updates += (SetDefaultSortOrderUpdate(sort_order_id=order_id),)
+        elif fresh_sort_order.is_unsorted:
+            # The unsorted order always has ID 0
+            self._updates += (AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER), SetDefaultSortOrderUpdate(sort_order_id=0))
+        else:
+            new_order_id = max(o.order_id for o in base.sort_orders) + 1
+            self._updates += (
+                AddSortOrderUpdate(sort_order=SortOrder(*fresh_sort_order.fields, order_id=new_order_id)),
+                SetDefaultSortOrderUpdate(sort_order_id=-1),
+            )
+
+        if location and location.rstrip("/") != base.location:
+            self._updates += (SetLocationUpdate(location=location.rstrip("/")),)
+        if properties:
+            self._updates += (SetPropertiesUpdate(updates=properties),)
+
+    def commit_transaction(self) -> Table:
+        """Commit the replacement to the catalog.
+
+        Like Java's UpdateRequirements.forReplaceTable, the current schema, spec and sort order are overwritten
+        regardless of concurrent changes; the table identity and, when new IDs are assigned, the last assigned IDs
+        are asserted.
+
+        Unlike Java, each branch written in the transaction is also asserted (main, when data is written), so a
+        concurrent commit to it fails the replace instead of being dropped from the branch.
+
+        Returns:
+            The table with the updates applied.
+        """
+        if self._failed:
+            raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
+        if len(self._updates) > 0:
+            base = self._table.metadata
+            requirements: tuple[TableRequirement, ...] = (AssertTableUUID(uuid=base.table_uuid),)
+            # Like Java, the last assigned IDs are only asserted when new ones may be assigned
+            if any(isinstance(u, AddSchemaUpdate) for u in self._updates):
+                requirements += (AssertLastAssignedFieldId(last_assigned_field_id=base.last_column_id),)
+            if any(isinstance(u, AddPartitionSpecUpdate) for u in self._updates):
+                requirements += (AssertLastAssignedPartitionId(last_assigned_partition_id=base.last_partition_id),)
+            for branch in {p._target_branch for p in self._snapshot_producers if p._target_branch is not None}:
+                ref = base.refs.get(branch)
+                requirements += (AssertRefSnapshotId(ref=branch, snapshot_id=ref.snapshot_id if ref else None),)
+            try:
+                try:
+                    self._table._do_commit(updates=self._updates, requirements=requirements)  # pylint: disable=W0212
+                except (CommitFailedException, ValueError):
+                    # Same as Transaction.commit_transaction: only delete the written files when the commit did not land.
+                    # A ValueError comes from a concurrent commit that took the ID of an added schema, spec or sort order
+                    if not (self._snapshot_producers and self._attempt_landed()):
+                        for producer in self._snapshot_producers:
+                            producer._clean_all_uncommitted()
+                        raise
+            except Exception:
+                self._failed = True
+                raise
+
+            self._snapshot_producers = []
 
         self._updates = ()
         self._requirements = ()
