@@ -64,13 +64,13 @@ class BinaryDecoder(ABC):
         datum = (n >> 1) ^ -(n & 1)
         return datum
 
-    def read_ints(self, n: int) -> tuple[int, ...]:
+    def read_ints(self, count: int) -> tuple[int, ...]:
         """Read a list of integers."""
-        return tuple(self.read_int() for _ in range(n))
+        return tuple(self.read_int() for _ in range(count))
 
-    def read_int_bytes_dict(self, n: int, dest: dict[int, bytes]) -> None:
+    def read_int_bytes_dict(self, count: int, dest: dict[int, bytes]) -> None:
         """Read a dictionary of integers for keys and bytes for values into a destination dictionary."""
-        for _ in range(n):
+        for _ in range(count):
             k = self.read_int()
             v = self.read_bytes()
             dest[k] = v
@@ -131,7 +131,7 @@ class StreamingBinaryDecoder(BinaryDecoder):
     """Decodes bytes into Python physical primitives."""
 
     __slots__ = "_input_stream"
-    _input_stream: InputStream
+    _input_stream: InputStream | io.BytesIO
 
     def __init__(self, input_stream: bytes | InputStream) -> None:
         """Reader is a Python object on which we can call read, seek, and tell."""

@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import math
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Generic,
     Literal,
@@ -35,9 +36,11 @@ from typing import (
 )
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, RootModel
+from pydantic import BaseModel, BeforeValidator, ConfigDict, RootModel
 
 if TYPE_CHECKING:
+    from pydantic.main import IncEx
+
     from pyiceberg.expressions.literals import Literal as IcebergLiteral
     from pyiceberg.types import StructType
 
@@ -142,23 +145,24 @@ class IcebergBaseModel(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, frozen=True)
 
-    def _exclude_private_properties(self, exclude: set[str] | None = None) -> set[str]:
+    def _exclude_private_properties(self, exclude: IncEx | None = None) -> Any:
         # A small trick to exclude private properties. Properties are serialized by pydantic,
         # regardless if they start with an underscore.
         # This will look at the dict, and find the fields and exclude them
-        return set.union(
-            {field for field in self.__dict__ if field.startswith("_") and not field == "__root__"}, exclude or set()
-        )
+        private = {field for field in self.__dict__ if field.startswith("_") and not field == "__root__"}
+        if isinstance(exclude, Mapping):
+            return {**exclude, **dict.fromkeys(private, True)}
+        return private.union(exclude or set())
 
     def model_dump(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
+        self, exclude_none: bool = True, exclude: IncEx | None = None, by_alias: bool | None = True, **kwargs: Any
     ) -> dict[str, Any]:
         return super().model_dump(
             exclude_none=exclude_none, exclude=self._exclude_private_properties(exclude), by_alias=by_alias, **kwargs
         )
 
     def model_dump_json(
-        self, exclude_none: bool = True, exclude: set[str] | None = None, by_alias: bool = True, **kwargs: Any
+        self, exclude_none: bool = True, exclude: IncEx | None = None, by_alias: bool | None = True, **kwargs: Any
     ) -> str:
         return super().model_dump_json(
             exclude_none=exclude_none, exclude=self._exclude_private_properties(exclude), by_alias=by_alias, **kwargs
@@ -166,6 +170,15 @@ class IcebergBaseModel(BaseModel):
 
 
 T = TypeVar("T")
+
+
+def _empty_if_none(factory: Callable[[], Any]) -> BeforeValidator:
+    return BeforeValidator(lambda v: factory() if v is None else v)
+
+
+# A JSON null is read as an empty list / map, like Java's `hasNonNull`
+NullableList = Annotated[list[T], _empty_if_none(list)]
+NullableProperties = Annotated[Properties, _empty_if_none(dict)]
 
 
 class IcebergRootModel(RootModel[T], Generic[T]):
@@ -203,7 +216,9 @@ class Record(StructProtocol):
         field_names = {field.name for field in struct.fields}
         if unknown_fields := arguments.keys() - field_names:
             raise TypeError(f"Unexpected {cls.__name__} fields: {', '.join(sorted(unknown_fields))}")
-        return cls(*[arguments[field.name] if field.name in arguments else field.initial_default for field in struct.fields])
+        return cls(
+            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields]
+        )
 
     def __init__(self, *data: Any) -> None:
         self._data = list(data)

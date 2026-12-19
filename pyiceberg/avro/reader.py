@@ -93,7 +93,7 @@ class Reader(Singleton):
 
 
 class NoneReader(Reader):
-    def read(self, _: BinaryDecoder) -> None:
+    def read(self, decoder: BinaryDecoder) -> None:
         return None
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -107,7 +107,7 @@ class DefaultReader(Reader):
     def __init__(self, default_value: Any) -> None:
         self.default_value = default_value
 
-    def read(self, _: BinaryDecoder) -> Any:
+    def read(self, decoder: BinaryDecoder) -> Any:
         return self.default_value
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -432,6 +432,7 @@ class MapReader(Reader):
         else:
             self._is_int_int = False
             self._is_int_bytes = False
+        if not (self._is_int_int or self._is_int_bytes):
             self._key_reader = self.key.read
             self._value_reader = self.value.read
         self._hash = hash((self.key, self.value))

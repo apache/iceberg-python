@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -129,7 +129,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
     import ray
     from duckdb import DuckDBPyConnection
-    from pyiceberg_core.datafusion import IcebergDataFusionTable
 
     from pyiceberg.catalog import Catalog
     from pyiceberg.catalog.rest.scan_planning import RESTContentFile, RESTDeleteFile, RESTFileScanTask
@@ -182,6 +181,12 @@ class TableProperties:
     PARQUET_BLOOM_FILTER_MAX_BYTES_DEFAULT = 1024 * 1024
 
     PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX = "write.parquet.bloom-filter-enabled.column"
+    PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX = "write.parquet.bloom-filter-fpp.column"
+    PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX = "write.parquet.bloom-filter-ndv.column"
+    PARQUET_COLUMN_STATS_ENABLED_PREFIX = "write.parquet.stats-enabled.column"
+    PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX = "write.parquet.compression-codec.column"
+    PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX = "write.parquet.compression-level.column"
+    PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX = "write.parquet.dict-encoding-enabled.column"
 
     WRITE_TARGET_FILE_SIZE_BYTES = "write.target-file-size-bytes"
     WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT = 512 * 1024 * 1024  # 512 MB
@@ -189,10 +194,27 @@ class TableProperties:
     WRITE_AVRO_COMPRESSION = "write.avro.compression-codec"
     WRITE_AVRO_COMPRESSION_DEFAULT = "gzip"
 
+    MANIFEST_COMPRESSION = "write.manifest.compression-codec"
+    MANIFEST_COMPRESSION_DEFAULT = "gzip"
+
     DEFAULT_WRITE_METRICS_MODE = "write.metadata.metrics.default"
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
     METRICS_MODE_COLUMN_CONF_PREFIX = "write.metadata.metrics.column"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS = "write.metadata.metrics.max-inferred-column-defaults"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT = 100
+
+    # Prefixes of the properties keyed by column name, renamed or removed when the column is renamed or dropped
+    COLUMN_PROPERTY_PREFIXES = (
+        METRICS_MODE_COLUMN_CONF_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX,
+        PARQUET_COLUMN_STATS_ENABLED_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX,
+        PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX,
+    )
 
     WRITE_PARTITION_SUMMARY_LIMIT = "write.summary.partition-limit"
     WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT = 0
@@ -241,6 +263,9 @@ class TableProperties:
 
     METADATA_DELETE_AFTER_COMMIT_ENABLED = "write.metadata.delete-after-commit.enabled"
     METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT = False
+
+    GC_ENABLED = "gc.enabled"
+    GC_ENABLED_DEFAULT = True
 
     MAX_SNAPSHOT_AGE_MS = "history.expire.max-snapshot-age-ms"
     MAX_SNAPSHOT_AGE_MS_DEFAULT = 5 * 24 * 60 * 60 * 1000  # 5 days
@@ -682,7 +707,7 @@ class Transaction:
         append_snapshot_commit_uuid = uuid.uuid4()
         data_files: list[DataFile] = list(
             _dataframe_to_data_files(
-                table_metadata=self._table.metadata, write_uuid=append_snapshot_commit_uuid, df=df, io=self._table.io
+                table_metadata=self.table_metadata, write_uuid=append_snapshot_commit_uuid, df=df, io=self._table.io
             )
         )
 
@@ -821,8 +846,6 @@ class Transaction:
             case_sensitive: A bool determine if the provided `delete_filter` is case-sensitive
             branch: Branch Reference to run the delete operation
         """
-        from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
-
         if (
             self.table_metadata.properties.get(TableProperties.DELETE_MODE, TableProperties.DELETE_MODE_DEFAULT)
             == TableProperties.DELETE_MODE_MERGE_ON_READ
@@ -839,6 +862,8 @@ class Transaction:
 
         # Check if there are any files that require an actual rewrite of a data file
         if delete_snapshot.rewrites_needed is True:
+            from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
+
             bound_delete_filter = bind(self.table_metadata.schema(), delete_filter, case_sensitive)
             preserve_row_filter = _expression_to_complementary_pyarrow(bound_delete_filter, self.table_metadata.schema())
 
@@ -958,6 +983,7 @@ class Transaction:
         """
         try:
             import pyarrow as pa  # noqa: F401
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -1036,7 +1062,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1058,8 +1085,8 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_referenced_data_files(self, file_paths: list[str], branch: str | None = MAIN_BRANCH) -> list[str]:
-        """Return file_paths already referenced by data files in the current snapshot."""
+    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
+        """Return the live data files in a branch whose paths are in `file_paths`."""
         snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
@@ -1078,7 +1105,7 @@ class Transaction:
                 [(io, manifest, path_filter, lambda _: True) for manifest in data_manifests],
             )
         )
-        return [entry.data_file.file_path for entry in entries]
+        return [entry.data_file for entry in entries]
 
     def add_files(
         self,
@@ -1097,25 +1124,27 @@ class Transaction:
             FileNotFoundError: If the file does not exist.
             ValueError: Raises a ValueError given file_paths contains duplicate files
             ValueError: Raises a ValueError given file_paths already referenced by table
+            ValueError: Raises a ValueError given a file whose columns cannot be resolved unambiguously or are incompatible
+                with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("File paths must be unique")
 
         if check_duplicate_files:
-            referenced_files = self._find_referenced_data_files(file_paths, branch)
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
         if self.table_metadata.name_mapping() is None:
             self.set_properties(
-                **{TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
+                {TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
             )
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
             if check_duplicate_files:
 
                 def validate_duplicate_files() -> None:
-                    referenced_files = self._find_referenced_data_files(file_paths, branch)
+                    referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
                     if referenced_files:
                         raise ValidationException(
                             f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}"
@@ -1127,6 +1156,41 @@ class Transaction:
             )
             for data_file in data_files:
                 append_files.append_data_file(data_file)
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Remove data files from the table transaction.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        if not file_paths:
+            return
+
+        if len(file_paths) != len(set(file_paths)):
+            raise ValueError("File paths must be unique")
+
+        if branch is not None and branch not in self.table_metadata.refs:
+            raise ValueError(f"Branch does not exist: {branch}")
+
+        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
+
+        missing = set(file_paths) - data_files.keys()
+        if missing:
+            raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
+
+        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(set(data_files.values())):
+            pass
 
     def update_spec(self) -> UpdateSpec:
         """Create a new UpdateSpec to update the partitioning of the table.
@@ -1170,28 +1234,26 @@ class Transaction:
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
-                    properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-                ),
+                property_as_int(properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT),
             )
             # All retry properties are clamped to non-negative values: a negative wait
             # would raise ValueError from time.sleep mid-retry and mask the original
             # CommitFailedException.
             min_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MIN_RETRY_WAIT_MS, TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             max_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MAX_RETRY_WAIT_MS, TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             total_timeout_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT
                 ),
             )
@@ -1276,7 +1338,7 @@ class Transaction:
         return self._table
 
     def _attempt_landed(self) -> bool:
-        """Refresh the table and return whether the snapshots added by this transaction are present.
+        """Refresh the table and return whether a snapshot added by this transaction is present.
 
         Raises:
             CommitStateUnknownException: If the table cannot be refreshed, the outcome is unknown and
@@ -1289,10 +1351,10 @@ class Transaction:
                 f"Commit failed and the table could not be refreshed to check whether it landed: {e}"
             ) from e
 
+        # A commit adds all of its snapshots or none, so finding one is enough. Another writer may have
+        # expired the others, since no ref points at a snapshot once another is committed on top of it.
         added_snapshot_ids = {update.snapshot.snapshot_id for update in self._updates if isinstance(update, AddSnapshotUpdate)}
-        return bool(added_snapshot_ids) and all(
-            self._table.metadata.snapshot_by_id(snapshot_id) is not None for snapshot_id in added_snapshot_ids
-        )
+        return any(self._table.metadata.snapshot_by_id(snapshot_id) is not None for snapshot_id in added_snapshot_ids)
 
     def _cleanup_uncommitted_manifests(self) -> None:
         """Clean up manifests from failed retry attempts after a successful commit."""
@@ -1972,6 +2034,7 @@ class Table:
 
         Raises:
             FileNotFoundError: If the file does not exist.
+            ValueError: If the columns of a file cannot be resolved unambiguously or are incompatible with the table schema.
         """
         with self.transaction() as tx:
             tx.add_files(
@@ -1980,6 +2043,26 @@ class Table:
                 check_duplicate_files=check_duplicate_files,
                 branch=branch,
             )
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Shorthand API for removing data files from the table.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        with self.transaction() as tx:
+            tx.delete_files(file_paths=file_paths, snapshot_properties=snapshot_properties, branch=branch)
 
     def update_spec(self, case_sensitive: bool = True) -> UpdateSpec:
         return UpdateSpec(Transaction(self, autocommit=True), case_sensitive=case_sensitive)
@@ -2067,52 +2150,6 @@ class Table:
 
         return pl.scan_iceberg(self, **kwargs)
 
-    def __datafusion_table_provider__(self, session: Any | None = None) -> IcebergDataFusionTable:
-        """Return the DataFusion table provider PyCapsule interface.
-
-        To support DataFusion features such as push down filtering, this function will return a PyCapsule
-        interface that conforms to the FFI Table Provider required by DataFusion. From an end user perspective
-        you should not need to call this function directly. Instead you can use ``register_table`` in
-        the DataFusion SessionContext.
-
-        Returns:
-            A PyCapsule DataFusion TableProvider interface.
-
-        Example:
-            ```python
-            from datafusion import SessionContext
-            from pyiceberg.catalog import load_catalog
-            import pyarrow as pa
-            catalog = load_catalog("catalog", type="in-memory")
-            catalog.create_namespace_if_not_exists("default")
-            data = pa.table({"x": [1, 2, 3], "y": [4, 5, 6]})
-            iceberg_table = catalog.create_table("default.test", schema=data.schema)
-            iceberg_table.append(data)
-            ctx = SessionContext()
-            ctx.register_table("test", iceberg_table)
-            ctx.table("test").show()
-            ```
-            Results in
-            ```
-            DataFrame()
-            +---+---+
-            | x | y |
-            +---+---+
-            | 1 | 4 |
-            | 2 | 5 |
-            | 3 | 6 |
-            +---+---+
-            ```
-        """
-        from pyiceberg_core.datafusion import IcebergDataFusionTable
-
-        provider = IcebergDataFusionTable(
-            identifier=self.name(),
-            metadata_location=self.metadata_location,
-            file_io_properties=self.io.properties,
-        ).__datafusion_table_provider__
-        return provider(session)
-
 
 class StaticTable(Table):
     """Load a table directly from a metadata file (i.e., without using a catalog)."""
@@ -2130,9 +2167,11 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
-        if content.endswith(".metadata.json"):
+        content = lines[0] if lines else ""
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
             return f"{metadata_dir}/v{content}.metadata.json"
@@ -2141,7 +2180,7 @@ class StaticTable(Table):
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)
@@ -2592,18 +2631,17 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
     ).to_record_batches(tasks)
 
     if dictionary_columns:
-        # schema_to_pyarrow returns plain types, but ArrowScan yields dictionary-encoded
-        # batches for the requested columns. Peek at the first batch to pick up the actual
-        # dictionary field Arrow produced, rather than assuming an index type, and put the
-        # batch back on the stream. Without this, .cast(target_schema) would silently
-        # convert the dictionary arrays back to their plain value type and erase the encoding.
+        # Arrow determines the dictionary type; the projection owns field IDs and nullability.
         dict_col_set = set(dictionary_columns)
         first_batch = next(batches, None)
         if first_batch is not None:
             batches = chain([first_batch], batches)
             target_schema = pa.schema(
-                [first_batch.schema.field(field.name) if field.name in dict_col_set else field for field in target_schema],
-                metadata=target_schema.metadata,
+                [
+                    field.with_type(first_batch.schema.field(field.name).type) if field.name in dict_col_set else field
+                    for field in target_schema
+                ],
+                metadata=cast(dict[bytes | str, bytes | str] | None, target_schema.metadata),
             )
 
     return pa.RecordBatchReader.from_batches(target_schema, batches).cast(target_schema)
@@ -2655,11 +2693,15 @@ class DataScan(TableScan):
 
         # Metadata columns are not in the table schema, so the server cannot resolve them
         schema_fields, _ = split_selected_fields(self.table_metadata.schema(), self.selected_fields, self.case_sensitive)
+        has_row_filter = self.row_filter != ALWAYS_TRUE
         request = PlanTableScanRequest(
             snapshot_id=self.snapshot_id,
             select=list(schema_fields) if schema_fields != ("*",) else None,
-            filter=self.row_filter if self.row_filter != ALWAYS_TRUE else None,
+            filter=self.row_filter if has_row_filter else None,
             case_sensitive=self.case_sensitive,
+            # A server may plan only enough files to hold the limit. A row filter can remove rows from those
+            # files, so send the limit only when the scan has no row filter.
+            min_rows_requested=self.limit if not has_row_filter else None,
         )
 
         result = self.catalog._plan_scan_result(self.table_identifier, request)
@@ -2744,14 +2786,15 @@ class DataScan(TableScan):
         return reader.__arrow_c_stream__(requested_schema)
 
     def count(self) -> int:
-        from pyiceberg.io.pyarrow import ArrowScan
-
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
         # every task is a FileScanTask
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2759,17 +2802,20 @@ class DataScan(TableScan):
                 # Every File has a metadata stat that stores the file record count
                 res += task.file.record_count
             else:
+                from pyiceberg.io.pyarrow import ArrowScan
+
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                     row_filter_schema=self._scan_schema(),
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
+        return res if self.limit is None else min(res, self.limit)
 
 
 IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)
@@ -2900,28 +2946,46 @@ class IncrementalAppendScan(BaseScan):
             ),
         )
 
-    def to_arrow(self) -> pa.Table:
+    def to_arrow(self, dictionary_columns: tuple[str, ...] = ()) -> pa.Table:
         """Read an Arrow table eagerly from this IncrementalAppendScan.
 
         All rows will be loaded into memory at once.
 
+        Args:
+            dictionary_columns:
+                A tuple of column names that PyArrow should read as
+                dictionary-encoded (``pa.DictionaryArray``).  Dictionary
+                encoding can substantially reduce memory usage for columns
+                with low-cardinality repeated string values.
+                Only applies to Parquet files; silently ignored for ORC.
+
         Returns:
             pa.Table: Materialized Arrow Table from the Iceberg table's IncrementalAppendScan
         """
-        return _to_arrow_via_file_scan_tasks(self, self.projection(), self.plan_files())
+        return _to_arrow_via_file_scan_tasks(self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns)
 
-    def to_arrow_batch_reader(self) -> pa.RecordBatchReader:
+    def to_arrow_batch_reader(self, dictionary_columns: tuple[str, ...] = ()) -> pa.RecordBatchReader:
         """Return an Arrow RecordBatchReader from this IncrementalAppendScan.
 
         For large results, using a RecordBatchReader requires less memory than
         loading an Arrow Table for the same IncrementalAppendScan, because a
         RecordBatch is read one at a time.
 
+        Args:
+            dictionary_columns:
+                A tuple of column names that PyArrow should read as
+                dictionary-encoded (``pa.DictionaryArray``).  Dictionary
+                encoding can substantially reduce memory usage for columns
+                with low-cardinality repeated string values.
+                Only applies to Parquet files; silently ignored for ORC.
+
         Returns:
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
-        return _to_arrow_batch_reader_via_file_scan_tasks(self, self.projection(), self.plan_files())
+        return _to_arrow_batch_reader_via_file_scan_tasks(
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+        )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
         """Export this scan's result as an Arrow C stream (PyCapsule interface).

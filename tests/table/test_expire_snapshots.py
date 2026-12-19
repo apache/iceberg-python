@@ -15,16 +15,24 @@
 # specific language governing permissions and limitations
 # under the License.
 import threading
+import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
 
+from pyiceberg.exceptions import ValidationException
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
+
+
+def test_expire_snapshots_gc_disabled(table_v2: Table) -> None:
+    table_v2.metadata = table_v2.metadata.model_copy(update={"properties": {"gc.enabled": "false"}})
+    with pytest.raises(ValidationException, match="Cannot expire snapshots: GC is disabled"):
+        table_v2.maintenance.expire_snapshots()
 
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
@@ -82,7 +90,7 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -139,8 +147,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
                 "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
             ],
         }
     )
@@ -175,6 +183,34 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     assert remove_update.snapshot_ids == []
 
 
+def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that older_than reads a naive datetime, as datetime.now() returns it, in the local time zone."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is not available on Windows")
+    EXPIRE_SNAPSHOT = 3051729675574597004
+    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot_ms = 1515100955770
+
+    table_v2.metadata = table_v2.metadata.model_copy(
+        update={"refs": {"main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch")}}
+    )
+
+    # A zone east of UTC, so reading local time as UTC moves the cutoff nine hours earlier
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        local_snapshot_time = datetime.fromtimestamp(expire_snapshot_ms / 1000)
+        for cutoff, expected in (
+            (local_snapshot_time - timedelta(minutes=1), set()),
+            (local_snapshot_time + timedelta(minutes=1), {EXPIRE_SNAPSHOT}),
+        ):
+            expire = table_v2.maintenance.expire_snapshots().older_than(cutoff)
+            assert expire._snapshot_ids_to_expire == expected
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
 def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     """Test that multiple unprotected snapshots can be expired by IDs."""
     EXPIRE_SNAPSHOT_1 = 3051729675574597004
@@ -182,7 +218,7 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     KEEP_SNAPSHOT = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [KEEP_SNAPSHOT]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -232,8 +268,8 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
 def test_thread_safety_fix() -> None:
     """Test that ExpireSnapshots instances have isolated state."""
     # Create two ExpireSnapshots instances
-    expire1 = ExpireSnapshots(Mock())
-    expire2 = ExpireSnapshots(Mock())
+    expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
+    expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
 
     # Verify they have separate snapshot sets (this was the bug!)
     # Before fix: both would have the same id (shared class attribute)
@@ -256,12 +292,12 @@ def test_concurrent_operations() -> None:
     results: dict[str, set[int]] = {"expire1_snapshots": set(), "expire2_snapshots": set()}
 
     def worker1() -> None:
-        expire1 = ExpireSnapshots(Mock())
+        expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire1._snapshot_ids_to_expire.update([1001, 1002, 1003])
         results["expire1_snapshots"] = expire1._snapshot_ids_to_expire.copy()
 
     def worker2() -> None:
-        expire2 = ExpireSnapshots(Mock())
+        expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire2._snapshot_ids_to_expire.update([2001, 2002, 2003])
         results["expire2_snapshots"] = expire2._snapshot_ids_to_expire.copy()
 

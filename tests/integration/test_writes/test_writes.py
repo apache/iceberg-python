@@ -880,6 +880,7 @@ def test_duckdb_url_import(warehouse: Path, arrow_table_with_null: pa.Table) -> 
     identifier = "default.arrow_table_v1_with_null"
     tbl = _create_table(catalog, identifier, {}, [arrow_table_with_null])
     location = tbl.metadata_location
+    catalog.close()
 
     import duckdb
 
@@ -2198,7 +2199,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
         assert reader.codec == "deflate"
 
     with tbl.transaction() as tx:
-        tx.set_properties(**{TableProperties.WRITE_AVRO_COMPRESSION: "null"})  #  type: ignore
+        tx.set_properties(**{TableProperties.MANIFEST_COMPRESSION: "null"})  #  type: ignore
 
     tbl.append(arrow_table_with_null)
 
@@ -2238,6 +2239,32 @@ def test_append_to_existing_branch(session_catalog: Catalog, arrow_table_with_nu
     main_snapshot = tbl.metadata.snapshot_by_name("main")
     assert main_snapshot is not None
     assert branch_snapshot.parent_snapshot_id == main_snapshot.snapshot_id
+
+
+@pytest.mark.integration
+def test_write_to_branch_preserves_retention(session_catalog: Catalog, arrow_table_with_null: pa.Table) -> None:
+    """Writing to a branch must not reset the retention policy it was created with."""
+    identifier = "default.test_branch_write_retention"
+    branch = "retention_branch"
+    tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, [arrow_table_with_null])
+    assert tbl.metadata.current_snapshot_id is not None
+
+    tbl.manage_snapshots().create_branch(
+        snapshot_id=tbl.metadata.current_snapshot_id,
+        branch_name=branch,
+        max_ref_age_ms=86400000,
+        max_snapshot_age_ms=3600000,
+        min_snapshots_to_keep=5,
+    ).commit()
+
+    tbl.append(arrow_table_with_null, branch=branch)
+    tbl.append(arrow_table_with_null, branch=branch)
+
+    ref = tbl.metadata.refs[branch]
+    assert ref.max_ref_age_ms == 86400000
+    assert ref.max_snapshot_age_ms == 3600000
+    assert ref.min_snapshots_to_keep == 5
+    assert tbl.metadata.refs["main"].max_ref_age_ms is None
 
 
 @pytest.mark.integration
@@ -2382,6 +2409,7 @@ def test_nanosecond_support_on_catalog(
         catalog.create_table(
             "ns.table1", schema=arrow_table_schema_with_all_timestamp_precisions, properties={"format-version": "3"}
         )
+    catalog.close()
 
     with pytest.raises(
         UnsupportedPyArrowTypeException, match=re.escape("Column 'timestamp_ns' has an unsupported type: timestamp[ns]")
