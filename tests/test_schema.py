@@ -606,6 +606,59 @@ def test_sanitize() -> None:
     assert sanitize_column_names(before_sanitized) == expected_schema
 
 
+def test_sanitize_keeps_column_defaults() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=True),
+        NestedField(
+            field_id=2,
+            name="status",
+            field_type=StringType(),
+            required=False,
+            initial_default="new",
+            write_default="pending",
+        ),
+        NestedField(
+            field_id=3,
+            name="nested",
+            field_type=StructType(
+                NestedField(field_id=4, name="x", field_type=StringType(), required=False, initial_default="hi"),
+                NestedField(field_id=5, name="y", field_type=StringType(), required=False),
+            ),
+            required=False,
+        ),
+    )
+
+    # Sanitizing names that are already compatible must not change the schema
+    assert sanitize_column_names(schema) == schema
+
+    # Fields that do get renamed keep their defaults, including nested fields
+    renamed = sanitize_column_names(
+        Schema(
+            NestedField(
+                field_id=1,
+                name="st-atus",
+                field_type=StringType(),
+                required=False,
+                initial_default="new",
+                write_default="pending",
+            ),
+            NestedField(
+                field_id=2,
+                name="nest-ed",
+                field_type=StructType(
+                    NestedField(field_id=3, name="x/y", field_type=StringType(), required=False, initial_default="hi")
+                ),
+                required=False,
+            ),
+        )
+    )
+    assert renamed.find_field(1).name == "st_x2Datus"
+    assert renamed.find_field(1).initial_default == "new"
+    assert renamed.find_field(1).write_default == "pending"
+    assert renamed.find_field(3).name == "x_x2Fy"
+    assert renamed.find_field(3).initial_default == "hi"
+
+
 def test_prune_columns_string(table_schema_nested_with_struct_key_map: Schema) -> None:
     assert prune_columns(table_schema_nested_with_struct_key_map, {1}, False) == Schema(
         NestedField(field_id=1, name="foo", field_type=StringType(), required=True), schema_id=1, identifier_field_ids=[1]
