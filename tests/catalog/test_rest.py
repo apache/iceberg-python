@@ -1756,6 +1756,49 @@ def test_load_table_referenced_by(rest_mock: Mocker, example_table_metadata_with
         catalog.load_table(("fokko", "table"), referenced_by=["view"])
 
 
+def test_refresh_table_resends_referenced_by(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    updated_metadata = {
+        **example_table_metadata_with_snapshot_v1_rest_json,
+        "metadata-location": "s3://warehouse/database/table/metadata/00002.metadata.json",
+    }
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        [
+            {"json": example_table_metadata_with_snapshot_v1_rest_json, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+            {"json": example_table_metadata_with_snapshot_v1_rest_json, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+        ],
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
+    chain: list[str | Identifier] = ["outer_ns.outer_view", ("prod", "analytics", "inner,view")]
+    expected_query = "snapshots=refs&referenced-by=outer_ns%1Fouter_view,prod%1Fanalytics%1Finner%2Cview"
+
+    table = catalog.load_table(("fokko", "table"), referenced_by=chain)
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+
+    # Mutating the caller's list after load_table must not affect subsequent refreshes
+    chain.append("extra_ns.extra_view")
+
+    table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+    assert table.metadata_location == "s3://warehouse/database/table/metadata/00002.metadata.json"
+
+    # A second refresh still resends the chain
+    table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+
+    # Tables loaded without referenced_by (or with an empty chain) do not send referenced-by on refresh
+    plain_table = catalog.load_table(("fokko", "table"), referenced_by=[])
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+    plain_table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+
+
 def test_load_table_honor_access_delegation(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:
