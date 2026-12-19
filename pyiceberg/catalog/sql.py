@@ -584,20 +584,20 @@ class SqlCatalog(MetastoreCatalog):
         )
 
     @override
-    def namespace_exists(self, identifier: str | Identifier) -> bool:
-        namespace_tuple = Catalog.identifier_to_tuple(identifier)
-        namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
-        namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
+    def namespace_exists(self, namespace: str | Identifier) -> bool:
+        namespace_tuple = Catalog.identifier_to_tuple(namespace)
+        namespace_name = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
+        namespace_starts_with = namespace_name.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
 
         # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
         # so the prefix is also compared with "=", which follows the same rules as the exact lookups
-        prefix = f"{namespace}."
+        prefix = f"{namespace_name}."
         with Session(self.engine) as session:
             stmt = (
                 select(IcebergTables)
                 .where(
                     IcebergTables.catalog_name == self.name,
-                    (IcebergTables.table_namespace == namespace)
+                    (IcebergTables.table_namespace == namespace_name)
                     | (
                         IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
                         & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
@@ -612,7 +612,7 @@ class SqlCatalog(MetastoreCatalog):
                 select(IcebergNamespaceProperties)
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
-                    (IcebergNamespaceProperties.namespace == namespace)
+                    (IcebergNamespaceProperties.namespace == namespace_name)
                     | (
                         IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
                         & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)

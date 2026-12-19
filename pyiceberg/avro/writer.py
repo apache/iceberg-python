@@ -249,5 +249,5 @@ class DefaultWriter(Writer):
     writer: Writer
     value: Any
 
-    def write(self, encoder: BinaryEncoder, _: Any) -> None:
+    def write(self, encoder: BinaryEncoder, val: Any) -> None:
         self.writer.write(encoder, self.value)
