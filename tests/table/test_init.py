@@ -2363,6 +2363,103 @@ def test_update_metadata_re_adding_existing_sort_order_can_be_set_as_default(tab
     ]
 
 
+def test_update_metadata_set_current_schema_last_added_lower_id(table_v2: Table) -> None:
+    schema_1 = table_v2.metadata.schema_by_id(1)
+    assert schema_1 is not None
+    schema_2 = _schema_with_added_columns()
+    assert schema_2.schema_id == 2
+
+    # Interleaved adds where the last added schema has a lower ID than an earlier add
+    interleaved = update_table_metadata(
+        table_v2.metadata,
+        (
+            AddSchemaUpdate(schema_=schema_2),
+            AddSchemaUpdate(schema_=schema_1),
+            SetCurrentSchemaUpdate(schema_id=-1),
+        ),
+    )
+    assert interleaved.current_schema_id == schema_1.schema_id
+
+    # Re-adding lower-ID schema_1 after schema_2 is current
+    with_schema_2 = update_table_metadata(
+        table_v2.metadata,
+        (AddSchemaUpdate(schema_=schema_2), SetCurrentSchemaUpdate(schema_id=-1)),
+    )
+    assert with_schema_2.current_schema_id == schema_2.schema_id
+    reverted = update_table_metadata(
+        with_schema_2,
+        (AddSchemaUpdate(schema_=schema_1), SetCurrentSchemaUpdate(schema_id=-1)),
+    )
+    assert reverted.current_schema_id == schema_1.schema_id
+    assert len(reverted.schemas) == len(with_schema_2.schemas)
+
+
+def test_update_metadata_set_default_spec_last_added_lower_id(table_v2: Table) -> None:
+    spec_0 = table_v2.metadata.spec()
+    spec_1 = PartitionSpec(spec_id=1)  # unpartitioned spec with higher ID than spec_0
+
+    # Interleaved adds where the last added partition spec has a lower ID than an earlier add
+    interleaved = update_table_metadata(
+        table_v2.metadata,
+        (
+            AddPartitionSpecUpdate(spec=spec_1),
+            AddPartitionSpecUpdate(spec=spec_0),
+            SetDefaultSpecUpdate(spec_id=-1),
+        ),
+    )
+    assert interleaved.default_spec_id == spec_0.spec_id
+
+    # Re-adding lower-ID spec_0 after spec_1 is default
+    with_spec_1 = update_table_metadata(
+        table_v2.metadata,
+        (AddPartitionSpecUpdate(spec=spec_1), SetDefaultSpecUpdate(spec_id=-1)),
+    )
+    assert with_spec_1.default_spec_id == spec_1.spec_id
+    reverted = update_table_metadata(
+        with_spec_1,
+        (AddPartitionSpecUpdate(spec=spec_0), SetDefaultSpecUpdate(spec_id=-1)),
+    )
+    assert reverted.default_spec_id == spec_0.spec_id
+    assert len(reverted.partition_specs) == len(with_spec_1.partition_specs)
+
+
+def test_update_metadata_set_default_sort_order_last_added_lower_id(table_v2: Table) -> None:
+    # UNSORTED_SORT_ORDER (order_id=0) is lower than the existing sort order
+    unsorted = update_table_metadata(
+        table_v2.metadata,
+        (AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER), SetDefaultSortOrderUpdate(sort_order_id=-1)),
+    )
+    assert unsorted.default_sort_order_id == UNSORTED_SORT_ORDER.order_id
+    assert unsorted.sort_order().is_unsorted
+
+    # Interleaved adds where the last added sort order has a lower ID
+    sort_order_3 = table_v2.metadata.sort_order_by_id(3)
+    assert sort_order_3 is not None
+    sort_order_4 = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+    interleaved = update_table_metadata(
+        table_v2.metadata,
+        (
+            AddSortOrderUpdate(sort_order=sort_order_4),
+            AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER),
+            SetDefaultSortOrderUpdate(sort_order_id=-1),
+        ),
+    )
+    assert interleaved.default_sort_order_id == UNSORTED_SORT_ORDER.order_id
+
+    # Re-adding an existing lower-ID sort order when a higher ID is default
+    with_order_4 = update_table_metadata(
+        table_v2.metadata,
+        (AddSortOrderUpdate(sort_order=sort_order_4), SetDefaultSortOrderUpdate(sort_order_id=-1)),
+    )
+    assert with_order_4.default_sort_order_id == sort_order_4.order_id
+    reverted = update_table_metadata(
+        with_order_4,
+        (AddSortOrderUpdate(sort_order=sort_order_3), SetDefaultSortOrderUpdate(sort_order_id=-1)),
+    )
+    assert reverted.default_sort_order_id == sort_order_3.order_id
+    assert len(reverted.sort_orders) == len(with_order_4.sort_orders)
+
+
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
     base_metadata = table_v1.metadata
     transaction = table_v1.transaction()
