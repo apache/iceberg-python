@@ -50,16 +50,36 @@ class View:
         return self._identifier
 
     def schema(self) -> Schema:
-        """Return the schema for this view."""
-        return next(schema for schema in self.metadata.schemas if schema.schema_id == self.current_version().schema_id)
+        """Return the schema for this view.
+
+        Raises:
+            ValueError: If the view metadata has no schema with the ID of the current version's schema.
+        """
+        schema_id = self.current_version().schema_id
+        if schema := next((schema for schema in self.metadata.schemas if schema.schema_id == schema_id), None):
+            return schema
+        # Like Java, metadata with an unknown current schema can be read, and fails when the schema is accessed
+        raise ValueError(
+            f"Cannot find current schema with id {schema_id} in schemas: {[schema.schema_id for schema in self.metadata.schemas]}"
+        )
 
     def schemas(self) -> dict[int, Schema]:
         """Return the schemas for this view."""
         return {schema.schema_id: schema for schema in self.metadata.schemas}
 
     def current_version(self) -> ViewVersion:
-        """Get the version of this view."""
-        return next(version for version in self.metadata.versions if version.version_id == self.metadata.current_version_id)
+        """Get the version of this view.
+
+        Raises:
+            ValueError: If the view metadata has no version with the current version ID.
+        """
+        if version := self.version(self.metadata.current_version_id):
+            return version
+        # Like Java, metadata with an unknown current version can be read, and fails when the version is accessed
+        raise ValueError(
+            f"Cannot find current version {self.metadata.current_version_id} in view versions: "
+            f"{[version.version_id for version in self.metadata.versions]}"
+        )
 
     @property
     def versions(self) -> list[ViewVersion]:
