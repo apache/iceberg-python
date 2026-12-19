@@ -19,6 +19,7 @@ import inspect
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
@@ -656,6 +657,18 @@ def test_iceberg_codec_names(codec: str, avro_codec: str) -> None:
 
         with avro.AvroFile[Record](PyArrowFileIO().new_input(iceberg_file), schema, {-1: Record}) as avro_reader:
             assert list(avro_reader) == records
+
+
+@pytest.mark.parametrize("codec", ["DEFLATE", "Null", "BZIP2", "ZStandard"])
+def test_avro_codec_names_stay_case_sensitive(tmp_path: Path, codec: str) -> None:
+    """Like Java, only the Iceberg codec names are matched case-insensitively, not the Avro names."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+
+    with pytest.raises(ValueError, match=f"Unsupported codec: {codec}"):
+        with avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(str(tmp_path / "iceberg.avro")), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out:
+            out.write_block([Record(1)])
 
 
 def manifest_entry(index: int) -> ManifestEntry:
