@@ -2570,6 +2570,46 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     assert list(deletes.values())[0] == pa.chunked_array([[1, 3, 5]])
 
 
+def test_rewrite_position_delete_file(tmp_path: Path) -> None:
+    from pyiceberg.io.pyarrow import _rewrite_position_delete_file
+
+    source_prefix = (tmp_path / "source").as_posix()
+    os.makedirs(source_prefix)
+    schema = pa.schema(
+        [
+            pa.field("file_path", pa.string(), nullable=False, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2147483546"}),
+            pa.field("pos", pa.int64(), nullable=False, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2147483545"}),
+        ]
+    )
+    delete_path = f"{source_prefix}/delete.parquet"
+    pq.write_table(
+        pa.table({"file_path": [f"{source_prefix}/data/a.parquet", f"{source_prefix}/data/b.parquet"], "pos": [1, 2]}, schema),
+        delete_path,
+    )
+    delete_file = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES, file_path=delete_path, file_format=FileFormat.PARQUET
+    )
+
+    output_path = (tmp_path / "staging" / "delete.parquet").as_posix()
+    size = _rewrite_position_delete_file(PyArrowFileIO(), delete_file, output_path, source_prefix, "s3://bucket/target")
+
+    assert size == os.path.getsize(output_path)
+    rewritten = pq.read_table(output_path)
+    assert rewritten.column("file_path").to_pylist() == ["s3://bucket/target/data/a.parquet", "s3://bucket/target/data/b.parquet"]
+    assert rewritten.column("pos").to_pylist() == [1, 2]
+    assert [field.metadata for field in rewritten.schema] == [field.metadata for field in schema]
+
+    with pytest.raises(ValueError, match="to only reference files under /elsewhere/"):
+        _rewrite_position_delete_file(PyArrowFileIO(), delete_file, output_path, "/elsewhere", "s3://bucket/target")
+
+    pq.write_table(
+        pa.table({"file_path": [f"{source_prefix}/data/a.parquet"], "pos": [1], "row": pa.array([{"id": 1}])}),
+        delete_path,
+    )
+    with pytest.raises(ValueError, match="Cannot rewrite position delete file with row data"):
+        _rewrite_position_delete_file(PyArrowFileIO(), delete_file, output_path, source_prefix, "s3://bucket/target")
+
+
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
     return (1).to_bytes(8, byteorder="little") + (0).to_bytes(4, byteorder="little") + BitMap(values or [1, 3, 5]).serialize()
 

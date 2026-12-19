@@ -1302,6 +1302,41 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
         raise ValueError(f"Delete file format not supported: {data_file.file_format}")
 
 
+def _rewrite_position_delete_file(
+    io: FileIO, delete_file: DataFile, output_location: str, source_prefix: str, target_prefix: str
+) -> int:
+    """Write a copy of a position delete file with the source prefix of its file_path column replaced by the target prefix.
+
+    Returns:
+        The size of the written file in bytes.
+    """
+    _check_encryption_supported(delete_file)
+    if delete_file.file_format != FileFormat.PARQUET:
+        raise NotImplementedError(f"Rewriting {delete_file.file_format} position delete files is not supported")
+
+    with io.new_input(delete_file.file_path).open() as fi:
+        table = pq.read_table(cast(IO[Any], fi))
+
+    if "row" in table.column_names and table.column("row").null_count != table.num_rows:
+        raise ValueError(f"Cannot rewrite position delete file with row data for {delete_file.file_path}")
+
+    source = source_prefix if source_prefix.endswith("/") else f"{source_prefix}/"
+    target = target_prefix if target_prefix.endswith("/") else f"{target_prefix}/"
+    paths = table.column("file_path")
+    if not pc.all(cast(pa.ChunkedArray, pc.starts_with(paths, source))).as_py():
+        raise ValueError(f"Expected position delete file {delete_file.file_path} to only reference files under {source}")
+
+    # All paths start with the source prefix, so the first match is the prefix
+    rewritten_paths = cast(pa.ChunkedArray, pc.replace_substring(paths, source, target, max_replacements=1))
+    field_index = table.schema.get_field_index("file_path")
+    table = table.set_column(field_index, table.schema.field(field_index).with_type(rewritten_paths.type), rewritten_paths)
+
+    output_file = io.new_output(output_location)
+    with output_file.create(overwrite=True) as fos:
+        pq.write_table(table, cast(IO[Any], fos))
+    return len(output_file)
+
+
 def _combine_positional_deletes(positional_deletes: list[pa.ChunkedArray], start_index: int, end_index: int) -> pa.Array:
     if len(positional_deletes) == 1:
         all_chunks = positional_deletes[0]
