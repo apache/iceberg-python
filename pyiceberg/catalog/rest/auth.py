@@ -30,6 +30,7 @@ from requests.auth import AuthBase
 
 from pyiceberg.catalog.rest.response import TokenResponse, _handle_non_200_response
 from pyiceberg.exceptions import OAuthError
+from pyiceberg.utils.properties import property_as_int
 from pyiceberg.utils.transient import _TransientStateMixin
 
 AUTH_MANAGER = "auth.manager"
@@ -164,8 +165,10 @@ class OAuth2TokenProvider(_TransientStateMixin):
         self.client_secret = client_secret
         self.token_url = token_url
         self.scope = scope
-        self.refresh_margin = refresh_margin
-        self.expires_in = expires_in
+        # Values from .pyiceberg.yaml are strings
+        options = {"refresh_margin": refresh_margin, "expires_in": expires_in}
+        self.refresh_margin = property_as_int(options, "refresh_margin", 60)
+        self.expires_in = property_as_int(options, "expires_in")
         self.verify = verify
         self.cert = cert
         self._init_transient()
