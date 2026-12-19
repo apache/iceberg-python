@@ -3815,6 +3815,13 @@ def test_parse_location() -> None:
         ("file:///tmp/a?b/foo.txt", ("file", "", "/tmp/a?b/foo.txt")),
         ("hdfs://clusterA/root/a#b/foo.txt", ("hdfs", "clusterA", "/root/a#b/foo.txt")),
         ("viewfs://clusterA/root/a?b#c/foo.txt", ("viewfs", "clusterA", "/root/a?b#c/foo.txt")),
+        # Empty "?" and "#" are kept too
+        ("file:///tmp/a?", ("file", "", "/tmp/a?")),
+        ("file:///tmp/a#", ("file", "", "/tmp/a#")),
+        ("file:///tmp/a?#b", ("file", "", "/tmp/a?#b")),
+        ("hdfs://clusterA/root/a?#", ("hdfs", "clusterA", "/root/a?#")),
+        ("file:/tmp/a#b", ("file", "", "/tmp/a#b")),
+        ("file://host/tmp/a#", ("file", "host", "host/tmp/a#")),
         # Like Java's S3URI, object store locations still drop the query and fragment
         ("s3://bucket/root/a#b/foo.txt", ("s3", "bucket", "bucket/root/a")),
     ],
