@@ -504,8 +504,7 @@ class DataFile(Record):
     def from_args(
         cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, *, spec_id: int | None = None, **arguments: Any
     ) -> DataFile:
-        struct = DATA_FILE_TYPE[_table_format_version]
-        data_file = super()._bind(struct, **arguments)
+        data_file = super()._bind(DATA_FILE_TYPE[DEFAULT_READ_VERSION], **arguments)
         if spec_id is not None:
             data_file.spec_id = spec_id
         return data_file
@@ -661,7 +660,7 @@ def manifest_entry_schema_with_data_file(format_version: TableVersion, data_file
 class ManifestEntry(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestEntry:
-        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[DEFAULT_READ_VERSION])
 
     @property
     def status(self) -> ManifestEntryStatus:
@@ -858,7 +857,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION])
 
     @property
     def manifest_path(self) -> str:
