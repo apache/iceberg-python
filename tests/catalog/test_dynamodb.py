@@ -351,6 +351,86 @@ def test_commit_table_detects_concurrent_update(
 
 
 @mock_aws
+def test_commit_table_from_stale_table(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    """Like Java's checkMetadataLocation, a commit based on outdated metadata fails instead of being applied to newer metadata."""
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+    first_writer = test_catalog.load_table(identifier)
+    second_writer = test_catalog.load_table(identifier)
+
+    first_writer.transaction().set_properties(first="1").commit_transaction()
+    committed_location = test_catalog.load_table(identifier).metadata_location
+    with pytest.raises(CommitFailedException, match="is not same as the current DynamoDb location"):
+        second_writer.transaction().set_properties(second="2").commit_transaction()
+
+    loaded = test_catalog.load_table(identifier)
+    assert loaded.metadata_location == committed_location
+    assert loaded.properties["first"] == "1"
+    assert "second" not in loaded.properties
+
+
+@mock_aws
+def test_commit_table_keeps_other_item_attributes(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    """Like Java, a commit updates the item in place, so attributes the commit does not own are kept."""
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple, properties={"kept": "1", "removed": "2"})
+    test_catalog.dynamodb.update_item(
+        TableName=test_catalog.dynamodb_table_name,
+        Key={DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"}, DYNAMODB_COL_NAMESPACE: {"S": database_name}},
+        UpdateExpression="SET #other = :other",
+        ExpressionAttributeNames={"#other": _add_property_prefix("set.by.another.tool")},
+        ExpressionAttributeValues={":other": {"S": "value"}},
+    )
+
+    with table.transaction() as transaction:
+        transaction.set_properties({"added.key": "3"})
+        transaction.remove_properties("removed")
+
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix("set.by.another.tool")] == {"S": "value"}
+    assert item[_add_property_prefix("kept")] == {"S": "1"}
+    assert item[_add_property_prefix("added.key")] == {"S": "3"}
+    assert _add_property_prefix("removed") not in item
+    assert item[_add_property_prefix(METADATA_LOCATION)]["S"] == table.metadata_location
+
+
+@mock_aws
+def test_commit_table_item_without_version(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    test_catalog.dynamodb.update_item(
+        TableName=test_catalog.dynamodb_table_name,
+        Key={DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"}, DYNAMODB_COL_NAMESPACE: {"S": database_name}},
+        UpdateExpression="REMOVE #version",
+        ExpressionAttributeNames={"#version": DYNAMODB_COL_VERSION},
+    )
+
+    with mock.patch.object(test_catalog, "_write_metadata") as write_metadata:
+        with pytest.raises(CommitFailedException, match="has no v attribute"):
+            table.transaction().set_properties(key="value").commit_transaction()
+    # The check runs before any metadata is written
+    write_metadata.assert_not_called()
+
+
+@mock_aws
 def test_create_table_transaction(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
 ) -> None:
