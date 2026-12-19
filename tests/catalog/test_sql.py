@@ -455,6 +455,49 @@ def test_rename_table_ignores_view_rows(warehouse: Path) -> None:
         assert row[0] == "VIEW"
 
 
+def test_register_table_rejects_view_and_unreadable_table_rows(warehouse: Path, metadata_location: str, tmp_path: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        _insert_view_row(catalog, "ns", "a_view")
+        # A table whose metadata file was removed after it was registered
+        removed_location = tmp_path / "00000-removed.metadata.json"
+        removed_location.write_text(Path(metadata_location).read_text())
+        catalog.register_table(("ns", "unreadable"), str(removed_location))
+        removed_location.unlink()
+
+        # A taken name raises before any metadata is read, and the existing rows stay as they are
+        for table_name in ["a_view", "unreadable"]:
+            with pytest.raises(TableAlreadyExistsError):
+                catalog.register_table(("ns", table_name), str(removed_location))
+        with catalog.engine.connect() as conn:
+            rows = conn.execute(text("SELECT table_name, metadata_location, iceberg_type FROM iceberg_tables")).fetchall()
+        assert sorted(tuple(row) for row in rows) == [
+            ("a_view", "s3://fake/metadata.json", "VIEW"),
+            ("unreadable", str(removed_location), "TABLE"),
+        ]
+
+
+def test_register_table_concurrent_integrity_error(warehouse: Path, metadata_location: str) -> None:
+    uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-register-table"
+    catalog_1 = SqlCatalog("test", uri=uri, warehouse=f"file://{warehouse}")
+    catalog_2 = SqlCatalog("test", uri=uri, warehouse=f"file://{warehouse}")
+    try:
+        catalog_1.create_namespace("ns")
+
+        # catalog_2 registers the name after the name check of catalog_1, right before its insert
+        @event.listens_for(catalog_1.engine, "before_cursor_execute")
+        def inject_concurrent_insert(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+            if "INSERT INTO iceberg_tables" in statement:
+                catalog_2.register_table(("ns", "tbl"), metadata_location)
+
+        with pytest.raises(TableAlreadyExistsError):
+            catalog_1.register_table(("ns", "tbl"), metadata_location)
+        assert catalog_1.load_table(("ns", "tbl")).metadata_location == metadata_location
+    finally:
+        catalog_1.close()
+        catalog_2.close()
+
+
 def test_migration_to_v1_with_property_set(warehouse: Path, create_v0_db: Callable[[str], Engine]) -> None:
     uri = f"sqlite:///{warehouse.as_posix()}/test-v1-migrate"
     engine = create_v0_db(uri)
@@ -618,6 +661,18 @@ def _create_v0_db(uri: str) -> Engine:
         )
         conn.commit()
     return engine
+
+
+def test_register_table_on_v0_schema(v0_catalog: SqlCatalog, metadata_location: str, tmp_path: Path) -> None:
+    """register_table should work on V0 schema without iceberg_type column."""
+    v0_catalog.create_namespace("ns")
+    with pytest.raises(FileNotFoundError):
+        v0_catalog.register_table(("ns", "tbl"), str(tmp_path / "missing.metadata.json"))
+    assert v0_catalog.list_tables("ns") == []
+
+    assert v0_catalog.register_table(("ns", "tbl"), metadata_location).metadata_location == metadata_location
+    with pytest.raises(TableAlreadyExistsError):
+        v0_catalog.register_table(("ns", "tbl"), metadata_location)
 
 
 def test_namespace_exists_on_v0_schema(v0_catalog: SqlCatalog) -> None:
