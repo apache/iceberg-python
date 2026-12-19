@@ -126,8 +126,16 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, NullableList, NullableProperties, Properties
-from pyiceberg.types import transform_dict_value_to_str
+from pyiceberg.typedef import (
+    EMPTY_DICT,
+    UTF8,
+    IcebergBaseModel,
+    Identifier,
+    NullableList,
+    NullableProperties,
+    Properties,
+    StringProperties,
+)
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
     get_header_properties,
@@ -439,12 +447,7 @@ class CreateTableRequest(IcebergBaseModel):
     partition_spec: PartitionSpec | None = Field(alias="partition-spec")
     write_order: SortOrder | None = Field(alias="write-order")
     stage_create: bool = Field(alias="stage-create", default=False)
-    properties: dict[str, str] = Field(default_factory=dict)
-
-    # validators
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class CreateViewRequest(IcebergBaseModel):
@@ -452,11 +455,7 @@ class CreateViewRequest(IcebergBaseModel):
     location: str | None = Field()
     view_schema: Schema = Field(alias="schema")
     view_version: ViewVersion = Field(alias="view-version")
-    properties: Properties = Field(default_factory=dict)
-
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class RegisterTableRequest(IcebergBaseModel):

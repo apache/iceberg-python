@@ -43,9 +43,9 @@ from typing import (
 
 from pydantic import (
     BeforeValidator,
+    ConfigDict,
     Field,
     PrivateAttr,
-    SerializeAsAny,
     field_validator,
     model_serializer,
     model_validator,
@@ -53,7 +53,15 @@ from pydantic import (
 from pydantic_core.core_schema import ValidationInfo, ValidatorFunctionWrapHandler
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, TableVersion
+from pyiceberg.typedef import (
+    IcebergBaseModel,
+    IcebergRootModel,
+    L,
+    TableVersion,
+)
+from pyiceberg.typedef import (
+    transform_dict_value_to_str as transform_dict_value_to_str,
+)
 from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
@@ -72,16 +80,6 @@ GEOMETRY_REGEX = re.compile(rf"geometry\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*\))?
 GEOGRAPHY_REGEX = re.compile(
     rf"geography\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*(?:,\s*{_GEOSPATIAL_PARAMETER}\s*)?\))?", re.IGNORECASE
 )
-
-
-def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
-    """Transform all values in the dictionary to string. Raise an error if any value is None."""
-    result = {}
-    for key, value in d.items():
-        if value is None:
-            raise ValueError(f"None type is not a supported value in properties: {key}")
-        result[key] = str(value).lower() if isinstance(value, bool) else str(value)
-    return result
 
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
@@ -230,6 +228,8 @@ class IcebergType(IcebergBaseModel):
         'IcebergType()'
     """
 
+    model_config = ConfigDict(polymorphic_serialization=True)
+
     @model_validator(mode="wrap")
     @classmethod
     def handle_primitive_type(cls, v: Any, handler: ValidatorFunctionWrapHandler) -> IcebergType:
@@ -340,18 +340,12 @@ class DecimalType(PrimitiveType):
         super().__init__(root=(precision, scale))
 
     @model_validator(mode="after")
-    def check_precision(self) -> DecimalType:
-        precision = getattr(self, "precision", None) or self.root[0]
-
-        if not (1 <= precision <= 38):
-            raise ValidationError(f"Decimal precision must be between 1 and 38 (inclusive), got: {precision}")
-        return self
-
-    @model_validator(mode="after")
-    def check_scale(self) -> DecimalType:
+    def check_precision_and_scale(self) -> DecimalType:
         precision = getattr(self, "precision", None) or self.root[0]
         scale = getattr(self, "scale", None) or self.root[1]
 
+        if not (1 <= precision <= 38):
+            raise ValidationError(f"Decimal precision must be between 1 and 38 (inclusive), got: {precision}")
         if not (0 <= scale <= precision):
             raise ValidationError(f"Decimal scale must be between 0 and the precision {precision} (inclusive), got: {scale}")
         return self
@@ -441,7 +435,7 @@ class NestedField(IcebergType):
 
     field_id: int = Field(alias="id")
     name: str = Field()
-    field_type: SerializeAsAny[IcebergType] = Field(alias="type")
+    field_type: IcebergType = Field(alias="type")
     required: bool = Field(default=False)
     doc: str | None = Field(default=None, repr=False)
     initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)  # type: ignore
@@ -636,7 +630,7 @@ class ListType(IcebergType):
 
     type: Literal["list"] = Field(default="list")
     element_id: int = Field(alias="element-id")
-    element_type: SerializeAsAny[IcebergType] = Field(alias="element")
+    element_type: IcebergType = Field(alias="element")
     element_required: bool = Field(alias="element-required", default=True)
     _element_field: NestedField = PrivateAttr()
     _hash: int = PrivateAttr()
@@ -686,9 +680,9 @@ class MapType(IcebergType):
 
     type: Literal["map"] = Field(default="map")
     key_id: int = Field(alias="key-id")
-    key_type: SerializeAsAny[IcebergType] = Field(alias="key")
+    key_type: IcebergType = Field(alias="key")
     value_id: int = Field(alias="value-id")
-    value_type: SerializeAsAny[IcebergType] = Field(alias="value")
+    value_type: IcebergType = Field(alias="value")
     value_required: bool = Field(alias="value-required", default=True)
     _hash: int = PrivateAttr()
 
