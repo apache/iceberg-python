@@ -25,6 +25,7 @@ import pytest
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.expressions import EqualTo
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
@@ -58,6 +59,10 @@ def test_isolation_level_table_properties() -> None:
 
 def _test_schema() -> Schema:
     return Schema(NestedField(1, "x", LongType(), required=False))
+
+
+def _data_file_paths(table: Table) -> set[str]:
+    return {task.file.file_path for task in table.scan().plan_files()}
 
 
 def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
@@ -201,14 +206,20 @@ def test_concurrent_delete_delete_raises_validation_exception(catalog: Catalog) 
 
     tbl = catalog.load_table("default.del_del_test")
     tbl.append(df)
+    deleted_path = _data_file_paths(tbl).pop()
 
     tbl1 = catalog.load_table("default.del_del_test")
     tbl2 = catalog.load_table("default.del_del_test")
 
     tbl1.delete("x == 1")
 
-    with pytest.raises(ValidationException):
+    with pytest.raises(ValidationException) as exc_info:
         tbl2.delete("x == 1")
+
+    # The message names the filter and the file that was deleted concurrently
+    assert str(exc_info.value) == (
+        f"Found conflicting deleted files that can contain records matching {EqualTo('x', 1)}: {[deleted_path]}"
+    )
 
 
 def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) -> None:
@@ -228,9 +239,15 @@ def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) 
     tbl2 = catalog.load_table("default.app_del_test")
 
     tbl1.append(df)
+    added_paths = _data_file_paths(tbl1) - _data_file_paths(tbl2)
 
-    with pytest.raises(ValidationException):
+    with pytest.raises(ValidationException) as exc_info:
         tbl2.delete("x == 1")
+
+    # The message names the filter and the file that was appended concurrently
+    assert str(exc_info.value) == (
+        f"Found conflicting files that can contain records matching {EqualTo('x', 1)}: {sorted(added_paths)}"
+    )
 
 
 def test_concurrent_append_delete_files_retries_successfully(catalog: Catalog) -> None:
@@ -1229,7 +1246,7 @@ def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog:
     original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
 
     with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
-        with pytest.raises(ValidationException, match="Deleted data files were found matching the filter"):
+        with pytest.raises(ValidationException, match="Found conflicting deleted files that can contain records matching"):
             tbl2.delete("x == 1")
 
 
