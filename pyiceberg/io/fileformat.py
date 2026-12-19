@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 
     from pyiceberg.encryption.key_metadata import StandardKeyMetadata
     from pyiceberg.io.pyarrow import StatsAggregator
+    from pyiceberg.table.sorting import SortOrder
 
 
 @dataclass(frozen=True)
@@ -163,6 +164,8 @@ class FileFormatModel(Protocol):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> FileFormatWriter:
         """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
         ...
