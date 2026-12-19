@@ -37,6 +37,7 @@ from pyiceberg.transforms import (
     IdentityTransform,
     MonthTransform,
     TruncateTransform,
+    UnknownTransform,
     VoidTransform,
     YearTransform,
 )
@@ -371,8 +372,6 @@ def test_incompatible_non_primitive_type() -> None:
 
 
 def test_compatible_unknown_transform() -> None:
-    from pyiceberg.transforms import UnknownTransform
-
     schema = Schema(NestedField(1, "foo", IntegerType()), NestedField(2, "bar", StructType(NestedField(3, "baz", IntegerType()))))
 
     # Like Java, a transform this version does not know is assumed valid for its source
