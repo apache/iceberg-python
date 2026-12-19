@@ -60,6 +60,22 @@ class ViewVersion(IcebergBaseModel):
     default_namespace: Identifier = Field(alias="default-namespace")
     """Namespace to use when a reference in the SELECT is a single identifier"""
 
+    def check_dialects(self) -> None:
+        """Check that the version holds at most one SQL representation per dialect, compared case-insensitively.
+
+        Like Java, this is checked when a version is added to a view, not when view metadata is read, so that a
+        replacement can repair metadata that has several representations for one dialect.
+
+        Raises:
+            ValueError: If two representations have the same dialect.
+        """
+        dialects: set[str] = set()
+        for representation in self.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+
 
 class ViewHistoryEntry(IcebergBaseModel):
     """A log entry of a view version change."""

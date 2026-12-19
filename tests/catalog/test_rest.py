@@ -2171,6 +2171,21 @@ def test_create_view_name_is_not_encoded_in_body(
         assert rest_mock.last_request.json()["name"] == view_name
 
 
+def test_create_view_with_multiple_queries_for_one_dialect(rest_mock: Mocker, table_schema_simple: Schema) -> None:
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    view_version = ViewVersion(
+        schema_id=1,
+        representations=[
+            {"type": "sql", "sql": "SELECT 1", "dialect": "spark"},
+            {"type": "sql", "sql": "SELECT 2", "dialect": "SPARK"},
+        ],
+        default_namespace=["default"],
+    )
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        catalog.create_view(identifier=("fokko", "fokko2"), schema=table_schema_simple, view_version=view_version)
+    assert not any(request.method == "POST" for request in rest_mock.request_history)
+
+
 def test_create_view_409(
     rest_mock: Mocker,
     table_schema_simple: Schema,
