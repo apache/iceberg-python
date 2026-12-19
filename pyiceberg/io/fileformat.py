@@ -27,6 +27,7 @@ from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec, partition_record_value
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Properties, Record
 from pyiceberg.types import NestedField
 
@@ -48,8 +49,17 @@ class DataFileStatistics:
     split_offsets: list[int]
 
     def _partition_value(self, partition_field: PartitionField, schema: Schema) -> Any:
-        has_nans = self.nan_value_counts.get(partition_field.source_id, 0) > 0
-        if partition_field.source_id not in self.column_aggregates and not has_nans:
+        if isinstance(partition_field.transform, VoidTransform):
+            return None
+
+        source_id = partition_field.source_id
+        has_bounds = source_id in self.column_aggregates
+        value_count = self.value_counts.get(source_id)
+        has_nans = self.nan_value_counts.get(source_id, 0) > 0
+        if not has_bounds and (
+            self.record_count == 0 or (value_count is not None and value_count == self.null_value_counts.get(source_id))
+        ):
+            # The file is empty, or the column holds only NULL
             return None
 
         source_field = schema.find_field(partition_field.source_id)
@@ -65,14 +75,16 @@ class DataFileStatistics:
         # A file holding a value and NULL spans two partitions
         has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
 
-        if partition_field.source_id not in self.column_aggregates:
-            # Parquet bounds leave out NaN, so a column holding only NaN and NULL has none
-            if has_nulls:
-                raise ValueError(
-                    f"Cannot infer partition value from parquet metadata as there are more than one partition values "
-                    f"for Partition Field: {partition_field.name}. The column holds NaN and NULL"
-                )
-            return transform_func(float("nan"))
+        if not has_bounds:
+            # Parquet bounds leave out NaN, so a column holding only NaN has none. Bounds are also missing when the
+            # metrics mode keeps none or the file has no statistics, so only the value count, which includes NULL and
+            # NaN, proves that the column holds only NaN.
+            if has_nans and value_count == self.nan_value_counts[source_id]:
+                return transform_func(float("nan"))
+            raise ValueError(
+                f"Cannot infer partition value from parquet metadata for Partition Field: {partition_field.name}, "
+                f"as the file has no bounds for its source column and its counts do not prove a single value"
+            )
 
         lower_value = transform_func(
             partition_record_value(

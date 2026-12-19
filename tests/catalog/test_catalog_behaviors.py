@@ -2102,7 +2102,8 @@ def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
 
 
-def test_add_files_infers_nan_partition_value(catalog: Catalog) -> None:
+@pytest.mark.parametrize("metrics", ["default", "counts", "none", "no_statistics"])
+def test_add_files_infers_nan_partition_value(catalog: Catalog, metrics: str) -> None:
     import pyarrow.parquet as pq
 
     catalog.create_namespace("default")
@@ -2116,28 +2117,43 @@ def test_add_files_infers_nan_partition_value(catalog: Catalog) -> None:
     def write_file(tbl: Table, name: str, ids: list[int], values: list[float | None]) -> str:
         file_path = f"{tbl.location()}/data/{name}.parquet"
         with tbl.io.new_output(file_path).create(overwrite=True) as fos:
-            pq.write_table(pa.Table.from_pydict({"id": ids, "value": values}, schema=arrow_schema), fos)
+            pq.write_table(
+                pa.Table.from_pydict({"id": ids, "value": values}, schema=arrow_schema),
+                fos,
+                write_statistics=metrics != "no_statistics",
+            )
         return file_path
 
-    identifier = f"default.add_files_nan_partition_{catalog.name}"
-    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+    identifier = f"default.add_files_nan_partition_{metrics}_{catalog.name}"
+    properties = {"write.metadata.metrics.default": metrics} if metrics in ("counts", "none") else {}
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec, properties=properties)
+    cannot_infer = "Cannot infer partition value from parquet metadata .*Partition Field: value"
 
-    # Parquet bounds leave out NaN, so the NaN partition must not be taken for NULL
-    tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
-    assert math.isnan(tbl.inspect.files().to_pylist()[0]["partition"]["value"])
-    assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [1, 2]
-    assert tbl.scan(row_filter="value is null").to_arrow().num_rows == 0
+    if metrics == "none":
+        # Without value counts, nothing proves that the column holds only NaN
+        with pytest.raises(ValueError, match=cannot_infer):
+            tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
+        assert tbl.scan().to_arrow().num_rows == 0
+    else:
+        # Parquet bounds leave out NaN, so the NaN partition must not be taken for NULL
+        tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
+        assert math.isnan(tbl.inspect.files().to_pylist()[0]["partition"]["value"])
+        assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [1, 2]
+        assert tbl.scan(row_filter="value is null").to_arrow().num_rows == 0
 
-    # NaN and another value, or NaN and NULL, are two partition values
+    # NaN and another value, or NaN and NULL, are two partition values. Missing bounds, as with the counts metrics mode
+    # or a file without statistics, do not prove a single value either.
     mixed_files: list[tuple[str, list[float | None]]] = [
         ("one_and_nan", [1.0, float("nan")]),
         ("nan_and_null", [float("nan"), None]),
     ]
+    if metrics != "default":
+        mixed_files.append(("ones", [1.0, 1.0]))
     for name, values in mixed_files:
-        with pytest.raises(ValueError, match="more than one partition values for Partition Field: value"):
+        with pytest.raises(ValueError, match=cannot_infer):
             tbl.add_files([write_file(tbl, name, [3, 4], values)])
 
-    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2]
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == ([] if metrics == "none" else [1, 2])
 
 
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
