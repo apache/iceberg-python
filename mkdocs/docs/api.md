@@ -1761,6 +1761,8 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+Like Java, `older_than` keeps the snapshots that the retention policy of a branch keeps: its `min-snapshots-to-keep` most recent ancestors, and its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_min_snapshots_to_keep()` and `set_max_snapshot_age_ms()`. A branch without `min-snapshots-to-keep` keeps the number in the table property `history.expire.min-snapshots-to-keep`, which defaults to 1. Snapshots expired by ID are expired regardless.
+
 #### Real-world Example
 
 ```python

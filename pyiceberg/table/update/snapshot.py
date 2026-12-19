@@ -24,7 +24,7 @@ from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import cached_property
 from typing import TYPE_CHECKING, Generic
 
@@ -1744,6 +1744,11 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         """
         Expire all unprotected snapshots with a timestamp older than a given value.
 
+        Like Java, the snapshots that a branch's retention policy keeps are not expired: the most recent
+        ancestors of each branch, up to its min-snapshots-to-keep, and its ancestors newer than its
+        max-snapshot-age-ms. A branch without these settings keeps the number of snapshots in the table
+        property history.expire.min-snapshots-to-keep, and its ancestors newer than dt.
+
         Args:
             dt (datetime): Only snapshots with datetime < this value will be expired.
                 A naive datetime is read as local time, like datetime.now() returns it.
@@ -1755,7 +1760,44 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         if dt.tzinfo is None:
             dt = dt.astimezone()
         expire_from = datetime_to_millis(dt)
+        retained_ids = self._get_branch_retained_snapshot_ids(expire_from)
         for snapshot in self._transaction.table_metadata.snapshots:
-            if snapshot.timestamp_ms < expire_from and snapshot.snapshot_id not in protected_ids:
+            if (
+                snapshot.timestamp_ms < expire_from
+                and snapshot.snapshot_id not in protected_ids
+                and snapshot.snapshot_id not in retained_ids
+            ):
                 self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
         return self
+
+    def _get_branch_retained_snapshot_ids(self, expire_older_than_ms: int) -> set[int]:
+        """Get the IDs of the snapshots that the retention policies of the branches keep, like Java's RemoveSnapshots.
+
+        Args:
+            expire_older_than_ms (int): The cutoff for a branch without its own max-snapshot-age-ms.
+
+        Returns:
+            Set of the IDs of the ancestors of each branch that its retention policy keeps.
+        """
+        from pyiceberg.table import TableProperties
+
+        metadata = self._transaction.table_metadata
+        default_min_snapshots_to_keep = property_as_int(
+            metadata.properties, TableProperties.MIN_SNAPSHOTS_TO_KEEP, TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT
+        )
+        now_ms = datetime_to_millis(datetime.now(UTC))
+        retained_ids: set[int] = set()
+        for ref in metadata.refs.values():
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+                continue
+            older_than_ms = now_ms - ref.max_snapshot_age_ms if ref.max_snapshot_age_ms is not None else expire_older_than_ms
+            min_snapshots_to_keep = (
+                ref.min_snapshots_to_keep if ref.min_snapshots_to_keep is not None else default_min_snapshots_to_keep
+            )
+            branch_retained_ids: set[int] = set()
+            for ancestor in ancestors_of(metadata.snapshot_by_id(ref.snapshot_id), metadata):
+                if len(branch_retained_ids) >= (min_snapshots_to_keep or 0) and ancestor.timestamp_ms < older_than_ms:
+                    break
+                branch_retained_ids.add(ancestor.snapshot_id)
+            retained_ids |= branch_retained_ids
+        return retained_ids

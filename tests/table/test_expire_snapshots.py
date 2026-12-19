@@ -16,14 +16,19 @@
 # under the License.
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
 
+from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.io import load_file_io
 from pyiceberg.table import CommitTableResponse, Table
+from pyiceberg.table.metadata import TableMetadataV2
+from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
@@ -143,8 +148,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type="branch"),
-                "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": SnapshotRef(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type=SnapshotRefType.BRANCH),
+                "mytag": SnapshotRef(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type=SnapshotRefType.TAG),
             },
             "snapshots": [
                 SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
@@ -192,7 +197,7 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
     expire_snapshot_ms = 1515100955770
 
     table_v2.metadata = table_v2.metadata.model_copy(
-        update={"refs": {"main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch")}}
+        update={"refs": {"main": SnapshotRef(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type=SnapshotRefType.BRANCH)}}
     )
 
     # A zone east of UTC, so reading local time as UTC moves the cutoff nine hours earlier
@@ -209,6 +214,91 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+DAY_MS = 24 * 60 * 60 * 1000
+
+
+def _table_with_history(
+    example_table_metadata_v2: dict[str, Any], refs: dict[str, dict[str, Any]], properties: dict[str, str]
+) -> Table:
+    """Create a table where main is 1 <- 2 <- 3 <- 4, snapshot 5 is a child of 2, and snapshot N was taken 5.5 - N days ago."""
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    parents = {1: None, 2: 1, 3: 2, 4: 3, 5: 2}
+    snapshots = [
+        {
+            "snapshot-id": snapshot_id,
+            **({"parent-snapshot-id": parent_id} if parent_id is not None else {}),
+            "timestamp-ms": now_ms - (5 - snapshot_id) * DAY_MS - DAY_MS // 2,
+            "sequence-number": snapshot_id,
+            "summary": {"operation": "append"},
+            "manifest-list": f"s3://a/b/{snapshot_id}.avro",
+        }
+        for snapshot_id, parent_id in parents.items()
+    ]
+    metadata = TableMetadataV2(
+        **{
+            **example_table_metadata_v2,
+            "current-snapshot-id": 4,
+            "last-sequence-number": 5,
+            "snapshots": snapshots,
+            "snapshot-log": [],
+            "refs": {"main": {"snapshot-id": 4, "type": "branch"}, **refs},
+            "properties": properties,
+        }
+    )
+    return Table(
+        identifier=("database", "table"),
+        metadata=metadata,
+        metadata_location=f"{metadata.location}/uuid.metadata.json",
+        io=load_file_io(),
+        catalog=NoopCatalog("noop"),
+    )
+
+
+@pytest.mark.parametrize(
+    "refs, properties, expected",
+    [
+        # Without a policy, only the head of main is kept
+        ({}, {}, {1, 2, 3, 5}),
+        # Like Java, a branch keeps its min-snapshots-to-keep most recent ancestors
+        ({"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 3}}, {}, {1, 5}),
+        # and its ancestors newer than its max-snapshot-age-ms, here 3 days, even if older than the cutoff
+        ({"main": {"snapshot-id": 4, "type": "branch", "max-snapshot-age-ms": 3 * DAY_MS}}, {}, {1, 2, 5}),
+        # A branch without min-snapshots-to-keep keeps the number in the table property
+        ({}, {"history.expire.min-snapshots-to-keep": "2"}, {1, 2, 5}),
+        # which applies to every branch, here keeping 5 and 2 for branch b
+        ({"b": {"snapshot-id": 5, "type": "branch"}}, {"history.expire.min-snapshots-to-keep": "2"}, {1}),
+        # The branch's own setting takes precedence over the table property
+        (
+            {"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 1}},
+            {"history.expire.min-snapshots-to-keep": "3"},
+            {1, 2, 3, 5},
+        ),
+        # Each branch keeps its own ancestors
+        ({"b": {"snapshot-id": 5, "type": "branch", "min-snapshots-to-keep": 2}}, {}, {1, 3}),
+        # A tag keeps only its own snapshot
+        ({"t": {"snapshot-id": 2, "type": "tag"}}, {"history.expire.min-snapshots-to-keep": "2"}, {1, 5}),
+    ],
+)
+def test_expire_snapshots_older_than_keeps_branch_retention(
+    example_table_metadata_v2: dict[str, Any], refs: dict[str, dict[str, Any]], properties: dict[str, str], expected: set[int]
+) -> None:
+    table = _table_with_history(example_table_metadata_v2, refs, properties)
+
+    expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC))
+
+    assert expire._snapshot_ids_to_expire == expected
+
+
+def test_expire_snapshots_older_than_keeps_snapshots_newer_than_cutoff(example_table_metadata_v2: dict[str, Any]) -> None:
+    """A max-snapshot-age-ms shorter than the cutoff does not make older_than expire the snapshots newer than its cutoff."""
+    refs = {"main": {"snapshot-id": 4, "type": "branch", "max-snapshot-age-ms": DAY_MS // 4}}
+    table = _table_with_history(example_table_metadata_v2, refs, {})
+
+    expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC) - timedelta(days=3))
+
+    assert expire._snapshot_ids_to_expire == {1, 2}
 
 
 def test_expire_snapshots_by_ids(table_v2: Table) -> None:
