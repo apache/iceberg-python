@@ -2481,3 +2481,48 @@ def test_delete_float_column_by_value(catalog: Catalog, partitioned: bool, delet
     tbl.delete(delete_filter)
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining
+
+
+def test_append_to_missing_branch_starts_from_main(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.append_to_missing_branch_{catalog.name}"
+    tbl = catalog.create_table(identifier=identifier, schema=pa.schema([("x", pa.int64())]))
+    tbl.append(pa.table({"x": [1, 2]}))
+    main_snapshot_id = tbl.metadata.current_snapshot_id
+
+    tbl.append(pa.table({"x": [3]}), branch="b")
+
+    # Like Java's SnapshotUtil.latestSnapshot, a branch that does not exist starts from the current snapshot of main
+    branch_snapshot = tbl.snapshot_by_name("b")
+    assert branch_snapshot is not None
+    assert branch_snapshot.parent_snapshot_id == main_snapshot_id
+    assert sorted(tbl.scan().use_ref("b").to_arrow()["x"].to_pylist()) == [1, 2, 3]
+
+
+def test_delete_on_missing_branch_starts_from_main(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.delete_on_missing_branch_{catalog.name}"
+    tbl = catalog.create_table(identifier=identifier, schema=pa.schema([("x", pa.int64())]))
+    tbl.append(pa.table({"x": [1, 2]}))
+    tbl.append(pa.table({"x": [5]}))
+
+    # x == 1 matches only part of the file [1, 2], so that file is rewritten to [2] and the file [5] is kept
+    tbl.delete("x == 1", branch="b")
+
+    branch_snapshot = tbl.snapshot_by_name("b")
+    assert branch_snapshot is not None
+    assert sorted(tbl.scan().use_ref("b").to_arrow()["x"].to_pylist()) == [2, 5]
+    # The rewrite removes a data file of main, so it is an overwrite and not an append
+    assert branch_snapshot.summary is not None
+    assert branch_snapshot.summary.operation == Operation.OVERWRITE
+
+
+def test_add_files_to_missing_branch_rejects_file_from_main(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.add_files_missing_branch_{catalog.name}"
+    tbl = catalog.create_table(identifier=identifier, schema=pa.schema([("x", pa.int64())]))
+    tbl.append(pa.table({"x": [1, 2]}))
+    file_path = tbl.inspect.files().to_pylist()[0]["file_path"]
+
+    with pytest.raises(ValueError, match="Cannot add files that are already referenced by table"):
+        tbl.add_files([file_path], branch="b")

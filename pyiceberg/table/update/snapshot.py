@@ -112,7 +112,8 @@ class CommitWindow:
 
     base_id: The starting snapshot id (exclusive lower bound, fixed across retries). It is kept
         even when the refreshed metadata no longer exposes the snapshot.
-    head: The branch HEAD snapshot after metadata refresh (inclusive upper bound).
+    head: The branch HEAD snapshot after metadata refresh, or the current snapshot if the branch does not exist
+        (inclusive upper bound).
     """
 
     base_id: int | None
@@ -121,7 +122,7 @@ class CommitWindow:
     @classmethod
     def resolve(cls, metadata: TableMetadata, base_id: int | None, branch: str | None) -> CommitWindow:
         """Resolve a CommitWindow from metadata, starting snapshot ID, and target branch."""
-        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch))
+        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch) or metadata.current_snapshot())
 
     def is_empty(self) -> bool:
         """Return True if no concurrent commits occurred (validation can be skipped).
@@ -219,8 +220,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return branch
 
     def _current_branch_head_id(self) -> int | None:
-        """Return the snapshot id at the head of the target branch, or None if the branch has no snapshot."""
-        snapshot = self._transaction.table_metadata.snapshot_by_name(self._target_branch)
+        """Return the snapshot id at the head of the target branch, or the current snapshot id if the branch does not exist."""
+        table_metadata = self._transaction.table_metadata
+        snapshot = table_metadata.snapshot_by_name(self._target_branch) or table_metadata.current_snapshot()
         return snapshot.snapshot_id if snapshot else None
 
     def append_data_file(self, data_file: DataFile) -> _SnapshotProducer[U]:
@@ -850,7 +852,9 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
         existing_files = []
 
         manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
-        if snapshot := self._transaction.table_metadata.snapshot_by_name(name=self._target_branch):
+        if self._parent_snapshot_id is not None and (
+            snapshot := self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+        ):
             for manifest_file in snapshot.manifests(io=self._io):
                 # Manifest does not contain rows that match the files to delete partitions
                 if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
@@ -990,7 +994,11 @@ class UpdateSnapshot:
         return _OverwriteFiles(
             commit_uuid=commit_uuid,
             operation=Operation.OVERWRITE
-            if self._transaction.table_metadata.snapshot_by_name(name=self._branch) is not None
+            if (
+                self._transaction.table_metadata.snapshot_by_name(name=self._branch)
+                or self._transaction.table_metadata.current_snapshot()
+            )
+            is not None
             else Operation.APPEND,
             transaction=self._transaction,
             io=self._io,
