@@ -154,6 +154,7 @@ from pyiceberg.schema import (
     _check_schema_compatible,
     _IndexByName,
     build_position_accessors,
+    index_by_id,
     pre_order_visit,
     promote,
     prune_columns,
@@ -3603,6 +3604,36 @@ def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_
         yield data_file
 
 
+def _partition_source_nan_value_counts(
+    input_file: InputFile, table_metadata: TableMetadata, file_schema: Schema, stats_columns: dict[int, StatisticsCollector]
+) -> dict[int, int]:
+    """Count the NaN values of the float and double partition source columns of a Parquet file.
+
+    Parquet statistics leave out NaN, so the partition value of these columns cannot be inferred
+    from the file metadata alone. Only the top-level columns that hold such a source are read.
+    """
+    table_schema = table_metadata.schema()
+    source_ids = set()
+    for partition_field in table_metadata.spec().fields:
+        try:
+            source_type = table_schema.find_type(partition_field.source_id)
+        except ValueError:
+            continue
+        if isinstance(source_type, (FloatType, DoubleType)) and partition_field.source_id in stats_columns:
+            source_ids.add(partition_field.source_id)
+    if not source_ids:
+        return {}
+
+    columns = [
+        field.name for field in file_schema.fields if source_ids & ({field.field_id} | index_by_id(field.field_type).keys())
+    ]
+    if not columns:
+        return {}
+    with input_file.open() as input_stream:
+        table = pq.read_table(cast(IO[Any], input_stream), columns=columns)
+    return _nan_value_counts_from_arrow(table, file_schema, {field_id: stats_columns[field_id] for field_id in source_ids})
+
+
 def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
     input_file = io.new_input(file_path)
     with input_file.open() as input_stream:
@@ -3635,6 +3666,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         parquet_metadata=parquet_metadata,
         stats_columns=stats_columns,
         parquet_column_mapping=parquet_column_mapping,
+        nan_value_counts=_partition_source_nan_value_counts(input_file, table_metadata, file_schema, stats_columns),
     )
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
