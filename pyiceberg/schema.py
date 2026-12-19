@@ -393,16 +393,39 @@ class Schema(IcebergBaseModel):
           ValueError: If the schema is not compatible for the format version.
         """
         for field in self._lazy_id_to_field.values():
-            if format_version < field.field_type.minimum_format_version():
-                raise ValueError(
-                    f"{field.field_type} is only supported in {field.field_type.minimum_format_version()} or higher. "
-                    f"Current format version is: {format_version}"
-                )
-            if format_version < 3 and field.initial_default is not None:
-                raise ValueError(
-                    f"Non-null initial-default for {field.name} is only supported in 3 or higher. "
-                    f"Current format version is: {format_version}"
-                )
+            if error := _field_format_version_error(field, format_version):
+                raise ValueError(error)
+
+
+def _field_format_version_error(field: NestedField, format_version: int) -> str | None:
+    if format_version < field.field_type.minimum_format_version():
+        return (
+            f"{field.field_type} is only supported in {field.field_type.minimum_format_version()} or higher. "
+            f"Current format version is: {format_version}"
+        )
+    if format_version < 3 and field.initial_default is not None:
+        return (
+            f"Non-null initial-default for {field.name} is only supported in 3 or higher. "
+            f"Current format version is: {format_version}"
+        )
+    return None
+
+
+def _is_schema_repair(current: Schema, target: Schema, format_version: int) -> bool:
+    """Allow dropping incompatible fields in stages without changing the retained fields."""
+    current_ids, target_ids = current.field_ids, target.field_ids
+    if not target_ids < current_ids:
+        return False
+
+    if not any(
+        _field_format_version_error(current.find_field(field_id), format_version) is not None
+        for field_id in current_ids - target_ids
+    ):
+        return False
+
+    # Project lists and maps through their nested fields.
+    selected = {i for i in target_ids if not isinstance(current.find_type(i), (ListType, MapType))}
+    return prune_columns(current, selected, select_full_types=False) == target
 
 
 class SchemaVisitor(Generic[T], ABC):

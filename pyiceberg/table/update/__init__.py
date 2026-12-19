@@ -28,7 +28,7 @@ from pydantic import Field, field_validator, model_serializer, model_validator
 
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, _is_schema_repair
 from pyiceberg.table.metadata import (
     INITIAL_ROW_ID,
     SUPPORTED_TABLE_FORMAT_VERSION,
@@ -447,6 +447,14 @@ def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _Ta
     schema = base_metadata.schema_by_id(new_schema_id)
     if schema is None:
         raise ValueError(f"Schema with id {new_schema_id} does not exist")
+
+    # Historical schemas may predate format version checks. Newly added schemas were checked on add.
+    if not context.is_added_schema(new_schema_id):
+        try:
+            schema.check_format_version_compatibility(base_metadata.format_version)
+        except ValueError:
+            if not _is_schema_repair(base_metadata.schema(), schema, base_metadata.format_version):
+                raise
 
     context.add_update(update)
     return base_metadata.model_copy(update={"current_schema_id": new_schema_id})
