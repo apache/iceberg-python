@@ -25,7 +25,7 @@ from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNull, Or, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -719,6 +719,44 @@ def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
         {"k": "a", "j": None, "v": 4},
         {"k": "b", "j": None, "v": 3},
     ]
+
+
+def test_create_match_filter_nan_keys() -> None:
+    nan = float("nan")
+    single = pa.table({"k": pa.array([1.5, nan, None, nan], type=pa.float64())})
+    assert create_match_filter(single, ["k"]) == Or(IsNull("k"), IsNaN("k"), In("k", [1.5]))
+    assert create_match_filter(pa.table({"k": pa.array([nan], type=pa.float32())}), ["k"]) == IsNaN("k")
+
+    composite = pa.table({"k": pa.array([nan], type=pa.float64()), "j": [1]})
+    assert create_match_filter(composite, ["k", "j"]) == And(IsNaN("k"), EqualTo("j", 1))
+
+
+@pytest.mark.parametrize("join_cols", [["k"], ["k", "j"]])
+def test_upsert_with_nan_join_keys(catalog: Catalog, join_cols: list[str]) -> None:
+    identifier = "default.test_upsert_with_nan_join_keys"
+    _drop_table(catalog, identifier)
+
+    nan = float("nan")
+    schema = pa.schema([("k", pa.float64()), ("j", pa.int64()), ("v", pa.int64())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"k": 1.5, "j": 1, "v": 1}], schema=schema))
+    # a file of its own: Parquet min/max statistics leave out NaN, so PyArrow can skip a mixed
+    # row group for is_nan (#4346); a file with only NaN has no min/max to skip on
+    table.append(pa.Table.from_pylist([{"k": nan, "j": 1, "v": 2}], schema=schema))
+
+    # the NaN key matches the existing NaN row and is updated, the new key is inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": nan, "j": 1, "v": 9}, {"k": 2.5, "j": 1, "v": 3}], schema=schema), join_cols=join_cols
+    )
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+
+    # an unchanged NaN row is neither updated nor inserted again
+    result = table.upsert(pa.Table.from_pylist([{"k": nan, "j": 1, "v": 9}], schema=schema), join_cols=join_cols)
+    assert (result.rows_updated, result.rows_inserted) == (0, 0)
+
+    rows = sorted(table.scan().to_arrow().to_pylist(), key=lambda r: r["v"])
+    assert [(r["k"], r["v"]) for r in rows if r["v"] != 9] == [(1.5, 1), (2.5, 3)]
+    assert [r["v"] for r in rows if r["k"] != r["k"]] == [9]
 
 
 def test_upsert_with_nulls(catalog: Catalog) -> None:

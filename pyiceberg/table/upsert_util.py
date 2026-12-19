@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import functools
+import math
 import operator
 from typing import Any, cast
 
@@ -27,9 +28,22 @@ from pyiceberg.expressions import (
     BooleanExpression,
     EqualTo,
     In,
+    IsNaN,
     IsNull,
     Or,
 )
+
+
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _match_key(col: str, value: Any) -> BooleanExpression:
+    if value is None:
+        return IsNull(col)
+    if _is_nan(value):
+        return IsNaN(col)
+    return EqualTo(col, value)
 
 
 def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpression:
@@ -39,12 +53,13 @@ def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpre
     if len(join_cols) == 1:
         values = unique_keys[0].to_pylist()
         filters = [IsNull(join_cols[0])] if None in values else []
-        if non_null_values := [v for v in values if v is not None]:
-            filters.append(In(join_cols[0], non_null_values))
+        if any(_is_nan(v) for v in values):
+            filters.append(IsNaN(join_cols[0]))
+        if other_values := [v for v in values if v is not None and not _is_nan(v)]:
+            filters.append(In(join_cols[0], other_values))
     else:
         filters = [
-            functools.reduce(operator.and_, [IsNull(col) if row[col] is None else EqualTo(col, row[col]) for col in join_cols])
-            for row in unique_keys.to_pylist()
+            functools.reduce(operator.and_, [_match_key(col, row[col]) for col in join_cols]) for row in unique_keys.to_pylist()
         ]
 
     if len(filters) == 0:
