@@ -3891,6 +3891,10 @@ def test_manifest_compression_codec(catalog: Catalog) -> None:
             ({TableProperties.MANIFEST_COMPRESSION: "zstd"}, "zstandard"),
             ({TableProperties.MANIFEST_COMPRESSION: "zstd", TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "zstandard"),
             ({TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "null"),
+            # Like Java, Iceberg codec names are matched case-insensitively and include uncompressed
+            ({TableProperties.MANIFEST_COMPRESSION: "uncompressed"}, "null"),
+            ({TableProperties.MANIFEST_COMPRESSION: "ZSTD"}, "zstandard"),
+            ({TableProperties.WRITE_AVRO_COMPRESSION: "UNCOMPRESSED"}, "null"),
         ]
     ):
         table = catalog.create_table(f"default.manifest_compression_{i}", schema=schema, properties=properties)
