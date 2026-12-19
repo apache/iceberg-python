@@ -164,7 +164,8 @@ class ObjectStoreLocationProvider(LocationProvider):
         """Return the names of the table location's parent directory and of the table location, such as `db/table`."""
         location = table_location.rstrip("/")
         parsed = urlparse(location)
-        path = parsed.path if parsed.netloc else location
+        # With a scheme, only the path counts, so neither the scheme nor a bucket or host gets into the context
+        path = parsed.path if parsed.scheme else location
         return "/".join([segment for segment in path.split("/") if segment][-2:])
 
     @staticmethod

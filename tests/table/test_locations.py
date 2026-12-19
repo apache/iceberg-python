@@ -184,6 +184,27 @@ def test_object_location_provider_shared_write_data_path(
     assert provider.new_data_location("file.parquet", partition_key) == expected
 
 
+@pytest.mark.parametrize(
+    ["table_location", "context"],
+    [
+        ("s3://warehouse/db/tbl", "db/tbl"),
+        # A table at the root of a bucket has no parent directory
+        ("s3://warehouse/tbl", "tbl"),
+        ("file:///warehouse/db/tbl", "db/tbl"),
+        ("file:///tbl", "tbl"),
+        ("file:/warehouse/db/tbl", "db/tbl"),
+        ("hdfs://namenode:8020/warehouse/db/tbl/", "db/tbl"),
+    ],
+)
+def test_object_location_provider_path_context(table_location: str, context: str) -> None:
+    provider = load_location_provider(
+        table_location=table_location,
+        table_properties={"write.object-storage.enabled": "true", TableProperties.WRITE_DATA_PATH: "s3://shared/data"},
+    )
+
+    assert provider.new_data_location("file.parquet") == f"s3://shared/data/0010/1111/0101/11011101/{context}/file.parquet"
+
+
 def test_object_location_provider_write_data_path_within_table_location() -> None:
     provider = load_location_provider(
         table_location="s3://warehouse/db/tbl",

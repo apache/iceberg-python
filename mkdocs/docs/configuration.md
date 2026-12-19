@@ -395,10 +395,13 @@ instead be written to: (note the absence of `category=orders`)
 s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
 ```
 
+#### Data Path Outside the Table Location
+
 When `write.data.path` is outside the table location, for example a bucket shared by several tables, the names of the
 table location's parent directory and of the table location follow the hash, as in the Java implementation, so that
-the files of each table stay under their own prefix. A table located at `s3://bucket/ns/table` with `write.data.path` set to
-`s3://data-bucket` would write the file above to:
+the files of each table stay under their own prefix. For example, a table located at `s3://bucket/ns/table`, partitioned
+over a string column `category`, with `write.data.path` set to `s3://data-bucket`, might have a data file with location:
+(note `ns/table` after the binary directories)
 
 ```txt
 s3://data-bucket/0101/0110/1001/10110010/ns/table/category=orders/00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
