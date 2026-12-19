@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -49,11 +50,13 @@ from sqlalchemy.orm import (
 from typing_extensions import override
 
 from pyiceberg.catalog import (
+    METADATA,
     METADATA_LOCATION,
     URI,
     Catalog,
     MetastoreCatalog,
     PropertiesUpdateSummary,
+    delete_files,
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
@@ -62,12 +65,14 @@ from pyiceberg.exceptions import (
     NoSuchNamespaceError,
     NoSuchPropertyException,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
+    ViewAlreadyExistsError,
 )
 from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
-from pyiceberg.schema import Schema
-from pyiceberg.serializers import FromInputFile
+from pyiceberg.schema import Schema, assign_fresh_schema_ids
+from pyiceberg.serializers import GZIP, METADATA_FILE_EXTENSIONS, FromInputFile, ToOutputFile
 from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import new_table_metadata
@@ -78,9 +83,9 @@ from pyiceberg.table.update import (
 )
 from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
 from pyiceberg.types import strtobool
-from pyiceberg.utils.properties import get_first_property_value
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool
 from pyiceberg.view import View
-from pyiceberg.view.metadata import ViewVersion
+from pyiceberg.view.metadata import ViewHistoryEntry, ViewMetadata, ViewVersion
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -91,6 +96,10 @@ DEFAULT_ECHO_VALUE = "false"
 DEFAULT_POOL_PRE_PING_VALUE = "false"
 DEFAULT_INIT_CATALOG_TABLES = "true"
 ICEBERG_TABLE_TYPE = "TABLE"
+ICEBERG_VIEW_TYPE = "VIEW"
+VIEW_NOT_SUPPORTED_MESSAGE = (
+    "SqlCatalog is initialized without view support. To migrate the catalog schema and enable views, set schema_version='v1'"
+)
 
 SCHEMA_VERSION = "schema_version"
 SCHEMA_VERSION_JAVA = "jdbc.schema-version"
@@ -220,7 +229,9 @@ class SqlCatalog(MetastoreCatalog):
     def destroy_tables(self) -> None:
         SqlCatalogBaseTable.metadata.drop_all(self.engine)
 
-    def _create_table_row(self, namespace: str, table_name: str, metadata_location: str | None) -> dict[str, Any]:
+    def _create_table_row(
+        self, namespace: str, table_name: str, metadata_location: str | None, iceberg_type: str = ICEBERG_TABLE_TYPE
+    ) -> dict[str, Any]:
         row: dict[str, Any] = {
             "catalog_name": self.name,
             "table_namespace": namespace,
@@ -229,7 +240,7 @@ class SqlCatalog(MetastoreCatalog):
             "previous_metadata_location": None,
         }
         if self._schema_version == "v1":
-            row["iceberg_type"] = ICEBERG_TABLE_TYPE
+            row["iceberg_type"] = iceberg_type
         return row
 
     def _iceberg_type_filter(self) -> ColumnElement[bool] | None:
@@ -687,6 +698,9 @@ class SqlCatalog(MetastoreCatalog):
         if tables := self.list_tables(namespace):
             raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(tables)} tables exist.")
 
+        if self._schema_version == "v1" and (views := self.list_views(namespace)):
+            raise NamespaceNotEmptyError(f"Namespace {namespace_str} is not empty. {len(views)} views exist.")
+
         with Session(self.engine) as session:
             session.execute(
                 delete(IcebergNamespaceProperties).where(
@@ -874,6 +888,38 @@ class SqlCatalog(MetastoreCatalog):
             session.commit()
         return properties_update_summary
 
+    def _check_view_support(self) -> None:
+        if self._schema_version != "v1":
+            raise NotImplementedError(VIEW_NOT_SUPPORTED_MESSAGE)
+
+    def _view_row_filter(self, namespace: str, view_name: str) -> tuple[ColumnElement[bool], ...]:
+        return (
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.table_name == view_name,
+            IcebergTables.iceberg_type == ICEBERG_VIEW_TYPE,
+        )
+
+    def _insert_view_row(self, namespace: str, view_name: str, metadata_location: str) -> None:
+        with Session(self.engine) as session:
+            try:
+                row = self._create_table_row(namespace, view_name, metadata_location, ICEBERG_VIEW_TYPE)
+                session.execute(insert(IcebergTables).values(**row))
+                session.commit()
+            except IntegrityError as e:
+                raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists") from e
+
+    @staticmethod
+    def _new_view_metadata_location(metadata: ViewMetadata) -> str:
+        # Unlike tables, views default to gzip, see Java's ViewProperties
+        codec = metadata.properties.get(TableProperties.METADATA_COMPRESSION, GZIP)
+        if (extension := METADATA_FILE_EXTENSIONS.get(codec.lower())) is None:
+            raise ValueError(
+                f"Invalid {TableProperties.METADATA_COMPRESSION}: {codec}, expected one of {', '.join(METADATA_FILE_EXTENSIONS)}"
+            )
+        metadata_path = metadata.properties.get(TableProperties.WRITE_METADATA_PATH) or f"{metadata.location}/metadata"
+        return f"{metadata_path.rstrip('/')}/00000-{uuid.uuid4()}{extension}.metadata.json"
+
     @override
     def create_view(
         self,
@@ -883,31 +929,193 @@ class SqlCatalog(MetastoreCatalog):
         location: str | None = None,
         properties: Properties = EMPTY_DICT,
     ) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace_identifier = Catalog.namespace_from(identifier)
+        view_name = Catalog.table_name_from(identifier)
+        if not self.namespace_exists(namespace_identifier):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace_identifier}")
+
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {namespace}.{view_name}")
+        if self.view_exists(identifier):
+            raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
+
+        if not view_version.representations:
+            raise ValueError("Cannot create view without specifying a query")
+        dialects: set[str] = set()
+        for representation in view_version.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+
+        fresh_schema = assign_fresh_schema_ids(self._convert_schema_if_needed(schema))
+        version = view_version.model_copy(update={"version_id": 1, "schema_id": fresh_schema.schema_id})
+        metadata = ViewMetadata(
+            view_uuid=str(uuid.uuid4()),
+            format_version=1,
+            location=self._resolve_table_location(location, namespace, view_name),
+            schemas=[fresh_schema],
+            current_version_id=version.version_id,
+            versions=[version],
+            version_log=[ViewHistoryEntry(timestamp_ms=version.timestamp_ms, version_id=version.version_id)],
+            properties=properties,
+        )
+        metadata_location = self._new_view_metadata_location(metadata)
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        ToOutputFile.view_metadata(metadata, io.new_output(metadata_location), overwrite=True)
+
+        self._insert_view_row(namespace, view_name, metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=metadata,
+            metadata_location=metadata_location,
+        )
 
     @override
     def list_views(self, namespace: str | Identifier) -> list[Identifier]:
-        raise NotImplementedError
+        self._check_view_support()
+        if namespace and not self.namespace_exists(namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+
+        namespace = Catalog.namespace_to_string(namespace)
+        stmt = select(IcebergTables).where(
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.iceberg_type == ICEBERG_VIEW_TYPE,
+        )
+        with Session(self.engine) as session:
+            result = session.scalars(stmt)
+            return [(Catalog.identifier_to_tuple(view.table_namespace) + (view.table_name,)) for view in result]
 
     @override
     def view_exists(self, identifier: str | Identifier) -> bool:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
+        view_name = Catalog.table_name_from(identifier)
+        stmt = select(IcebergTables.table_name).where(*self._view_row_filter(namespace, view_name)).limit(1)
+        with Session(self.engine) as session:
+            return session.scalar(stmt) is not None
 
     @override
     def register_view(self, identifier: str | Identifier, metadata_location: str) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        if not metadata_location:
+            raise ValueError("Cannot register an empty metadata file location as a view")
+        namespace_identifier = Catalog.namespace_from(identifier)
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        view_name = Catalog.table_name_from(identifier)
+        if not self.namespace_exists(namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+        if self.view_exists(identifier):
+            raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {namespace}.{view_name}")
+
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        metadata = FromInputFile.view_metadata(io.new_input(metadata_location))
+
+        self._insert_view_row(namespace, view_name, metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=metadata,
+            metadata_location=metadata_location,
+        )
 
     @override
     def drop_view(self, identifier: str | Identifier) -> None:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
+        view_name = Catalog.table_name_from(identifier)
+
+        view: View | None = None
+        try:
+            view = self.load_view(identifier)
+        except FileNotFoundError:
+            logger.warning(f"Failed to load view metadata for view: {namespace}.{view_name}", exc_info=True)
+
+        with Session(self.engine) as session:
+            try:
+                row = (
+                    session.query(IcebergTables)
+                    .with_for_update(of=IcebergTables)
+                    .filter(*self._view_row_filter(namespace, view_name))
+                    .one()
+                )
+            except NoResultFound as e:
+                raise NoSuchViewError(f"View does not exist: {namespace}.{view_name}") from e
+            session.delete(row)
+            session.commit()
+
+        # Same as Java's CatalogUtil.dropViewMetadata
+        if (
+            view is not None
+            and view.metadata_location
+            and property_as_bool(view.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT)
+        ):
+            io = load_file_io(properties=self.properties, location=view.metadata_location)
+            delete_files(io, {view.metadata_location}, METADATA)
 
     @override
     def load_view(self, identifier: str | Identifier) -> View:
-        raise NotImplementedError
+        self._check_view_support()
+        namespace_identifier = Catalog.namespace_from(identifier)
+        namespace = Catalog.namespace_to_string(namespace_identifier)
+        view_name = Catalog.table_name_from(identifier)
+        with Session(self.engine) as session:
+            metadata_location = session.scalar(
+                select(IcebergTables.metadata_location).where(*self._view_row_filter(namespace, view_name))
+            )
+        if not metadata_location:
+            raise NoSuchViewError(f"View does not exist: {namespace}.{view_name}")
+
+        io = load_file_io(properties=self.properties, location=metadata_location)
+        return View(
+            identifier=namespace_identifier + (view_name,),
+            metadata=FromInputFile.view_metadata(io.new_input(metadata_location)),
+            metadata_location=metadata_location,
+        )
 
     @override
     def rename_view(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> None:
-        raise NotImplementedError
+        self._check_view_support()
+        from_namespace = Catalog.namespace_to_string(Catalog.namespace_from(from_identifier))
+        from_view_name = Catalog.table_name_from(from_identifier)
+        to_namespace = Catalog.namespace_to_string(Catalog.namespace_from(to_identifier))
+        to_view_name = Catalog.table_name_from(to_identifier)
+        if (from_namespace, from_view_name) == (to_namespace, to_view_name):
+            return
+
+        if not self.namespace_exists(to_namespace):
+            raise NoSuchNamespaceError(f"Namespace does not exist: {to_namespace}")
+        if not self.view_exists(from_identifier):
+            raise NoSuchViewError(f"View does not exist: {from_namespace}.{from_view_name}")
+        if self.table_exists(to_identifier):
+            raise ViewAlreadyExistsError(
+                f"Cannot rename {from_namespace}.{from_view_name} to {to_namespace}.{to_view_name}. Table already exists"
+            )
+        if self.view_exists(to_identifier):
+            raise ViewAlreadyExistsError(
+                f"Cannot rename {from_namespace}.{from_view_name} to {to_namespace}.{to_view_name}. View already exists"
+            )
+
+        with Session(self.engine) as session:
+            try:
+                try:
+                    row = (
+                        session.query(IcebergTables)
+                        .with_for_update(of=IcebergTables)
+                        .filter(*self._view_row_filter(from_namespace, from_view_name))
+                        .one()
+                    )
+                except NoResultFound as e:
+                    raise NoSuchViewError(f"View does not exist: {from_namespace}.{from_view_name}") from e
+                row.table_namespace = to_namespace
+                row.table_name = to_view_name
+                session.commit()
+            except IntegrityError as e:
+                raise ViewAlreadyExistsError(f"View {to_namespace}.{to_view_name} already exists") from e
 
     def close(self) -> None:
         """Close the catalog and release database connections.

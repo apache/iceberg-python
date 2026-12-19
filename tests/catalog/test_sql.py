@@ -40,6 +40,7 @@ from pyiceberg.exceptions import (
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL
 from pyiceberg.schema import Schema
 from pyiceberg.types import NestedField, StringType, strtobool
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 CATALOG_TABLES = [c.__tablename__ for c in SqlCatalogBaseTable.__subclasses__()]
 
@@ -416,6 +417,17 @@ def _insert_view_row(catalog: SqlCatalog, namespace: str, table_name: str) -> No
         conn.commit()
 
 
+def test_view_exists_detects_view_rows(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        catalog.create_table("ns.a_table", table_schema_simple)
+        _insert_view_row(catalog, "ns", "a_view")
+
+        assert catalog.view_exists("ns.a_view")
+        assert not catalog.view_exists("ns.a_table")
+        assert not catalog.view_exists("ns.missing")
+
+
 def test_load_table_ignores_view_rows(warehouse: Path) -> None:
     with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         catalog.create_namespace("ns")
@@ -640,6 +652,48 @@ def test_create_and_load_table_on_v0_schema(v0_catalog: SqlCatalog) -> None:
 
     # iceberg_type column must still be absent from the DB (no migration occurred)
     assert "iceberg_type" not in get_columns(v0_catalog.engine)
+
+
+def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema) -> None:
+    v0_catalog.create_namespace("ns")
+    view_version = ViewVersion(
+        schema_id=0,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+        default_namespace=("ns",),
+    )
+
+    calls: list[Callable[[], object]] = [
+        lambda: v0_catalog.create_view("ns.view", table_schema_simple, view_version),
+        lambda: v0_catalog.load_view("ns.view"),
+        lambda: v0_catalog.view_exists("ns.view"),
+        lambda: v0_catalog.list_views("ns"),
+        lambda: v0_catalog.drop_view("ns.view"),
+        lambda: v0_catalog.rename_view("ns.view", "ns.other"),
+        lambda: v0_catalog.register_view("ns.view", "s3://fake/metadata.json"),
+    ]
+    for call in calls:
+        with pytest.raises(NotImplementedError, match="schema_version='v1'"):
+            call()
+
+    v0_catalog.drop_namespace("ns")
+
+
+def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        view = catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        # Same row layout as Java's JdbcViewOperations
+        with catalog.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT metadata_location, previous_metadata_location, iceberg_type FROM iceberg_tables")
+            ).one()
+        assert tuple(row) == (view.metadata_location, None, "VIEW")
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
