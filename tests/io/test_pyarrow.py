@@ -4670,6 +4670,73 @@ def test_append_view_types_to_unpartitioned_table(catalog: InMemoryCatalog) -> N
         assert table.scan().to_arrow()["id"].to_pylist() == [3], name
 
 
+def test_convert_view_types_widens_small_dictionary_indices() -> None:
+    small_indices = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+    wide_indices = (pa.int32(), pa.int64(), pa.uint32(), pa.uint64())
+    schema = pa.schema(
+        [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in small_indices + wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int8(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int16(), pa.string())))]
+    )
+
+    assert visit_pyarrow(schema, _ConvertViewTypes()) == pa.schema(
+        [pa.field(str(index), pa.dictionary(pa.int32(), pa.string(), ordered=True)) for index in small_indices]
+        + [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int32(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int32(), pa.string())))]
+    )
+
+
+@pytest.mark.parametrize("categories", [[range(100)], [range(100), range(100, 200)]], ids=["one_batch", "two_batches"])
+@pytest.mark.parametrize("write", ["table", "reader", "partitioned"])
+def test_append_categoricals_with_different_categories(catalog: InMemoryCatalog, write: str, categories: list[range]) -> None:
+    import pandas as pd
+
+    schema = Schema(
+        NestedField(id=1, name="region", field_type=StringType(), required=False),
+        NestedField(id=2, name="city", field_type=StringType(), required=False),
+        NestedField(id=3, name="info", field_type=StructType(NestedField(4, "city", StringType())), required=False),
+    )
+    spec = PartitionSpec()
+    if write == "partitioned":
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="region"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=schema, partition_spec=spec)
+
+    # pandas gives each categorical int8 indices into its own categories. Two batches have 200 values in total, more
+    # than int8 indices can address once the partition split or the Parquet writer combines their dictionaries.
+    batches = []
+    for ids in categories:
+        city = pa.array(pd.Categorical([f"city-{i:03d}" for i in ids]))
+        info = pa.StructArray.from_arrays([city], names=["city"])
+        batches.append(pa.table({"region": ["north"] * len(city), "city": city, "info": info}))
+    arrow_table = pa.concat_tables(batches)
+    table.append(arrow_table.to_reader() if write == "reader" else arrow_table)
+
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["city"]) == arrow_table.to_pylist()
+
+
+def test_delete_rewrites_file_with_a_dictionary_per_row_group(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+    import pandas as pd
+
+    # A file written from pandas chunk by chunk has an int8 dictionary per row group, so it reads back. The delete
+    # rewrites the other 199 values as one row group with one dictionary.
+    cities = [f"city-{i:03d}" for i in range(200)]
+    file_path = str(tmp_path / "cities.parquet")
+    chunks = [pa.table({"city": pa.array(pd.Categorical(chunk))}) for chunk in (cities[:100], cities[100:])]
+    with pq.ParquetWriter(file_path, chunks[0].schema) as writer:
+        for chunk_table in chunks:
+            writer.write_table(chunk_table)
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=Schema(NestedField(1, "city", StringType())))
+    table.add_files([file_path])
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities
+
+    table.delete("city = 'city-000'")
+
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities[1:]
+
+
 def test_append_to_table_bucketed_by_time(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=LongType(), required=False),

@@ -1794,7 +1794,8 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
 class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
     """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
 
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding, except that
+    dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
     """
 
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
@@ -1831,9 +1832,15 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
 
 
 def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
-    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type."""
+    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type.
+
+    Indices narrower than 32 bits are widened to int32. A partition or a Parquet row group can combine the dictionaries
+    of several chunks, whose union the narrower type may not address, and PyArrow reads the file back with the index
+    type it stores.
+    """
     if isinstance(original, pa.DictionaryType):
-        return pa.dictionary(original.index_type, cast(Any, result), ordered=original.ordered)
+        index_type = pa.int32() if original.index_type.bit_width < 32 else original.index_type
+        return pa.dictionary(index_type, cast(Any, result), ordered=original.ordered)
     return result
 
 
@@ -3740,8 +3747,9 @@ def _dataframe_to_data_files(
     # Cast view types to large_string and large_binary. PyArrow cannot yet
     # filter on view types or combine them with the string and binary columns
     # of other data files, so a table written with them could not be scanned
-    # with a filter or deleted from. This cast can be removed once PyArrow
-    # supports both.
+    # with a filter or deleted from. The view types can be kept once PyArrow
+    # supports both. The cast also widens dictionary indices narrower than
+    # 32 bits, see _keep_dictionary.
     arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
     if arrow_schema != df.schema:
         df = df.cast(arrow_schema)
