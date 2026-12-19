@@ -25,7 +25,12 @@ import pytest
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.statistics import PartitionStatisticsFile
-from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
+from pyiceberg.table.update import (
+    AssertRefSnapshotId,
+    RemoveSnapshotsUpdate,
+    SetPartitionStatisticsUpdate,
+    update_table_metadata,
+)
 from pyiceberg.table.update.snapshot import ExpireSnapshots
 
 
@@ -89,12 +94,15 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     EXPIRE_SNAPSHOT = 3051729675574597004
     KEEP_SNAPSHOT = 3055729675574597004
 
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
     table_v2.catalog = MagicMock()
+    table_v2.catalog.load_table.return_value = table_v2
     table_v2.catalog.commit_table.return_value = mock_response
 
     # Remove any refs that protect the snapshot to be expired
@@ -153,6 +161,7 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
         }
     )
     table_v2.catalog = MagicMock()
+    table_v2.catalog.load_table.return_value = table_v2
 
     # Attempt to expire all snapshots before a future timestamp (so both are candidates)
     future_datetime = datetime.now() + timedelta(days=1)
@@ -217,12 +226,15 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     EXPIRE_SNAPSHOT_2 = 3051729675574597005
     KEEP_SNAPSHOT = 3055729675574597004
 
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
     table_v2.catalog = MagicMock()
+    table_v2.catalog.load_table.return_value = table_v2
     table_v2.catalog.commit_table.return_value = mock_response
 
     # Remove any refs that protect the snapshots to be expired
@@ -379,3 +391,178 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
 
     assert [snapshot.snapshot_id for snapshot in new_metadata.snapshots] == [KEEP_SNAPSHOT]
     assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [KEEP_SNAPSHOT]
+
+
+def test_expire_snapshots_asserts_ref_snapshot_id_requirements(table_v2: Table) -> None:
+    """Test that expiring snapshots stages AssertRefSnapshotId for protected refs."""
+    EXPIRE_SNAPSHOT = 3051729675574597004
+    KEEP_SNAPSHOT = 3055729675574597004
+
+    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    assert keep_snapshot is not None
+    mock_response = CommitTableResponse(
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
+        metadata_location="mock://metadata/location",
+        uuid=uuid4(),
+    )
+    table_v2.catalog = MagicMock()
+    table_v2.catalog.load_table.return_value = table_v2
+    table_v2.catalog.commit_table.return_value = mock_response
+
+    table_v2.metadata = table_v2.metadata.model_copy(
+        update={
+            "refs": {
+                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+            }
+        }
+    )
+
+    table_v2.maintenance.expire_snapshots().by_id(EXPIRE_SNAPSHOT).commit()
+
+    table_v2.catalog.commit_table.assert_called_once()
+    args, _ = table_v2.catalog.commit_table.call_args
+    requirements = args[1] if len(args) > 1 else ()
+    ref_reqs = [r for r in requirements if isinstance(r, AssertRefSnapshotId)]
+    assert {r.ref: r.snapshot_id for r in ref_reqs} == {
+        "main": KEEP_SNAPSHOT,
+        "tag1": KEEP_SNAPSHOT,
+    }
+
+
+def test_expire_snapshots_concurrent_rollback_preserves_main(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Test that expiring snapshots refreshes and preserves main on concurrent rollback (#4200)."""
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        current_snapshot = t.current_snapshot()
+        assert current_snapshot is not None
+        s1 = current_snapshot.snapshot_id
+        t.append(pa.table({"x": [2]}))
+
+        cat.load_table("ns.t").manage_snapshots().rollback_to_snapshot(s1).commit()
+
+        t.maintenance.expire_snapshots().by_id(s1).commit()
+
+        reloaded = cat.load_table("ns.t")
+        assert "main" in reloaded.metadata.refs
+        assert reloaded.metadata.refs["main"].snapshot_id == s1
+        assert reloaded.scan().to_arrow()["x"].to_pylist() == [1]
+    finally:
+        cat.engine.dispose()
+
+
+def test_expire_snapshots_stale_table_concurrent_append_and_tag_drop(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Test that unrelated concurrent appends and tag drops do not fail snapshot expiration."""
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire_append")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+        s2 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.manage_snapshots().create_tag(s2, "old_tag").commit()
+
+        # Concurrent writer appends to main and drops an unrelated tag
+        other = cat.load_table("ns.t")
+        other.append(pa.table({"x": [3]}))
+        other.manage_snapshots().remove_tag("old_tag").commit()
+
+        # Stale handle expires s1 cleanly
+        t.maintenance.expire_snapshots().by_id(s1).commit()
+
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert "main" in reloaded.metadata.refs
+        assert "old_tag" not in reloaded.metadata.refs
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    finally:
+        cat.engine.dispose()
+
+
+def test_expire_snapshots_concurrent_tag_on_expiring_snapshot(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Test that a tag created on an expiring snapshot after load protects it from expiration."""
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire_tag")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    cat = SqlCatalog("c", uri="sqlite:///:memory:", warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+
+        cat.load_table("ns.t").manage_snapshots().create_tag(s1, "keep_s1").commit()
+
+        t.maintenance.expire_snapshots().by_id(s1).commit()
+
+        reloaded = cat.load_table("ns.t")
+        assert "keep_s1" in reloaded.metadata.refs
+        assert reloaded.metadata.refs["keep_s1"].snapshot_id == s1
+        assert reloaded.metadata.snapshot_by_id(s1) is not None
+    finally:
+        cat.engine.dispose()
+
+
+def test_expire_snapshots_retries_on_in_flight_commit_failed(tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Test that ExpireSnapshots refreshes and retries when CommitFailedException occurs in flight."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+    from pyiceberg.exceptions import CommitFailedException
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire_retry")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    db_uri = f"sqlite:///{(tmp_dir / 'catalog.db').as_posix()}"
+    cat = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    cat2 = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+
+        orig_commit_table = cat.commit_table
+        attempts = 0
+
+        def flaky_commit_table(table, requirements, updates):  # type: ignore[no-untyped-def]
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                # Simulate an in-flight concurrent append after initial refresh
+                cat2.load_table("ns.t").append(pa.table({"x": [3]}))
+                raise CommitFailedException("Requirement failed: branch main has changed")
+            return orig_commit_table(table, requirements, updates)
+
+        with patch.object(cat, "commit_table", side_effect=flaky_commit_table):
+            t.maintenance.expire_snapshots().by_id(s1).commit()
+
+        assert attempts == 2
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    finally:
+        cat2.engine.dispose()
+        cat.engine.dispose()

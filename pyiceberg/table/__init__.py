@@ -86,6 +86,7 @@ from pyiceberg.table.update import (
     AssertTableUUID,
     AssignUUIDUpdate,
     RemovePropertiesUpdate,
+    RemoveSnapshotsUpdate,
     SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
     SetDefaultSpecUpdate,
@@ -100,7 +101,7 @@ from pyiceberg.table.update import (
 )
 from pyiceberg.table.update.partition_statistics import UpdatePartitionStatistics
 from pyiceberg.table.update.schema import UpdateSchema
-from pyiceberg.table.update.snapshot import ManageSnapshots, UpdateSnapshot, _FastAppendFiles
+from pyiceberg.table.update.snapshot import ExpireSnapshots, ManageSnapshots, UpdateSnapshot, _FastAppendFiles
 from pyiceberg.table.update.sorting import UpdateSortOrder
 from pyiceberg.table.update.spec import UpdateSpec
 from pyiceberg.table.update.statistics import UpdateStatistics
@@ -308,6 +309,7 @@ class Transaction:
         self._updates = ()
         self._requirements = ()
         self._snapshot_producers: list[_SnapshotProducer[Any]] = []
+        self._expire_snapshots: list[ExpireSnapshots] = []
         self._failed = False
 
     @property
@@ -360,6 +362,10 @@ class Transaction:
     def _register_snapshot_producer(self, producer: _SnapshotProducer[Any]) -> None:
         """Register a snapshot producer for retry support."""
         self._snapshot_producers.append(producer)
+
+    def _register_expire_snapshots(self, expire: ExpireSnapshots) -> None:
+        """Register an ExpireSnapshots updater for retry support."""
+        self._expire_snapshots.append(expire)
 
     def _apply(
         self,
@@ -1272,7 +1278,8 @@ class Transaction:
                             break
                         except CommitFailedException:
                             elapsed_ms = (time.monotonic() - start_time) * 1000
-                            if attempt == num_retries or not self._snapshot_producers or elapsed_ms >= total_timeout_ms:
+                            has_retryable = bool(self._snapshot_producers or self._expire_snapshots)
+                            if attempt == num_retries or not has_retryable or elapsed_ms >= total_timeout_ms:
                                 # The catalog can apply a commit and still report failure, for example
                                 # when the response is lost. Check before cleaning up, since cleaning
                                 # up a snapshot that landed would leave the table unreadable.
@@ -1291,15 +1298,20 @@ class Transaction:
                             )
                             time.sleep((wait + jitter) / 1000.0)
 
-                            if self._attempt_landed():
-                                # A previous attempt actually landed even though it was reported as
-                                # failed (for example a lost response that the transport layer retried).
-                                # The snapshot id is stable across attempts, so finding it in the
-                                # refreshed metadata means the commit is already applied. Stop here
-                                # instead of committing the same data again.
-                                self._cleanup_uncommitted_manifests()
-                                break
-                            self._rebuild_snapshot_updates()
+                            if self._snapshot_producers:
+                                if self._attempt_landed():
+                                    # A previous attempt actually landed even though it was reported as
+                                    # failed (for example a lost response that the transport layer retried).
+                                    # The snapshot id is stable across attempts, so finding it in the
+                                    # refreshed metadata means the commit is already applied. Stop here
+                                    # instead of committing the same data again.
+                                    self._cleanup_uncommitted_manifests()
+                                    break
+                                self._rebuild_snapshot_updates()
+                            if self._expire_snapshots:
+                                if not self._snapshot_producers:
+                                    self._table.refresh()
+                                self._rebuild_expire_updates()
                 except (CommitFailedException, ValidationException):
                     # These exceptions guarantee the commit did not land, so it is safe to delete the
                     # files written for it. Any other exception (unknown outcome, or a commit that already
@@ -1315,6 +1327,7 @@ class Transaction:
                 raise
 
             self._snapshot_producers = []
+            self._expire_snapshots = []
 
         elif self._snapshot_producers:
             # An empty staged output (e.g. a delete whose plan matched nothing) skips the
@@ -1331,6 +1344,7 @@ class Transaction:
                 raise
 
             self._snapshot_producers = []
+            self._expire_snapshots = []
 
         self._updates = ()
         self._requirements = ()
@@ -1388,6 +1402,15 @@ class Transaction:
             producer._refresh_for_retry()
             producer._validate_concurrency()
             updates, requirements = producer._commit()
+            self._stage(updates, requirements)
+
+    def _rebuild_expire_updates(self) -> None:
+        """Rebuild snapshot expiration updates and ref assertions after refreshing table metadata."""
+        self._updates = tuple(u for u in self._updates if not isinstance(u, RemoveSnapshotsUpdate))
+        self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
+
+        for expire in self._expire_snapshots:
+            updates, requirements = expire._commit()
             self._stage(updates, requirements)
 
 
