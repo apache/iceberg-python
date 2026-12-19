@@ -1883,6 +1883,35 @@ def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
         assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
 
 
+def test_delete_and_overwrite_filter_with_nan(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    nan = float("nan")
+    pa_table = pa.table({"id": [1, 2, 3, 4], "x": [nan, 1.0, nan, 5.0], "y": [2.0, 9.0, 9.0, None]})
+    filters = {
+        # The filter is true for id=1 through y, although x is NaN
+        "x == 1.0 OR y == 2.0": [3, 4],
+        "x != 5.0": [4],
+        "x NOT IN (1.0, 5.0)": [2, 4],
+        # Comparisons that are false for NaN keep the row
+        "x == 1.0": [1, 3, 4],
+        "x > 1.0": [1, 2, 3],
+        "NOT (x > 1.0)": [1, 3, 4],  # rewritten to x <= 1.0
+        "x IS NAN AND y == 2.0": [2, 3, 4],
+    }
+    for i, (row_filter, expected) in enumerate(filters.items()):
+        tbl = catalog.create_table(identifier=f"default.delete_filter_with_nan_{i}_{catalog.name}", schema=pa_table.schema)
+        tbl.append(pa_table)
+        matched = set(tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist())
+        assert sorted({1, 2, 3, 4} - matched) == expected, row_filter
+
+        tbl.delete(row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected, row_filter
+
+        tbl.overwrite(pa_table, overwrite_filter="id > 0")
+        tbl.overwrite(pa_table.slice(0, 0), overwrite_filter=row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
 def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     arrow_schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([pa.field("x", pa.int32())]))])
