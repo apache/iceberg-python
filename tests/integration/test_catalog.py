@@ -36,6 +36,7 @@ from pyiceberg.exceptions import (
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
     ValidationError,
 )
@@ -786,6 +787,81 @@ def test_rest_create_view(
 
     assert rest_catalog.view_exists(identifier)
     assert rest_catalog.load_view(identifier).schema() == view.schema()
+
+
+@pytest.mark.integration
+def test_rest_replace_view(
+    rest_catalog: RestCatalog,
+    example_view_metadata_v1: dict[str, Any],
+    example_view_metadata_v1_multiple_versions: dict[str, Any],
+    database_name: str,
+    view_name: str,
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    new_view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    assert not rest_catalog.view_exists(identifier)
+
+    rest_catalog.create_view(identifier, new_view.schema(), new_view.current_version())
+    assert rest_catalog.view_exists(identifier)
+    assert rest_catalog.load_view(identifier).schema() == new_view.schema()
+
+    replaced_view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1_multiple_versions))
+    rest_catalog.replace_view(identifier, replaced_view.schema(), replaced_view.current_version())
+    assert rest_catalog.view_exists(identifier)
+    assert rest_catalog.load_view(identifier).schema() == replaced_view.schema()
+
+
+@pytest.mark.integration
+def test_rest_replace_view_reuse_version_id(
+    rest_catalog: RestCatalog, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+    rest_catalog.create_view(identifier, view.schema(), view.current_version())
+
+    representation = SQLViewRepresentation(type="sql", sql="SELECT 42", dialect="spark")
+    new_version = view.current_version().model_copy(update={"representations": [ViewRepresentation(root=representation)]})
+    assert new_version.version_id == 1
+    rest_catalog.replace_view(identifier, view.schema(), new_version)
+
+    current_version = rest_catalog.load_view(identifier).current_version()
+    assert current_version.version_id == 2
+    assert current_version.representations[0].root.sql == "SELECT 42"
+
+
+@pytest.mark.integration
+def test_rest_replace_nonexistent_view(
+    rest_catalog: RestCatalog, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    assert not rest_catalog.view_exists(identifier)
+
+    with pytest.raises(NoSuchViewError):
+        rest_catalog.replace_view(identifier, view.schema(), view.current_version())
+
+
+@pytest.mark.integration
+def test_rest_replace_view_with_table(
+    rest_catalog: RestCatalog, test_schema: Schema, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    rest_catalog.create_table(identifier, test_schema)
+
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    with pytest.raises(TableAlreadyExistsError):
+        rest_catalog.replace_view(identifier, view.schema(), view.current_version())
 
 
 @pytest.mark.integration
