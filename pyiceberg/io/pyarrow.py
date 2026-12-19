@@ -1625,7 +1625,8 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
             return BooleanType()
         elif pa.types.is_integer(primitive):
             width = primitive.bit_width
-            if width <= 32:
+            # Unsigned 32-bit integers need a long to hold every value, like Java's MessageTypeToType
+            if width < 32 or (width == 32 and pa.types.is_signed_integer(primitive)):
                 return IntegerType()
             elif width <= 64:
                 return LongType()
@@ -2362,10 +2363,12 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     # Cast smaller integer types to target type for cross-platform compatibility
                     # Only allow widening conversions (smaller bit width to larger)
                     # Narrowing conversions fall through to promote() handling below
-                    if pa.types.is_integer(values.type):
-                        source_width = values.type.bit_width
+                    source_type = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+                    if pa.types.is_integer(source_type):
+                        source_width = source_type.bit_width
                         target_width = target_type.bit_width
-                        if source_width < target_width:
+                        # Unsigned integers are written as signed, the checked cast raises on overflow
+                        if source_width < target_width or pa.types.is_unsigned_integer(source_type):
                             return values.cast(target_type)
                 elif isinstance(field.field_type, (FloatType, DoubleType)):
                     # Cast smaller float types to target type for cross-platform compatibility
