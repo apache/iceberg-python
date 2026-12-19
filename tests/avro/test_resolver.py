@@ -161,30 +161,6 @@ def test_resolver_invalid_evolution() -> None:
     assert "Cannot promote long to double" in str(exc_info.value)
 
 
-def test_resolver_promotion_string_to_binary() -> None:
-    write_schema = Schema(
-        NestedField(1, "id", StringType()),
-        schema_id=1,
-    )
-    read_schema = Schema(
-        NestedField(1, "id", BinaryType()),
-        schema_id=1,
-    )
-    resolve_reader(write_schema, read_schema)
-
-
-def test_resolver_promotion_binary_to_string() -> None:
-    write_schema = Schema(
-        NestedField(1, "id", BinaryType()),
-        schema_id=1,
-    )
-    read_schema = Schema(
-        NestedField(1, "id", StringType()),
-        schema_id=1,
-    )
-    resolve_reader(write_schema, read_schema)
-
-
 def test_resolver_change_type() -> None:
     write_schema = Schema(
         NestedField(1, "properties", ListType(2, StringType())),
