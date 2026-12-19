@@ -103,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _get_parquet_writer_kwargs,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -8039,8 +8040,6 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 )
 def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: str) -> None:
     """Like Java, write.parquet.compression-codec is matched case-insensitively."""
-    from pyiceberg.io.pyarrow import _get_parquet_writer_kwargs
-
     kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec})
     path = tmp_path / "data.parquet"
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
