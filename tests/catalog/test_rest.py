@@ -3197,7 +3197,7 @@ EXAMPLE_ENV = {"PYICEBERG_CATALOG__PRODUCTION__URI": TEST_URI}
 
 
 @mock.patch.dict(os.environ, EXAMPLE_ENV)
-@mock.patch("pyiceberg.catalog.Config.get_catalog_config")
+@mock.patch("pyiceberg.utils.config.Config.get_catalog_config")
 def test_catalog_from_environment_variables(catalog_config_mock: mock.Mock, rest_mock: Mocker) -> None:
     env_config: RecursiveDict = Config._from_environment_variables({})
     catalog_config_mock.return_value = cast(RecursiveDict, env_config.get("catalog")).get("production")
@@ -3206,7 +3206,7 @@ def test_catalog_from_environment_variables(catalog_config_mock: mock.Mock, rest
 
 
 @mock.patch.dict(os.environ, EXAMPLE_ENV)
-@mock.patch("pyiceberg.catalog.Config.get_catalog_config")
+@mock.patch("pyiceberg.utils.config.Config.get_catalog_config")
 def test_catalog_from_environment_variables_override(catalog_config_mock: mock.Mock, rest_mock: Mocker) -> None:
     rest_mock.get(
         "https://other-service.io/api/v1/config",

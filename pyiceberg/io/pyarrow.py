@@ -199,7 +199,7 @@ from pyiceberg.types import (
     strtobool,
 )
 from pyiceberg.utils.concurrent import ExecutorFactory
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
@@ -2116,7 +2116,7 @@ class ArrowScan:
         self._bound_row_filter = bind(table_metadata.schema(), row_filter, case_sensitive=case_sensitive)
         self._case_sensitive = case_sensitive
         self._limit = limit
-        self._downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE)
+        self._downcast_ns_timestamp_to_us = get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE)
         self._dictionary_columns = dictionary_columns
 
     @property
@@ -3411,7 +3411,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
             file_schema = table_schema
             file_properties = table_metadata.properties
 
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
+        downcast_ns_timestamp_to_us = get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         batches = [
             _to_requested_schema(
                 requested_schema=file_schema,
@@ -3758,7 +3758,7 @@ def _dataframe_to_data_files(
         df = df.cast(arrow_schema)
 
     name_mapping = table_metadata.schema().name_mapping
-    downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
+    downcast_ns_timestamp_to_us = get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
     task_schema = pyarrow_to_schema(
         df.schema,
         name_mapping=name_mapping,

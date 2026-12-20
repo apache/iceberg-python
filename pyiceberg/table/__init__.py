@@ -118,7 +118,7 @@ from pyiceberg.typedef import (
 )
 from pyiceberg.types import strtobool
 from pyiceberg.utils.concurrent import ExecutorFactory
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -574,7 +574,7 @@ class Transaction:
         _check_pyarrow_schema_compatible(
             self.table_metadata.schema(),
             provided_schema=arrow_data.schema,
-            downcast_ns_timestamp_to_us=Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False,
+            downcast_ns_timestamp_to_us=get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False,
             format_version=self.table_metadata.format_version,
         )
 
@@ -692,7 +692,7 @@ class Transaction:
                     f"in the latest partition spec: {field}"
                 )
 
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
+        downcast_ns_timestamp_to_us = get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         _check_pyarrow_schema_compatible(
             self.table_metadata.schema(),
             provided_schema=df.schema,
@@ -1010,7 +1010,7 @@ class Transaction:
 
         from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible
 
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
+        downcast_ns_timestamp_to_us = get_env_config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         _check_pyarrow_schema_compatible(
             self.table_metadata.schema(),
             provided_schema=df.schema,

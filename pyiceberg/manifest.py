@@ -57,7 +57,7 @@ from pyiceberg.types import (
     StringType,
     StructType,
 )
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 
 UNASSIGNED_SEQ = -1
 DEFAULT_BLOCK_SIZE = 67108864  # 64 * 1024 * 1024
@@ -1014,7 +1014,7 @@ class _ManifestCache:
 
     @classmethod
     def _load_configured_size(cls) -> int:
-        configured_size = Config().get_int("manifest-cache-size")
+        configured_size = get_env_config().get_int("manifest-cache-size")
         if configured_size is None:
             return cls.DEFAULT_SIZE
         if configured_size < 0:
