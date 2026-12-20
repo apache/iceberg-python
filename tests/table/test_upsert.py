@@ -21,7 +21,6 @@ from pathlib import PosixPath
 import pyarrow as pa
 import pytest
 from datafusion import SessionContext
-from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
@@ -63,14 +62,14 @@ def show_iceberg_table(table: Table, ctx: SessionContext) -> None:
     ctx.sql(f"SELECT * FROM {table_name} limit 5").show()
 
 
-def show_df(df: pa_table, ctx: SessionContext) -> None:
+def show_df(df: pa.Table, ctx: SessionContext) -> None:
     import pyarrow.dataset as ds
 
     ctx.register_dataset("df", ds.dataset(df))
     ctx.sql("select * from df limit 10").show()
 
 
-def gen_source_dataset(start_row: int, end_row: int, composite_key: bool, add_dup: bool, ctx: SessionContext) -> pa_table:
+def gen_source_dataset(start_row: int, end_row: int, composite_key: bool, add_dup: bool, ctx: SessionContext) -> pa.Table:
     additional_columns = ", t.order_id + 1000 as order_line_id" if composite_key else ""
 
     dup_row = (
@@ -788,7 +787,7 @@ def test_upsert_on_table_partitioned_by_transform(catalog: Catalog) -> None:
     # DayTransform were applied a second time.
     ts = datetime(2026, 1, 6, 12)
 
-    def rows(pairs: list[tuple[str, int]]) -> pa_table:
+    def rows(pairs: list[tuple[str, int]]) -> pa.Table:
         return pa.Table.from_pylist([{"k": k, "v": v, "ts": ts} for k, v in pairs], schema=arrow_schema)
 
     table.append(rows([("a", 1), ("b", 1)]))

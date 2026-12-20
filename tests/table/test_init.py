@@ -1262,16 +1262,16 @@ def test_update_column(table_v1: Table, table_v2: Table) -> None:
     Table should be able to update existing property `doc`
     Table should also be able to update property `required`, if the field is not an identifier field.
     """
-    COMMENT2 = "comment2"
+    comment2 = "comment2"
     for table in [table_v1, table_v2]:
         original_schema = table.schema()
         # update existing doc to a new doc
         assert original_schema.find_field("y").doc == "comment"
-        new_schema = table.transaction().update_schema().update_column("y", doc=COMMENT2)._apply()
-        assert new_schema.find_field("y").doc == COMMENT2, "failed to update existing field doc"
+        new_schema = table.transaction().update_schema().update_column("y", doc=comment2)._apply()
+        assert new_schema.find_field("y").doc == comment2, "failed to update existing field doc"
 
         # update existing doc to an empty string
-        assert new_schema.find_field("y").doc == COMMENT2
+        assert new_schema.find_field("y").doc == comment2
         new_schema2 = table.transaction().update_schema().update_column("y", doc="")._apply()
         assert new_schema2.find_field("y").doc == "", "failed to remove existing field doc"
 
@@ -2095,23 +2095,23 @@ def test_update_metadata_set_snapshot_ref_allows_other_tags(table_v2: Table) -> 
 
 
 def test_update_remove_snapshots(table_v2: Table) -> None:
-    REMOVE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    remove_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
     # assert fixture data to easily understand the test assumptions
     assert len(table_v2.metadata.snapshots) == 2
     assert len(table_v2.metadata.snapshot_log) == 2
     assert len(table_v2.metadata.refs) == 2
-    update = RemoveSnapshotsUpdate(snapshot_ids=[REMOVE_SNAPSHOT])
+    update = RemoveSnapshotsUpdate(snapshot_ids=[remove_snapshot])
     new_metadata = update_table_metadata(table_v2.metadata, (update,))
     assert len(new_metadata.snapshots) == 1
-    assert new_metadata.snapshots[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshots[0].snapshot_id == keep_snapshot
     assert new_metadata.snapshots[0].parent_snapshot_id is None
-    assert new_metadata.current_snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.current_snapshot_id == keep_snapshot
     assert new_metadata.last_updated_ms > table_v2.metadata.last_updated_ms
     assert len(new_metadata.snapshot_log) == 1
-    assert new_metadata.snapshot_log[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshot_log[0].snapshot_id == keep_snapshot
     assert len(new_metadata.refs) == 1
-    assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.refs["main"].snapshot_id == keep_snapshot
 
 
 def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:

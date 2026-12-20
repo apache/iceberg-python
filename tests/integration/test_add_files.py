@@ -554,7 +554,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
     identifier = f"default.table_schema_mismatch_fails_v{format_version}"
 
     tbl = _create_table(session_catalog, identifier, format_version)
-    WRONG_SCHEMA = pa.schema(
+    wrong_schema = pa.schema(
         [
             ("foo", pa.bool_()),
             ("bar", pa.string()),
@@ -566,7 +566,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
     # write parquet files
     fo = tbl.io.new_output(file_path)
     with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=WRONG_SCHEMA) as writer:
+        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
             writer.write_table(
                 pa.Table.from_pylist(
                     [
@@ -583,7 +583,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
                             "qux": date(2024, 3, 7),
                         },
                     ],
-                    schema=WRONG_SCHEMA,
+                    schema=wrong_schema,
                 )
             )
 
@@ -613,7 +613,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
 
     # All fields are renamed and reordered but have matching field IDs, so they should be compatible
     # except for 'baz' which has the wrong type
-    WRONG_SCHEMA = pa.schema(
+    wrong_schema = pa.schema(
         [
             pa.field("qux_", pa.date32(), metadata={"PARQUET:field_id": "4"}),
             pa.field("baz_", pa.string(), metadata={"PARQUET:field_id": "3"}),  # Wrong type: should be int32
@@ -625,7 +625,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
     # write parquet files
     fo = tbl.io.new_output(file_path)
     with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=WRONG_SCHEMA) as writer:
+        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
             writer.write_table(
                 pa.Table.from_pylist(
                     [
@@ -642,7 +642,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
                             "foo_": True,
                         },
                     ],
-                    schema=WRONG_SCHEMA,
+                    schema=wrong_schema,
                 )
             )
 
