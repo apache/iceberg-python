@@ -1011,6 +1011,78 @@ def test_add_files_hour_transform(session_catalog: Catalog) -> None:
 
 
 @pytest.mark.integration
+def test_add_files_infers_partition_from_hive_style_path(
+    spark: SparkSession, session_catalog: Catalog, format_version: int
+) -> None:
+    identifier = f"default.partitioned_table_hive_style_path_v{format_version}"
+
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=4, field_id=1000, transform=IdentityTransform(), name="baz"),
+        spec_id=0,
+    )
+
+    tbl = _create_table(session_catalog, identifier, format_version, partition_spec)
+
+    # The files do not contain the partition column, so the value can only come from the path.
+    file_schema = pa.schema([field for field in ARROW_SCHEMA if field.name != "baz"])
+    file_paths = [
+        f"s3://warehouse/default/partitioned_table_hive_style_path/v{format_version}/baz=123/test-{i}.parquet" for i in range(2)
+    ]
+    for file_path in file_paths:
+        fo = tbl.io.new_output(file_path)
+        with fo.create(overwrite=True) as fos:
+            with pq.ParquetWriter(fos, schema=file_schema) as writer:
+                writer.write_table(
+                    pa.Table.from_pylist(
+                        [{"foo": True, "bar": "bar_string", "qux": date(2024, 3, 7)}],
+                        schema=file_schema,
+                    )
+                )
+
+    tbl.add_files(file_paths=file_paths)
+
+    partition_rows = spark.sql(f"SELECT partition, record_count, file_count FROM {identifier}.partitions").collect()
+    assert [row.record_count for row in partition_rows] == [2]
+    assert [row.file_count for row in partition_rows] == [2]
+    assert [row.partition.baz for row in partition_rows] == [123]
+
+    assert len(tbl.scan(row_filter="baz == 123").to_arrow()) == 2, "Expected 2 rows"
+
+
+@pytest.mark.integration
+def test_add_files_prefers_file_stats_over_hive_style_path(
+    spark: SparkSession, session_catalog: Catalog, format_version: int
+) -> None:
+    identifier = f"default.partitioned_table_stats_over_hive_style_path_v{format_version}"
+
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="bar"),
+        spec_id=0,
+    )
+
+    tbl = _create_table(session_catalog, identifier, format_version, partition_spec)
+
+    # The files contain the partition column, so the stats win over the path.
+    base_path = f"s3://warehouse/default/partitioned_table_stats_over_hive_style_path/v{format_version}"
+    files = {f"{base_path}/bar=null/test-0.parquet": None, f"{base_path}/bar=other/test-1.parquet": "bar_string"}
+    for file_path, bar in files.items():
+        fo = tbl.io.new_output(file_path)
+        with fo.create(overwrite=True) as fos:
+            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+                writer.write_table(
+                    pa.Table.from_pylist(
+                        [{"foo": True, "bar": bar, "baz": 123, "qux": date(2024, 3, 7)}],
+                        schema=ARROW_SCHEMA,
+                    )
+                )
+
+    tbl.add_files(file_paths=list(files))
+
+    partition_rows = spark.sql(f"SELECT partition FROM {identifier}.partitions").collect()
+    assert {row.partition.bar for row in partition_rows} == {None, "bar_string"}
+
+
+@pytest.mark.integration
 def test_add_files_to_branch(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = f"default.test_add_files_branch_v{format_version}"
     branch = "branch1"
