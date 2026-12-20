@@ -1740,6 +1740,19 @@ with table.manage_snapshots() as ms:
 
 PyIceberg provides table maintenance operations through the `table.maintenance` API. This provides a clean interface for performing maintenance tasks like snapshot expiration.
 
+### Compute Table Statistics
+
+Compute the number of distinct values (NDV) of columns, write them as Theta sketches to a Puffin file in the metadata directory, and register the file in the table metadata. The current snapshot and all top-level primitive columns are used by default:
+
+```python
+statistics_file = table.maintenance.compute_table_stats()
+
+# Or for a specific snapshot and columns
+statistics_file = table.maintenance.compute_table_stats(snapshot_id=12345, columns=["id", "name"])
+```
+
+The estimated NDV of each column is stored in the `ndv` property of its blob metadata. `None` is returned when the table has no snapshot.
+
 ### Snapshot Expiration
 
 Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
