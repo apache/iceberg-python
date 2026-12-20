@@ -260,8 +260,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             # The list_tables method returns an iterator of TableListItem
             bq_tables_iterator = self.client.list_tables(dataset=dataset_ref)
 
-            for bq_table_list_item in bq_tables_iterator:
-                iceberg_tables.append((database_name, bq_table_list_item.table_id))
+            iceberg_tables.extend((database_name, bq_table_list_item.table_id) for bq_table_list_item in bq_tables_iterator)
         except NotFound:
             raise NoSuchNamespaceError(f"Namespace (dataset) '{database_name}' not found.") from None
         return iceberg_tables

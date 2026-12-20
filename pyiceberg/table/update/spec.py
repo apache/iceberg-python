@@ -290,10 +290,7 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
     def _partition_field(self, transform_key: tuple[int, Transform[Any, Any]], name: str | None) -> PartitionField:
         if self._transaction.table_metadata.format_version >= 2:
             source_id, transform = transform_key
-            historical_fields = []
-            for spec in self._transaction.table_metadata.specs().values():
-                for field in spec.fields:
-                    historical_fields.append(field)
+            historical_fields = [field for spec in self._transaction.table_metadata.specs().values() for field in spec.fields]
 
             for field in historical_fields:
                 if field.source_id == source_id and repr(field.transform) == repr(transform):

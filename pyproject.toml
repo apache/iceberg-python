@@ -200,6 +200,8 @@ select = [
     "PIE", # flake8-pie
     "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger

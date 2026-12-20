@@ -533,15 +533,14 @@ class PartitionKey:
 
     @cached_property
     def partition(self) -> Record:  # partition key transformed with iceberg internal representation as input
-        iceberg_typed_key_values = []
-        for raw_partition_field_value in self.field_values:
-            iceberg_typed_key_values.append(
-                partition_record_value(
-                    partition_field=raw_partition_field_value.field,
-                    value=raw_partition_field_value.value,
-                    schema=self.schema,
-                )
+        iceberg_typed_key_values = [
+            partition_record_value(
+                partition_field=raw_partition_field_value.field,
+                value=raw_partition_field_value.value,
+                schema=self.schema,
             )
+            for raw_partition_field_value in self.field_values
+        ]
         return Record(*iceberg_typed_key_values)
 
     def to_path(self) -> str:

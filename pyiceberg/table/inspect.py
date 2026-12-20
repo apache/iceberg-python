@@ -173,7 +173,7 @@ class InspectTable:
 
         schema = self.tbl.metadata.schema()
 
-        readable_metrics_struct = []
+        readable_metrics_struct: list[pa.Field] = []
 
         def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
@@ -188,8 +188,10 @@ class InspectTable:
                 ]
             )
 
-        for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
+        readable_metrics_struct.extend(
+            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
+            for field in self.tbl.metadata.schema().fields
+        )
 
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
@@ -316,19 +318,18 @@ class InspectTable:
             ]
         )
 
-        ref_results = []
-        for ref in self.tbl.metadata.refs:
-            if snapshot_ref := self.tbl.metadata.refs.get(ref):
-                ref_results.append(
-                    {
-                        "name": ref,
-                        "type": snapshot_ref.snapshot_ref_type.upper(),
-                        "snapshot_id": snapshot_ref.snapshot_id,
-                        "max_reference_age_in_ms": snapshot_ref.max_ref_age_ms,
-                        "min_snapshots_to_keep": snapshot_ref.min_snapshots_to_keep,
-                        "max_snapshot_age_in_ms": snapshot_ref.max_snapshot_age_ms,
-                    }
-                )
+        ref_results = [
+            {
+                "name": ref,
+                "type": snapshot_ref.snapshot_ref_type.upper(),
+                "snapshot_id": snapshot_ref.snapshot_id,
+                "max_reference_age_in_ms": snapshot_ref.max_ref_age_ms,
+                "min_snapshots_to_keep": snapshot_ref.min_snapshots_to_keep,
+                "max_snapshot_age_in_ms": snapshot_ref.max_snapshot_age_ms,
+            }
+            for ref in self.tbl.metadata.refs
+            if (snapshot_ref := self.tbl.metadata.refs.get(ref))
+        ]
 
         return pa.Table.from_pylist(ref_results, schema=ref_schema)
 
@@ -834,7 +835,7 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        readable_metrics_struct = []
+        readable_metrics_struct: list[pa.Field] = []
 
         def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
@@ -852,8 +853,10 @@ class InspectTable:
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
 
-        for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
+        readable_metrics_struct.extend(
+            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
+            for field in self.tbl.metadata.schema().fields
+        )
 
         files_schema = pa.schema(
             [

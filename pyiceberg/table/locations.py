@@ -163,9 +163,10 @@ class ObjectStoreLocationProvider(LocationProvider):
         """Divides hash into directories for optimized orphan removal operation using ENTROPY_DIR_DEPTH and ENTROPY_DIR_LENGTH."""
         total_entropy_length = ObjectStoreLocationProvider.ENTROPY_DIR_DEPTH * ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH
 
-        hash_with_dirs = []
-        for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH):
-            hash_with_dirs.append(file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH])
+        hash_with_dirs = [
+            file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH]
+            for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH)
+        ]
 
         if len(file_hash) > total_entropy_length:
             hash_with_dirs.append(file_hash[total_entropy_length:])

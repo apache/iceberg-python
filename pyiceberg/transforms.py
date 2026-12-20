@@ -136,9 +136,7 @@ def _pyiceberg_transform_wrapper(
         if isinstance(array, pa.Array):
             return _cast_if_needed(transform_func(array, *args))
         elif isinstance(array, pa.ChunkedArray):
-            result_chunks = []
-            for arr in array.iterchunks():
-                result_chunks.append(_cast_if_needed(transform_func(arr, *args)))
+            result_chunks = [_cast_if_needed(transform_func(arr, *args)) for arr in array.iterchunks()]
             return cast("ArrayLike", pa.chunked_array(result_chunks))
         else:
             raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
