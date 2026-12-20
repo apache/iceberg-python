@@ -388,7 +388,7 @@ class Transaction:
 
         return self
 
-    def _upgrade_table_version_updates(self, format_version: TableVersion) -> tuple[TableUpdate, ...]:
+    def _upgrade_table_version_updates(self, format_version: int) -> tuple[TableUpdate, ...]:
         if format_version not in {1, 2}:
             raise ValueError(f"Unsupported table format version: {format_version}")
 
@@ -424,7 +424,7 @@ class Transaction:
                 raise ValueError(
                     f"Invalid table property {TableProperties.FORMAT_VERSION}: {updates[TableProperties.FORMAT_VERSION]!r}"
                 )
-            table_updates += self._upgrade_table_version_updates(cast(TableVersion, format_version))
+            table_updates += self._upgrade_table_version_updates(format_version)
             del updates[TableProperties.FORMAT_VERSION]
         if updates:
             table_updates += (SetPropertiesUpdate(updates=updates),)

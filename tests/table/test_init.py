@@ -24,13 +24,13 @@ import warnings
 from copy import copy
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
@@ -107,7 +107,6 @@ from pyiceberg.table.update import (
     SetSnapshotRefUpdate,
     SetStatisticsUpdate,
     TableUpdate,
-    UpgradeFormatVersionUpdate,
     _apply_table_update,
     _TableMetadataUpdateContext,
     update_table_metadata,
@@ -1805,17 +1804,22 @@ def test_set_properties_rejects_empty_format_version(table_v1: Table, format_ver
         table_v1.transaction().set_properties({"format-version": format_version})
 
 
-def test_set_properties_format_version_commits_once(table_v1: Table) -> None:
-    transaction = Transaction(table_v1, autocommit=True)
+def test_set_properties_format_version_commits_once(tmp_path: Path, table_schema_simple: Schema) -> None:
+    catalog = InMemoryCatalog("test", warehouse=tmp_path.as_posix())
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", table_schema_simple, properties={"format-version": "1"})
 
-    with mock.patch.object(Transaction, "commit_transaction") as commit:
-        transaction.set_properties({"format-version": "2", "owner": "test"})
+    Transaction(table, autocommit=True).set_properties({"format-version": "2", "owner": "test"})
 
-    commit.assert_called_once()
-    assert transaction._updates == (
-        UpgradeFormatVersionUpdate(format_version=2),
-        SetPropertiesUpdate(updates={"owner": "test"}),
-    )
+    table = catalog.load_table("ns.t")
+    assert table.format_version == 2
+    assert table.properties["owner"] == "test"
+    assert len(table.metadata.metadata_log) == 1
+
+
+def test_set_properties_rejects_format_version_downgrade(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Cannot downgrade v2 table to v1"):
+        table_v2.transaction().set_properties({"format-version": "1"})
 
 
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
