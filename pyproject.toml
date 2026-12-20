@@ -97,6 +97,7 @@ gcp-auth = ["google-auth>=2.4.0"]
 entra-auth = ["azure-identity>=1.25.1"]
 geoarrow = ["geoarrow-types>=0.3.0"]
 encryption = ["cryptography>=42.0.0"]
+datasketches = ["datasketches>=5.1.0"]
 
 [dependency-groups]
 dev = [
@@ -126,6 +127,7 @@ dev = [
     "ipykernel>=6.29.0",
     "ty==1.0.0",
     "datafusion>=53",
+    "datasketches>=5.1.0; python_version < '3.14'",
 ]
 coverage = ["coverage[toml]>=7.4.2"]
 # for mkdocs
@@ -195,6 +197,7 @@ select = [
     "F", # Pyflakes
     "B", # flake8-bugbear
     "PIE", # flake8-pie
+    "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
     "I", # isort
     "UP", # pyupgrade
@@ -202,11 +205,14 @@ select = [
     "D", # pydocstyle
     "ANN0", # flake8-annotations (arguments)
     "ANN2", # flake8-annotations (return types)
+    "N", # pep8-naming
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
     "D203", "D212", "D213",
     "D404", "D405", "D406", "D407", "D411", "D413", "D415", "D417",
+    "N805", # pydantic validators use `cls`
+    "N818", # public exceptions mirror Java names
 ]
 
 # Allow autofix for all enabled rules (when `--fix`) is provided.
@@ -214,7 +220,7 @@ fixable = ["ALL"]
 unfixable = []
 
 # pydocstyle skips test files by default (match = (?!test_).*\.py); mirror that for the D rules.
-per-file-ignores = { "tests/**/test_*.py" = ["D"] }
+per-file-ignores = { "tests/**/test_*.py" = ["D"], "setup.py" = ["N801"], "vendor/**" = ["N"] }
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
@@ -253,9 +259,6 @@ filterwarnings = [
   "error",
   # Ignore Python version deprecation, end-of-life and unsupported warnings from google.api_core while we still support 3.11
   "ignore:You are using a (non-supported )?Python version:FutureWarning:google.api_core",
-  # Ignore Ray subprocess cleanup warnings
-  "ignore:unclosed file:ResourceWarning",
-  "ignore:subprocess.*is still running:ResourceWarning",
   # anyio pytest plugin imports CallSpec2, renamed in pytest 9.2
   "ignore:_pytest.python.CallSpec2 has been renamed:pytest.PytestRemovedIn10Warning",
   # Ignore google-crc32c C extension missing warning (common on Python 3.14+)
@@ -288,12 +291,6 @@ extra-paths = ["vendor"]
 [tool.ty.analysis]
 # griffe and mkdocs_gen_files are only installed with the docs dependency group
 allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
-
-[tool.ty.rules]
-# Rules that currently report errors are disabled so ty can run in CI; re-enable each one as its errors are fixed
-incompatible-method-override = "ignore"
-invalid-argument-type = "ignore"
-lost-keyword-for-regular-parameter = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']

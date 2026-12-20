@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import builtins
 import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
@@ -227,7 +228,7 @@ class BoundReference(BoundTerm):
         """
         return self.accessor.get(struct)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundReference class."""
         return self.field == other.field if isinstance(other, BoundReference) else False
 
@@ -324,7 +325,7 @@ class And(BooleanExpression):
         else:
             return super().__new__(cls)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the And class."""
         return self.left == other.left and self.right == other.right if isinstance(other, And) else False
 
@@ -341,7 +342,8 @@ class And(BooleanExpression):
         # De Morgan's law: not (A and B) = (not A) or (not B)
         return Or(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The And constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the And expression."""
         return And(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -379,7 +381,7 @@ class Or(BooleanExpression):
         """Return the string representation of the Or class."""
         return f"{str(self.__class__.__name__)}(left={repr(self.left)}, right={repr(self.right)})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Or class."""
         return self.left == other.left and self.right == other.right if isinstance(other, Or) else False
 
@@ -392,7 +394,8 @@ class Or(BooleanExpression):
         # De Morgan's law: not (A or B) = (not A) and (not B)
         return And(~self.left, ~self.right)
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The Or constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Or expression."""
         return Or(copy.deepcopy(self.left, memo), copy.deepcopy(self.right, memo))
 
@@ -430,7 +433,7 @@ class Not(BooleanExpression):
         """Return the string representation of the Not class."""
         return f"Not(child={repr(self.child)})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Not class."""
         return self.child == other.child if isinstance(other, Not) else False
 
@@ -438,7 +441,8 @@ class Not(BooleanExpression):
         """Transform the Expression into its negated version."""
         return self.child
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:
+    # The Not constructor is typed as returning any BooleanExpression
+    def __deepcopy__(self, memo: dict[int, Any]) -> BooleanExpression:  # ty: ignore[incompatible-method-override]
         """Return a deep copy of the Not expression."""
         return Not(copy.deepcopy(self.child, memo))
 
@@ -491,7 +495,7 @@ class BoundPredicate(Bound, BooleanExpression, ABC):
     def __init__(self, term: BoundTerm, **kwargs: Any) -> None:
         super().__init__(term=term, **kwargs)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term
@@ -514,7 +518,7 @@ class UnboundPredicate(Unbound, BooleanExpression, ABC):
     def __init__(self, term: str | UnboundTerm, **kwargs: Any) -> None:
         super().__init__(term=_to_unbound_term(term), **kwargs)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the UnboundPredicate class."""
         return self.term == other.term if isinstance(other, self.__class__) else False
 
@@ -543,7 +547,7 @@ class UnaryPredicate(UnboundPredicate, ABC):
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundUnaryPredicate:
         bound_term = self.term.bind(schema, case_sensitive)
         bound_type = self.as_bound
-        return bound_type(bound_term)  # type: ignore[misc]
+        return bound_type(term=bound_term)
 
     def __repr__(self) -> str:
         """Return the string representation of the UnaryPredicate class."""
@@ -551,7 +555,7 @@ class UnaryPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundUnaryPredicate]: ...  # type: ignore
+    def as_bound(self) -> builtins.type[BoundUnaryPredicate]: ...
 
 
 class BoundUnaryPredicate(BoundPredicate, ABC):
@@ -609,7 +613,7 @@ class IsNull(UnaryPredicate):
         return NotNull(self.term)
 
     @property
-    def as_bound(self) -> type[BoundIsNull]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIsNull]:
         return BoundIsNull
 
 
@@ -624,7 +628,7 @@ class NotNull(UnaryPredicate):
         return IsNull(self.term)
 
     @property
-    def as_bound(self) -> type[BoundNotNull]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotNull]:
         return BoundNotNull
 
 
@@ -671,7 +675,7 @@ class IsNaN(UnaryPredicate):
         return NotNaN(self.term)
 
     @property
-    def as_bound(self) -> type[BoundIsNaN]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIsNaN]:
         return BoundIsNaN
 
 
@@ -686,7 +690,7 @@ class NotNaN(UnaryPredicate):
         return IsNaN(self.term)
 
     @property
-    def as_bound(self) -> type[BoundNotNaN]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotNaN]:
         return BoundNotNaN
 
 
@@ -714,7 +718,7 @@ class SetPredicate(UnboundPredicate, ABC):
         # Drop AboveMax/BelowMin before building the set: sentinels carry the
         # type max/min as their value and compare equal to the real max/min.
         converted = (lit.to(field_type) for lit in self.literals)
-        return self.as_bound(bound_term, {lit for lit in converted if not isinstance(lit, (AboveMax, BelowMin))})  # type: ignore
+        return self.as_bound(bound_term, {lit for lit in converted if not isinstance(lit, (AboveMax, BelowMin))})
 
     def __str__(self) -> str:
         """Return the string representation of the SetPredicate class."""
@@ -728,7 +732,7 @@ class SetPredicate(UnboundPredicate, ABC):
         literals_repr = ", ".join(sorted([repr(literal) for literal in self.literals]))
         return f"{str(self.__class__.__name__)}({repr(self.term)}, {{{literals_repr}}})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the SetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -738,7 +742,7 @@ class SetPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundSetPredicate]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundSetPredicate]:
         return BoundSetPredicate
 
 
@@ -765,7 +769,7 @@ class BoundSetPredicate(BoundPredicate, ABC):
         literals_repr = ", ".join(sorted([repr(literal) for literal in self.literals]))
         return f"{str(self.__class__.__name__)}({repr(self.term)}, {{{literals_repr}}})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundSetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -792,7 +796,7 @@ class BoundIn(BoundSetPredicate):
         """Transform the Expression into its negated version."""
         return BoundNotIn(self.term, self.literals)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundIn class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -855,7 +859,7 @@ class In(SetPredicate):
         return NotIn(self.term, self.literals)
 
     @property
-    def as_bound(self) -> type[BoundIn]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundIn]:
         return BoundIn
 
 
@@ -890,7 +894,7 @@ class NotIn(SetPredicate, ABC):
         return In(self.term, self.literals)
 
     @property
-    def as_bound(self) -> type[BoundNotIn]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotIn]:
         return BoundNotIn
 
 
@@ -929,9 +933,9 @@ class LiteralPredicate(UnboundPredicate, ABC):
             else:
                 raise ValueError(f"Cannot bind {type(self).__name__} with BelowMin literal")
 
-        return self.as_bound(bound_term, lit)  # type: ignore
+        return self.as_bound(bound_term, lit)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the LiteralPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term and self.literal == other.literal
@@ -947,7 +951,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
 
     @property
     @abstractmethod
-    def as_bound(self) -> type[BoundLiteralPredicate]: ...  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLiteralPredicate]: ...
 
 
 class BoundLiteralPredicate(BoundPredicate, ABC):
@@ -956,7 +960,7 @@ class BoundLiteralPredicate(BoundPredicate, ABC):
     def __init__(self, term: BoundTerm, literal: LiteralValue):  # pylint: disable=W0621
         super().__init__(term=term, literal=literal)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundLiteralPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term and self.literal == other.literal
@@ -1066,7 +1070,7 @@ class EqualTo(LiteralPredicate):
         return NotEqualTo(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundEqualTo]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundEqualTo]:
         return BoundEqualTo
 
 
@@ -1081,7 +1085,7 @@ class NotEqualTo(LiteralPredicate):
         return EqualTo(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundNotEqualTo]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotEqualTo]:
         return BoundNotEqualTo
 
 
@@ -1096,7 +1100,7 @@ class LessThan(LiteralPredicate):
         return GreaterThanOrEqual(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundLessThan]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLessThan]:
         return BoundLessThan
 
 
@@ -1111,7 +1115,7 @@ class GreaterThanOrEqual(LiteralPredicate):
         return LessThan(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundGreaterThanOrEqual]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundGreaterThanOrEqual]:
         return BoundGreaterThanOrEqual
 
 
@@ -1126,7 +1130,7 @@ class GreaterThan(LiteralPredicate):
         return LessThanOrEqual(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundGreaterThan]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundGreaterThan]:
         return BoundGreaterThan
 
 
@@ -1141,7 +1145,7 @@ class LessThanOrEqual(LiteralPredicate):
         return GreaterThan(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundLessThanOrEqual]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundLessThanOrEqual]:
         return BoundLessThanOrEqual
 
 
@@ -1156,7 +1160,7 @@ class StartsWith(LiteralPredicate):
         return NotStartsWith(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundStartsWith]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundStartsWith]:
         return BoundStartsWith
 
 
@@ -1171,5 +1175,5 @@ class NotStartsWith(LiteralPredicate):
         return StartsWith(self.term, self.literal)
 
     @property
-    def as_bound(self) -> type[BoundNotStartsWith]:  # type: ignore
+    def as_bound(self) -> builtins.type[BoundNotStartsWith]:
         return BoundNotStartsWith

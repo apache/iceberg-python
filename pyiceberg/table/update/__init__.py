@@ -60,6 +60,7 @@ from pyiceberg.types import (
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
+from pyiceberg.view.metadata import ViewVersion
 
 if TYPE_CHECKING:
     from pydantic import SerializerFunctionWrapHandler
@@ -239,6 +240,16 @@ class AddEncryptionKeyUpdate(IcebergBaseModel):
 class RemoveEncryptionKeyUpdate(IcebergBaseModel):
     action: Literal["remove-encryption-key"] = Field(default="remove-encryption-key")
     key_id: str = Field(alias="key-id")
+
+
+class AddViewVersionUpdate(IcebergBaseModel):
+    action: Literal["add-view-version"] = Field(default="add-view-version")
+    view_version: ViewVersion = Field(alias="view-version")
+
+
+class SetCurrentViewVersionUpdate(IcebergBaseModel):
+    action: Literal["set-current-view-version"] = Field(default="set-current-view-version")
+    view_version_id: int = Field(alias="view-version-id")
 
 
 TableUpdate = Annotated[
@@ -897,8 +908,9 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
 class ValidatableTableRequirement(IcebergBaseModel):
     type: str
 
+    # Replaces the deprecated Pydantic classmethod
     @abstractmethod
-    def validate(self, base_metadata: TableMetadata | None) -> None:
+    def validate(self, base_metadata: TableMetadata | None) -> None:  # ty: ignore[incompatible-method-override]
         """Validate the requirement against the base metadata.
 
         Args:
@@ -931,6 +943,13 @@ class AssertTableUUID(ValidatableTableRequirement):
             raise CommitFailedException("Requirement failed: current table metadata is missing")
         elif self.uuid != base_metadata.table_uuid:
             raise CommitFailedException(f"Table UUID does not match: {self.uuid} != {base_metadata.table_uuid}")
+
+
+class AssertViewUUID(IcebergBaseModel):
+    """The view UUID must match the requirement's `uuid`."""
+
+    type: Literal["assert-view-uuid"] = Field(default="assert-view-uuid")
+    uuid: uuid.UUID
 
 
 class AssertRefSnapshotId(ValidatableTableRequirement):
@@ -1058,6 +1077,23 @@ TableRequirement = Annotated[
     | AssertLastAssignedPartitionId
     | AssertDefaultSpecId
     | AssertDefaultSortOrderId,
+    Field(discriminator="type"),
+]
+
+ViewUpdate = Annotated[
+    AssignUUIDUpdate
+    | UpgradeFormatVersionUpdate
+    | AddSchemaUpdate
+    | SetLocationUpdate
+    | SetPropertiesUpdate
+    | RemovePropertiesUpdate
+    | AddViewVersionUpdate
+    | SetCurrentViewVersionUpdate,
+    Field(discriminator="action"),
+]
+
+ViewRequirement = Annotated[
+    AssertViewUUID,
     Field(discriminator="type"),
 ]
 

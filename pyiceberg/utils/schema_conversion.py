@@ -16,6 +16,7 @@
 # under the License.
 """Utility class for converting between Avro and Iceberg schemas."""
 
+import builtins
 import logging
 from typing import (
     Any,
@@ -177,11 +178,12 @@ class AvroSchemaConversion:
         # This means that null has to come first:
         # https://avro.apache.org/docs/current/spec.html
         # type of the default value must match the first element of the union.
-        if "null" != avro_types[0]:
+        # The null branch may also be written as a schema object, e.g. {"type": "null"}
+        null_type = avro_types[0]
+        if null_type != "null" and not (isinstance(null_type, dict) and null_type.get("type") == "null"):
             raise TypeError("Only null-unions are supported")
 
-        # Filter the null value and return the type
-        return list(filter(lambda t: t != "null", avro_types))[0], False
+        return avro_types[1], False
 
     def _convert_schema(self, avro_type: str | dict[str, Any]) -> IcebergType:
         """
@@ -526,7 +528,7 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
     def before_map_value(self, value: NestedField) -> None:
         self.last_map_value_field_id = value.field_id
 
-    def struct(self, struct: StructType, field_results: list[AvroType]) -> AvroType:
+    def struct(self, struct: StructType, field_results: builtins.list[AvroType]) -> AvroType:
         return {"type": "record", "fields": field_results}
 
     def field(self, field: NestedField, field_result: AvroType) -> AvroType:

@@ -489,6 +489,7 @@ def test_round_trip_conversion_large_decimals(primitive_type: PrimitiveType, b: 
 def test_max_value_round_trip_conversion(primitive_type: DecimalType, expected_max_value: Decimal) -> None:
     """Test round trip conversions of maximum DecimalType values"""
     b = conversions.to_bytes(primitive_type, expected_max_value)
+    assert b is not None
     value_from_bytes = conversions.from_bytes(primitive_type, b)
 
     assert value_from_bytes == expected_max_value
@@ -507,6 +508,7 @@ def test_max_value_round_trip_conversion(primitive_type: DecimalType, expected_m
 def test_min_value_round_trip_conversion(primitive_type: DecimalType, expected_min_value: Decimal) -> None:
     """Test round trip conversions of minimum DecimalType values"""
     b = conversions.to_bytes(primitive_type, expected_min_value)
+    assert b is not None
     value_from_bytes = conversions.from_bytes(primitive_type, b)
 
     assert value_from_bytes == expected_min_value

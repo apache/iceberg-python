@@ -93,7 +93,7 @@ class Reader(Singleton):
 
 
 class NoneReader(Reader):
-    def read(self, _: BinaryDecoder) -> None:
+    def read(self, decoder: BinaryDecoder) -> None:
         return None
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -107,7 +107,7 @@ class DefaultReader(Reader):
     def __init__(self, default_value: Any) -> None:
         self.default_value = default_value
 
-    def read(self, _: BinaryDecoder) -> Any:
+    def read(self, decoder: BinaryDecoder) -> Any:
         return self.default_value
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -363,7 +363,7 @@ class StructReader(Reader):
         for _, field in self.field_readers:
             field.skip(decoder)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the StructReader class."""
         return (
             self.field_readers == other.field_readers and self.create_struct == other.create_struct

@@ -16,12 +16,7 @@
 #  under the License.
 import uuid
 from time import time
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Optional,
-    Union,
-)
+from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import boto3
 from typing_extensions import override
@@ -69,7 +64,7 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.utils.properties import get_first_property_value
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -77,6 +72,11 @@ from pyiceberg.view.metadata import ViewVersion
 if TYPE_CHECKING:
     import pyarrow as pa
     from mypy_boto3_dynamodb.client import DynamoDBClient
+    from mypy_boto3_dynamodb.type_defs import (
+        AttributeDefinitionTypeDef,
+        GlobalSecondaryIndexTypeDef,
+        KeySchemaElementTypeDef,
+    )
 
 
 DYNAMODB_CLIENT = "dynamodb"
@@ -212,9 +212,12 @@ class DynamoDbCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
@@ -599,6 +602,17 @@ class DynamoDbCatalog(MetastoreCatalog):
         raise NotImplementedError
 
     @override
+    def replace_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
     def list_views(self, namespace: str | Identifier) -> list[Identifier]:
         raise NotImplementedError
 
@@ -831,7 +845,7 @@ def _get_update_database_item(namespace_item: dict[str, Any], updated_properties
     return _dict
 
 
-CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
+CREATE_CATALOG_ATTRIBUTE_DEFINITIONS: "list[AttributeDefinitionTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "AttributeType": "S",
@@ -842,7 +856,7 @@ CREATE_CATALOG_ATTRIBUTE_DEFINITIONS = [
     },
 ]
 
-CREATE_CATALOG_KEY_SCHEMA = [
+CREATE_CATALOG_KEY_SCHEMA: "list[KeySchemaElementTypeDef]" = [
     {
         "AttributeName": DYNAMODB_COL_IDENTIFIER,
         "KeyType": "HASH",
@@ -854,7 +868,7 @@ CREATE_CATALOG_KEY_SCHEMA = [
 ]
 
 
-CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES = [
+CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES: "list[GlobalSecondaryIndexTypeDef]" = [
     {
         "IndexName": DYNAMODB_NAMESPACE_GSI,
         "KeySchema": [

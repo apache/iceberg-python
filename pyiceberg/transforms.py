@@ -62,6 +62,7 @@ from pyiceberg.expressions.literals import (
     Literal,
     LongLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     literal,
 )
 from pyiceberg.typedef import IcebergRootModel, L
@@ -195,7 +196,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
     def satisfies_order_of(self, other: Any) -> bool:
         return self == other
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return str(value) if value is not None else "null"
 
     @property
@@ -206,7 +207,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
         """Return the string representation of the Transform class."""
         return self.root
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Transform class."""
         if isinstance(other, Transform):
             return self.root == other.root
@@ -407,7 +408,7 @@ class TimeResolution(IntEnum):
     SECOND = 0
 
 
-class TimeTransform(Transform[S, int], Generic[S], Singleton):
+class TimeTransform(Transform[S, int], Singleton, Generic[S]):
     @property
     @abstractmethod
     def granularity(self) -> TimeResolution: ...
@@ -415,7 +416,7 @@ class TimeTransform(Transform[S, int], Generic[S], Singleton):
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
         return isinstance(other, TimeTransform) and self.granularity <= other.granularity
 
-    def result_type(self, source: IcebergType) -> IntegerType:
+    def result_type(self, source: IcebergType) -> IcebergType:
         return IntegerType()
 
     @abstractmethod
@@ -499,7 +500,7 @@ class YearTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.YEAR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_year(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -560,7 +561,7 @@ class MonthTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.MONTH
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_month(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -630,7 +631,7 @@ class DayTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.DAY
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_day(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -684,7 +685,7 @@ class HourTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.HOUR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_hour(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -921,7 +922,7 @@ class TruncateTransform(Transform[S, S]):
 
         return False
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         if value is None:
             return "null"
         elif isinstance(value, bytes):
@@ -1043,7 +1044,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def transform(self, source: IcebergType) -> Callable[[S | None], T | None]:
         return lambda v: None
 
-    def can_transform(self, _: IcebergType) -> bool:
+    def can_transform(self, source: IcebergType) -> bool:
         return True
 
     def result_type(self, source: IcebergType) -> IcebergType:
@@ -1055,7 +1056,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         return None
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return "null"
 
     def __repr__(self) -> str:
@@ -1076,7 +1077,7 @@ def _truncate_number(
 ) -> UnboundPredicate | None:
     boundary = pred.literal
 
-    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral)):
+    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral, TimestampNanoLiteral)):
         raise ValueError(f"Expected a numeric literal, got: {type(boundary)}")
 
     if isinstance(pred, BoundLessThan):
@@ -1098,7 +1099,7 @@ def _truncate_number_strict(
 ) -> UnboundPredicate | None:
     boundary = pred.literal
 
-    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral)):
+    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral, TimestampNanoLiteral)):
         raise ValueError(f"Expected a numeric literal, got: {type(boundary)}")
 
     if isinstance(pred, BoundLessThan):

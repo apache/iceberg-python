@@ -291,7 +291,8 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Get the schema by schema_id."""
         return next((schema for schema in self.schemas if schema.schema_id == schema_id), None)
 
-    def schema(self) -> Schema:
+    # Replaces the deprecated Pydantic classmethod
+    def schema(self) -> Schema:  # ty: ignore[incompatible-method-override]
         """Return the schema for this table."""
         return next(schema for schema in self.schemas if schema.schema_id == self.current_schema_id)
 
@@ -678,7 +679,9 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
             serialized.pop("encryption-keys", None)
         return serialized
 
-    def model_dump_json(self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool = True, **kwargs: Any) -> str:
+    def model_dump_json(
+        self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool | None = True, **kwargs: Any
+    ) -> str:
         raise NotImplementedError("Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551")
 
 

@@ -72,6 +72,7 @@ from pyiceberg.expressions.literals import (
     DateLiteral,
     DecimalLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     literal,
 )
 from pyiceberg.partitioning import _to_partition_representation
@@ -818,6 +819,22 @@ def test_projection_day_literal(bound_reference_timestamp: BoundReference) -> No
     assert DayTransform().project(
         "name", BoundEqualTo(term=bound_reference_timestamp, literal=TimestampLiteral(1667696874000))
     ) == EqualTo(term="name", literal=19)
+
+
+def test_projection_timestamp_ns() -> None:
+    term = BoundReference(
+        field=NestedField(1, "field", TimestampNanoType(), required=False), accessor=Accessor(position=0, inner=None)
+    )
+    # Midnight of 2022-11-06, so one nanosecond earlier is in the previous day and hour
+    midnight = TimestampNanoLiteral(1667692800_000_000_000)
+
+    for transform, ordinal in [(DayTransform(), 19302), (HourTransform(), 463248)]:
+        assert transform.project("name", BoundEqualTo(term, midnight)) == EqualTo("name", ordinal)
+        assert transform.project("name", BoundLessThan(term, midnight)) == LessThanOrEqual("name", ordinal - 1)
+        assert transform.project("name", BoundLessThanOrEqual(term, midnight)) == LessThanOrEqual("name", ordinal)
+        assert transform.project("name", BoundGreaterThan(term, midnight.decrement())) == GreaterThanOrEqual("name", ordinal)
+        assert transform.strict_project("name", BoundGreaterThanOrEqual(term, midnight)) == GreaterThan("name", ordinal - 1)
+        assert transform.strict_project("name", BoundLessThan(term, midnight)) == LessThan("name", ordinal)
 
 
 def test_projection_day_set_same_day(bound_reference_timestamp: BoundReference) -> None:
