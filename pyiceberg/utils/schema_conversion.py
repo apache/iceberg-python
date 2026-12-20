@@ -16,6 +16,7 @@
 # under the License.
 """Utility class for converting between Avro and Iceberg schemas."""
 
+import builtins
 import logging
 from typing import (
     Any,
@@ -527,7 +528,7 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
     def before_map_value(self, value: NestedField) -> None:
         self.last_map_value_field_id = value.field_id
 
-    def struct(self, struct: StructType, field_results: list[AvroType]) -> AvroType:
+    def struct(self, struct: StructType, field_results: builtins.list[AvroType]) -> AvroType:
         return {"type": "record", "fields": field_results}
 
     def field(self, field: NestedField, field_result: AvroType) -> AvroType:
