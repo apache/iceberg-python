@@ -175,7 +175,7 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     assert tagged_snapshot in remaining_ids
 
     # No snapshots should have been expired (commit_table called, but with empty snapshot_ids)
-    args, kwargs = table_v2.catalog.commit_table.call_args
+    args, _ = table_v2.catalog.commit_table.call_args
     updates = args[2] if len(args) > 2 else ()
     # Find RemoveSnapshotsUpdate in updates
     remove_update = next((u for u in updates if getattr(u, "action", None) == "remove-snapshots"), None)

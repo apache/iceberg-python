@@ -2052,7 +2052,7 @@ def test_load_table_passes_the_remote_signing_properties_to_file_io(
     )
     endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
     cases = [
-        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        ([*endpoints, str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
         # A server that does not list the signing endpoint of the table gets no endpoint property,
         # so the signer keeps the deprecated default endpoint.
         (endpoints, None),
@@ -2986,7 +2986,7 @@ def test_session_with_invalid_connection_timeout_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_CONNECTION_TIMEOUT_MS: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.connection-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.connection-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -2996,7 +2996,7 @@ def test_session_with_invalid_socket_timeout_raises(rest_mock: Mocker) -> None:
         "token": TEST_TOKEN,
         REST_CLIENT_SOCKET_TIMEOUT_MS: "0",
     }
-    with pytest.raises(ValueError, match="`rest.client.socket-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.socket-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -3006,7 +3006,7 @@ def test_session_with_invalid_connection_retries_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_MAX_RETRIES: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.max-retries` must be non-negative"):
+    with pytest.raises(ValueError, match=r"`rest.client.max-retries` must be non-negative"):
         RestCatalog("rest", **catalog_properties)
 
 

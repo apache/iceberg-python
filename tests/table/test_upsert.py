@@ -305,7 +305,7 @@ def test_merge_source_dups(catalog: Catalog) -> None:
     table = gen_target_iceberg_table(1, 10, False, ctx, catalog, identifier)
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
+    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
         table.upsert(df=source_df, join_cols=["order_id"])
 
 
@@ -513,7 +513,7 @@ def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
     )
 
     with pytest.raises(
-        ValueError, match="Join columns could not be found, please set identifier-field-ids or pass in explicitly."
+        ValueError, match=r"Join columns could not be found, please set identifier-field-ids or pass in explicitly."
     ):
         tbl.upsert(df)
 
@@ -812,7 +812,7 @@ def test_transaction(catalog: Catalog) -> None:
 
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
+    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
         with table.transaction() as tx:
             tx.delete(delete_filter=AlwaysTrue())
             tx.upsert(df=source_df, join_cols=["order_id"])

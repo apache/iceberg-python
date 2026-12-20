@@ -1497,7 +1497,7 @@ def test_create_namespace_if_not_exists(catalog: Catalog, database_name: str) ->
 
 
 def test_create_namespaces_sharing_same_prefix(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     # Parent first
     catalog.create_namespace(test_namespace)
     # Then child
@@ -1764,7 +1764,7 @@ def test_drop_namespace_raises_error_when_namespace_not_empty(
 
 
 def test_drop_namespace_raises_error_when_namespace_has_child_namespaces(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     catalog.create_namespace(test_namespace)
     catalog.create_namespace(child_namespace)
     with pytest.raises(NamespaceNotEmptyError, match=f"Namespace {'.'.join(test_namespace)} is not empty. 1 namespaces exist."):
@@ -1934,7 +1934,7 @@ def test_append_invalid_input_type_raises(catalog: Catalog) -> None:
     identifier = f"default.append_invalid_input_{catalog.name}"
     pa_table = _simple_arrow_table()
     tbl = catalog.create_table(identifier=identifier, schema=pa_table.schema)
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not an arrow object")
 
 
@@ -2347,7 +2347,7 @@ def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     assert sorted(tbl.scan(row_filter="x > 2.0").to_arrow()["x"].to_pylist()) == [3, 4]
     assert tbl.scan(row_filter="x = 2.0").to_arrow()["x"].to_pylist() == [2]
     # Rounding 2.6 to 3 would turn x > 2.6 into x > 3 and silently drop x = 3
-    with pytest.raises(ValueError, match="Could not convert 2.6 into a int"):
+    with pytest.raises(ValueError, match=r"Could not convert 2.6 into a int"):
         tbl.scan(row_filter="x > 2.6").to_arrow()
 
 

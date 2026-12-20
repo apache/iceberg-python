@@ -213,7 +213,7 @@ def test_add_files_to_unpartitioned_table_raises_file_not_found(
 
     # add the parquet files as data files
     with pytest.raises(FileNotFoundError):
-        tbl.add_files(file_paths=file_paths + ["s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
+        tbl.add_files(file_paths=[*file_paths, "s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
 
 
 @pytest.mark.integration

@@ -462,7 +462,7 @@ class YearTransform(TimeTransform[S]):
         47
     """
 
-    root: LiteralType["year"] = Field(default="year")  # noqa: F821
+    root: LiteralType["year"] = Field(default="year")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -523,7 +523,7 @@ class MonthTransform(TimeTransform[S]):
         575
     """
 
-    root: LiteralType["month"] = Field(default="month")  # noqa: F821
+    root: LiteralType["month"] = Field(default="month")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -585,7 +585,7 @@ class DayTransform(TimeTransform[S]):
         17501
     """
 
-    root: LiteralType["day"] = Field(default="day")  # noqa: F821
+    root: LiteralType["day"] = Field(default="day")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -655,7 +655,7 @@ class HourTransform(TimeTransform[S]):
         420042
     """
 
-    root: LiteralType["hour"] = Field(default="hour")  # noqa: F821
+    root: LiteralType["hour"] = Field(default="hour")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, (TimestampType, TimestamptzType)):
@@ -713,7 +713,7 @@ class IdentityTransform(Transform[S, S]):
         'hello-world'
     """
 
-    root: LiteralType["identity"] = Field(default="identity")  # noqa: F821
+    root: LiteralType["identity"] = Field(default="identity")
 
     def __init__(self) -> None:
         super().__init__("identity")
@@ -1006,7 +1006,7 @@ class UnknownTransform(Transform[S, T]):
       source_type (IcebergType): An Iceberg `Type`.
     """
 
-    root: LiteralType["unknown"] = Field(default="unknown")  # noqa: F821
+    root: LiteralType["unknown"] = Field(default="unknown")
     _transform: str = PrivateAttr()
 
     def __init__(self, transform: str, **data: Any):
@@ -1030,7 +1030,7 @@ class UnknownTransform(Transform[S, T]):
 
     def __repr__(self) -> str:
         """Return the string representation of the UnknownTransform class."""
-        return f"UnknownTransform(transform={repr(self._transform)})"
+        return f"UnknownTransform(transform={self._transform!r})"
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         raise NotImplementedError()

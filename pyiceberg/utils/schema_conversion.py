@@ -462,8 +462,8 @@ class AvroSchemaConversion:
         fields = avro_type["items"]["fields"]
         if len(fields) != 2:
             raise ValueError(f"Invalid key-value pair schema: {avro_type['items']}")
-        key = self._convert_field(list(filter(lambda f: f["name"] == "key", fields))[0])
-        value = self._convert_field(list(filter(lambda f: f["name"] == "value", fields))[0])
+        key = self._convert_field(next(filter(lambda f: f["name"] == "key", fields)))
+        value = self._convert_field(next(filter(lambda f: f["name"] == "value", fields)))
         return MapType(
             key_id=key.field_id,
             key_type=key.field_type,

@@ -646,7 +646,7 @@ def test_python_date_conversion() -> None:
         (literal(3400000000), LongType()),
         (literal(34.11), FloatType()),
         (literal(3.5028235e38), DoubleType()),
-        (literal(Decimal(34.55).quantize(Decimal("0.01"))), DecimalType(9, 2)),
+        (literal(Decimal("34.55").quantize(Decimal("0.01"))), DecimalType(9, 2)),
         (literal("2017-08-18"), DateType()),
         (literal("14:21:01.919"), TimeType()),
         (literal("2017-08-18T14:21:01.919"), TimestampType()),
