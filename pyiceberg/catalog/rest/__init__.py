@@ -23,19 +23,18 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
     TypedDict,
-    cast,
 )
 from urllib.parse import quote, unquote, urlencode
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
-from requests import HTTPError, PreparedRequest, Response, Session
-from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
+from requests import HTTPError, Session
+from requests.adapters import DEFAULT_RETRIES
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
 from urllib3.util.retry import Retry
@@ -50,6 +49,7 @@ from pyiceberg.catalog.rest.auth import (
     LegacyOAuth2AuthManager,
     OAuth2AuthManager,
 )
+from pyiceberg.catalog.rest.http import _RetryTimeoutHTTPAdapter as _RetryTimeoutHTTPAdapter
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
@@ -550,39 +550,6 @@ class ListViewsResponse(IcebergBaseModel):
 _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 
-class _RetryTimeoutHTTPAdapter(HTTPAdapter):
-    """HTTPAdapter that applies a default per-request timeout.
-
-    requests does not provide a way to set a default timeout on a Session;
-    without this adapter, every call would have to thread `timeout=` through.
-    The adapter applies `self._timeout` whenever a per-call timeout is not set.
-    """
-
-    def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
-        self._timeout = timeout
-        super().__init__(max_retries=max_retries)
-
-    def send(
-        self,
-        request: PreparedRequest,
-        stream: bool = False,
-        timeout: None | float | tuple[float | None, float | None] = None,
-        verify: bool | str = True,
-        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
-        proxies: Mapping[str, str] | None = None,
-    ) -> Response:
-        if timeout is None:
-            timeout = self._timeout
-        return super().send(
-            request,
-            stream=stream,
-            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
-            verify=verify,
-            cert=cast(str | tuple[str, str] | None, cert),
-            proxies=cast(dict[str, str] | None, proxies),
-        )
-
-
 def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
     """Build a connection adapter from the optional `rest.client.*` properties.
 
@@ -662,7 +629,8 @@ class RestCatalog(Catalog):
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
-        if (connection_adapter := _create_connection_adapter(self.properties, self._idempotency_enabled)) is not None:
+        connection_adapter = _create_connection_adapter(self.properties, self._idempotency_enabled)
+        if connection_adapter is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
 
@@ -704,7 +672,12 @@ class RestCatalog(Catalog):
 
         # Configure SigV4 Request Signing
         if property_as_bool(self.properties, SIGV4, False):
-            _init_sigv4(session, self.uri, self.properties)
+            _init_sigv4(
+                session,
+                self.uri,
+                self.properties,
+                timeout=connection_adapter._timeout if connection_adapter is not None else None,
+            )
 
         return session
 
