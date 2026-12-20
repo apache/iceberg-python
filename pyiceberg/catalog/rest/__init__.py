@@ -25,6 +25,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum, StrEnum
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -100,6 +101,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
+    _S3_REQUEST_SIGNER,
     REMOTE_SIGNING_CONFIG,
     REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
@@ -741,7 +743,15 @@ class RestCatalog(Catalog):
             merged_properties.pop(S3_SIGNER, None)
         if self._auth_manager:
             merged_properties[AUTH_MANAGER] = self._auth_manager
-        return load_file_io(merged_properties, location)
+        file_io = load_file_io(merged_properties, location)
+        if merged_properties.get(S3_SIGNER):
+            from pyiceberg.catalog.rest.signer import _create_s3_request_signer
+            from pyiceberg.io.fsspec import FsspecFileIO
+
+            if isinstance(file_io, FsspecFileIO):
+                signer_properties = {**merged_properties}
+                file_io.properties[_S3_REQUEST_SIGNER] = partial(_create_s3_request_signer, signer_properties)
+        return file_io
 
     def _effective_scan_planning_mode(self, table_config: Properties) -> ScanPlanningMode:
         """Resolve the scan planning mode, where a loadTable override wins over the catalog property.
