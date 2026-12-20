@@ -397,7 +397,6 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     add_snapshot_update,
                     SetSnapshotRefUpdate(
                         snapshot_id=self._snapshot_id,
-                        parent_snapshot_id=self._parent_snapshot_id,
                         ref_name=self._target_branch,
                         type=SnapshotRefType.BRANCH,
                         max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
@@ -1457,6 +1456,39 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             max_ref_age_ms=ref.max_ref_age_ms,
             max_snapshot_age_ms=ref.max_snapshot_age_ms,
             min_snapshots_to_keep=min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def set_max_ref_age_ms(self, name: str, max_ref_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of a branch or tag before it is expired.
+
+        Other ref settings are preserved.
+
+        Args:
+            name: Branch or tag to update.
+            max_ref_age_ms: Maximum ref age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_ref_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the ref does not exist.
+        """
+        if max_ref_age_ms <= 0:
+            raise ValueError(f"Max reference age must be greater than 0 ms: {max_ref_age_ms}")
+        if (ref := self._effective_refs().get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Ref does not exist: {name}")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=name,
+            type=ref.snapshot_ref_type,
+            max_ref_age_ms=max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
         )
         self._updates += update
         self._requirements += requirement

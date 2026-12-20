@@ -14,6 +14,7 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+import builtins
 import getpass
 import logging
 import socket
@@ -23,6 +24,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Union,
+    cast,
 )
 from urllib.parse import urlparse
 
@@ -115,7 +117,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
-from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_float, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -333,7 +335,7 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
     def schema(self, schema: Schema, struct_result: str) -> str:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[str]) -> str:
+    def struct(self, struct: StructType, field_results: builtins.list[str]) -> str:
         return f"struct<{','.join(field_results)}>"
 
     def field(self, field: NestedField, field_result: str) -> str:
@@ -373,7 +375,7 @@ class HiveCatalog(MetastoreCatalog):
         self._lock_check_max_wait_time = _lock_check_wait_time(
             properties, LOCK_CHECK_MAX_WAIT_TIME, LOCK_CHECK_MAX_WAIT_TIME_MS, DEFAULT_LOCK_CHECK_MAX_WAIT_TIME
         )
-        self._lock_check_retries = property_as_float(
+        self._lock_check_retries = property_as_int(
             properties,
             LOCK_CHECK_RETRIES,
             DEFAULT_LOCK_CHECK_RETRIES,
@@ -426,7 +428,7 @@ class HiveCatalog(MetastoreCatalog):
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
         return Table(
-            identifier=(table.dbName, table.tableName),
+            identifier=(cast(str, table.dbName), cast(str, table.tableName)),
             metadata=metadata,
             metadata_location=metadata_location,
             io=self._load_file_io(location=metadata_location, table_properties=metadata.properties),
@@ -560,6 +562,17 @@ class HiveCatalog(MetastoreCatalog):
         raise NotImplementedError
 
     @override
+    def replace_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
     def register_table(self, identifier: str | Identifier, metadata_location: str, overwrite: bool = False) -> Table:
         """Register a new table using existing metadata.
 
@@ -677,7 +690,7 @@ class HiveCatalog(MetastoreCatalog):
             try:
                 if lock.state != LockState.ACQUIRED:
                     if lock.state == LockState.WAITING:
-                        self._wait_for_lock(database_name, table_name, lock.lockid, open_client)
+                        self._wait_for_lock(database_name, table_name, cast(int, lock.lockid), open_client)
                     else:
                         raise CommitFailedException(f"Failed to acquire lock for {table_identifier}, state: {lock.state}")
 

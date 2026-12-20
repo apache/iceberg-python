@@ -566,6 +566,27 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
 
 
+def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.negative_limit", schema=schema)
+    table.append(pa.Table.from_pylist([{"id": i} for i in range(5)], schema=schema.as_arrow()))
+
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan().update(limit=-3)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan().update(limit=-3)
+
+    assert table.scan(limit=0).count() == 0
+    assert table.scan(limit=2).count() == 2
+
+
 def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
     data_file = DataFile.from_args(
         file_path="s3://bucket/data.parquet",
@@ -869,6 +890,31 @@ def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Pat
     static_table = StaticTable.from_metadata(str(tmp_path))
     assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
     assert static_table.metadata == table_v2.metadata
+
+
+@pytest.mark.parametrize("metadata_file", ["v3.gz.metadata.json", "v3.metadata.json.gz"])
+def test_static_table_numeric_version_hint_gz(table_v2: Table, tmp_path: Path, metadata_file: str) -> None:
+    # Like Java's HadoopTableOperations, a numeric version hint also finds gzip metadata files
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    with gzip.open(metadata_dir / metadata_file, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_file}"
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_numeric_version_hint_prefers_uncompressed(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "v3.metadata.json").write_text(table_v2.metadata.model_dump_json(), encoding="utf-8")
+    (metadata_dir / "v3.gz.metadata.json").write_bytes(b"not read")
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/v3.metadata.json"
 
 
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
@@ -1262,16 +1308,16 @@ def test_update_column(table_v1: Table, table_v2: Table) -> None:
     Table should be able to update existing property `doc`
     Table should also be able to update property `required`, if the field is not an identifier field.
     """
-    COMMENT2 = "comment2"
+    comment2 = "comment2"
     for table in [table_v1, table_v2]:
         original_schema = table.schema()
         # update existing doc to a new doc
         assert original_schema.find_field("y").doc == "comment"
-        new_schema = table.transaction().update_schema().update_column("y", doc=COMMENT2)._apply()
-        assert new_schema.find_field("y").doc == COMMENT2, "failed to update existing field doc"
+        new_schema = table.transaction().update_schema().update_column("y", doc=comment2)._apply()
+        assert new_schema.find_field("y").doc == comment2, "failed to update existing field doc"
 
         # update existing doc to an empty string
-        assert new_schema.find_field("y").doc == COMMENT2
+        assert new_schema.find_field("y").doc == comment2
         new_schema2 = table.transaction().update_schema().update_column("y", doc="")._apply()
         assert new_schema2.find_field("y").doc == "", "failed to remove existing field doc"
 
@@ -2095,23 +2141,23 @@ def test_update_metadata_set_snapshot_ref_allows_other_tags(table_v2: Table) -> 
 
 
 def test_update_remove_snapshots(table_v2: Table) -> None:
-    REMOVE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    remove_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
     # assert fixture data to easily understand the test assumptions
     assert len(table_v2.metadata.snapshots) == 2
     assert len(table_v2.metadata.snapshot_log) == 2
     assert len(table_v2.metadata.refs) == 2
-    update = RemoveSnapshotsUpdate(snapshot_ids=[REMOVE_SNAPSHOT])
+    update = RemoveSnapshotsUpdate(snapshot_ids=[remove_snapshot])
     new_metadata = update_table_metadata(table_v2.metadata, (update,))
     assert len(new_metadata.snapshots) == 1
-    assert new_metadata.snapshots[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshots[0].snapshot_id == keep_snapshot
     assert new_metadata.snapshots[0].parent_snapshot_id is None
-    assert new_metadata.current_snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.current_snapshot_id == keep_snapshot
     assert new_metadata.last_updated_ms > table_v2.metadata.last_updated_ms
     assert len(new_metadata.snapshot_log) == 1
-    assert new_metadata.snapshot_log[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshot_log[0].snapshot_id == keep_snapshot
     assert len(new_metadata.refs) == 1
-    assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.refs["main"].snapshot_id == keep_snapshot
 
 
 def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:

@@ -3200,9 +3200,8 @@ def ray_session() -> Generator[Any, None, None]:
     """Fixture to manage Ray initialization and shutdown for tests."""
     import ray
 
-    ray.init(
-        ignore_reinit_error=True,
-    )
+    # Ray's automatic CPU detection can leave the cgroup CPU quota file unclosed.
+    ray.init(num_cpus=2, ignore_reinit_error=True)
     yield ray
     ray.shutdown()
 
