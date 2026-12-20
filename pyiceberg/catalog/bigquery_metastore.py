@@ -41,7 +41,7 @@ from pyiceberg.table.snapshots import TOTAL_DATA_FILES, TOTAL_FILE_SIZE, TOTAL_R
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
 from pyiceberg.table.update import TableRequirement, TableUpdate
 from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 from pyiceberg.view import View
 
 if TYPE_CHECKING:
@@ -75,7 +75,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             raise ValueError(f"Missing property: {GCP_PROJECT_ID}")
 
         # BigQuery requires current-snapshot-id to be present for tables to be created.
-        if not Config().get_bool("legacy-current-snapshot-id"):
+        if not get_env_config().get_bool("legacy-current-snapshot-id"):
             raise ValueError("legacy-current-snapshot-id must be enabled to work with BigQuery.")
 
         if credentials_file and credentials_info_str:

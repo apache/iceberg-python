@@ -35,6 +35,7 @@ def test_legacy_current_snapshot_id(
     mocker: MockFixture, tmp_path_factory: pytest.TempPathFactory, example_table_metadata_no_snapshot_v1: dict[str, Any]
 ) -> None:
     from pyiceberg.io.pyarrow import PyArrowFileIO
+    from pyiceberg.utils.config import get_env_config
 
     metadata_location = str(tmp_path_factory.mktemp("metadata") / f"{uuid.uuid4()}.metadata.json")
     metadata = TableMetadataV1(**example_table_metadata_no_snapshot_v1)
@@ -43,6 +44,7 @@ def test_legacy_current_snapshot_id(
     assert static_table.metadata.current_snapshot_id is None
 
     mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    get_env_config.cache_clear()
 
     ToOutputFile.table_metadata(metadata, PyArrowFileIO().new_output(location=metadata_location), overwrite=True)
     with PyArrowFileIO().new_input(location=metadata_location).open() as input_stream:

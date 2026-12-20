@@ -19,7 +19,7 @@
 import os
 from concurrent.futures import Executor, ThreadPoolExecutor
 
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 
 
 class ExecutorFactory:
@@ -29,7 +29,7 @@ class ExecutorFactory:
     @staticmethod
     def max_workers() -> int | None:
         """Return the max number of workers configured."""
-        return Config().get_int("max-workers")
+        return get_env_config().get_int("max-workers")
 
     @staticmethod
     def get_or_create() -> Executor:

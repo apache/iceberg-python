@@ -73,7 +73,7 @@ from pyiceberg.table import FileScanTask, Table
 from pyiceberg.table.metadata import TableMetadataV1, TableMetadataV2, TableMetadataV3
 from pyiceberg.table.sorting import NullOrder, SortField, SortOrder
 from pyiceberg.transforms import DayTransform, IdentityTransform
-from pyiceberg.typedef import Identifier
+from pyiceberg.typedef import Identifier, RecursiveDict
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
@@ -132,17 +132,35 @@ def enable_environment_context(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True, scope="session")
-def _isolate_pyiceberg_config() -> None:
+def _isolate_pyiceberg_config() -> Generator[None, None, None]:
     """Make test runs ignore your local PyIceberg config.
 
     Without this, tests will attempt to resolve a local ~/.pyiceberg.yaml while running pytest.
-    This replaces the global catalog config once at session start with an env-only config.
+    Tests that set PYICEBERG_HOME keep reading configuration files from that directory.
     """
-    from pyiceberg.utils.config import Config, get_env_config
+    from pyiceberg.utils.config import PYICEBERG_HOME, Config, get_env_config
+
+    original_from_configuration_files = Config._from_configuration_files
+
+    def _from_configuration_files() -> RecursiveDict | None:
+        if os.environ.get(PYICEBERG_HOME) is None:
+            return None
+        return original_from_configuration_files()
 
     get_env_config.cache_clear()
-    with mock.patch.object(Config, "_from_configuration_files", return_value=None):
+    with mock.patch.object(Config, "_from_configuration_files", staticmethod(_from_configuration_files)):
         _ = get_env_config().config
+        yield
+        get_env_config.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _reset_pyiceberg_config() -> Generator[None, None, None]:
+    from pyiceberg.utils.config import get_env_config
+
+    get_env_config.cache_clear()
+    yield
+    get_env_config.cache_clear()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

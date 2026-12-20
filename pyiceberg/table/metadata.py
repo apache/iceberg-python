@@ -46,7 +46,7 @@ from pyiceberg.typedef import (
     Properties,
 )
 from pyiceberg.types import IcebergType, NestedField, StructType, UnknownType, transform_dict_value_to_str
-from pyiceberg.utils.config import Config
+from pyiceberg.utils.config import get_env_config
 from pyiceberg.utils.datetime import datetime_to_millis
 
 if TYPE_CHECKING:
@@ -396,7 +396,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
     @field_serializer("current_snapshot_id")
     def serialize_current_snapshot_id(self, current_snapshot_id: int | None) -> int | None:
-        if current_snapshot_id is None and Config().get_bool("legacy-current-snapshot-id"):
+        if current_snapshot_id is None and get_env_config().get_bool("legacy-current-snapshot-id"):
             return -1
         return current_snapshot_id
 
