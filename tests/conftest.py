@@ -117,6 +117,36 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             item.add_marker("unit")
 
 
+@pytest.hookimpl(specname="pytest_collection_modifyitems", trylast=True)
+def pytest_collection_modifyitems_shard(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only the tests of the shard given by --shard, after marker deselection.
+
+    Whole modules go to the shard with the fewest tests so module-scoped fixtures run once.
+    """
+    shard = config.getoption("--shard")
+    if shard is None:
+        return
+    index, count = (int(part) for part in shard.split("/"))
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"Invalid --shard {shard}, expected INDEX/COUNT with 1 <= INDEX <= COUNT")
+
+    modules: dict[Path, list[pytest.Item]] = {}
+    for item in items:
+        modules.setdefault(item.path, []).append(item)
+
+    loads = [0] * count
+    selected: list[pytest.Item] = []
+    for _, module_items in sorted(modules.items(), key=lambda entry: (-len(entry[1]), str(entry[0]))):
+        target = loads.index(min(loads))
+        loads[target] += len(module_items)
+        if target == index - 1:
+            selected.extend(module_items)
+
+    selected_ids = {id(item) for item in selected}
+    config.hook.pytest_deselected(items=[item for item in items if id(item) not in selected_ids])
+    items[:] = [item for item in items if id(item) in selected_ids]
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _disable_environment_context() -> Generator[None, None, None]:
     """Disable engine metadata for existing tests, including session-scoped fixtures."""
@@ -179,6 +209,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--gcs.oauth2.token", action="store", default="anon", help="The GCS authentication method for tests marked gcs"
     )
     parser.addoption("--gcs.project-id", action="store", default="test", help="The GCP project for tests marked gcs")
+    parser.addoption("--shard", action="store", default=None, help="Run one shard of the selected tests as INDEX/COUNT, e.g. 1/3")
 
 
 @pytest.fixture(scope="session")

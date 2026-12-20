@@ -34,6 +34,10 @@ jobs:
   integration-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -46,14 +50,16 @@ jobs:
       with:
         enable-cache: true
     - name: Run integration tests with coverage
-      run: COVERAGE=1 make test-integration
+      env:
+        SHARD: ${{ matrix.shard }}
+      run: COVERAGE=1 make test-integration PYTEST_ARGS="-v -x --shard=$SHARD/3"
     - name: Show debug logs
       if: ${{ failure() }}
       run: docker compose -f dev/docker-compose-integration.yml logs
     - name: Upload coverage data
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
-        name: coverage-integration
+        name: coverage-integration-${{ matrix.shard }}
         path: .coverage*
         include-hidden-files: true
 
