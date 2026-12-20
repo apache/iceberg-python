@@ -22,9 +22,9 @@ from typing import Any
 from urllib import parse
 
 from requests import PreparedRequest, Session
-from requests.adapters import HTTPAdapter
 
 from pyiceberg.catalog import BOTOCORE_SESSION
+from pyiceberg.catalog.rest.http import _RetryTimeoutHTTPAdapter
 from pyiceberg.io import (
     AWS_ACCESS_KEY_ID,
     AWS_PROFILE_NAME,
@@ -42,15 +42,15 @@ SIGV4_MAX_RETRIES_DEFAULT = 10
 EMPTY_BODY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
-class _SigV4Adapter(HTTPAdapter):
+class _SigV4Adapter(_RetryTimeoutHTTPAdapter):
     """HTTP adapter that signs REST requests with AWS Signature Version 4."""
 
-    def __init__(self, **properties: str) -> None:
+    def __init__(self, timeout: float | None = None, **properties: str) -> None:
         import boto3
 
         self._properties = properties
         max_retries = property_as_int(self._properties, SIGV4_MAX_RETRIES, SIGV4_MAX_RETRIES_DEFAULT)
-        super().__init__(max_retries=max_retries)
+        super().__init__(timeout=timeout, max_retries=max_retries)
         self._boto_session = boto3.Session(
             profile_name=get_first_property_value(self._properties, AWS_PROFILE_NAME),
             region_name=get_first_property_value(self._properties, AWS_REGION),
@@ -105,6 +105,6 @@ class _SigV4Adapter(HTTPAdapter):
         request.headers.update(signed_headers)
 
 
-def _init_sigv4(session: Session, uri: str, properties: Properties) -> None:
+def _init_sigv4(session: Session, uri: str, properties: Properties, timeout: float | None = None) -> None:
     """Mount the SigV4 adapter on a requests session for the catalog URI."""
-    session.mount(uri, _SigV4Adapter(**properties))
+    session.mount(uri, _SigV4Adapter(timeout=timeout, **properties))
