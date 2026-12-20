@@ -256,9 +256,6 @@ filterwarnings = [
   "error",
   # Ignore Python version deprecation, end-of-life and unsupported warnings from google.api_core while we still support 3.11
   "ignore:You are using a (non-supported )?Python version:FutureWarning:google.api_core",
-  # Ignore Ray subprocess cleanup warnings
-  "ignore:unclosed file:ResourceWarning",
-  "ignore:subprocess.*is still running:ResourceWarning",
   # anyio pytest plugin imports CallSpec2, renamed in pytest 9.2
   "ignore:_pytest.python.CallSpec2 has been renamed:pytest.PytestRemovedIn10Warning",
   # Ignore google-crc32c C extension missing warning (common on Python 3.14+)
