@@ -107,12 +107,18 @@ class PuffinWriter:
     """
 
     closed: bool
+    file_size: int | None
+    footer_size: int | None
+    written_blobs_metadata: list[PuffinBlobMetadata]
     _output_file: OutputFile
     _blobs: list[PuffinBlob]
     _created_by: str
 
     def __init__(self, output_file: OutputFile, created_by: str | None = None) -> None:
         self.closed = False
+        self.file_size = None
+        self.footer_size = None
+        self.written_blobs_metadata = []
         self._output_file = output_file
         self._blobs = []
         self._created_by = created_by if created_by is not None else f"PyIceberg version {__version__}"
@@ -145,6 +151,7 @@ class PuffinWriter:
             footer = Footer(blobs=blobs_metadata, properties={"created-by": self._created_by})
             footer_payload_bytes = footer.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
 
+            footer_offset = out.tell()
             out.write(MAGIC_BYTES)
             out.write(footer_payload_bytes)
             out.write(len(footer_payload_bytes).to_bytes(4, "little"))
@@ -155,6 +162,10 @@ class PuffinWriter:
 
         with self._output_file.create(overwrite=True) as output_stream:
             output_stream.write(puffin_bytes)
+
+        self.file_size = len(puffin_bytes)
+        self.footer_size = len(puffin_bytes) - footer_offset
+        self.written_blobs_metadata = blobs_metadata
 
     def add_blob(self, blob: PuffinBlob) -> "PuffinWriter":
         if self.closed:

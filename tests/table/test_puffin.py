@@ -191,6 +191,23 @@ def test_puffin_writer_file_size_via_output_file(tmp_path: Path) -> None:
     assert len(output_file) == len(puffin_path.read_bytes())
 
 
+def test_puffin_writer_sizes_and_written_blobs_metadata(tmp_path: Path) -> None:
+    puffin_path = tmp_path / "test.puffin"
+    writer = PuffinWriter(PyArrowFileIO().new_output(str(puffin_path)))
+    assert writer.file_size is None
+    assert writer.footer_size is None
+
+    with writer:
+        writer.add_blob(DeletionVector.from_positions("file.parquet", [1, 2, 3]).to_blob())
+
+    puffin_bytes = puffin_path.read_bytes()
+    footer_payload_size = int.from_bytes(puffin_bytes[-12:-8], byteorder="little")
+    assert writer.file_size == len(puffin_bytes)
+    # Magic, footer payload, footer payload size, flags and magic
+    assert writer.footer_size == footer_payload_size + 16
+    assert writer.written_blobs_metadata == PuffinFile(puffin_bytes).footer.blobs
+
+
 def test_puffin_writer_empty(tmp_path: Path) -> None:
     puffin_path = _write(tmp_path)
 
