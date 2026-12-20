@@ -2181,7 +2181,11 @@ class StaticTable(Table):
         if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
         elif content.isnumeric():
-            return f"{metadata_dir}/v{content}.metadata.json"
+            # Like Java's HadoopTableOperations, the version's file may be gzip compressed, possibly with the legacy name
+            candidates = [
+                f"{metadata_dir}/v{content}{suffix}" for suffix in (".metadata.json", ".gz.metadata.json", ".metadata.json.gz")
+            ]
+            return next((candidate for candidate in candidates if io.new_input(candidate).exists()), candidates[0])
         else:
             return f"{metadata_dir}/{content}.metadata.json"
 

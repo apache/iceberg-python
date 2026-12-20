@@ -892,6 +892,31 @@ def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Pat
     assert static_table.metadata == table_v2.metadata
 
 
+@pytest.mark.parametrize("metadata_file", ["v3.gz.metadata.json", "v3.metadata.json.gz"])
+def test_static_table_numeric_version_hint_gz(table_v2: Table, tmp_path: Path, metadata_file: str) -> None:
+    # Like Java's HadoopTableOperations, a numeric version hint also finds gzip metadata files
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    with gzip.open(metadata_dir / metadata_file, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_file}"
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_numeric_version_hint_prefers_uncompressed(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "v3.metadata.json").write_text(table_v2.metadata.model_dump_json(), encoding="utf-8")
+    (metadata_dir / "v3.gz.metadata.json").write_bytes(b"not read")
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/v3.metadata.json"
+
+
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
     # Fails on Windows if the locations are built with os.path.join
     table_root = f"file://{tmp_path}"
