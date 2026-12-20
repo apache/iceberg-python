@@ -469,7 +469,7 @@ def test_fsspec_s3_native_sse_takes_precedence_over_java_sse_type() -> None:
 
 
 def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
-    with pytest.raises(ValueError, match="Unsupported s3.sse.type: custom"):
+    with pytest.raises(ValueError, match=r"Unsupported s3.sse.type: custom"):
         FsspecFileIO(properties={"s3.sse.type": "custom"})
 
 
@@ -931,7 +931,7 @@ def test_adls_anon_rejects_invalid_value() -> None:
     with mock.patch("adlfs.AzureBlobFileSystem"):
         adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
 
-        with pytest.raises(ValueError, match="adls.anon"):
+        with pytest.raises(ValueError, match=r"adls.anon"):
             adls_fileio.new_input(location="abfss://tests/foo.parquet")
 
 

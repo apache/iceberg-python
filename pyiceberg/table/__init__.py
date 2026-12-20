@@ -353,7 +353,7 @@ class Transaction:
         existing_requirements = {_requirement_key(requirement) for requirement in self._requirements}
         for new_requirement in requirements:
             if _requirement_key(new_requirement) not in existing_requirements:
-                self._requirements = self._requirements + (new_requirement,)
+                self._requirements = (*self._requirements, new_requirement)
 
         return self
 
@@ -982,7 +982,7 @@ class Transaction:
             An UpsertResult class (contains details of rows updated and inserted)
         """
         try:
-            import pyarrow as pa  # noqa: F401
+            import pyarrow as pa
             import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e

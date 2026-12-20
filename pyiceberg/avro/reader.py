@@ -309,12 +309,12 @@ class OptionReader(Reader):
 
 class StructReader(Reader):
     __slots__ = (
-        "field_readers",
-        "create_struct",
-        "struct",
         "_field_reader_functions",
         "_hash",
         "_max_pos",
+        "create_struct",
+        "field_readers",
+        "struct",
     )
     field_readers: tuple[tuple[int | None, Reader], ...]
     create_struct: Callable[..., StructProtocol]
@@ -373,7 +373,7 @@ class StructReader(Reader):
 
     def __repr__(self) -> str:
         """Return the string representation of the StructReader class."""
-        return f"StructReader(({','.join(repr(field) for field in self.field_readers)}), {repr(self.create_struct)})"
+        return f"StructReader(({','.join(repr(field) for field in self.field_readers)}), {self.create_struct!r})"
 
     def __hash__(self) -> int:
         """Return a hashed representation of the StructReader class."""

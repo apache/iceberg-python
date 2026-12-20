@@ -380,7 +380,7 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
 
 
 class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
-    __slots__ = ("read_types", "read_enums", "context")
+    __slots__ = ("context", "read_enums", "read_types")
     read_types: dict[int, Callable[..., StructProtocol]]
     read_enums: dict[int, Callable[..., Enum]]
     context: builtins.list[int]

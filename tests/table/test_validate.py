@@ -88,7 +88,7 @@ def test_validation_history(table_v2_with_extensive_snapshots_and_manifests: tup
         return []
 
     with patch("pyiceberg.table.snapshots.Snapshot.manifests", new=mock_read_manifest_side_effect):
-        manifests, snapshots = _validation_history(
+        manifests, _ = _validation_history(
             table,
             oldest_snapshot.snapshot_id,
             newest_snapshot,

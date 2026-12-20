@@ -1853,7 +1853,7 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
                             "This may be due to table format version limitations "
                             "(V1/V2 tables don't support UnknownType promotion)."
                         )
-                    self.rich_table.add_row("❌", str(lhs), f"{str(rhs)} - {error_msg}")
+                    self.rich_table.add_row("❌", str(lhs), f"{rhs!s} - {error_msg}")
                 else:
                     self.rich_table.add_row("❌", str(lhs), str(rhs))
                 return False

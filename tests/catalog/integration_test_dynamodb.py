@@ -210,7 +210,7 @@ def test_list_namespaces(test_catalog: Catalog, database_list: list[str]) -> Non
     db_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in db_list
-    assert len(test_catalog.list_namespaces(list(database_list)[0])) == 0
+    assert len(test_catalog.list_namespaces(next(iter(database_list)))) == 0
 
 
 def test_drop_namespace(test_catalog: Catalog, table_schema_nested: Schema, table_name: str, database_name: str) -> None:

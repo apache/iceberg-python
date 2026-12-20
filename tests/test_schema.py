@@ -939,7 +939,7 @@ def test_schema_case_insensitive_lookup_of_nested_case_variant_names_raises() ->
         ),
     )
     assert schema.find_field("profile.code").field_id == 3
-    with pytest.raises(ValueError, match="Cannot build lower case index: profile.CODE and profile.code collide"):
+    with pytest.raises(ValueError, match=r"Cannot build lower case index: profile.CODE and profile.code collide"):
         schema.find_field("profile.code", case_sensitive=False)
 
 
@@ -1395,7 +1395,7 @@ def test_detect_invalid_top_level_list(table_v2: Table) -> None:
         )
     )
 
-    with pytest.raises(ValidationError, match="Cannot change column type: aList.element: string -> double"):
+    with pytest.raises(ValidationError, match=r"Cannot change column type: aList.element: string -> double"):
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
@@ -1417,7 +1417,7 @@ def test_detect_invalid_top_level_maps(table_v2: Table) -> None:
         )
     )
 
-    with pytest.raises(ValidationError, match="Cannot change column type: aMap.key: string -> uuid"):
+    with pytest.raises(ValidationError, match=r"Cannot change column type: aMap.key: string -> uuid"):
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 

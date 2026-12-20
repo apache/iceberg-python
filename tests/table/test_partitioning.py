@@ -90,7 +90,7 @@ def test_partition_spec_init() -> None:
     assert partition_spec1.spec_id == 0
     assert partition_spec1 == partition_spec1
     assert partition_spec1 != id_field1
-    assert str(partition_spec1) == f"[\n  {str(id_field1)}\n]"
+    assert str(partition_spec1) == f"[\n  {id_field1!s}\n]"
     assert not partition_spec1.is_unpartitioned()
     # only differ by PartitionField field_id
     id_field2 = PartitionField(3, 1002, bucket_transform, "id")
@@ -393,7 +393,7 @@ def test_timestamp_ns_identity_partition_path() -> None:
     [
         (IntegerType(), 22),
         (LongType(), 22),
-        (DecimalType(9, 5), Decimal(19.25)),
+        (DecimalType(9, 5), Decimal("19.25")),
         (DateType(), datetime.date(1925, 5, 22)),
         (TimeType(), datetime.time(19, 25, 00)),
         (TimestampType(), datetime.datetime(2022, 5, 1, 22, 1, 1)),

@@ -149,7 +149,7 @@ class FileFormat(StrEnum):
     PUFFIN = "PUFFIN"
 
     @classmethod
-    def _missing_(cls, value: object) -> None | str:
+    def _missing_(cls, value: object) -> str | None:
         for member in cls:
             if member.value == str(value).upper():
                 return member

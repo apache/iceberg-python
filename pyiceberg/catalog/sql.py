@@ -21,6 +21,7 @@ import logging
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     cast,
 )
 
@@ -116,7 +117,7 @@ class IcebergTables(SqlCatalogBaseTable):
 class IcebergNamespaceProperties(SqlCatalogBaseTable):
     __tablename__ = "iceberg_namespace_properties"
     # Catalog minimum Namespace Properties
-    NAMESPACE_MINIMAL_PROPERTIES = {"exists": "true"}
+    NAMESPACE_MINIMAL_PROPERTIES: ClassVar[dict[str, str]] = {"exists": "true"}
 
     catalog_name: Mapped[str] = mapped_column(String(255), nullable=False, primary_key=True)
     namespace: Mapped[str] = mapped_column(String(255), nullable=False, primary_key=True)
@@ -252,7 +253,7 @@ class SqlCatalog(MetastoreCatalog):
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
         return Table(
-            identifier=Catalog.identifier_to_tuple(table_namespace) + (table_name,),
+            identifier=(*Catalog.identifier_to_tuple(table_namespace), table_name),
             metadata=metadata,
             metadata_location=metadata_location,
             io=self._load_file_io(location=metadata_location, table_properties=metadata.properties),
@@ -726,7 +727,7 @@ class SqlCatalog(MetastoreCatalog):
 
         with Session(self.engine) as session:
             result = session.scalars(stmt)
-            return [(Catalog.identifier_to_tuple(table.table_namespace) + (table.table_name,)) for table in result]
+            return [(*Catalog.identifier_to_tuple(table.table_namespace), table.table_name) for table in result]
 
     @override
     def list_namespaces(self, namespace: str | Identifier = ()) -> list[Identifier]:

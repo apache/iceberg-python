@@ -199,7 +199,7 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, time):
         result = TimeLiteral(time_to_micros(value))
     else:
-        raise TypeError(f"Invalid literal value: {repr(value)}")
+        raise TypeError(f"Invalid literal value: {value!r}")
     return cast(Literal[L], result)
 
 
@@ -844,7 +844,7 @@ class StringLiteral(Literal[str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the StringLiteral class."""
-        return f"literal({repr(self.value)})"
+        return f"literal({self.value!r})"
 
 
 class UUIDLiteral(Literal[UUID]):

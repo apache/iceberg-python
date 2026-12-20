@@ -22,7 +22,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, runtime_checkable
 
 from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
@@ -176,7 +176,7 @@ class FileFormatModel(Protocol):
 class FileFormatFactory:
     """Registry of FileFormatModel implementations."""
 
-    _registry: dict[FileFormat, FileFormatModel] = {}
+    _registry: ClassVar[dict[FileFormat, FileFormatModel]] = {}
 
     @classmethod
     def register(cls, model: FileFormatModel) -> None:

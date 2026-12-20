@@ -601,14 +601,16 @@ def test_file_overwrite_validates_concurrent_file_delete(
         "different-partition": next(data_file for data_file in data_files if data_file.partition[0] == "b"),
     }[concurrently_deleted_file]
 
-    replacement_file = list(
-        _dataframe_to_data_files(
-            table_metadata=replacing_table.metadata,
-            df=pa.table({"category": ["a"], "value": [2]}),
-            io=replacing_table.io,
-            write_uuid=uuid.uuid4(),
+    replacement_file = next(
+        iter(
+            _dataframe_to_data_files(
+                table_metadata=replacing_table.metadata,
+                df=pa.table({"category": ["a"], "value": [2]}),
+                io=replacing_table.io,
+                write_uuid=uuid.uuid4(),
+            )
         )
-    )[0]
+    )
     replacing_transaction = replacing_table.transaction()
     with replacing_transaction.update_snapshot().overwrite() as overwrite:
         overwrite.delete_data_file(file_to_replace)
@@ -705,9 +707,13 @@ def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(ca
     replacing_table = catalog.load_table(identifier)
     deleting_table = catalog.load_table(identifier)
 
-    replacement_file = list(
-        _dataframe_to_data_files(table_metadata=replacing_table.metadata, df=rows, io=replacing_table.io, write_uuid=uuid.uuid4())
-    )[0]
+    replacement_file = next(
+        iter(
+            _dataframe_to_data_files(
+                table_metadata=replacing_table.metadata, df=rows, io=replacing_table.io, write_uuid=uuid.uuid4()
+            )
+        )
+    )
     replacing_transaction = replacing_table.transaction()
     with replacing_transaction.update_snapshot().overwrite() as overwrite:
         overwrite.delete_data_file(file_to_replace)

@@ -1371,8 +1371,6 @@ def fixture_catalog_with_view(mocker: MockFixture, catalog: InMemoryCatalog) -> 
 
 
 def test_list_views(catalog_with_view: tuple[InMemoryCatalog, View]) -> None:
-    catalog, _ = catalog_with_view
-
     runner = CliRunner()
     result = runner.invoke(run, ["list-views", "default"])
     assert result.exit_code == 0

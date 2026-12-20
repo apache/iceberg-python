@@ -471,7 +471,7 @@ def test_list_namespaces(test_catalog: Catalog, database_list: list[str]) -> Non
     db_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in db_list
-    assert len(test_catalog.list_namespaces(list(database_list)[0])) == 0
+    assert len(test_catalog.list_namespaces(next(iter(database_list)))) == 0
 
 
 @pytest.mark.integration
@@ -619,7 +619,7 @@ def test_update_table_spec_conflict(test_catalog: Catalog, test_schema: Schema, 
         conflict_update.remove_field("id_bucket")
 
     with pytest.raises(
-        CommitFailedException, match="Requirement failed: default spec id has changed|default partition spec changed"
+        CommitFailedException, match=r"Requirement failed: default spec id has changed|default partition spec changed"
     ):
         update.commit()
 
