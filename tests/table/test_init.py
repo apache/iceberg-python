@@ -320,7 +320,15 @@ def test_table_scan_select(table_fixture: Table) -> None:
     scan = table_fixture.scan()
     assert scan.selected_fields == ("*",)
     assert scan.select("a", "b").selected_fields == ("a", "b")
-    assert scan.select("a", "c").select("a").selected_fields == ("a",)
+    # chained select is cumulative (union), not intersecting: later selects add columns
+    assert scan.select("a", "c").select("a").selected_fields == ("a", "c")
+    assert scan.select("a").select("b").selected_fields == ("a", "b")
+    assert scan.select("a").select("a", "b").selected_fields == ("a", "b")
+
+
+def test_table_scan_select_case_insensitive_chained(table_v2: Table) -> None:
+    scan = table_v2.scan().with_case_sensitive(False)
+    assert scan.select("Y").select("Z").selected_fields == ("Y", "Z")
 
 
 def test_table_scan_row_filter(table_v2: Table) -> None:

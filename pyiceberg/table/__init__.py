@@ -2295,7 +2295,11 @@ class BaseScan(ABC):
     def select(self: A, *field_names: str) -> A:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        return self.update(selected_fields=tuple(set(self.selected_fields).intersection(set(field_names))))
+        selected = list(self.selected_fields)
+        for name in field_names:
+            if name not in selected:
+                selected.append(name)
+        return self.update(selected_fields=tuple(selected))
 
     def filter(self: A, expr: str | BooleanExpression) -> A:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))
