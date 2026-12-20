@@ -1128,7 +1128,7 @@ class MetastoreCatalog(Catalog, ABC):
         Returns:
             StagedTable: the created staged table instance.
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
             cast(
                 TableVersion,
