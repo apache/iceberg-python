@@ -689,7 +689,7 @@ def test_reduce(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
         (Not(AlwaysFalse()), AlwaysTrue()),
     ],
 )
-def test_base_AlwaysTrue_base_AlwaysFalse(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
+def test_base_always_true_base_always_false(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
     assert lhs == rhs
 
 

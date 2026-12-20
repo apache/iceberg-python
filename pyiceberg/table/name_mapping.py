@@ -44,7 +44,7 @@ class MappedField(IcebergBaseModel):
 
     @field_validator("fields", mode="before")
     @classmethod
-    def convert_null_to_empty_List(cls, v: Any) -> Any:
+    def convert_null_to_empty_list(cls, v: Any) -> Any:
         return v or []
 
     @model_serializer
