@@ -464,7 +464,7 @@ class FsspecInputFile(InputFile):
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def open(self, seekable: bool = True) -> InputStream:
@@ -511,7 +511,7 @@ class FsspecOutputFile(OutputFile):
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def create(self, overwrite: bool = False) -> OutputStream:

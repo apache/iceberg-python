@@ -23,6 +23,7 @@ import threading
 import uuid
 import warnings
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -65,6 +66,25 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
                 f.write(b"foo")
         except Exception:
             pytest.fail("Failed to write to file without parent directory")
+
+
+def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path) -> None:
+    """Test that exists() and create(overwrite=False) work for local paths with and without the file scheme"""
+    file_path = tmp_path / "foo.txt"
+    for location in [str(file_path), file_path.as_uri()]:
+        assert not fsspec_fileio.new_input(location).exists()
+        assert not fsspec_fileio.new_output(location).exists()
+
+        with fsspec_fileio.new_output(location).create() as f:
+            f.write(b"foo")
+
+        assert fsspec_fileio.new_input(location).exists()
+        assert fsspec_fileio.new_output(location).exists()
+        with pytest.raises(FileExistsError):
+            fsspec_fileio.new_output(location).create(overwrite=False)
+        assert file_path.read_bytes() == b"foo"
+
+        fsspec_fileio.delete(location)
 
 
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
