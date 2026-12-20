@@ -2301,21 +2301,17 @@ class BaseScan(ABC):
         return type(self)(**{**kwargs, **overrides})
 
     def select(self: A, *field_names: str) -> A:
+        if "*" in self.selected_fields:
+            return self.update(selected_fields=field_names)
         if "*" in field_names:
             # "*" keeps the current selection under the narrowing semantics of chained select
             return self.update(selected_fields=self.selected_fields)
-        if "*" in self.selected_fields:
-            return self.update(selected_fields=field_names)
 
-        requested = {field_name if self.case_sensitive else field_name.lower() for field_name in field_names}
-        narrowed: list[str] = []
-        seen: set[str] = set()
-        for field_name in self.selected_fields:
-            key = field_name if self.case_sensitive else field_name.lower()
-            if key in requested and key not in seen:
-                narrowed.append(field_name)
-                seen.add(key)
-        return self.update(selected_fields=tuple(narrowed))
+        def key(name: str) -> str:
+            return name if self.case_sensitive else name.lower()
+
+        requested = {key(name) for name in field_names}
+        return self.update(selected_fields=tuple(name for name in dict.fromkeys(self.selected_fields) if key(name) in requested))
 
     def filter(self: A, expr: str | BooleanExpression) -> A:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))

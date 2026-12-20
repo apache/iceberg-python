@@ -335,7 +335,7 @@ def test_table_scan_select(table_fixture: Table) -> None:
     assert scan.select("a", "c").select("a").selected_fields == ("a",)
 
 
-def test_table_scan_select_chained_case_insensitive_and_wildcard(table_v2: Table) -> None:
+def test_table_scan_select_chained_case_insensitive_and_wildcard(table_v2: Table, table_v3: Table) -> None:
     scan = table_v2.scan(case_sensitive=False)
 
     assert scan.select("X", "Y").select("x").selected_fields == ("X",)
@@ -346,6 +346,8 @@ def test_table_scan_select_chained_case_insensitive_and_wildcard(table_v2: Table
     assert table_v2.scan().select("x", "y").select("*", "y").selected_fields == ("x", "y")
     assert table_v2.scan().select("x", "y").select("X").selected_fields == ()
     assert table_v2.scan().select("y", "x").select("x", "y").selected_fields == ("y", "x")
+    assert table_v3.scan().select("*", "_row_id").selected_fields == ("*", "_row_id")
+    assert table_v3.scan().select("*", "_row_id").projection().fields == (*table_v3.schema().fields, ROW_ID)
 
 
 def test_table_scan_row_filter(table_v2: Table) -> None:
