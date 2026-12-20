@@ -1744,7 +1744,7 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         """
         Expire all unprotected snapshots with a timestamp older than a given value.
 
-        Like Java, the snapshots that a branch's retention policy keeps are not expired: the most recent
+        The snapshots that a branch's retention policy keeps are not expired: the most recent
         ancestors of each branch, up to its min-snapshots-to-keep, and its ancestors newer than its
         max-snapshot-age-ms. A branch without these settings keeps the number of snapshots in the table
         property history.expire.min-snapshots-to-keep, and its ancestors newer than dt.
@@ -1771,7 +1771,7 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         return self
 
     def _get_branch_retained_snapshot_ids(self, expire_older_than_ms: int) -> set[int]:
-        """Get the IDs of the snapshots that the retention policies of the branches keep, like Java's RemoveSnapshots.
+        """Get the IDs of the snapshots that the retention policies of the branches keep.
 
         Args:
             expire_older_than_ms (int): The cutoff for a branch without its own max-snapshot-age-ms.
@@ -1796,7 +1796,7 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             )
             branch_retained_ids: set[int] = set()
             for ancestor in ancestors_of(metadata.snapshot_by_id(ref.snapshot_id), metadata):
-                if len(branch_retained_ids) >= (min_snapshots_to_keep or 0) and ancestor.timestamp_ms < older_than_ms:
+                if len(branch_retained_ids) >= min_snapshots_to_keep and ancestor.timestamp_ms < older_than_ms:
                     break
                 branch_retained_ids.add(ancestor.snapshot_id)
             retained_ids |= branch_retained_ids

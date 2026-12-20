@@ -33,6 +33,8 @@ from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
 
+DAY_MS = 24 * 60 * 60 * 1000
+
 
 def test_expire_snapshots_gc_disabled(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(update={"properties": {"gc.enabled": "false"}})
@@ -216,9 +218,6 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
         time.tzset()
 
 
-DAY_MS = 24 * 60 * 60 * 1000
-
-
 def _table_with_history(
     example_table_metadata_v2: dict[str, Any], refs: dict[str, dict[str, Any]], properties: dict[str, str]
 ) -> Table:
@@ -261,7 +260,7 @@ def _table_with_history(
     [
         # Without a policy, only the head of main is kept
         ({}, {}, {1, 2, 3, 5}),
-        # Like Java, a branch keeps its min-snapshots-to-keep most recent ancestors
+        # A branch keeps its min-snapshots-to-keep most recent ancestors
         ({"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 3}}, {}, {1, 5}),
         # and its ancestors newer than its max-snapshot-age-ms, here 3 days, even if older than the cutoff
         ({"main": {"snapshot-id": 4, "type": "branch", "max-snapshot-age-ms": 3 * DAY_MS}}, {}, {1, 2, 5}),
