@@ -41,7 +41,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
 
 @pytest.fixture()
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
-    identifier = "default.__test_table"
+    identifier = "default.__test_delete_count_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])
     test_table = session_catalog.create_table(
         identifier,
@@ -60,7 +60,7 @@ def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
 @pytest.mark.integration
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_partitioned_table_delete_full_file(spark: SparkSession, session_catalog: RestCatalog, format_version: int) -> None:
-    identifier = "default.table_partitioned_delete"
+    identifier = "default.table_partitioned_delete_count"
     run_spark_commands(
         spark,
         [
@@ -119,13 +119,13 @@ def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) ->
 
     try:
         session_catalog.drop_table(
-            identifier="default.test_error_table",
+            identifier="default.test_delete_count_error_table",
         )
     except NoSuchTableError:
         pass
 
     table = session_catalog.create_table(
-        "default.test_error_table",
+        "default.test_delete_count_error_table",
         schema=data.schema,
     )
     with table.update_spec() as update:

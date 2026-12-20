@@ -128,8 +128,9 @@ dev = [
     "ty==1.0.0",
     "datafusion>=53",
     "datasketches>=5.1.0; python_version < '3.14'",
+    "pytest-xdist==3.9.0",
 ]
-coverage = ["coverage[toml]>=7.4.2"]
+coverage = ["coverage[toml]>=7.10.0"]
 # for mkdocs
 docs = [
     "mkdocs==1.6.1",
@@ -298,6 +299,8 @@ missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']
+# Measure pytest-xdist workers
+patch = ["subprocess"]
 
 [tool.codespell]
 ignore-words-list = "BoundIn,fo,MoR,NotIn,notIn,oT"
