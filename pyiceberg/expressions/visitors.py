@@ -1922,11 +1922,13 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         return ROWS_MIGHT_NOT_MATCH
 
     def _can_contain_nulls(self, field_id: int, required: bool) -> bool:
-        # A missing null count means the count is unknown, so an optional column may contain nulls.
-        if required:
-            return False
+        # Recorded counts win, including for fields that are now required.
+        # A missing count means the count is unknown, so only an optional
+        # column may contain nulls.
         null_count = self.null_counts.get(field_id)
-        return null_count is None or null_count > 0
+        if null_count is None:
+            return not required
+        return null_count > 0
 
     def _can_contain_nans(self, field_id: int, field_type: IcebergType) -> bool:
         # A missing NaN count means the count is unknown, so a float or double column may contain NaN.
