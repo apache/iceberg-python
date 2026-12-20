@@ -1207,6 +1207,42 @@ def test_add_nested_primitives(primitive_fields: NestedField, table_v2: Table) -
     assert applied.as_struct() == new_schema.as_struct()
 
 
+@pytest.mark.parametrize("allow_incompatible_changes", [False, True])
+def test_union_adds_required_columns_as_optional(table_v2: Table, allow_incompatible_changes: bool) -> None:
+    current_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "address", StructType(NestedField(3, "street", StringType(), required=True)), required=True),
+    )
+    new_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "address",
+            StructType(
+                NestedField(3, "street", StringType(), required=True),
+                NestedField(4, "city", StringType(), required=True),
+            ),
+            required=True,
+        ),
+        NestedField(5, "name", StringType(), required=True),
+    )
+
+    applied = (
+        UpdateSchema(
+            transaction=Transaction(table_v2), allow_incompatible_changes=allow_incompatible_changes, schema=current_schema
+        )
+        .union_by_name(new_schema)
+        ._apply()
+    )
+
+    # The new columns become optional, the existing ones stay required
+    assert applied.find_field("address.city").optional
+    assert applied.find_field("name").optional
+    assert applied.find_field("id").required
+    assert applied.find_field("address").required
+    assert applied.find_field("address.street").required
+
+
 def test_add_nested_lists(primitive_fields: NestedField, table_v2: Table) -> None:
     new_schema = Schema(
         NestedField(

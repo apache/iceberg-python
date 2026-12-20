@@ -190,6 +190,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
     ) -> UpdateSchema:
         """Merge new_schema into the existing schema by field name.
 
+        Columns that are not in the existing schema are added as optional, also when new_schema requires them.
+
         Args:
             new_schema: The schema to merge, a PyIceberg or a PyArrow schema.
             format_version: The format version used to convert a PyArrow schema. Defaults to the table's format version.
@@ -976,7 +978,8 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
         else:
             path = (field.name,)
 
-        self.update_schema.add_column(path=path, field_type=field.field_type, required=field.required, doc=field.doc)
+        # Always add as optional, as Java does: rows written before this column was added have no value for it
+        self.update_schema.add_column(path=path, field_type=field.field_type, required=False, doc=field.doc)
 
     def _update_column(self, field: NestedField, existing_field: NestedField) -> None:
         full_name = self.existing_schema.find_column_name(existing_field.field_id)
