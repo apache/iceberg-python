@@ -107,7 +107,7 @@ class Schema(IcebergBaseModel):
         """Return the length of an instance of the Literal class."""
         return len(self.fields)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Schema class."""
         if not isinstance(other, Schema):
             return False
@@ -405,7 +405,7 @@ class Schema(IcebergBaseModel):
                 )
 
 
-class SchemaVisitor(Generic[T], ABC):
+class SchemaVisitor(ABC, Generic[T]):
     def before_field(self, field: NestedField) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 
@@ -461,7 +461,7 @@ class SchemaVisitor(Generic[T], ABC):
         """Visit a PrimitiveType."""
 
 
-class PreOrderSchemaVisitor(Generic[T], ABC):
+class PreOrderSchemaVisitor(ABC, Generic[T]):
     @abstractmethod
     def schema(self, schema: Schema, struct_result: Callable[[], T]) -> T:
         """Visit a Schema."""
@@ -487,7 +487,7 @@ class PreOrderSchemaVisitor(Generic[T], ABC):
         """Visit a PrimitiveType."""
 
 
-class SchemaWithPartnerVisitor(Generic[P, T], ABC):
+class SchemaWithPartnerVisitor(ABC, Generic[P, T]):
     def before_field(self, field: NestedField, field_partner: P | None) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 
@@ -664,7 +664,7 @@ class PrimitiveWithPartnerVisitor(SchemaWithPartnerVisitor[P, T]):
         """Visit a GeographyType."""
 
 
-class PartnerAccessor(Generic[P], ABC):
+class PartnerAccessor(ABC, Generic[P]):
     @abstractmethod
     def schema_partner(self, partner: P | None, /) -> P | None:
         """Return the equivalent of the schema as a struct."""

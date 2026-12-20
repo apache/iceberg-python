@@ -155,7 +155,7 @@ class PartitionSpec(IcebergBaseModel):
             data["fields"] = tuple(fields)
         super().__init__(**data)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """
         Produce a boolean to return True if two objects are considered equal.
 
@@ -409,7 +409,7 @@ def assign_fresh_partition_spec_ids(spec: PartitionSpec, old_schema: Schema, fre
 T = TypeVar("T")
 
 
-class PartitionSpecVisitor(Generic[T], ABC):
+class PartitionSpecVisitor(ABC, Generic[T]):
     @abstractmethod
     def identity(self, field_id: int, source_name: str, source_id: int) -> T:
         """Visit identity partition field."""

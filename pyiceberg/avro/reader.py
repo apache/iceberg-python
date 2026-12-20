@@ -363,7 +363,7 @@ class StructReader(Reader):
         for _, field in self.field_readers:
             field.skip(decoder)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the StructReader class."""
         return (
             self.field_readers == other.field_readers and self.create_struct == other.create_struct
