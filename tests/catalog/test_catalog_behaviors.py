@@ -2156,6 +2156,28 @@ def test_add_files_infers_nan_partition_value(catalog: Catalog, metrics: str) ->
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == ([] if metrics == "none" else [1, 2])
 
 
+def test_add_files_without_partition_source_column(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+    identifier = f"default.add_files_without_source_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    # The file leaves out the optional source column, so it belongs in the NULL partition
+    file_path = f"{tbl.location()}/data/without_value.parquet"
+    with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+        pq.write_table(pa.Table.from_pydict({"id": pa.array([1, 2], type=pa.int32())}), fos)
+    tbl.add_files([file_path])
+
+    assert tbl.inspect.files().to_pylist()[0]["partition"]["value"] is None
+    assert sorted(tbl.scan(row_filter="value IS NULL").to_arrow()["id"].to_pylist()) == [1, 2]
+
+
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_signed_zero_identity_partition_{catalog.name}"

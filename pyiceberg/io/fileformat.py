@@ -48,11 +48,15 @@ class DataFileStatistics:
     column_aggregates: dict[int, StatsAggregator]
     split_offsets: list[int]
 
-    def _partition_value(self, partition_field: PartitionField, schema: Schema) -> Any:
+    def _partition_value(self, partition_field: PartitionField, schema: Schema, file_field_ids: set[int] | None) -> Any:
         if isinstance(partition_field.transform, VoidTransform):
             return None
 
         source_id = partition_field.source_id
+        if file_field_ids is not None and source_id not in file_field_ids:
+            # The file does not have the optional source column, so it reads as NULL
+            return None
+
         has_bounds = source_id in self.column_aggregates
         value_count = self.value_counts.get(source_id)
         has_nans = self.nan_value_counts.get(source_id, 0) > 0
@@ -109,8 +113,15 @@ class DataFileStatistics:
 
         return lower_value
 
-    def partition(self, partition_spec: PartitionSpec, schema: Schema) -> Record:
-        return Record(*[self._partition_value(field, schema) for field in partition_spec.fields])
+    def partition(self, partition_spec: PartitionSpec, schema: Schema, file_field_ids: set[int] | None = None) -> Record:
+        """Infer the partition of a file from its statistics.
+
+        Args:
+            partition_spec: The spec to infer the partition for.
+            schema: The table schema.
+            file_field_ids: The field IDs of the columns in the file, if known. A source column outside them is NULL.
+        """
+        return Record(*[self._partition_value(field, schema, file_field_ids) for field in partition_spec.fields])
 
     def to_serialized_dict(self) -> dict[str, Any]:
         lower_bounds = {}
