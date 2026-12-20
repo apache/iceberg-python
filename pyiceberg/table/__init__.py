@@ -1002,6 +1002,13 @@ class Transaction:
         if len(join_cols) == 0:
             raise ValueError("Join columns could not be found, please set identifier-field-ids or pass in explicitly.")
 
+        if not case_sensitive:
+            # The join columns select columns of the dataframe, which carry the names of the table schema
+            schema = self.table_metadata.schema()
+            join_cols = [
+                schema.find_column_name(schema.find_field(col, case_sensitive=False).field_id) or col for col in join_cols
+            ]
+
         if not when_matched_update_all and not when_not_matched_insert_all:
             raise ValueError("no upsert options selected...exiting")
 

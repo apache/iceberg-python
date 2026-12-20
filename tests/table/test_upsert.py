@@ -518,6 +518,30 @@ def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
         tbl.upsert(df)
 
 
+def test_upsert_with_case_insensitive_join_cols(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_case_insensitive_join_cols"
+    _drop_table(catalog, identifier)
+
+    schema = pa.schema([("Id", pa.int64()), ("Name", pa.string())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"Id": 1, "Name": "a"}, {"Id": 2, "Name": "b"}], schema=schema))
+
+    source = pa.Table.from_pylist([{"Id": 2, "Name": "B"}, {"Id": 3, "Name": "c"}], schema=schema)
+    result = table.upsert(source, join_cols=["id"], case_sensitive=False)
+
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda r: r["Id"]) == [
+        {"Id": 1, "Name": "a"},
+        {"Id": 2, "Name": "B"},
+        {"Id": 3, "Name": "c"},
+    ]
+
+    # The duplicate check uses the resolved column as well
+    duplicates = pa.Table.from_pylist([{"Id": 4, "Name": "d"}, {"Id": 4, "Name": "e"}], schema=schema)
+    with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        table.upsert(duplicates, join_cols=["ID"], case_sensitive=False)
+
+
 def test_upsert_with_struct_field_as_non_join_key(catalog: Catalog) -> None:
     identifier = "default.test_upsert_struct_field_fails"
     _drop_table(catalog, identifier)
