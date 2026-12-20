@@ -288,7 +288,7 @@ class SqlCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
             cast(
                 TableVersion,
