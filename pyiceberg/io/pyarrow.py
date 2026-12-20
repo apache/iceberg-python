@@ -1443,7 +1443,7 @@ def _(obj: pa.DataType, visitor: PyArrowSchemaVisitor[T]) -> T:
     return visitor.primitive(obj)
 
 
-class PyArrowSchemaVisitor(Generic[T], ABC):
+class PyArrowSchemaVisitor(ABC, Generic[T]):
     def before_field(self, field: pa.Field) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 

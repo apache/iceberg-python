@@ -197,6 +197,7 @@ select = [
     "F", # Pyflakes
     "B", # flake8-bugbear
     "PIE", # flake8-pie
+    "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
     "I", # isort
     "UP", # pyupgrade

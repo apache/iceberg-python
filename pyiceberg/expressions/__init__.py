@@ -228,7 +228,7 @@ class BoundReference(BoundTerm):
         """
         return self.accessor.get(struct)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundReference class."""
         return self.field == other.field if isinstance(other, BoundReference) else False
 
@@ -325,7 +325,7 @@ class And(BooleanExpression):
         else:
             return super().__new__(cls)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the And class."""
         return self.left == other.left and self.right == other.right if isinstance(other, And) else False
 
@@ -381,7 +381,7 @@ class Or(BooleanExpression):
         """Return the string representation of the Or class."""
         return f"{str(self.__class__.__name__)}(left={repr(self.left)}, right={repr(self.right)})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Or class."""
         return self.left == other.left and self.right == other.right if isinstance(other, Or) else False
 
@@ -433,7 +433,7 @@ class Not(BooleanExpression):
         """Return the string representation of the Not class."""
         return f"Not(child={repr(self.child)})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Not class."""
         return self.child == other.child if isinstance(other, Not) else False
 
@@ -495,7 +495,7 @@ class BoundPredicate(Bound, BooleanExpression, ABC):
     def __init__(self, term: BoundTerm, **kwargs: Any) -> None:
         super().__init__(term=term, **kwargs)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term
@@ -518,7 +518,7 @@ class UnboundPredicate(Unbound, BooleanExpression, ABC):
     def __init__(self, term: str | UnboundTerm, **kwargs: Any) -> None:
         super().__init__(term=_to_unbound_term(term), **kwargs)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the UnboundPredicate class."""
         return self.term == other.term if isinstance(other, self.__class__) else False
 
@@ -732,7 +732,7 @@ class SetPredicate(UnboundPredicate, ABC):
         literals_repr = ", ".join(sorted([repr(literal) for literal in self.literals]))
         return f"{str(self.__class__.__name__)}({repr(self.term)}, {{{literals_repr}}})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the SetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -769,7 +769,7 @@ class BoundSetPredicate(BoundPredicate, ABC):
         literals_repr = ", ".join(sorted([repr(literal) for literal in self.literals]))
         return f"{str(self.__class__.__name__)}({repr(self.term)}, {{{literals_repr}}})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundSetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -796,7 +796,7 @@ class BoundIn(BoundSetPredicate):
         """Transform the Expression into its negated version."""
         return BoundNotIn(self.term, self.literals)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundIn class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
 
@@ -935,7 +935,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
 
         return self.as_bound(bound_term, lit)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the LiteralPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term and self.literal == other.literal
@@ -960,7 +960,7 @@ class BoundLiteralPredicate(BoundPredicate, ABC):
     def __init__(self, term: BoundTerm, literal: LiteralValue):  # pylint: disable=W0621
         super().__init__(term=term, literal=literal)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundLiteralPredicate class."""
         if isinstance(other, self.__class__):
             return self.term == other.term and self.literal == other.literal

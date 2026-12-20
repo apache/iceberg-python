@@ -27,6 +27,7 @@ from types import TracebackType
 from typing import (
     Any,
     Literal,
+    Self,
 )
 
 from cachetools import LRUCache
@@ -616,7 +617,7 @@ class DataFile(Record):
         """Return the hash of the file path."""
         return hash(self.file_path)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the datafile with another object.
 
         If it is a datafile, it will compare based on the file_path.
@@ -985,7 +986,7 @@ class ManifestFile(Record):
 
             return result
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the ManifestFile class."""
         return self.manifest_path == other.manifest_path if isinstance(other, ManifestFile) else False
 
@@ -1188,7 +1189,7 @@ class ManifestWriter(ABC):
         self._partitions = []
         self._compression = avro_compression
 
-    def __enter__(self) -> ManifestWriter:
+    def __enter__(self) -> Self:
         """Open the writer."""
         self._writer = self.new_writer()
         self._writer.__enter__()
@@ -1421,7 +1422,7 @@ class ManifestListWriter(ABC):
         self._meta = meta
         self._manifest_files = []
 
-    def __enter__(self) -> ManifestListWriter:
+    def __enter__(self) -> Self:
         """Open the writer for writing."""
         self._writer = AvroOutputFile[ManifestFile](
             output_file=self._output_file,

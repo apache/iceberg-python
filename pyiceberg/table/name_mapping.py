@@ -98,7 +98,7 @@ S = TypeVar("S")
 T = TypeVar("T")
 
 
-class NameMappingVisitor(Generic[S, T], ABC):
+class NameMappingVisitor(ABC, Generic[S, T]):
     @abstractmethod
     def mapping(self, nm: NameMapping, field_results: S) -> S:
         """Visit a NameMapping."""

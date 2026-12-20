@@ -25,9 +25,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
-    Any,
     Self,
     cast,
 )
@@ -881,7 +881,7 @@ class Catalog(ABC):
         return Catalog.identifier_to_tuple(identifier)[:-1]
 
     @staticmethod
-    def namespace_to_string(identifier: str | Identifier, err: type[ValueError] | type[NoSuchNamespaceError] = ValueError) -> str:
+    def namespace_to_string(identifier: str | Identifier, err: type[ValueError | NoSuchNamespaceError] = ValueError) -> str:
         """Transform a namespace identifier into a string.
 
         Args:
@@ -911,9 +911,7 @@ class Catalog(ABC):
         """
 
     @staticmethod
-    def identifier_to_database(
-        identifier: str | Identifier, err: type[ValueError] | type[NoSuchNamespaceError] = ValueError
-    ) -> str:
+    def identifier_to_database(identifier: str | Identifier, err: type[ValueError | NoSuchNamespaceError] = ValueError) -> str:
         tuple_identifier = Catalog.identifier_to_tuple(identifier)
         if len(tuple_identifier) != 1:
             raise err(f"Invalid database, hierarchical namespaces are not supported: {identifier}")
@@ -923,7 +921,7 @@ class Catalog(ABC):
     @staticmethod
     def identifier_to_database_and_table(
         identifier: str | Identifier,
-        err: type[ValueError] | type[NoSuchTableError] | type[NoSuchNamespaceError] = ValueError,
+        err: type[ValueError | NoSuchTableError | NoSuchNamespaceError] = ValueError,
     ) -> tuple[str, str]:
         tuple_identifier = Catalog.identifier_to_tuple(identifier)
         if len(tuple_identifier) != 2:
@@ -997,7 +995,7 @@ class Catalog(ABC):
         """
         return self
 
-    def __exit__(self, exc_type: type | None, exc_val: BaseException | None, exc_tb: Any | None) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager and close the catalog.
 
         Args:

@@ -207,7 +207,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
         """Return the string representation of the Transform class."""
         return self.root
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Transform class."""
         if isinstance(other, Transform):
             return self.root == other.root
@@ -408,7 +408,7 @@ class TimeResolution(IntEnum):
     SECOND = 0
 
 
-class TimeTransform(Transform[S, int], Generic[S], Singleton):
+class TimeTransform(Transform[S, int], Singleton, Generic[S]):
     @property
     @abstractmethod
     def granularity(self) -> TimeResolution: ...
