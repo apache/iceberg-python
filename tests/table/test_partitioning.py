@@ -214,33 +214,33 @@ def test_partition_from_path_identity() -> None:
         spec_id=0,
     )
 
-    assert spec.partition_from_path("s3://bucket/table/data/foo=hello/baz=123/00000-0.parquet", schema) == Record("hello", 123)
+    assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=123/00000-0.parquet", schema) == Record("hello", 123)
 
 
 def test_partition_from_path_unpartitioned() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
-    assert UNPARTITIONED_PARTITION_SPEC.partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
+    assert UNPARTITIONED_PARTITION_SPEC._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_not_hive_style() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
 
-    assert spec.partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_field_name_mismatch() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
 
-    assert spec.partition_from_path("s3://bucket/table/data/wrong=hello/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/wrong=hello/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_field_name_case_insensitive() -> None:
     schema = Schema(NestedField(field_id=1, name="i", field_type=IntegerType(), required=True))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="i"), spec_id=0)
 
-    assert spec.partition_from_path("s3://bucket/table/data/I=123/00000-0.parquet", schema) == Record(123)
+    assert spec._partition_from_path("s3://bucket/table/data/I=123/00000-0.parquet", schema) == Record(123)
 
 
 def test_partition_from_path_unparsable_value() -> None:
@@ -248,7 +248,7 @@ def test_partition_from_path_unparsable_value() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"), spec_id=0)
 
     # calendar string for a date column is not supported yet
-    assert spec.partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_bucket_transform_unsupported() -> None:
@@ -257,7 +257,7 @@ def test_partition_from_path_bucket_transform_unsupported() -> None:
         PartitionField(source_id=1, field_id=1000, transform=BucketTransform(num_buckets=3), name="int_bucket"), spec_id=0
     )
 
-    assert spec.partition_from_path("s3://bucket/table/data/int_bucket=1/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/int_bucket=1/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_truncate_transform_unsupported() -> None:
@@ -266,7 +266,7 @@ def test_partition_from_path_truncate_transform_unsupported() -> None:
         PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(width=3), name="str_trunc"), spec_id=0
     )
 
-    assert spec.partition_from_path("s3://bucket/table/data/str_trunc=abc/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/str_trunc=abc/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_identity_binary_unsupported() -> None:
@@ -274,7 +274,7 @@ def test_partition_from_path_identity_binary_unsupported() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="bin"), spec_id=0)
 
     # base64-encoded path value, not decodable back to bytes
-    assert spec.partition_from_path("s3://bucket/table/data/bin=YWJj/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/bin=YWJj/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_time_transform_unsupported() -> None:
@@ -282,24 +282,24 @@ def test_partition_from_path_time_transform_unsupported() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=MonthTransform(), name="date_month"), spec_id=0)
 
     # calendar string in path, not the raw int
-    assert spec.partition_from_path("s3://bucket/table/data/date_month=2024-03/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/date_month=2024-03/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_void_transform_unsupported() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="foo_null"), spec_id=0)
 
-    assert spec.partition_from_path("s3://bucket/table/data/foo_null=null/00000-0.parquet", schema) is None
+    assert spec._partition_from_path("s3://bucket/table/data/foo_null=null/00000-0.parquet", schema) is None
 
 
 def test_partition_from_path_url_encoded_value() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
 
-    assert spec.partition_from_path("s3://bucket/table/data/foo=a%2Bb/00000-0.parquet", schema) == Record("a+b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a%2Bb/00000-0.parquet", schema) == Record("a+b")
     # only %XX is unescaped, like Spark's partition discovery
-    assert spec.partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a+b")
-    assert spec.partition_from_path("s3://bucket/table/data/foo=a%20b/00000-0.parquet", schema) == Record("a b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a+b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a%20b/00000-0.parquet", schema) == Record("a b")
 
 
 def test_partition_type(table_schema_simple: Schema) -> None:

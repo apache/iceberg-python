@@ -1050,34 +1050,36 @@ def test_add_files_infers_partition_from_hive_style_path(
 
 
 @pytest.mark.integration
-def test_add_files_falls_back_to_stats_when_path_is_not_hive_style(
+def test_add_files_prefers_file_stats_over_hive_style_path(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
-    identifier = f"default.partitioned_table_non_hive_style_path_v{format_version}"
+    identifier = f"default.partitioned_table_stats_over_hive_style_path_v{format_version}"
 
     partition_spec = PartitionSpec(
-        PartitionField(source_id=4, field_id=1000, transform=IdentityTransform(), name="baz"),
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="bar"),
         spec_id=0,
     )
 
     tbl = _create_table(session_catalog, identifier, format_version, partition_spec)
 
-    # No "baz=" dir, so falls back to stats-based inference.
-    file_path = f"s3://warehouse/default/partitioned_table_non_hive_style_path/v{format_version}/test.parquet"
-    fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-            writer.write_table(
-                pa.Table.from_pylist(
-                    [{"foo": True, "bar": "bar_string", "baz": 123, "qux": date(2024, 3, 7)}],
-                    schema=ARROW_SCHEMA,
+    # The files contain the partition column, so the stats win over the path.
+    base_path = f"s3://warehouse/default/partitioned_table_stats_over_hive_style_path/v{format_version}"
+    files = {f"{base_path}/bar=null/test-0.parquet": None, f"{base_path}/bar=other/test-1.parquet": "bar_string"}
+    for file_path, bar in files.items():
+        fo = tbl.io.new_output(file_path)
+        with fo.create(overwrite=True) as fos:
+            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+                writer.write_table(
+                    pa.Table.from_pylist(
+                        [{"foo": True, "bar": bar, "baz": 123, "qux": date(2024, 3, 7)}],
+                        schema=ARROW_SCHEMA,
+                    )
                 )
-            )
 
-    tbl.add_files(file_paths=[file_path])
+    tbl.add_files(file_paths=list(files))
 
-    partition_rows = spark.sql(f"SELECT partition, record_count FROM {identifier}.partitions").collect()
-    assert [row.partition.baz for row in partition_rows] == [123]
+    partition_rows = spark.sql(f"SELECT partition FROM {identifier}.partitions").collect()
+    assert {row.partition.bar for row in partition_rows} == {None, "bar_string"}
 
 
 @pytest.mark.integration

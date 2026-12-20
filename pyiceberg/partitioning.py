@@ -261,7 +261,7 @@ class PartitionSpec(IcebergBaseModel):
         path = "/".join([field_str + "=" + value_str for field_str, value_str in zip(field_strs, value_strs, strict=True)])
         return path
 
-    def partition_from_path(self, location: str, schema: Schema) -> Record | None:
+    def _partition_from_path(self, location: str, schema: Schema) -> Record | None:
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
 
         Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
