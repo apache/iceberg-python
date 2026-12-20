@@ -68,23 +68,23 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
             pytest.fail("Failed to write to file without parent directory")
 
 
-def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path) -> None:
+@pytest.mark.parametrize("as_uri", [False, True], ids=["path", "file-uri"])
+def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path, as_uri: bool) -> None:
     """Test that exists() and create(overwrite=False) work for local paths with and without the file scheme"""
     file_path = tmp_path / "foo.txt"
-    for location in [str(file_path), file_path.as_uri()]:
-        assert not fsspec_fileio.new_input(location).exists()
-        assert not fsspec_fileio.new_output(location).exists()
+    location = file_path.as_uri() if as_uri else str(file_path)
 
-        with fsspec_fileio.new_output(location).create() as f:
-            f.write(b"foo")
+    assert not fsspec_fileio.new_input(location).exists()
+    assert not fsspec_fileio.new_output(location).exists()
 
-        assert fsspec_fileio.new_input(location).exists()
-        assert fsspec_fileio.new_output(location).exists()
-        with pytest.raises(FileExistsError):
-            fsspec_fileio.new_output(location).create(overwrite=False)
-        assert file_path.read_bytes() == b"foo"
+    with fsspec_fileio.new_output(location).create() as f:
+        f.write(b"foo")
 
-        fsspec_fileio.delete(location)
+    assert fsspec_fileio.new_input(location).exists()
+    assert fsspec_fileio.new_output(location).exists()
+    with pytest.raises(FileExistsError):
+        fsspec_fileio.new_output(location).create(overwrite=False)
+    assert file_path.read_bytes() == b"foo"
 
 
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
