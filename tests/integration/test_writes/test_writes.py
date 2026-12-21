@@ -66,7 +66,7 @@ from pyiceberg.types import (
     UUIDType,
 )
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewVersion
-from utils import TABLE_SCHEMA, _create_table
+from utils import TABLE_SCHEMA, _create_table, _null_counts
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -151,9 +151,9 @@ def test_query_count(spark: SparkSession, format_version: int) -> None:
 def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 1, f"Expected 1 row for {col}"
+        assert non_nulls == 2, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -161,9 +161,9 @@ def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table,
 def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_without_data"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 0, f"Expected 0 row for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 0, f"Expected 0 row for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -171,9 +171,9 @@ def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: p
 def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_only_nulls"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 2 rows for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 2 rows for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -181,9 +181,9 @@ def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.
 def test_query_filter_appended_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -193,9 +193,9 @@ def test_query_filter_v1_v2_append_null(
 ) -> None:
     identifier = "default.arrow_table_v1_v2_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration

@@ -18,6 +18,8 @@
 from typing import Union
 
 import pyarrow as pa
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import col, count, lit
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
@@ -79,3 +81,11 @@ def _create_table(
             tbl.append(d)
 
     return tbl
+
+
+def _null_counts(df: DataFrame, columns: list[str]) -> dict[str, tuple[int, int]]:
+    """Return (null, non-null) row counts per column in a single Spark query."""
+    row = df.agg(count(lit(1)), *[count(col(c)) for c in columns]).first()
+    assert row is not None
+    total, *non_nulls = row
+    return {c: (total - non_null, non_null) for c, non_null in zip(columns, non_nulls, strict=True)}
