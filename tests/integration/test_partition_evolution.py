@@ -67,7 +67,7 @@ def _table_v2(catalog: Catalog) -> Table:
 def _create_table_with_schema(
     catalog: Catalog, schema: Schema, format_version: str, partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC
 ) -> Table:
-    tbl_name = "default.test_schema_evolution"
+    tbl_name = "default.test_partition_evolution"
     try:
         catalog.drop_table(tbl_name)
     except NoSuchTableError:
