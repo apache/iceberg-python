@@ -31,8 +31,8 @@ def test_get_unregistered_format_raises() -> None:
 
 def test_backward_compat_import() -> None:
     """DataFileStatistics can still be imported from pyiceberg.io.pyarrow."""
-    from pyiceberg.io.fileformat import DataFileStatistics as dFS  # noqa: F401
-    from pyiceberg.io.pyarrow import DataFileStatistics  # noqa: F401
+    from pyiceberg.io.fileformat import DataFileStatistics as dFS
+    from pyiceberg.io.pyarrow import DataFileStatistics
 
     assert DataFileStatistics is dFS
 

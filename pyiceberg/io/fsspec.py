@@ -38,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -137,6 +137,11 @@ class S3V4RestSigner(S3RequestSigner):
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
+        # The signer calls the catalog, so it needs the same TLS settings.
+        if ssl_config := self.properties.get(SSL):
+            if not isinstance(ssl_config, dict):
+                raise ValueError(f"`{SSL}` must be a mapping, got: {type(ssl_config).__name__}")
+            _apply_ssl_config(self._session, ssl_config)
 
         base_uri = self._deprecated_signer_property(
             (S3_SIGNER_URI, SIGNER_URI), "Remove it, so that the signer uses the catalog URI."
@@ -288,7 +293,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     if sse_kms_key_id := properties.get(S3_SSE_KMS_KEY_ID):
         s3_additional_kwargs["SSEKMSKeyId"] = sse_kms_key_id
 
-    s3_fs_kwargs = {
+    s3_fs_kwargs: dict[str, Any] = {
         "anon": anon,
         "client_kwargs": client_kwargs,
         "config_kwargs": config_kwargs,
@@ -397,18 +402,19 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if properties.get(ADLS_ANON) not in (None, ""):
         adls_anon = property_as_bool(properties, ADLS_ANON, False)
 
-    return AzureBlobFileSystem(
-        connection_string=properties.get(ADLS_CONNECTION_STRING),
-        credential=credential,
-        account_name=account_name,
-        account_key=get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
-        sas_token=sas_token,
-        tenant_id=properties.get(ADLS_TENANT_ID),
-        client_id=properties.get(ADLS_CLIENT_ID),
-        client_secret=properties.get(ADLS_CLIENT_SECRET),
-        account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=adls_anon,
-    )
+    azure_kwargs: dict[str, Any] = {
+        "connection_string": properties.get(ADLS_CONNECTION_STRING),
+        "credential": credential,
+        "account_name": account_name,
+        "account_key": get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
+        "sas_token": sas_token,
+        "tenant_id": properties.get(ADLS_TENANT_ID),
+        "client_id": properties.get(ADLS_CLIENT_ID),
+        "client_secret": properties.get(ADLS_CLIENT_SECRET),
+        "account_host": properties.get(ADLS_ACCOUNT_HOST),
+        "anon": adls_anon,
+    }
+    return AzureBlobFileSystem(**azure_kwargs)
 
 
 def _hf(properties: Properties) -> AbstractFileSystem:
@@ -463,7 +469,7 @@ class FsspecInputFile(InputFile):
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def open(self, seekable: bool = True) -> InputStream:
@@ -510,7 +516,7 @@ class FsspecOutputFile(OutputFile):
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def create(self, overwrite: bool = False) -> OutputStream:

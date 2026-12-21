@@ -23,7 +23,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
@@ -31,7 +31,7 @@ from typing import (
     TypedDict,
     cast,
 )
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlencode
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 from requests import HTTPError, PreparedRequest, Response, Session
@@ -123,10 +123,27 @@ from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder, assign_fresh_sort_order_ids
 from pyiceberg.table.update import (
+    AddSchemaUpdate,
+    AddViewVersionUpdate,
+    AssertViewUUID,
+    SetCurrentViewVersionUpdate,
+    SetLocationUpdate,
+    SetPropertiesUpdate,
     TableRequirement,
     TableUpdate,
+    ViewRequirement,
+    ViewUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, NullableList, NullableProperties, Properties
+from pyiceberg.typedef import (
+    EMPTY_DICT,
+    UTF8,
+    IcebergBaseModel,
+    Identifier,
+    NullableList,
+    NullableProperties,
+    Properties,
+    TableVersion,
+)
 from pyiceberg.types import transform_dict_value_to_str
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
@@ -204,6 +221,7 @@ class Endpoints:
     list_views: str = "namespaces/{namespace}/views"
     load_view: str = "namespaces/{namespace}/views/{view}"
     create_view: str = "namespaces/{namespace}/views"
+    update_view: str = "namespaces/{namespace}/views/{view}"
     register_view: str = "namespaces/{namespace}/register-view"
     drop_view: str = "namespaces/{namespace}/views/{view}"
     view_exists: str = "namespaces/{namespace}/views/{view}"
@@ -242,6 +260,7 @@ class Capability:
     V1_LOAD_VIEW = Endpoint(http_method=HttpMethod.GET, path=f"{API_PREFIX}/{Endpoints.load_view}")
     V1_VIEW_EXISTS = Endpoint(http_method=HttpMethod.HEAD, path=f"{API_PREFIX}/{Endpoints.view_exists}")
     V1_CREATE_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.create_view}")
+    V1_UPDATE_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.update_view}")
     V1_REGISTER_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.register_view}")
     V1_DELETE_VIEW = Endpoint(http_method=HttpMethod.DELETE, path=f"{API_PREFIX}/{Endpoints.drop_view}")
     V1_RENAME_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.rename_view}")
@@ -282,6 +301,7 @@ VIEW_ENDPOINTS: frozenset[Endpoint] = frozenset(
         Capability.V1_LIST_VIEWS,
         Capability.V1_LOAD_VIEW,
         Capability.V1_CREATE_VIEW,
+        Capability.V1_UPDATE_VIEW,
         Capability.V1_DELETE_VIEW,
         Capability.V1_RENAME_VIEW,
     )
@@ -330,6 +350,7 @@ _CONNECTION_RETRY_ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", 
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 OAUTH2_SERVER_URI = "oauth2-server-uri"
 SNAPSHOT_LOADING_MODE = "snapshot-loading-mode"
+REFERENCED_BY = "referenced-by"
 AUTH = "auth"
 CUSTOM = "custom"
 SCAN_PLANNING_MODE = "scan-planning-mode"
@@ -479,6 +500,12 @@ class RegisterViewRequest(IcebergBaseModel):
     metadata_location: str = Field(..., alias="metadata-location")
 
 
+class CommitViewRequest(IcebergBaseModel):
+    identifier: TableIdentifier = Field()
+    requirements: tuple[ViewRequirement, ...] = Field(default_factory=tuple)
+    updates: tuple[ViewUpdate, ...] = Field(default_factory=tuple)
+
+
 class ConfigResponse(IcebergBaseModel):
     defaults: NullableProperties = Field(default_factory=dict)
     overrides: NullableProperties = Field(default_factory=dict)
@@ -548,9 +575,9 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float | None, float | None] = None,
+        timeout: float | tuple[float | None, float | None] | None = None,
         verify: bool | str = True,
-        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
@@ -560,8 +587,8 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
             stream=stream,
             timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
             verify=verify,
-            cert=cert,
-            proxies=proxies,
+            cert=cast(str | tuple[str, str] | None, cert),
+            proxies=cast(dict[str, str] | None, proxies),
         )
 
 
@@ -615,6 +642,17 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
     )
 
 
+def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
+    """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
+    if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
+        session.verify = ssl_ca_bundle
+    if ssl_client := ssl_config.get(CLIENT):
+        if all(k in ssl_client for k in (CERT, KEY)):
+            session.cert = (ssl_client[CERT], ssl_client[KEY])
+        elif ssl_client_cert := ssl_client.get(CERT):
+            session.cert = ssl_client_cert
+
+
 class RestCatalog(Catalog):
     uri: str
     _session: Session
@@ -653,13 +691,7 @@ class RestCatalog(Catalog):
 
         # Sets the client side and server side SSL cert verification, if provided as properties.
         if ssl_config := self.properties.get(SSL):
-            if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-                session.verify = ssl_ca_bundle
-            if ssl_client := ssl_config.get(CLIENT):
-                if all(k in ssl_client for k in (CERT, KEY)):
-                    session.cert = (ssl_client[CERT], ssl_client[KEY])
-                elif ssl_client_cert := ssl_client.get(CERT):
-                    session.cert = ssl_client_cert
+            _apply_ssl_config(session, ssl_config)
 
         if auth_config := self.properties.get(AUTH):
             auth_type = auth_config.get("type")
@@ -1166,6 +1198,19 @@ class RestCatalog(Catalog):
             raise NoSuchIdentifierError(f"Missing namespace or invalid identifier: {'.'.join(identifier_tuple)}")
         return identifier_tuple
 
+    def _encode_referenced_by(self, referenced_by: Sequence[str | Identifier]) -> str:
+        """Encode a view chain, outermost view first, as the percent-encoded `referenced-by` value."""
+        separator = quote(self._namespace_separator, safe="")
+        return ",".join(
+            separator.join(quote(part, safe="") for part in self._identifier_to_validated_tuple(view)) for view in referenced_by
+        )
+
+    def _read_params(self, params: dict[str, str], referenced_by: Sequence[str | Identifier] | None) -> dict[str, str] | str:
+        if not referenced_by:
+            return params
+        # Pass a query string so requests keeps the pre-encoded value and its separating commas intact
+        return "&".join(filter(None, [urlencode(params), f"{REFERENCED_BY}={self._encode_referenced_by(referenced_by)}"]))
+
     def _split_identifier_for_path(
         self, identifier: str | Identifier | TableIdentifier, kind: IdentifierKind = IdentifierKind.TABLE
     ) -> Properties:
@@ -1283,7 +1328,10 @@ class RestCatalog(Catalog):
         self._check_endpoint(Capability.V1_CREATE_TABLE)
         iceberg_schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
         fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, iceberg_schema, fresh_schema)
@@ -1399,6 +1447,84 @@ class RestCatalog(Catalog):
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
 
+    @override
+    @retry(**_RETRY_ARGS)
+    def replace_view(
+        self,
+        identifier: str | Identifier,
+        schema: Schema | pa.Schema,
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        self._check_endpoint(Capability.V1_UPDATE_VIEW)
+        iceberg_schema = self._convert_schema_if_needed(schema)
+
+        namespace_and_view = self._split_identifier_for_path(identifier, IdentifierKind.VIEW)
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {identifier}")
+
+        current_view = self.load_view(identifier)
+
+        if location:
+            location = location.rstrip("/")
+
+        # Check if schema already exists in view metadata by comparing structure
+        schema_id = None
+        for existing_schema in current_view.metadata.schemas:
+            if existing_schema == iceberg_schema:
+                schema_id = existing_schema.schema_id
+                break
+
+        updates: list[ViewUpdate] = []
+        if schema_id is None:
+            # Schema not found, add new schema with next schema_id
+            next_schema_id = max((s.schema_id for s in current_view.metadata.schemas), default=0) + 1
+            schema_to_add = iceberg_schema.model_copy(update={"schema_id": next_schema_id})
+            updates.append(AddSchemaUpdate(schema_=schema_to_add))
+            schema_id = next_schema_id
+
+        next_version_id = max((v.version_id for v in current_view.metadata.versions), default=0) + 1
+        fresh_view_version = view_version.model_copy(update={"version_id": next_version_id, "schema_id": schema_id})
+        updates.append(AddViewVersionUpdate(view_version=fresh_view_version))
+        # -1 refers to the last added version
+        updates.append(SetCurrentViewVersionUpdate(view_version_id=-1))
+        if location:
+            updates.append(SetLocationUpdate(location=location))
+        if properties:
+            updates.append(SetPropertiesUpdate(updates=properties))
+
+        requirements: tuple[ViewRequirement, ...] = (AssertViewUUID(uuid=current_view.metadata.view_uuid),)
+
+        identifier = current_view.name()
+        view_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
+        request = CommitViewRequest(identifier=view_identifier, requirements=requirements, updates=tuple(updates))
+
+        serialized_json = request.model_dump_json().encode(UTF8)
+        response = self._session.post(
+            self.url(Endpoints.update_view, **namespace_and_view),
+            data=serialized_json,
+            headers=self._mutation_headers(),
+        )
+
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            _handle_non_200_response(
+                exc,
+                {
+                    404: NoSuchViewError,
+                    409: CommitFailedException,
+                    500: CommitStateUnknownException,
+                    502: CommitStateUnknownException,
+                    503: CommitStateUnknownException,
+                    504: CommitStateUnknownException,
+                },
+            )
+
+        view_response = ViewResponse.model_validate_json(response.text)
+        return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
+
     @retry(**_RETRY_ARGS)
     @override
     def register_table(self, identifier: str | Identifier, metadata_location: str, overwrite: bool = False) -> Table:
@@ -1500,9 +1626,22 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_table(self, identifier: str | Identifier) -> Table:
+    def load_table(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> Table:
+        """Load the table.
+
+        Args:
+            identifier (str | Identifier): Table identifier.
+            referenced_by (Sequence[str | Identifier] | None): Chain of views, outermost first, through which the
+                table is loaded. Sent as the `referenced-by` query parameter.
+
+        Returns:
+            Table: the table instance with its metadata.
+
+        Raises:
+            NoSuchTableError: If a table with the name does not exist.
+        """
         self._check_endpoint(Capability.V1_LOAD_TABLE)
-        params = {}
+        params: dict[str, str] = {}
         if mode := self.properties.get(SNAPSHOT_LOADING_MODE):
             if mode in {"all", "refs"}:
                 params["snapshots"] = mode
@@ -1510,7 +1649,8 @@ class RestCatalog(Catalog):
                 raise ValueError("Invalid snapshot-loading-mode: {}")
 
         response = self._session.get(
-            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)), params=params
+            self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
+            params=self._read_params(params, referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1524,11 +1664,13 @@ class RestCatalog(Catalog):
     def _load_credentials(
         self,
         identifier: str | Identifier,
+        referenced_by: Sequence[str | Identifier] | None = None,
     ) -> LoadCredentialsResponse:
         """Load raw vended storage credentials for a table."""
         self._check_endpoint(Capability.V1_LOAD_CREDENTIALS)
         response = self._session.get(
             self.url(Endpoints.load_credentials, prefixed=True, **self._split_identifier_for_path(identifier)),
+            params=self._read_params({}, referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1541,9 +1683,11 @@ class RestCatalog(Catalog):
         self,
         identifier: str | Identifier,
         location: str,
+        *,
+        referenced_by: Sequence[str | Identifier] | None = None,
     ) -> Properties:
         """Load vended storage credentials and return the best match for a location."""
-        credentials_response = self._load_credentials(identifier)
+        credentials_response = self._load_credentials(identifier, referenced_by)
         return self._resolve_storage_credentials(credentials_response.storage_credentials, location)
 
     @retry(**_RETRY_ARGS)
@@ -1641,10 +1785,24 @@ class RestCatalog(Catalog):
 
     @retry(**_RETRY_ARGS)
     @override
-    def load_view(self, identifier: str | Identifier) -> View:
+    def load_view(self, identifier: str | Identifier, *, referenced_by: Sequence[str | Identifier] | None = None) -> View:
+        """Load the view.
+
+        Args:
+            identifier (str | Identifier): View identifier.
+            referenced_by (Sequence[str | Identifier] | None): Chain of views, outermost first, through which the
+                view is loaded. Sent as the `referenced-by` query parameter.
+
+        Returns:
+            View: the view instance with its metadata.
+
+        Raises:
+            NoSuchViewError: If a view with the name does not exist.
+        """
         self._check_endpoint(Capability.V1_LOAD_VIEW)
         response = self._session.get(
-            self.url(Endpoints.load_view, prefixed=True, **self._split_identifier_for_path(identifier, IdentifierKind.VIEW))
+            self.url(Endpoints.load_view, prefixed=True, **self._split_identifier_for_path(identifier, IdentifierKind.VIEW)),
+            params=self._read_params({}, referenced_by),
         )
         try:
             response.raise_for_status()

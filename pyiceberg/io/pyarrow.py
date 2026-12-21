@@ -456,6 +456,9 @@ class PyArrowFileIO(FileIO):
             # configured on the AzureFileSystem itself, which expects paths of the form
             # <container>/<path>, so only the container belongs in the path here.
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
+        elif uri.scheme == "file" and _is_local_path(uri.path[1:]):
+            # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
+            return uri.scheme, uri.netloc, uri.path[1:]
         else:
             return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
@@ -602,16 +605,16 @@ class PyArrowFileIO(FileIO):
         # https://arrow.apache.org/docs/python/generated/pyarrow.fs.AzureFileSystem.html
         from packaging import version
 
-        MIN_PYARROW_VERSION_SUPPORTING_AZURE_FS = "20.0.0"
-        if version.parse(pyarrow.__version__) < version.parse(MIN_PYARROW_VERSION_SUPPORTING_AZURE_FS):
+        min_pyarrow_version_supporting_azure_fs = "20.0.0"
+        if version.parse(pyarrow.__version__) < version.parse(min_pyarrow_version_supporting_azure_fs):
             raise ImportError(
-                f"pyarrow version >= {MIN_PYARROW_VERSION_SUPPORTING_AZURE_FS} required for AzureFileSystem support, "
+                f"pyarrow version >= {min_pyarrow_version_supporting_azure_fs} required for AzureFileSystem support, "
                 f"but found version {pyarrow.__version__}."
             )
 
         from pyarrow.fs import AzureFileSystem
 
-        client_kwargs: dict[str, str] = {}
+        client_kwargs: dict[str, Any] = {}
 
         account_name = get_first_property_value(self.properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
         if account_name is None and netloc and "@" in netloc:
@@ -803,10 +806,10 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
         self._file_format = file_format
 
     def schema(self, _: Schema, struct_result: pa.StructType) -> pa.Schema:
-        return pa.schema(list(struct_result), metadata=self._metadata)
+        return pa.schema(list(struct_result), metadata=cast(dict[bytes | str, bytes | str], self._metadata))
 
     def struct(self, _: StructType, field_results: builtins.list[pa.DataType]) -> pa.DataType:
-        return pa.struct(field_results)
+        return pa.struct(cast(Iterable[pa.Field], field_results))
 
     def field(self, field: NestedField, field_result: pa.DataType) -> pa.Field:
         metadata = {}
@@ -836,7 +839,7 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
     def map(self, map_type: MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
         key_field = self.field(map_type.key_field, key_result)
         value_field = self.field(map_type.value_field, value_result)
-        return pa.map_(key_type=key_field, item_type=value_field)
+        return pa.map_(key_type=cast(pa.DataType, key_field), item_type=cast(pa.DataType, value_field))
 
     def visit_fixed(self, fixed_type: FixedType) -> pa.DataType:
         return pa.binary(len(fixed_type))
@@ -1211,7 +1214,7 @@ def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema
         collector.nan_unmentioned_bound_terms, key=lambda term: term.ref().field.name
     )
 
-    preserve_expr = ~pc.coalesce(expression_to_pyarrow(expr, schema), pc.scalar(False))
+    preserve_expr = ~pc.coalesce(cast(Any, expression_to_pyarrow(expr, schema)), cast(Any, pc.scalar(False)))
     nan_expr: BooleanExpression = AlwaysFalse()
     for term in nan_unmentioned_bound_terms:
         nan_expr = Or(nan_expr, BoundIsNaN(term=term))
@@ -1275,7 +1278,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
                 dictionary_columns=("file_path",),
                 pre_buffer=True,
                 buffer_size=ONE_MEGABYTE,
-            ).make_fragment(fi)
+            ).make_fragment(cast(IO[Any], fi))
             table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
         table = table.unify_dictionaries()
         return {
@@ -1284,7 +1287,9 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
         }
     elif data_file.file_format == FileFormat.ORC:
         with io.new_input(data_file.file_path).open() as fi:
-            delete_fragment = _create_arrow_read_format(data_file.file_format, data_file.key_metadata).make_fragment(fi)
+            delete_fragment = _create_arrow_read_format(data_file.file_format, data_file.key_metadata).make_fragment(
+                cast(IO[Any], fi)
+            )
             table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
             # For ORC, file_path columns are not dictionary-encoded, so we use unique() directly
             return {
@@ -1438,7 +1443,7 @@ def _(obj: pa.DataType, visitor: PyArrowSchemaVisitor[T]) -> T:
     return visitor.primitive(obj)
 
 
-class PyArrowSchemaVisitor(Generic[T], ABC):
+class PyArrowSchemaVisitor(ABC, Generic[T]):
     def before_field(self, field: pa.Field) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 
@@ -1476,7 +1481,7 @@ class PyArrowSchemaVisitor(Generic[T], ABC):
         """Visit a field."""
 
     @abstractmethod
-    def list(self, list_type: pa.ListType, element_result: T) -> T:
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: T) -> T:
         """Visit a list."""
 
     @abstractmethod
@@ -1512,7 +1517,7 @@ class _HasIds(PyArrowSchemaVisitor[bool]):
     def field(self, field: pa.Field, field_result: bool) -> bool:
         return all([_get_field_id(field) is not None, field_result])
 
-    def list(self, list_type: pa.ListType, element_result: bool) -> bool:
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: bool) -> bool:
         element_field = list_type.value_field
         element_id = _get_field_id(element_field)
         return element_result and element_id is not None
@@ -1580,7 +1585,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
 
     def __init__(
         self, downcast_ns_timestamp_to_us: bool = False, format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION
-    ) -> None:  # noqa: F821
+    ) -> None:
         self._field_names = []
         self._downcast_ns_timestamp_to_us = downcast_ns_timestamp_to_us
         self._format_version = format_version
@@ -1603,7 +1608,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
         field_doc = doc_bytes.decode() if doc_bytes is not None else None
         return NestedField(field_id, field.name, field_result, required=not field.nullable, doc=field_doc)
 
-    def list(self, list_type: pa.ListType, element_result: IcebergType) -> ListType:
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: IcebergType) -> ListType:
         element_field = list_type.value_field
         element_id = self._field_id(element_field)
         return ListType(element_id, element_result, element_required=not element_field.nullable)
@@ -1725,13 +1730,13 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     def before_map_key(self, key: pa.Field) -> None:
         self._field_names.append(MAP_KEY_NAME)
 
-    def after_map_key(self, element: pa.Field) -> None:
+    def after_map_key(self, key: pa.Field) -> None:
         self._field_names.pop()
 
     def before_map_value(self, value: pa.Field) -> None:
         self._field_names.append(MAP_VALUE_NAME)
 
-    def after_map_value(self, element: pa.Field) -> None:
+    def after_map_value(self, value: pa.Field) -> None:
         self._field_names.pop()
 
 
@@ -1746,7 +1751,7 @@ class _ConvertToLargeTypes(PyArrowSchemaVisitor[Any]):
     def field(self, field: pa.Field, field_result: pa.DataType) -> pa.Field:
         return field.with_type(field_result)
 
-    def list(self, list_type: pa.ListType, element_result: pa.DataType) -> pa.DataType:
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: pa.DataType) -> pa.DataType:
         return pa.large_list(element_result)
 
     def map(self, map_type: pa.MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
@@ -1771,7 +1776,7 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
     def field(self, field: pa.Field, field_result: pa.DataType) -> pa.Field:
         return field.with_type(field_result)
 
-    def list(self, list_type: pa.ListType, element_result: pa.DataType) -> pa.DataType:
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: pa.DataType) -> pa.DataType:
         return pa.list_(element_result)
 
     def map(self, map_type: pa.MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
@@ -1793,7 +1798,7 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
     """
 
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
-        return pa.schema(struct_result, metadata=schema.metadata)
+        return pa.schema(struct_result, metadata=cast(dict[bytes | str, bytes | str] | None, schema.metadata))
 
     def struct(self, struct: pa.StructType, field_results: builtins.list[pa.Field]) -> pa.StructType:
         return pa.struct(field_results)
@@ -1828,7 +1833,7 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
 def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type."""
     if isinstance(original, pa.DictionaryType):
-        return pa.dictionary(original.index_type, result, ordered=original.ordered)
+        return pa.dictionary(original.index_type, cast(Any, result), ordered=original.ordered)
     return result
 
 
@@ -1902,7 +1907,7 @@ def _task_to_record_batches(
         format_kwargs["arrow_extensions_enabled"] = True
     arrow_format = _create_arrow_read_format(task.file.file_format, task.file.key_metadata, **format_kwargs)
     with io.new_input(task.file.file_path).open() as fin:
-        fragment = arrow_format.make_fragment(fin)
+        fragment = arrow_format.make_fragment(cast(IO[Any], fin))
         physical_schema = fragment.physical_schema
 
         # For V1 and V2, we only support Timestamp 'us' in Iceberg Schema,
@@ -2034,7 +2039,7 @@ def _assign_last_updated_sequence_numbers(
         raise NotImplementedError(f"Reading {LAST_UPDATED_SEQUENCE_NUMBER.name} requires the data sequence number of the file")
     else:
         sequence_numbers = pc.coalesce(batch.column(last_updated_index), pa.scalar(data_sequence_number, type=pa.int64()))
-    return batch.set_column(last_updated_index, batch.schema.field(last_updated_index), sequence_numbers)
+    return batch.set_column(last_updated_index, batch.schema.field(last_updated_index), cast(pa.Array, sequence_numbers))
 
 
 @dataclass(frozen=True, slots=True)
@@ -2430,7 +2435,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
 
         return pa.StructArray.from_arrays(
             arrays=field_arrays,
-            fields=pa.struct(fields),
+            fields=fields,
             mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) else None,
         )
 
@@ -2471,8 +2476,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
             key_result = self._cast_if_needed(map_type.key_field, key_result)
             value_result = self._cast_if_needed(map_type.value_field, value_result)
             arrow_field = pa.map_(
-                self._construct_field(map_type.key_field, key_result.type),
-                self._construct_field(map_type.value_field, value_result.type),
+                cast(pa.DataType, self._construct_field(map_type.key_field, key_result.type)),
+                cast(pa.DataType, self._construct_field(map_type.value_field, value_result.type)),
             )
             if isinstance(value_result, pa.StructArray):
                 # Arrow does not allow reordering of fields, therefore we have to copy the array :(
@@ -2647,7 +2652,7 @@ class StatsAggregator:
         self.primitive_type = iceberg_type
 
     def serialize(self, value: Any) -> bytes:
-        return to_bytes(self.primitive_type, value)
+        return cast(bytes, to_bytes(self.primitive_type, value))
 
     def update_min(self, val: Any | None) -> None:
         if self.current_min is None:
@@ -3092,7 +3097,7 @@ class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
     def primitive(self, primitive: PrimitiveType, primitive_partner: pa.Array | None) -> None:
         field_id = self._field_id_stack[-1]
         if field_id in self._field_ids and primitive_partner is not None and pa.types.is_floating(primitive_partner.type):
-            count = pc.sum(pc.is_nan(primitive_partner), min_count=0).as_py()
+            count = pc.sum(cast(Any, pc.is_nan(primitive_partner)), min_count=0).as_py()
             self.nan_value_counts[field_id] = self.nan_value_counts.get(field_id, 0) + count
 
 
@@ -3601,7 +3606,7 @@ def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_
 def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
     input_file = io.new_input(file_path)
     with input_file.open() as input_stream:
-        parquet_metadata = pq.read_metadata(input_stream)
+        parquet_metadata = pq.read_metadata(cast(IO[Any], input_stream))
 
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
@@ -3631,11 +3636,22 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         stats_columns=stats_columns,
         parquet_column_mapping=parquet_column_mapping,
     )
+    partition_spec = table_metadata.spec()
+    partition = statistics.partition(partition_spec, schema)
+    if (path_partition := partition_spec._partition_from_path(file_path, schema)) is not None:
+        # Identity values are constants in Java, so the path only supplies columns missing from the file
+        file_field_ids = set(parquet_column_mapping.values())
+        partition = Record(
+            *[
+                path_partition[pos] if field.source_id not in file_field_ids else partition[pos]
+                for pos, field in enumerate(partition_spec.fields)
+            ]
+        )
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
         file_path=file_path,
         file_format=FileFormat.PARQUET,
-        partition=statistics.partition(table_metadata.spec(), table_metadata.schema()),
+        partition=partition,
         file_size_in_bytes=len(input_file),
         sort_order_id=None,
         spec_id=table_metadata.default_spec_id,
@@ -3668,7 +3684,8 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
         property_name=TableProperties.PARQUET_COMPRESSION_LEVEL,
         default=TableProperties.PARQUET_COMPRESSION_LEVEL_DEFAULT,
     )
-    if compression_codec == ICEBERG_UNCOMPRESSED_CODEC:
+    # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
+    if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
 
     kwargs: dict[str, Any] = {
@@ -3827,7 +3844,7 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
         field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
-        partition_array = partition.transform.pyarrow_transform(source_field.field_type)(field_array)
+        partition_array = partition.transform.pyarrow_transform(source_field.field_type)(cast(pa.Array, field_array))
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
             partition_array = partition_array.cast(partition_array.type.storage_type)

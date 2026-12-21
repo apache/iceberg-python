@@ -90,7 +90,7 @@ def test_partition_spec_init() -> None:
     assert partition_spec1.spec_id == 0
     assert partition_spec1 == partition_spec1
     assert partition_spec1 != id_field1
-    assert str(partition_spec1) == f"[\n  {str(id_field1)}\n]"
+    assert str(partition_spec1) == f"[\n  {id_field1!s}\n]"
     assert not partition_spec1.is_unpartitioned()
     # only differ by PartitionField field_id
     id_field2 = PartitionField(3, 1002, bucket_transform, "id")
@@ -210,6 +210,105 @@ def test_partition_spec_to_path_dropped_source_id() -> None:
     assert spec.partition_to_path(record, schema) == "my%23str%25bucket=my%2Bstr/other+str%2Bbucket=%28+%29/my%21int%3Abucket=10"
 
 
+def test_partition_from_path_identity() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="baz", field_type=IntegerType(), required=True),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="baz"),
+        spec_id=0,
+    )
+
+    assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=123/00000-0.parquet", schema) == Record("hello", 123)
+
+
+def test_partition_from_path_unpartitioned() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    assert UNPARTITIONED_PARTITION_SPEC._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_not_hive_style() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
+
+    assert spec._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_field_name_mismatch() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
+
+    assert spec._partition_from_path("s3://bucket/table/data/wrong=hello/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_field_name_case_insensitive() -> None:
+    schema = Schema(NestedField(field_id=1, name="i", field_type=IntegerType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="i"), spec_id=0)
+
+    assert spec._partition_from_path("s3://bucket/table/data/I=123/00000-0.parquet", schema) == Record(123)
+
+
+def test_partition_from_path_unparsable_value() -> None:
+    schema = Schema(NestedField(field_id=1, name="dt", field_type=DateType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"), spec_id=0)
+
+    # calendar string for a date column is not supported yet
+    assert spec._partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_bucket_transform_unsupported() -> None:
+    schema = Schema(NestedField(field_id=1, name="int", field_type=IntegerType(), required=True))
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=BucketTransform(num_buckets=3), name="int_bucket"), spec_id=0
+    )
+
+    assert spec._partition_from_path("s3://bucket/table/data/int_bucket=1/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_truncate_transform_unsupported() -> None:
+    schema = Schema(NestedField(field_id=1, name="str", field_type=StringType(), required=False))
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(width=3), name="str_trunc"), spec_id=0
+    )
+
+    assert spec._partition_from_path("s3://bucket/table/data/str_trunc=abc/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_identity_binary_unsupported() -> None:
+    schema = Schema(NestedField(field_id=1, name="bin", field_type=BinaryType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="bin"), spec_id=0)
+
+    # base64-encoded path value, not decodable back to bytes
+    assert spec._partition_from_path("s3://bucket/table/data/bin=YWJj/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_time_transform_unsupported() -> None:
+    schema = Schema(NestedField(field_id=1, name="date", field_type=DateType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=MonthTransform(), name="date_month"), spec_id=0)
+
+    # calendar string in path, not the raw int
+    assert spec._partition_from_path("s3://bucket/table/data/date_month=2024-03/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_void_transform_unsupported() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="foo_null"), spec_id=0)
+
+    assert spec._partition_from_path("s3://bucket/table/data/foo_null=null/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_url_encoded_value() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
+
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a%2Bb/00000-0.parquet", schema) == Record("a+b")
+    # only %XX is unescaped, like Spark's partition discovery
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a+b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a%20b/00000-0.parquet", schema) == Record("a b")
+
+
 def test_partition_type(table_schema_simple: Schema) -> None:
     spec = PartitionSpec(
         PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(width=19), name="str_truncate"),
@@ -294,7 +393,7 @@ def test_timestamp_ns_identity_partition_path() -> None:
     [
         (IntegerType(), 22),
         (LongType(), 22),
-        (DecimalType(9, 5), Decimal(19.25)),
+        (DecimalType(9, 5), Decimal("19.25")),
         (DateType(), datetime.date(1925, 5, 22)),
         (TimeType(), datetime.time(19, 25, 00)),
         (TimestampType(), datetime.datetime(2022, 5, 1, 22, 1, 1)),

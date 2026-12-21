@@ -23,6 +23,7 @@ import threading
 import uuid
 import warnings
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -65,6 +66,25 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
                 f.write(b"foo")
         except Exception:
             pytest.fail("Failed to write to file without parent directory")
+
+
+@pytest.mark.parametrize("as_uri", [False, True], ids=["path", "file-uri"])
+def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path, as_uri: bool) -> None:
+    """Test that exists() and create(overwrite=False) work for local paths with and without the file scheme"""
+    file_path = tmp_path / "foo.txt"
+    location = file_path.as_uri() if as_uri else str(file_path)
+
+    assert not fsspec_fileio.new_input(location).exists()
+    assert not fsspec_fileio.new_output(location).exists()
+
+    with fsspec_fileio.new_output(location).create() as f:
+        f.write(b"foo")
+
+    assert fsspec_fileio.new_input(location).exists()
+    assert fsspec_fileio.new_output(location).exists()
+    with pytest.raises(FileExistsError):
+        fsspec_fileio.new_output(location).create(overwrite=False)
+    assert file_path.read_bytes() == b"foo"
 
 
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
@@ -449,7 +469,7 @@ def test_fsspec_s3_native_sse_takes_precedence_over_java_sse_type() -> None:
 
 
 def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
-    with pytest.raises(ValueError, match="Unsupported s3.sse.type: custom"):
+    with pytest.raises(ValueError, match=r"Unsupported s3.sse.type: custom"):
         FsspecFileIO(properties={"s3.sse.type": "custom"})
 
 
@@ -911,7 +931,7 @@ def test_adls_anon_rejects_invalid_value() -> None:
     with mock.patch("adlfs.AzureBlobFileSystem"):
         adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
 
-        with pytest.raises(ValueError, match="adls.anon"):
+        with pytest.raises(ValueError, match=r"adls.anon"):
             adls_fileio.new_input(location="abfss://tests/foo.parquet")
 
 
@@ -1531,6 +1551,29 @@ def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker)
     # The headers from the remote signing config take precedence over the header.* properties.
     assert requests_mock.last_request.headers["X-Custom-Header"] == "a, b"
     assert requests_mock.last_request.json()["properties"] == {"key": "value"}
+
+
+def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "ssl": {"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},
+        }
+    )
+
+    signer(_head_request())
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_s3v4_rest_signer_rejects_a_non_dict_ssl() -> None:
+    with pytest.raises(ValueError, match=r"^`ssl` must be a mapping, got: str$"):
+        S3V4RestSigner(properties={"uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign", "ssl": "/ca.pem"})
 
 
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:

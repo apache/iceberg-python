@@ -55,7 +55,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import DoubleType, FloatType, IntegerType, ListType, LongType, NestedField, StructType
 from tests.encryption.memory_kms import MemoryKeyManagementClient
@@ -425,7 +425,7 @@ def test_read_legacy_long_equality_ids(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_read_manifest_list(generated_manifest_file_file_v1: str) -> None:
     input_file = PyArrowFileIO().new_input(generated_manifest_file_file_v1)
-    manifest_list = list(read_manifest_list(input_file))[0]
+    manifest_list = next(iter(read_manifest_list(input_file)))
 
     assert manifest_list.manifest_length == 7989
     assert manifest_list.partition_spec_id == 0
@@ -479,7 +479,7 @@ def test_read_manifest_list_v3_fields(tmp_path: Path) -> None:
     ) as writer:
         writer.write_block([manifest])
 
-    read_manifest = list(read_manifest_list(io.new_input(path)))[0]
+    read_manifest = next(iter(read_manifest_list(io.new_input(path))))
     assert read_manifest.first_row_id == 34
 
 
@@ -1450,6 +1450,25 @@ def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None
         for values in ([0.0, -0.0], [-0.0, 0.0]):
             summaries = construct_partition_summaries(spec, schema, [Record(value) for value in values])
             assert summaries == [expected], (field_type, values)
+
+
+def test_construct_partition_summaries_void_non_primitive() -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "x", IntegerType(), required=False)), required=False))
+    void_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="s_null"))
+
+    assert construct_partition_summaries(void_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    assert construct_partition_summaries(void_spec, schema, [Record(None)]) == [
+        PartitionFieldSummary.from_args(contains_null=True, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+
+    identity_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="s"))
+    assert construct_partition_summaries(identity_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    with pytest.raises(ValueError, match="Expected a primitive type for the partition field"):
+        construct_partition_summaries(identity_spec, schema, [Record(None)])
 
 
 def test_inherit_from_manifest_snapshot_id() -> None:

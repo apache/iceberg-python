@@ -387,7 +387,7 @@ class DecimalType(PrimitiveType):
         """Pickle the DecimalType class."""
         return self.precision, self.scale
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to root to another object."""
         return self.root == other.root if isinstance(other, DecimalType) else False
 
@@ -396,7 +396,11 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
     if v is not None:
         from pyiceberg.conversions import from_json
 
-        return from_json(context.data.get("field_type"), v)
+        field_type = context.data.get("field_type")
+        # The spec does not allow non-null defaults for these types
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+            raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
+        return from_json(field_type, v)
     else:
         return None
 
@@ -617,7 +621,7 @@ class StructType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the object if it is equal to another object."""
         return self.fields == other.fields if isinstance(other, StructType) else False
 
@@ -667,7 +671,7 @@ class ListType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the list type to another list type."""
         return self.element_field == other.element_field if isinstance(other, ListType) else False
 
@@ -735,7 +739,7 @@ class MapType(IcebergType):
         """Return the hash of the MapType."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the MapType to another object."""
         return (
             self.key_field == other.key_field and self.value_field == other.value_field if isinstance(other, MapType) else False
@@ -1069,7 +1073,7 @@ class GeometryType(PrimitiveType):
         """Pickle the GeometryType class."""
         return (self.crs,)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeometryType) else False
 
@@ -1141,7 +1145,7 @@ class GeographyType(PrimitiveType):
         """Pickle the GeographyType class."""
         return self.crs, self.algorithm
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeographyType) else False
 

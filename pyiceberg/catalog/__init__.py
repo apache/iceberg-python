@@ -25,9 +25,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
-    Any,
     Self,
     cast,
 )
@@ -815,6 +815,33 @@ class Catalog(ABC):
             NoSuchNamespaceError: If the source or destination namespace does not exist.
         """
 
+    @abstractmethod
+    def replace_view(
+        self,
+        identifier: str | Identifier,
+        schema: Schema | pa.Schema,
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        """Replace a view.
+
+        Args:
+            identifier (str | Identifier): View identifier.
+            schema (Schema): View's schema.
+            view_version (ViewVersion): The view version to replace with.
+            location (str | None): Location for the view. Optional Argument.
+            properties (Properties): View properties that can be a string based dictionary.
+
+        Returns:
+            View: the replaced view instance.
+
+        Raises:
+            TableAlreadyExistsError: If a table with the same name already exists.
+            NoSuchViewError: If a view with the name does not exist.
+            CommitFailedException: If the view was concurrently modified.
+        """
+
     @staticmethod
     def identifier_to_tuple(identifier: str | Identifier) -> Identifier:
         """Parse an identifier to a tuple.
@@ -854,7 +881,7 @@ class Catalog(ABC):
         return Catalog.identifier_to_tuple(identifier)[:-1]
 
     @staticmethod
-    def namespace_to_string(identifier: str | Identifier, err: type[ValueError] | type[NoSuchNamespaceError] = ValueError) -> str:
+    def namespace_to_string(identifier: str | Identifier, err: type[ValueError | NoSuchNamespaceError] = ValueError) -> str:
         """Transform a namespace identifier into a string.
 
         Args:
@@ -884,9 +911,7 @@ class Catalog(ABC):
         """
 
     @staticmethod
-    def identifier_to_database(
-        identifier: str | Identifier, err: type[ValueError] | type[NoSuchNamespaceError] = ValueError
-    ) -> str:
+    def identifier_to_database(identifier: str | Identifier, err: type[ValueError | NoSuchNamespaceError] = ValueError) -> str:
         tuple_identifier = Catalog.identifier_to_tuple(identifier)
         if len(tuple_identifier) != 1:
             raise err(f"Invalid database, hierarchical namespaces are not supported: {identifier}")
@@ -896,7 +921,7 @@ class Catalog(ABC):
     @staticmethod
     def identifier_to_database_and_table(
         identifier: str | Identifier,
-        err: type[ValueError] | type[NoSuchTableError] | type[NoSuchNamespaceError] = ValueError,
+        err: type[ValueError | NoSuchTableError | NoSuchNamespaceError] = ValueError,
     ) -> tuple[str, str]:
         tuple_identifier = Catalog.identifier_to_tuple(identifier)
         if len(tuple_identifier) != 2:
@@ -970,7 +995,7 @@ class Catalog(ABC):
         """
         return self
 
-    def __exit__(self, exc_type: type | None, exc_val: BaseException | None, exc_tb: Any | None) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager and close the catalog.
 
         Args:
@@ -1049,7 +1074,9 @@ class MetastoreCatalog(Catalog, ABC):
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
         prev_metadata_files = {log.metadata_file for log in metadata.metadata_log}
 
-        delete_data_files(io, manifests_to_delete)
+        # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
+        if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
+            delete_data_files(io, manifests_to_delete)
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
@@ -1057,6 +1084,17 @@ class MetastoreCatalog(Catalog, ABC):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Schema | pa.Schema,
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Schema | pa.Schema,
@@ -1088,9 +1126,12 @@ class MetastoreCatalog(Catalog, ABC):
         Returns:
             StagedTable: the created staged table instance.
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)

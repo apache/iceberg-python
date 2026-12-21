@@ -841,7 +841,9 @@ def test_bound_boolean_expression_visitor_not_starts_with() -> None:
 def _to_byte_buffer(field_type: IcebergType, val: Any) -> bytes:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
-    return to_bytes(field_type, val)
+    result = to_bytes(field_type, val)
+    assert result is not None
+    return result
 
 
 def _to_manifest_file(*partitions: PartitionFieldSummary) -> ManifestFile:

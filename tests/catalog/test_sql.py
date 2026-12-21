@@ -204,7 +204,7 @@ def confirm_no_tables_exist(alchemy_engine: Engine) -> None:
 
     any_table_exists = any(t for t in inspector.get_table_names() if t in CATALOG_TABLES)
     if any_table_exists:
-        pytest.raises(TableAlreadyExistsError, "Tables exist, but should not have been created yet")
+        pytest.fail("Tables exist, but should not have been created yet")
 
 
 def confirm_all_tables_exist(catalog: SqlCatalog) -> None:

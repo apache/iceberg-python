@@ -103,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _get_parquet_writer_kwargs,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -474,7 +475,7 @@ def test_pyarrow_s3_ssl_ca_cert_requires_supported_pyarrow_version() -> None:
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required"):
             PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -519,7 +520,7 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -1116,6 +1117,23 @@ def test_starts_with_dictionary_encoded_to_pyarrow() -> None:
             (BoundNotStartsWith(payload, literal(b"a")), [2]),
         ]:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected, (bound_expr, string_type)
+
+
+def test_expression_to_pyarrow_timestamp_ns() -> None:
+    nanos = 1503066061919234567
+    for field_type, zone, offset in [(TimestampNanoType(), None, ""), (TimestamptzNanoType(), "UTC", "+00:00")]:
+        schema = Schema(NestedField(1, "ts", field_type, required=False))
+        values = pa.array([nanos - 1, nanos, nanos + 1, None], type=pa.timestamp("ns", tz=zone))
+        arrow_table = pa.table({"id": [1, 2, 3, 4], "ts": values})
+        value = f"2017-08-18T14:21:01.919234567{offset}"
+        for predicate, expected in [
+            (EqualTo("ts", value), [2]),
+            (LessThan("ts", value), [1]),
+            (GreaterThanOrEqual("ts", value), [2, 3]),
+            (In("ts", [value, f"2017-08-18T14:21:01.919234568{offset}"]), [2, 3]),
+        ]:
+            bound_expr = predicate.bind(schema)
+            assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected
 
 
 def test_expression_to_pyarrow_field_names_with_dots() -> None:
@@ -2548,9 +2566,9 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
 
     deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=deletes_file, file_format=file_format))
     # Get the expected file path from the actual deletes keys since they might differ between formats
-    expected_file_path = list(deletes.keys())[0]
+    expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
-    assert list(deletes.values())[0] == pa.chunked_array([[1, 3, 5]])
+    assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
@@ -3466,6 +3484,34 @@ def test_parse_location_windows_drive_letter() -> None:
         assert scheme == "file"
         assert netloc == ""
         assert result_path == os.path.abspath(path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Drive-letter file URIs only parse correctly on Windows")
+@pytest.mark.parametrize("location", ["file:///C:/Users/test/file.avro", "file:/C:/Users/test/file.avro"])
+def test_parse_location_windows_file_uri(location: str) -> None:
+    """The slash before the drive letter in a file URI is not part of the path."""
+    assert PyArrowFileIO.parse_location(location) == ("file", "", "C:/Users/test/file.avro")
+
+    # Paths without a drive letter are unchanged
+    assert PyArrowFileIO.parse_location("file:///tmp/file.avro") == ("file", "", "/tmp/file.avro")
+    assert PyArrowFileIO.parse_location("file:////server/share/file.avro") == ("file", "", "//server/share/file.avro")
+
+
+def test_write_read_delete_file_uri(tmp_path: Path) -> None:
+    """Path.as_uri() returns file:///C:/... on Windows and file:///... elsewhere."""
+    io = PyArrowFileIO()
+    path = tmp_path / "nested" / "file.txt"
+    location = path.as_uri()
+
+    with io.new_output(location).create() as output_stream:
+        output_stream.write(b"foo")
+    assert path.read_bytes() == b"foo"
+
+    with io.new_input(location).open() as input_stream:
+        assert input_stream.read() == b"foo"
+
+    io.delete(location)
+    assert not path.exists()
 
 
 def test_make_compatible_name() -> None:
@@ -5622,19 +5668,21 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
     else:
         table_schema = Schema(NestedField(1, "ts_field", TimestampNanoType(), required=False))
 
-    actual_result = list(
-        _task_to_record_batches(
-            PyArrowFileIO(),
-            FileScanTask(data_file),
-            bound_row_filter=AlwaysTrue(),
-            projected_schema=table_schema,
-            table_schema=table_schema,
-            projected_field_ids={1},
-            positional_deletes=None,
-            case_sensitive=True,
-            format_version=format_version,
+    actual_result = next(
+        iter(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=AlwaysTrue(),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1},
+                positional_deletes=None,
+                case_sensitive=True,
+                format_version=format_version,
+            )
         )
-    )[0]
+    )
 
     def _expected_batch(unit: str) -> pa.RecordBatch:
         return pa.record_batch(
@@ -7979,3 +8027,23 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 
     # Values must be identical
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
+
+
+@pytest.mark.parametrize(
+    "codec, expected",
+    [
+        ("uncompressed", "UNCOMPRESSED"),
+        ("UNCOMPRESSED", "UNCOMPRESSED"),
+        ("Uncompressed", "UNCOMPRESSED"),
+        ("zstd", "ZSTD"),
+        ("ZSTD", "ZSTD"),
+        ("Snappy", "SNAPPY"),
+    ],
+)
+def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: str) -> None:
+    """Like Java, write.parquet.compression-codec is matched case-insensitively."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec})
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+
+    assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected

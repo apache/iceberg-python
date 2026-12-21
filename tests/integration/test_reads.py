@@ -996,8 +996,8 @@ def test_upgrade_table_version(catalog: Catalog) -> None:
 def test_sanitize_character(catalog: Catalog) -> None:
     table_test_table_sanitized_character = catalog.load_table("default.test_table_sanitized_character")
     arrow_table = table_test_table_sanitized_character.scan().to_arrow()
-    assert len(arrow_table.schema.names), 1
-    assert len(table_test_table_sanitized_character.schema().fields), 1
+    assert len(arrow_table.schema.names) == 1
+    assert len(table_test_table_sanitized_character.schema().fields) == 1
     assert arrow_table.schema.names[0] == table_test_table_sanitized_character.schema().fields[0].name
 
 
@@ -1027,7 +1027,7 @@ def test_hive_locking(session_catalog_hive: HiveCatalog) -> None:
         lock: LockResponse = open_client.lock(blocking_lock_request)
         assert lock.state == LockState.ACQUIRED
         try:
-            with pytest.raises(CommitFailedException, match="(Failed to acquire lock for).*"):
+            with pytest.raises(CommitFailedException, match=r"(Failed to acquire lock for).*"):
                 table.transaction().set_properties(lock="fail").commit_transaction()
         finally:
             open_client.unlock(UnlockRequest(lock.lockid))
