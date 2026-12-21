@@ -24,10 +24,31 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from pyiceberg.conversions import from_bytes
-from pyiceberg.expressions import AlwaysTrue, BooleanExpression
+from pyiceberg.expressions import (
+    AlwaysFalse,
+    AlwaysTrue,
+    And,
+    BooleanExpression,
+    BoundPredicate,
+    LiteralPredicate,
+    NotIn,
+    NotNull,
+    Or,
+    UnboundPredicate,
+)
+from pyiceberg.expressions.visitors import (
+    BindVisitor,
+    expression_evaluator,
+    extract_field_ids,
+    rewrite_not,
+    translate_column_names,
+    visit,
+)
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile, PartitionFieldSummary
 from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import MetadataLogEntry, Snapshot, ancestors_of
+from pyiceberg.typedef import Record
 from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
 
@@ -72,6 +93,100 @@ def _from_pylist(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
         ]
     )
     return pa.Table.from_pylist(rows, schema=storage_schema).cast(schema)
+
+
+def _project_metadata_log_schema(
+    table_schema: pa.Schema,
+    selected_fields: tuple[str, ...],
+    case_sensitive: bool,
+) -> pa.Schema:
+    """Resolve selected column names against the metadata log schema in canonical order."""
+    # Import lazily because PyArrow is an optional dependency.
+    import pyarrow as pa
+
+    if "*" in selected_fields:
+        return table_schema
+
+    fields_by_key = {field.name if case_sensitive else field.name.lower(): field.name for field in table_schema}
+    selected_names: set[str] = set()
+    for name in selected_fields:
+        key = name if case_sensitive else name.lower()
+        if key not in fields_by_key:
+            raise ValueError(f"Could not find column: {name!r}")
+        selected_names.add(fields_by_key[key])
+    return pa.schema([field for field in table_schema if field.name in selected_names])
+
+
+class _MetadataLogFilterBinder(BindVisitor):
+    def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
+        bound = super().visit_unbound_predicate(predicate)
+        # Arrow's inverted is_in matches nulls, and out-of-range literals on comparisons can
+        # fold to ALWAYS_TRUE and match nulls as well.
+        if isinstance(predicate, NotIn) or (isinstance(predicate, LiteralPredicate) and bound is ALWAYS_TRUE):
+            return And(super().visit_unbound_predicate(NotNull(predicate.term)), bound)
+        return bound
+
+
+def _prefilter_metadata_log_entries(
+    entries: list[MetadataLogEntry],
+    bound_filter: BooleanExpression,
+    entry_schema: Schema,
+) -> list[MetadataLogEntry]:
+    """Filter metadata log entries using only timestamp and file predicates before loading historical files."""
+    entry_ids = entry_schema.field_ids
+
+    def project(expr: BooleanExpression) -> BooleanExpression:
+        # After rewrite_not, treating unknown predicates as true keeps every possible match under AND and OR.
+        if isinstance(expr, (And, Or)):
+            return type(expr)(project(expr.left), project(expr.right))
+        if isinstance(expr, BoundPredicate) and expr.term.ref().field.field_id not in entry_ids:
+            return ALWAYS_TRUE
+        return expr
+
+    entry_filter = project(bound_filter)
+    if entry_filter is ALWAYS_TRUE:
+        return entries
+
+    unbound_filter = translate_column_names(entry_filter, entry_schema)
+    evaluator = expression_evaluator(entry_schema, unbound_filter, case_sensitive=True)
+    return [entry for entry in entries if evaluator(Record(entry.timestamp_ms * 1000, entry.metadata_file))]
+
+
+def _apply_metadata_log_post_filter(
+    rows: list[dict[str, Any]],
+    table_schema: pa.Schema,
+    projected_schema: pa.Schema,
+    bound_filter: BooleanExpression,
+    filter_column_names: set[str],
+) -> pa.Table:
+    """Apply residual row_filter predicates on materialized metadata log rows and project to projected_schema."""
+    # Import lazily because PyArrow is an optional dependency.
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import expression_to_pyarrow
+
+    needs_utc_timestamp = "timestamp" in filter_column_names
+    required_names = filter_column_names | set(projected_schema.names)
+    filter_schema = pa.schema(
+        [
+            pa.field(field.name, pa.timestamp(unit="ms", tz="UTC"), nullable=field.nullable)
+            if needs_utc_timestamp and field.name == "timestamp"
+            else field
+            for field in table_schema
+            if field.name in required_names
+        ]
+    )
+    filtered = pa.Table.from_pylist(rows, schema=filter_schema).filter(expression_to_pyarrow(bound_filter))
+    if not projected_schema:
+        # from_pylist loses the row count when the schema has no columns.
+        return pa.Table.from_struct_array(pa.nulls(filtered.num_rows, type=pa.struct([])))
+
+    result = filtered.select(projected_schema.names)
+    if needs_utc_timestamp and "timestamp" in projected_schema.names:
+        ts_idx = projected_schema.get_field_index("timestamp")
+        ts_field = projected_schema.field(ts_idx)
+        result = result.set_column(ts_idx, ts_field, result.column(ts_idx).cast(ts_field.type))
+    return result
 
 
 class InspectTable:
@@ -726,18 +841,27 @@ class InspectTable:
 
     def metadata_log_entries(
         self,
+        row_filter: str | BooleanExpression = ALWAYS_TRUE,
         selected_fields: tuple[str, ...] = ("*",),
         case_sensitive: bool = True,
     ) -> pa.Table:
         """Return the metadata log of the table as a PyArrow Table.
 
-        Each row corresponds to a metadata file that was previously current,
-        plus the current metadata file appended as the final row.
+        Each row represents a historical or current metadata file. The current
+        metadata file appears last if it matches ``row_filter``.
 
-        Omitting ``properties`` from ``selected_fields`` avoids reading
-        historical metadata files.
+        Filtering first uses ``timestamp`` and ``file`` to exclude entries that
+        cannot match ``row_filter``. Historical metadata files are read only
+        for the remaining entries and only if ``properties`` is selected or
+        used in the filter.
+
+        If ``row_filter`` references columns other than ``timestamp`` and ``file``,
+        the full filter is then applied to the remaining rows. The result
+        includes only the columns specified by ``selected_fields``.
 
         Args:
+            row_filter: A filter to limit which metadata log entries are included.
+                Accepts a SQL-style string or a ``BooleanExpression``.
             selected_fields: Column names to include in the returned table.
                 Defaults to ``("*",)`` to include all columns.
             case_sensitive: Whether column name matching is case-sensitive.
@@ -750,9 +874,15 @@ class InspectTable:
                 ``properties`` (map<string, string>, nullable).
 
         Raises:
-            ValueError: If a column name in ``selected_fields`` does not exist.
+            ValueError: If a column name in ``selected_fields`` or
+                ``row_filter`` does not exist, or a filter literal has an invalid value.
+            TypeError: If a filter literal is incompatible with the column type,
+                such as a string compared to the ``properties`` map.
         """
+        # Import lazily because PyArrow is an optional dependency and pyiceberg.table imports this module.
         import pyarrow as pa
+
+        from pyiceberg.table import _parse_row_filter
 
         table_schema = pa.schema(
             [
@@ -765,17 +895,7 @@ class InspectTable:
             ]
         )
 
-        if "*" in selected_fields:
-            projected_schema = table_schema
-        else:
-            fields_by_key = {field.name if case_sensitive else field.name.lower(): field.name for field in table_schema}
-            selected_names: set[str] = set()
-            for name in selected_fields:
-                key = name if case_sensitive else name.lower()
-                if key not in fields_by_key:
-                    raise ValueError(f"Could not find column: {name!r}")
-                selected_names.add(fields_by_key[key])
-            projected_schema = pa.schema([field for field in table_schema if field.name in selected_names])
+        projected_schema = _project_metadata_log_schema(table_schema, selected_fields, case_sensitive)
 
         # similar to MetadataLogEntriesTable in Java
         # https://github.com/apache/iceberg/blob/8a70fe0ff5f241aec8856f8091c77fdce35ad256/core/src/main/java/org/apache/iceberg/MetadataLogEntriesTable.java#L62-L66
@@ -783,11 +903,39 @@ class InspectTable:
             *self.tbl.metadata.metadata_log,
             MetadataLogEntry(metadata_file=self.tbl.metadata_location, timestamp_ms=self.tbl.metadata.last_updated_ms),
         ]
-        if not projected_schema:
+
+        row_filter = _parse_row_filter(row_filter)
+        post_filter_columns: set[str] = set()
+        if row_filter is not ALWAYS_TRUE:
+            # Keep the `types` name local to this method since only the filter schema uses it.
+            from pyiceberg import types
+
+            schema = Schema(
+                types.NestedField(1, "timestamp", types.TimestamptzType(), required=True),
+                types.NestedField(2, "file", types.StringType(), required=True),
+                types.NestedField(3, "latest_snapshot_id", types.LongType()),
+                types.NestedField(4, "latest_schema_id", types.IntegerType()),
+                types.NestedField(5, "latest_sequence_number", types.LongType()),
+                types.NestedField(6, "properties", types.MapType(7, types.StringType(), 8, types.StringType())),
+            )
+            row_filter = visit(rewrite_not(row_filter), _MetadataLogFilterBinder(schema, case_sensitive))
+            if row_filter is AlwaysFalse():
+                return projected_schema.empty_table()
+
+            entry_schema = schema.select("timestamp", "file")
+            metadata_log_entries = _prefilter_metadata_log_entries(metadata_log_entries, row_filter, entry_schema)
+            if not metadata_log_entries:
+                return projected_schema.empty_table()
+
+            filter_ids = extract_field_ids(row_filter)
+            if not filter_ids <= entry_schema.field_ids:
+                post_filter_columns = {schema.find_field(field_id).name for field_id in filter_ids}
+
+        if not projected_schema and not post_filter_columns:
             # from_pylist loses the row count when the schema has no columns.
             return pa.Table.from_struct_array(pa.nulls(len(metadata_log_entries), type=pa.struct([])))
 
-        should_load_properties = "properties" in projected_schema.names
+        should_load_properties = "properties" in projected_schema.names or "properties" in post_filter_columns
         properties_by_metadata_file = self._load_metadata_log_properties(metadata_log_entries) if should_load_properties else {}
 
         def metadata_log_entry_to_row(metadata_entry: MetadataLogEntry) -> dict[str, Any]:
@@ -801,10 +949,11 @@ class InspectTable:
                 "properties": properties_by_metadata_file.get(metadata_entry.metadata_file),
             }
 
-        return pa.Table.from_pylist(
-            [metadata_log_entry_to_row(entry) for entry in metadata_log_entries],
-            schema=projected_schema,
-        )
+        rows = [metadata_log_entry_to_row(entry) for entry in metadata_log_entries]
+        if post_filter_columns:
+            return _apply_metadata_log_post_filter(rows, table_schema, projected_schema, row_filter, post_filter_columns)
+
+        return pa.Table.from_pylist(rows, schema=projected_schema)
 
     def history(self) -> pa.Table:
         """Return the snapshot history of the table as a PyArrow Table.

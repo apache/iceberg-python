@@ -20,6 +20,8 @@ import threading
 import uuid
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import UTC
 from pathlib import PosixPath
 from typing import Any
 from unittest.mock import call, patch
@@ -29,11 +31,28 @@ import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.expressions import (
+    AlwaysFalse,
+    AlwaysTrue,
+    And,
+    BooleanExpression,
+    EqualTo,
+    GreaterThan,
+    GreaterThanOrEqual,
+    In,
+    IsNull,
+    LessThan,
+    Not,
+    NotEqualTo,
+    NotNull,
+    Or,
+    StartsWith,
+)
 from pyiceberg.io import InputFile, InputStream
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.table import TableProperties
+from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
@@ -51,6 +70,7 @@ from pyiceberg.types import (
     UUIDType,
 )
 from pyiceberg.utils.concurrent import ExecutorFactory
+from pyiceberg.utils.datetime import millis_to_datetime
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -518,6 +538,16 @@ def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMe
             getattr(tbl.inspect, method)(snapshot_id=0)
 
 
+@contextmanager
+def _assert_metadata_reads(tbl: Table, files: list[str]) -> Generator[None, None, None]:
+    """Check that each historical file is read once and the current metadata is reused."""
+    expected_reads = [path for path in files if path != tbl.metadata_location]
+    with patch.object(tbl.io, "new_input", autospec=True, side_effect=tbl.io.new_input) as new_input:
+        yield
+    assert new_input.call_count == len(expected_reads)
+    new_input.assert_has_calls([call(path) for path in expected_reads], any_order=True)
+
+
 def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metadata(catalog: InMemoryCatalog) -> None:
     schema = Schema(NestedField(1, "id", LongType(), required=True))
     tbl = catalog.create_table("default.metadata_log_properties", schema, properties={"key1": "value1"})
@@ -531,7 +561,8 @@ def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metada
         tx.remove_properties("key1")
     final_properties = dict(tbl.metadata.properties)
 
-    with patch.object(tbl.io, "new_input", autospec=True, side_effect=tbl.io.new_input) as new_input:
+    historical_files = [entry.metadata_file for entry in tbl.metadata.metadata_log]
+    with _assert_metadata_reads(tbl, historical_files):
         result = tbl.inspect.metadata_log_entries()
 
     assert result.column_names == [
@@ -546,11 +577,315 @@ def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metada
     assert result.schema.field("properties").nullable is True
 
     rows = result.to_pylist()
-    historical_files = [entry.metadata_file for entry in tbl.metadata.metadata_log]
     assert [row["file"] for row in rows] == [*historical_files, tbl.metadata_location]
     assert [dict(row["properties"]) for row in rows] == [initial_properties, updated_properties, final_properties]
-    assert new_input.call_count == len(historical_files)
-    new_input.assert_has_calls([call(path) for path in historical_files], any_order=True)
+
+
+def _set_metadata_log_timestamps(tbl: Table, *, snapshot_versions: tuple[int, ...] = ()) -> None:
+    """Space commits a second apart, matching each snapshot to its zero-based metadata version."""
+    log = tbl.metadata.metadata_log
+    timestamps = [1_700_000_000_123 + i * 1000 for i in range(len(log) + 1)]
+    tbl.metadata = tbl.metadata.model_copy(
+        update={
+            "metadata_log": [entry.model_copy(update={"timestamp_ms": timestamps[i]}) for i, entry in enumerate(log)],
+            "snapshot_log": [
+                entry.model_copy(update={"timestamp_ms": timestamps[version]})
+                for entry, version in zip(tbl.metadata.snapshot_log, snapshot_versions, strict=True)
+            ],
+            "last_updated_ms": timestamps[-1],
+        }
+    )
+
+
+@pytest.fixture
+def metadata_log_table(catalog: InMemoryCatalog) -> Table:
+    """Give each prefilter test a fresh table with two historical metadata files and one current file.
+
+    Distinct properties and fixed timestamps let tests verify which versions a file or timestamp filter
+    returns and which files it reads. A test can delete a historical file without affecting the others.
+    """
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log", schema, properties={"key": "v1"})
+    for value in ("v2", "v3"):
+        with tbl.transaction() as tx:
+            tx.set_properties({"key": value})
+    _set_metadata_log_timestamps(tbl)
+    return tbl
+
+
+def test_inspect_metadata_log_entries_prefilters_file_before_loading_properties(metadata_log_table: Table) -> None:
+    tbl = metadata_log_table
+    first, second = tbl.metadata.metadata_log
+    full_schema = tbl.inspect.metadata_log_entries().schema
+    second_prefix = second.metadata_file.removesuffix(".metadata.json")
+    properties_by_file = {
+        first.metadata_file: {"key": "v1"},
+        second.metadata_file: {"key": "v2"},
+        tbl.metadata_location: {"key": "v3"},
+    }
+    file_cases: list[tuple[str | BooleanExpression, list[str]]] = [
+        (EqualTo("file", tbl.metadata_location), [tbl.metadata_location]),
+        (f"file = '{tbl.metadata_location}'", [tbl.metadata_location]),
+        (StartsWith("file", second_prefix), [second.metadata_file]),
+        (f"file LIKE '{second_prefix}%'", [second.metadata_file]),
+        (In("file", [first.metadata_file, tbl.metadata_location]), [first.metadata_file, tbl.metadata_location]),
+        (EqualTo("file", "nonexistent.metadata.json"), []),
+    ]
+    for row_filter, expected_files in file_cases:
+        with _assert_metadata_reads(tbl, expected_files):
+            result = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+
+        assert result.schema == full_schema, row_filter
+        assert result["file"].to_pylist() == expected_files, row_filter
+        expected_properties = [properties_by_file[f] for f in expected_files]
+        assert [dict(row["properties"]) for row in result.to_pylist()] == expected_properties, row_filter
+
+
+def test_inspect_metadata_log_entries_prefilters_timestamp_formats_and_boundaries(metadata_log_table: Table) -> None:
+    tbl = metadata_log_table
+    first, second = tbl.metadata.metadata_log
+    t0, t1, t2 = first.timestamp_ms, second.timestamp_ms, tbl.metadata.last_updated_ms
+    dt0, dt1, dt2 = (millis_to_datetime(t) for t in (t0, t1, t2))
+    expected_timestamps = {
+        first.metadata_file: dt0,
+        second.metadata_file: dt1,
+        tbl.metadata_location: dt2,
+    }
+    timestamp_cases: list[tuple[str | BooleanExpression, list[str]]] = [
+        (GreaterThan("timestamp", t0 * 1000), [second.metadata_file, tbl.metadata_location]),
+        (GreaterThanOrEqual("timestamp", t2 * 1000), [tbl.metadata_location]),
+        (GreaterThan("timestamp", t2 * 1000 - 1), [tbl.metadata_location]),
+        (GreaterThan("timestamp", t2 * 1000), []),
+        (EqualTo("timestamp", t1 * 1000), [second.metadata_file]),
+        (GreaterThan("timestamp", t1 * 1000 + 500), [tbl.metadata_location]),
+        (LessThan("timestamp", t1 * 1000 + 500), [first.metadata_file, second.metadata_file]),
+        (EqualTo("timestamp", t1 * 1000 + 500), []),
+        (GreaterThanOrEqual("timestamp", dt1.replace(tzinfo=UTC)), [second.metadata_file, tbl.metadata_location]),
+        (EqualTo("timestamp", dt1), [second.metadata_file]),
+        (f"timestamp > '{dt0.replace(tzinfo=UTC).isoformat()}'", [second.metadata_file, tbl.metadata_location]),
+        (f"timestamp >= '{dt2.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}'", [tbl.metadata_location]),
+    ]
+
+    for row_filter, expected_files in timestamp_cases:
+        with _assert_metadata_reads(tbl, expected_files):
+            result = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+
+        assert result.schema.field("timestamp").type == pa.timestamp(unit="ms"), row_filter
+        assert result["file"].to_pylist() == expected_files, row_filter
+        assert result["timestamp"].to_pylist() == [expected_timestamps[f] for f in expected_files], row_filter
+
+
+def test_inspect_metadata_log_entries_prefilter_skips_missing_and_unreadable_files(
+    metadata_log_table: Table, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tbl = metadata_log_table
+    missing, unreadable = tbl.metadata.metadata_log
+    tbl.io.delete(missing.metadata_file)
+    input_file_cls = type(tbl.io.new_input(unreadable.metadata_file))
+    original_open = input_file_cls.open
+
+    def open_with_permission_error(self: InputFile, seekable: bool = True) -> InputStream:
+        if self.location == unreadable.metadata_file:
+            raise PermissionError(f"Access denied: {self.location}")
+        return original_open(self, seekable=seekable)
+
+    monkeypatch.setattr(input_file_cls, "open", open_with_permission_error)
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.table.inspect"):
+        for row_filter in (EqualTo("file", tbl.metadata_location), GreaterThan("timestamp", unreadable.timestamp_ms * 1000)):
+            result = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+            assert result.column("file").to_pylist() == [tbl.metadata_location]
+            assert [dict(row["properties"]) for row in result.to_pylist()] == [tbl.metadata.properties]
+
+    assert caplog.records == []
+
+
+def test_inspect_metadata_log_entries_filters_non_entry_columns_and_compound_expressions(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_compound_filter", schema)
+    tbl.append(pa.table({"id": pa.array([1], pa.int64())}, schema=pa.schema([pa.field("id", pa.int64(), nullable=False)])))
+    s1 = tbl.current_snapshot()
+    assert s1 is not None
+
+    with tbl.update_schema() as update:
+        update.add_column("name", StringType())
+    tbl.append(
+        pa.table(
+            {"id": pa.array([2], pa.int64()), "name": pa.array(["a"], pa.string())},
+            schema=pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("name", pa.string(), nullable=True)]),
+        )
+    )
+    s2 = tbl.current_snapshot()
+    assert s2 is not None
+
+    _set_metadata_log_timestamps(tbl, snapshot_versions=(1, 3))
+    e0, e1, e2 = tbl.metadata.metadata_log
+    f0, f1, f2, f3 = e0.metadata_file, e1.metadata_file, e2.metadata_file, tbl.metadata_location
+    t0, t2 = e0.timestamp_ms, e2.timestamp_ms
+    expected_timestamps = {entry.metadata_file: millis_to_datetime(entry.timestamp_ms) for entry in tbl.metadata.metadata_log}
+    expected_timestamps[f3] = millis_to_datetime(tbl.metadata.last_updated_ms)
+
+    # Non-entry predicates and SQL three-valued logic for NULLs (f0 has null snapshot fields).
+    non_entry_cases: list[tuple[str | BooleanExpression, list[str]]] = [
+        ("latest_snapshot_id IS NULL", [f0]),
+        ("latest_snapshot_id IS NOT NULL", [f1, f2, f3]),
+        (f"latest_snapshot_id = {s1.snapshot_id}", [f1, f2]),
+        (f"latest_snapshot_id != {s1.snapshot_id}", [f3]),
+        ("latest_sequence_number >= 2", [f3]),
+        ("latest_schema_id = 0", [f1, f2]),
+        ("latest_schema_id = 1", [f3]),
+        ("latest_schema_id NOT IN (0, 2)", [f3]),
+        (f"latest_schema_id NOT IN ({IntegerType.max + 1})", [f1, f2, f3]),
+        (f"latest_schema_id NOT IN ({IntegerType.max + 1}, {IntegerType.min - 1})", [f1, f2, f3]),
+        (f"latest_schema_id < {IntegerType.max + 1}", [f1, f2, f3]),
+        (f"latest_schema_id <= {IntegerType.max + 1}", [f1, f2, f3]),
+        (f"latest_schema_id > {IntegerType.min - 1}", [f1, f2, f3]),
+        (f"latest_schema_id >= {IntegerType.min - 1}", [f1, f2, f3]),
+        (f"NOT (latest_schema_id >= {IntegerType.max + 1})", [f1, f2, f3]),
+        (f"latest_schema_id >= {IntegerType.max + 1}", []),
+        (Or(Not(In("latest_schema_id", [0, 2])), IsNull("latest_schema_id")), [f0, f3]),
+    ]
+    for row_filter, expected_files in non_entry_cases:
+        result = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+        assert result.column("file").to_pylist() == expected_files, row_filter
+
+    # AND / OR / NOT combining entry and non-entry columns.
+    compound_cases: list[tuple[BooleanExpression, list[str], list[str]]] = [
+        (And(GreaterThan("timestamp", t0 * 1000), In("file", [f0, f2])), [f2], [f2]),
+        (And(EqualTo("file", f3), IsNull("latest_snapshot_id")), [], []),
+        (And(EqualTo("file", f3), EqualTo("latest_snapshot_id", s2.snapshot_id)), [f3], []),
+        (And(EqualTo("file", f1), EqualTo("latest_sequence_number", 1)), [f1], [f1]),
+        (Or(EqualTo("file", f3), IsNull("latest_snapshot_id")), [f0, f3], [f0, f1, f2]),
+        (Or(GreaterThan("timestamp", t2 * 1000), EqualTo("latest_snapshot_id", s1.snapshot_id)), [f1, f2, f3], [f0, f1, f2]),
+        (Or(GreaterThan("timestamp", t2 * 1000 + 500), IsNull("latest_snapshot_id")), [f0, f3], [f0, f1, f2]),
+        (Or(LessThan("timestamp", t2 * 1000 + 500), IsNull("latest_snapshot_id")), [f0, f1, f2], [f0, f1, f2]),
+        # De Morgan: NOT (file IN (f0, f1) AND latest_snapshot_id IS NOT NULL) must retain f0 (not prune it).
+        (Not(And(In("file", [f0, f1]), NotNull("latest_snapshot_id"))), [f0, f2, f3], [f0, f1, f2]),
+        # De Morgan: NOT (file != f1 OR latest_snapshot_id IS NULL) prefilters to f1 before reading historical files.
+        (Not(Or(NotEqualTo("file", f1), IsNull("latest_snapshot_id"))), [f1], [f1]),
+    ]
+    for row_filter, expected_files, expected_reads in compound_cases:
+        with _assert_metadata_reads(tbl, expected_reads):
+            result = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+
+        assert result.schema.field("timestamp").type == pa.timestamp(unit="ms"), row_filter
+        assert result.column("file").to_pylist() == expected_files, row_filter
+        assert result.column("timestamp").to_pylist() == [expected_timestamps[f] for f in expected_files], row_filter
+
+    # Residual filter referencing timestamp when timestamp is omitted from selected_fields.
+    projected = tbl.inspect.metadata_log_entries(
+        row_filter=Or(GreaterThanOrEqual("timestamp", t2 * 1000 + 500), IsNull("latest_snapshot_id")),
+        selected_fields=("file",),
+    )
+    assert projected.to_pydict() == {"file": [f0, f3]}
+
+
+def test_inspect_metadata_log_entries_properties_filter_and_selected_fields(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_properties_filter", schema)
+    with tbl.transaction() as tx:
+        tx.set_properties({"key": "middle"})
+    tbl.append(pa.table({"id": pa.array([1], pa.int64())}, schema=pa.schema([pa.field("id", pa.int64(), nullable=False)])))
+    assert tbl.current_snapshot() is not None
+
+    _set_metadata_log_timestamps(tbl, snapshot_versions=(2,))
+    missing, retained = tbl.metadata.metadata_log
+    tbl.io.delete(missing.metadata_file)
+
+    # Filtering on properties reads historical files even when properties is excluded from selected_fields.
+    with _assert_metadata_reads(tbl, [missing.metadata_file, retained.metadata_file]):
+        null_props = tbl.inspect.metadata_log_entries(row_filter="properties IS NULL", selected_fields=("file",))
+    assert null_props.to_pydict() == {"file": [missing.metadata_file]}
+
+    non_null_props = tbl.inspect.metadata_log_entries(row_filter="properties IS NOT NULL", selected_fields=("file",))
+    assert non_null_props.to_pydict() == {"file": [retained.metadata_file, tbl.metadata_location]}
+
+    # De Morgan NOT(OR) with case-insensitive file + properties prefilters out missing file before I/O.
+    with _assert_metadata_reads(tbl, [retained.metadata_file]):
+        result = tbl.inspect.metadata_log_entries(
+            row_filter=f"NOT (FILE != '{retained.metadata_file}' OR properties IS NULL)",
+            selected_fields=("file",),
+            case_sensitive=False,
+        )
+    assert result.to_pydict() == {"file": [retained.metadata_file]}
+
+    or_props = tbl.inspect.metadata_log_entries(
+        row_filter=f"file = '{tbl.metadata_location}' OR properties IS NULL", selected_fields=("file",)
+    )
+    assert or_props.to_pydict() == {"file": [missing.metadata_file, tbl.metadata_location]}
+
+    # Non-properties residual filter with selected_fields=("file",) skips historical I/O and omits filter columns.
+    with _assert_metadata_reads(tbl, []):
+        non_props_filter = tbl.inspect.metadata_log_entries(
+            row_filter="latest_snapshot_id IS NOT NULL",
+            selected_fields=("file",),
+        )
+    assert non_props_filter.to_pydict() == {"file": [tbl.metadata_location]}
+
+    # Empty selected_fields=() preserves filtered row counts for entry-only, non-properties, and properties filters.
+    empty_projection_cases: list[tuple[str, int, list[str]]] = [
+        (f"file = '{tbl.metadata_location}'", 1, []),
+        ("latest_snapshot_id IS NOT NULL", 1, []),
+        ("latest_snapshot_id = -1", 0, []),
+        ("properties IS NOT NULL", 2, [missing.metadata_file, retained.metadata_file]),
+    ]
+    for row_filter, expected_rows, expected_reads in empty_projection_cases:
+        with _assert_metadata_reads(tbl, expected_reads):
+            empty_cols = tbl.inspect.metadata_log_entries(row_filter=row_filter, selected_fields=())
+        assert empty_cols.num_columns == 0, row_filter
+        assert empty_cols.num_rows == expected_rows, row_filter
+
+
+def test_inspect_metadata_log_entries_row_filter_constants_case_sensitivity_and_errors(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True))
+    tbl = catalog.create_table("default.metadata_log_filter_constants_errors", schema)
+    tbl.append(pa.table({"id": pa.array([1], pa.int64())}, schema=pa.schema([pa.field("id", pa.int64(), nullable=False)])))
+    assert tbl.current_snapshot() is not None
+
+    _set_metadata_log_timestamps(tbl, snapshot_versions=(1,))
+    all_files = [tbl.metadata.metadata_log[0].metadata_file, tbl.metadata_location]
+    full_schema = tbl.inspect.metadata_log_entries().schema
+
+    # Constant false and constant-folded false filters return empty tables with 0 historical reads.
+    for row_filter in (AlwaysFalse(), "false", IsNull("file"), IsNull("timestamp")):
+        for selected_fields, expected_names in (
+            (("*",), full_schema.names),
+            (("file",), ["file"]),
+            ((), []),
+        ):
+            with _assert_metadata_reads(tbl, []):
+                result = tbl.inspect.metadata_log_entries(row_filter=row_filter, selected_fields=selected_fields)
+            assert result.num_rows == 0, (row_filter, selected_fields)
+            assert result.column_names == expected_names, (row_filter, selected_fields)
+
+    # Constant true and constant-folded true filters return all rows.
+    for row_filter in (AlwaysTrue(), "true", NotNull("file")):
+        result = tbl.inspect.metadata_log_entries(row_filter=row_filter, selected_fields=("file",))
+        assert result.column("file").to_pylist() == all_files, row_filter
+
+    # case_sensitive=False matches entry and non-entry columns without unnecessary historical reads.
+    with _assert_metadata_reads(tbl, []):
+        ci_file = tbl.inspect.metadata_log_entries(row_filter=EqualTo("FILE", tbl.metadata_location), case_sensitive=False)
+        assert ci_file.column("file").to_pylist() == [tbl.metadata_location]
+
+        ci_snapshot = tbl.inspect.metadata_log_entries(
+            row_filter="LATEST_SNAPSHOT_ID IS NOT NULL",
+            selected_fields=("file",),
+            case_sensitive=False,
+        )
+        assert ci_snapshot.column("file").to_pylist() == [tbl.metadata_location]
+
+    # Invalid filters fail before reading any historical metadata files.
+    invalid_cases: list[tuple[str, type[Exception], str]] = [
+        (f"FILE = '{tbl.metadata_location}'", ValueError, "Could not find field with name FILE"),
+        ("nonexistent = 1", ValueError, "Could not find field with name nonexistent"),
+        ("latest_schema_id = 'abc'", ValueError, "Could not convert abc .*int"),
+        ("properties = 'foo'", TypeError, "Cannot convert StringLiteral into map<string, string>"),
+    ]
+    with _assert_metadata_reads(tbl, []):
+        for bad_filter, expected_exc, message in invalid_cases:
+            with pytest.raises(expected_exc, match=message):
+                tbl.inspect.metadata_log_entries(row_filter=bad_filter)
 
 
 def test_inspect_metadata_log_entries_missing_historical_file_returns_null(
@@ -668,22 +1003,21 @@ def test_inspect_metadata_log_entries_skips_historical_reads_when_properties_not
 
     expected_files = [tbl.metadata.metadata_log[0].metadata_file, tbl.metadata_location]
 
-    with patch.object(tbl.io, "new_input", autospec=True, side_effect=tbl.io.new_input) as new_input:
+    with _assert_metadata_reads(tbl, []):
         no_columns = tbl.inspect.metadata_log_entries(selected_fields=())
         assert no_columns.num_columns == 0
         assert no_columns.num_rows == len(expected_files)
-        new_input.assert_not_called()
 
+    with _assert_metadata_reads(tbl, []):
         file_only = tbl.inspect.metadata_log_entries(selected_fields=("file",))
         assert file_only.column_names == ["file"]
         assert file_only.column("file").to_pylist() == expected_files
-        new_input.assert_not_called()
 
-        # Returned columns follow canonical schema order regardless of selected_fields order
+    # Returned columns follow canonical schema order regardless of selected_fields order
+    with _assert_metadata_reads(tbl, []):
         ts_and_file = tbl.inspect.metadata_log_entries(selected_fields=("file", "timestamp"))
         assert ts_and_file.column_names == ["timestamp", "file"]
         assert ts_and_file.column("file").to_pylist() == expected_files
-        new_input.assert_not_called()
 
 
 def test_inspect_metadata_log_entries_selected_fields_case_sensitivity_and_unknown_column(catalog: InMemoryCatalog) -> None:
