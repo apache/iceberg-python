@@ -1718,7 +1718,7 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
                 )
         spec_ids_to_remove = sorted(all_spec_ids - used_spec_ids)
 
-        # Snapshots written without a schema id (allowed in v1) could use any schema, so keep them all
+        # Snapshots written without a schema id could use any schema, so keep them all
         schema_ids_to_remove: list[int] = []
         if all(snapshot.schema_id is not None for snapshot in retained_snapshots):
             used_schema_ids = {metadata.current_schema_id} | {snapshot.schema_id for snapshot in retained_snapshots}

@@ -468,6 +468,10 @@ def test_clean_expired_metadata_keeps_specs_and_schemas_used_by_retained_snapsho
         ]
         assert _spec_and_schema_ids(table) == ([0, 1], [0, 1]), ref
 
+        # Nothing to remove, so no branch is asserted
+        _, requirements = ExpireSnapshots(table.transaction()).clean_expired_metadata()._commit()
+        assert requirements == ()
+
         with table.manage_snapshots() as manage:
             if ref == "branch":
                 manage.remove_branch("old")
@@ -501,7 +505,7 @@ def test_clean_expired_metadata_keeps_all_schemas_when_a_snapshot_has_no_schema_
     with table.manage_snapshots() as manage:
         manage.create_tag(first_snapshot_id, "old")
 
-    # v1 snapshots may be written without a schema id
+    # Snapshots may be written without a schema id
     table.metadata = table.metadata.model_copy(
         update={"snapshots": [snapshot.model_copy(update={"schema_id": None}) for snapshot in table.metadata.snapshots]}
     )
