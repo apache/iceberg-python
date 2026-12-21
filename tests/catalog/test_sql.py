@@ -697,6 +697,12 @@ def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schem
 
 
 def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
+    view_version = ViewVersion(
+        schema_id=0,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+        default_namespace=("missing",),
+    )
+
     # Same default as Java's JdbcCatalog
     with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         table = catalog.create_table("missing_create.my_table", table_schema_simple)
@@ -706,12 +712,20 @@ def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
         for namespace in ["missing_create", "missing_register", "missing_txn"]:
             assert catalog.list_tables(namespace) == [(namespace, "my_table")]
 
+        view = catalog.create_view("missing_create.my_view", table_schema_simple, view_version)
+        assert view.metadata_location is not None
+        catalog.register_view("missing_register.my_view", view.metadata_location)
+        for namespace in ["missing_create", "missing_register"]:
+            assert catalog.list_views(namespace) == [(namespace, "my_view")]
+
     for key in ["strict_mode", "jdbc.strict-mode"]:
         with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{key: "true"}) as catalog:
             calls: list[Callable[[], object]] = [
                 lambda: catalog.create_table("missing.my_table", table_schema_simple),
                 lambda: catalog.register_table("missing.my_table", "file:///fake/metadata.json"),
                 lambda: catalog.create_table_transaction("missing.my_table", table_schema_simple).commit_transaction(),
+                lambda: catalog.create_view("missing.my_view", table_schema_simple, view_version),
+                lambda: catalog.register_view("missing.my_view", "file:///fake/metadata.json"),
             ]
             for call in calls:
                 with pytest.raises(NoSuchNamespaceError):

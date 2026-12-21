@@ -108,7 +108,7 @@ SCHEMA_VERSION = "schema_version"
 SCHEMA_VERSION_JAVA = "jdbc.schema-version"
 INIT_CATALOG_TABLES = "init_catalog_tables"
 INIT_CATALOG_TABLES_JAVA = "jdbc.init-catalog-tables"
-# Check if namespace exists when creating a table
+# Check if namespace exists when creating a table or view
 STRICT_MODE = "strict_mode"
 STRICT_MODE_JAVA = "jdbc.strict-mode"
 
@@ -951,8 +951,7 @@ class SqlCatalog(MetastoreCatalog):
         self._check_view_support()
         namespace_identifier = Catalog.namespace_from(identifier)
         view_name = Catalog.table_name_from(identifier)
-        if not self.namespace_exists(namespace_identifier):
-            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace_identifier}")
+        self._check_namespace_exists_in_strict_mode(namespace_identifier)
 
         namespace = Catalog.namespace_to_string(namespace_identifier)
         if self.table_exists(identifier):
@@ -1029,8 +1028,7 @@ class SqlCatalog(MetastoreCatalog):
         namespace_identifier = Catalog.namespace_from(identifier)
         namespace = Catalog.namespace_to_string(namespace_identifier)
         view_name = Catalog.table_name_from(identifier)
-        if not self.namespace_exists(namespace):
-            raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")
+        self._check_namespace_exists_in_strict_mode(namespace)
         if self.view_exists(identifier):
             raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
         if self.table_exists(identifier):
