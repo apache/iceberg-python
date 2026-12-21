@@ -1569,7 +1569,7 @@ def test_glue_max_retries(properties: dict[str, Any], total_max_attempts: int) -
 
 @mock_aws
 def test_glue_max_retries_must_be_integer() -> None:
-    with pytest.raises(ValueError, match="Could not parse table property glue.max-retries to an integer: 4.0"):
+    with pytest.raises(ValueError, match=r"Could not parse table property glue\.max-retries to an integer: 4\.0"):
         GlueCatalog("glue", **{"glue.region": "us-east-1", "glue.max-retries": "4.0"})
 
 
