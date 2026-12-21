@@ -42,7 +42,7 @@ from pyiceberg.transforms import (
 from pyiceberg.types import (
     StringType,
 )
-from utils import TABLE_SCHEMA, _create_table
+from utils import TABLE_SCHEMA, _create_table, _null_counts
 
 
 @pytest.mark.integration
@@ -73,9 +73,9 @@ def test_query_filter_null_partitioned(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 3, f"Expected 3 total rows for {identifier}"
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
 
 @pytest.mark.integration
@@ -110,9 +110,9 @@ def test_query_filter_without_data_partitioned(
     # Then
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 0, f"Expected 0 row for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 0, f"Expected 0 row for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -142,9 +142,9 @@ def test_query_filter_only_nulls_partitioned(
     # Then
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
-    for col in arrow_table_with_only_nulls.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 2 row for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_only_nulls.column_names).items():
+        assert nulls == 2, f"Expected 2 row for {col}"
+        assert non_nulls == 0, f"Expected 0 rows for {col}"
 
 
 @pytest.mark.integration
@@ -177,9 +177,9 @@ def test_query_filter_appended_null_partitioned(
     # Then
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 6, f"Expected 6 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 3, f"Expected 3 null rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 6, f"Expected 6 non-null rows for {col}"
+        assert nulls == 3, f"Expected 3 null rows for {col}"
     # expecting 6 files: first append with [A], [B], [C],  second append with [A, A], [B, B], [C, C]
     rows = spark.sql(f"select partition from {identifier}.files").collect()
     assert len(rows) == 6
@@ -232,9 +232,9 @@ def test_query_filter_dynamic_partition_overwrite_null_partitioned(
     # Then
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col},"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null rows for {col},"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col},"
+        assert nulls == 1, f"Expected 1 null rows for {col},"
     # expecting 3 files:
     rows = spark.sql(f"select partition from {identifier}.files").collect()
     assert len(rows) == 3
@@ -275,10 +275,10 @@ def test_query_filter_v1_v2_append_null(
 
     # Then
     assert tbl.format_version == 2, f"Expected v2, got: v{tbl.format_version}"
-    for col in arrow_table_with_null.column_names:  # type: ignore
-        df = spark.table(identifier)
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 4 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 2, f"Expected 2 null rows for {col}"
+    df = spark.table(identifier)  # type: ignore
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 4, f"Expected 4 non-null rows for {col}"
+        assert nulls == 2, f"Expected 2 null rows for {col}"
 
 
 @pytest.mark.integration
@@ -811,9 +811,9 @@ def test_truncate_transform(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 3, f"Expected 3 total rows for {identifier}"
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     assert tbl.inspect.partitions().num_rows == 3
     files_df = spark.sql(
@@ -864,9 +864,9 @@ def test_identity_and_bucket_transform_spec(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 3, f"Expected 3 total rows for {identifier}"
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     assert tbl.inspect.partitions().num_rows == 3
     files_df = spark.sql(
@@ -950,9 +950,9 @@ def test_bucket_transform(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 3, f"Expected 3 total rows for {identifier}"
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     assert tbl.inspect.partitions().num_rows == expected_rows
     files_df = spark.sql(
@@ -1012,9 +1012,9 @@ def test_append_ymd_transform_partitioned(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 3, f"Expected 3 total rows for {identifier}"
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert non_nulls == 2, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     assert tbl.inspect.partitions().num_rows == expected_rows
     files_df = spark.sql(
@@ -1080,9 +1080,9 @@ def test_append_transform_partition_verify_partitions_count(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 6, f"Expected 6 total rows for {identifier}"
-    for col in arrow_table_date_timestamps.column_names:
-        assert df.where(f"{col} is not null").count() == 5, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_date_timestamps.column_names).items():
+        assert non_nulls == 5, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     partitions_table = tbl.inspect.partitions()
     assert partitions_table.num_rows == len(expected_partitions)
@@ -1136,9 +1136,9 @@ def test_append_multiple_partitions(
     assert tbl.format_version == format_version, f"Expected v{format_version}, got: v{tbl.format_version}"
     df = spark.table(identifier)
     assert df.count() == 6, f"Expected 6 total rows for {identifier}"
-    for col in arrow_table_date_timestamps.column_names:
-        assert df.where(f"{col} is not null").count() == 5, f"Expected 2 non-null rows for {col}"
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 null row for {col} is null"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_date_timestamps.column_names).items():
+        assert non_nulls == 5, f"Expected 2 non-null rows for {col}"
+        assert nulls == 1, f"Expected 1 null row for {col} is null"
 
     partitions_table = tbl.inspect.partitions()
     assert partitions_table.num_rows == 6
