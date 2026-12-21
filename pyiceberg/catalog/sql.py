@@ -990,7 +990,7 @@ class SqlCatalog(MetastoreCatalog):
         )
         with Session(self.engine) as session:
             result = session.scalars(stmt)
-            return [(Catalog.identifier_to_tuple(view.table_namespace) + (view.table_name,)) for view in result]
+            return [(*Catalog.identifier_to_tuple(view.table_namespace), view.table_name) for view in result]
 
     @override
     def view_exists(self, identifier: str | Identifier) -> bool:
