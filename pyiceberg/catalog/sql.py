@@ -940,14 +940,7 @@ class SqlCatalog(MetastoreCatalog):
         if self.view_exists(identifier):
             raise ViewAlreadyExistsError(f"View {namespace}.{view_name} already exists")
 
-        if not view_version.representations:
-            raise ValueError("Cannot create view without specifying a query")
-        dialects: set[str] = set()
-        for representation in view_version.representations:
-            dialect = representation.root.dialect.lower()
-            if dialect in dialects:
-                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
-            dialects.add(dialect)
+        view_version.validate_representations()
 
         fresh_schema = assign_fresh_schema_ids(self._convert_schema_if_needed(schema))
         version = view_version.model_copy(update={"version_id": 1, "schema_id": fresh_schema.schema_id})

@@ -2506,7 +2506,7 @@ def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
     assert view.properties == {"key": "value"}
     assert view.current_version().version_id == 1
     assert view.current_version().schema_id == view.schema().schema_id == 0
-    assert view.sql_for("spark") is not None
+    assert view.sql_for("spark") == SQLViewRepresentation(sql="SELECT 1", dialect="spark")
     assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
     assert catalog.load_view("default.my_view") == view
     assert catalog.view_exists("default.my_view")
