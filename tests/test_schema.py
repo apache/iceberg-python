@@ -989,6 +989,93 @@ def test_identifier_field_lookup_propagates_case_collision(table_v2: Table) -> N
         update._apply()
 
 
+def test_update_a_column_added_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType())
+    update.set_default_value("data", "unknown")
+    update.update_column("data", doc="the data")
+
+    field = update._apply().find_field("data")
+    assert field.write_default == "unknown"
+    assert field.initial_default is None
+    assert field.doc == "the data"
+
+
+def test_update_the_type_of_a_column_added_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("count", IntegerType(), default_value=1)
+    update.update_column("count", field_type=LongType())
+
+    field = update._apply().find_field("count")
+    assert field.field_type == LongType()
+    assert field.initial_default == 1
+    assert field.write_default == 1
+
+
+def test_make_a_column_added_in_the_same_update_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType(), default_value="unknown")
+    update.update_column("data", required=True)
+
+    field = update._apply().find_field("data")
+    assert field.required
+    assert field.initial_default == "unknown"
+
+
+def test_make_a_column_added_without_a_default_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType())
+
+    with pytest.raises(ValueError, match="Cannot change column nullability: data: optional -> required"):
+        update.update_column("data", required=True)
+
+
+def test_update_the_type_of_a_column_twice_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "num", IntegerType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.update_column("num", field_type=LongType())
+
+    # The second change is checked against the pending long, not against the int in the schema, so
+    # going back to int is a narrowing and is rejected, as in Java's SchemaUpdate.updateColumn
+    with pytest.raises(ValidationError, match=r"Cannot change column type: num: long -> int"):
+        update.update_column("num", field_type=IntegerType())
+
+
+def test_update_a_column_added_over_a_deleted_one(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "data", StringType(), required=False),
+    )
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.delete_column("data")
+    update.add_column("data", StringType())
+
+    # As in Java, the name still resolves to the deleted column first
+    with pytest.raises(ValueError, match="Cannot update a column that will be deleted: data"):
+        update.set_default_value("data", "unknown")
+
+
+def test_update_a_column_that_does_not_exist(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+
+    with pytest.raises(ValueError, match="Could not find field with name missing"):
+        update.set_default_value("missing", "unknown")
+
+
+def test_update_a_column_added_in_the_same_update_case_insensitive(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema, case_sensitive=False)
+    update.add_column("Data", StringType())
+    update.set_default_value("DATA", "unknown")
+
+    assert update._apply().find_field("Data").write_default == "unknown"
+
+
 def can_promote_decimal(file_type: DecimalType, read_type: DecimalType) -> bool:
     return file_type.precision <= read_type.precision and file_type.scale == read_type.scale
 
