@@ -111,10 +111,14 @@ NON_UNIT_TEST_MARKERS = {"integration", "s3", "adls", "gcs", "notebook", "benchm
 _original_environment_context_get = EnvironmentContext.get
 
 
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    has_xdist = config.pluginmanager.hasplugin("xdist")
     for item in items:
         if not any(marker.name in NON_UNIT_TEST_MARKERS for marker in item.iter_markers()):
             item.add_marker("unit")
+        # Keep each module on one worker under `--dist loadgroup` unless it opts into per-test distribution
+        if has_xdist and item.get_closest_marker("xdist_group") is None and item.get_closest_marker("xdist_per_test") is None:
+            item.add_marker(pytest.mark.xdist_group(item.nodeid.split("::")[0]))
 
 
 @pytest.fixture(autouse=True, scope="session")

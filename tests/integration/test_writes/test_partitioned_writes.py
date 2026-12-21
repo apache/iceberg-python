@@ -44,6 +44,8 @@ from pyiceberg.types import (
 )
 from utils import TABLE_SCHEMA, _create_table
 
+pytestmark = pytest.mark.xdist_per_test
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
@@ -210,7 +212,7 @@ def test_query_filter_dynamic_partition_overwrite_null_partitioned(
     session_catalog: Catalog, spark: SparkSession, arrow_table_with_null: pa.Table, part_col: str, format_version: int
 ) -> None:
     # Given
-    identifier = f"default.arrow_table_v{format_version}_appended_with_null_partitioned_on_col_{part_col}"
+    identifier = f"default.arrow_table_v{format_version}_dynamic_overwritten_with_null_partitioned_on_col_{part_col}"
     nested_field = TABLE_SCHEMA.find_field(part_col)
     partition_spec = PartitionSpec(
         PartitionField(source_id=nested_field.field_id, field_id=1001, transform=IdentityTransform(), name=part_col)
@@ -300,7 +302,7 @@ def test_object_storage_location_provider_excludes_partition_path(
     assert TableProperties.WRITE_OBJECT_STORE_PARTITIONED_PATHS_DEFAULT is True
     tbl = _create_table(
         session_catalog=session_catalog,
-        identifier=f"default.arrow_table_v{format_version}_with_null_partitioned_on_col_{part_col}",
+        identifier=f"default.arrow_table_v{format_version}_object_storage_partitioned_on_col_{part_col}",
         properties={"format-version": str(format_version), TableProperties.OBJECT_STORE_ENABLED: True},
         data=[arrow_table_with_null],
         partition_spec=partition_spec,
@@ -358,7 +360,7 @@ def test_object_storage_location_provider_excludes_partition_path(
 def test_dynamic_partition_overwrite_non_identity_transform(
     session_catalog: Catalog, arrow_table_with_null: pa.Table, spec: PartitionSpec, format_version: int
 ) -> None:
-    identifier = "default.dynamic_partition_overwrite_non_identity_transform"
+    identifier = f"default.dynamic_partition_overwrite_non_identity_transform_v{format_version}_{spec.fields[0].name}"
     try:
         session_catalog.drop_table(identifier=identifier)
     except NoSuchTableError:
@@ -384,7 +386,7 @@ def test_dynamic_partition_overwrite_non_identity_transform(
 def test_dynamic_partition_overwrite_invalid_on_unpartitioned_table(
     session_catalog: Catalog, arrow_table_with_null: pa.Table
 ) -> None:
-    identifier = "default.arrow_partitioned_data_files"
+    identifier = "default.dynamic_partition_overwrite_invalid_on_unpartitioned_table"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
     with pytest.raises(ValueError, match=r"Cannot apply dynamic overwrite on an unpartitioned table."):
@@ -758,7 +760,7 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
 
 @pytest.mark.integration
 def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog) -> None:
-    identifier = "default.arrow_partitioned_data_files"
+    identifier = "default.partitioned_invalid_arguments"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -793,7 +795,7 @@ def test_truncate_transform(
     arrow_table_with_null: pa.Table,
     format_version: int,
 ) -> None:
-    identifier = "default.truncate_transform"
+    identifier = f"default.truncate_transform_v{format_version}_{spec.fields[0].name}"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -846,7 +848,7 @@ def test_identity_and_bucket_transform_spec(
     arrow_table_with_null: pa.Table,
     format_version: int,
 ) -> None:
-    identifier = "default.identity_and_bucket_transform"
+    identifier = f"default.identity_and_bucket_transform_v{format_version}"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -932,7 +934,7 @@ def test_bucket_transform(
     expected_rows: int,
     format_version: int,
 ) -> None:
-    identifier = "default.bucket_transform"
+    identifier = f"default.bucket_transform_v{format_version}_{spec.fields[0].name}"
 
     try:
         session_catalog.drop_table(identifier=identifier)

@@ -256,6 +256,7 @@ markers = [
   "gcs: marks a test as requiring access to gcs compliant storage (use with --gs.token, --gs.project, and --gs.endpoint)",
   "benchmark: collection of tests to validate read/write performance before and after a change",
   "notebook: marks tests that execute Jupyter notebooks via papermill",
+  "xdist_per_test: distributes the module's tests individually under --dist loadgroup instead of keeping them on one worker",
 ]
 
 # Turns a warning into an error
