@@ -77,6 +77,7 @@ from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, Bo
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
+    _is_string_binary_change,
     bind,
     extract_field_ids,
     resolve_missing_columns,
@@ -2378,10 +2379,12 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                             return values.cast(target_type)
 
             if field.field_type != file_field.field_type:
-                target_schema = schema_to_pyarrow(
-                    promote(file_field.field_type, field.field_type), include_field_ids=self._include_field_ids
-                )
-                return values.cast(target_schema)
+                # promote() rejects string <-> binary, but tables changed by older versions must stay readable
+                if _is_string_binary_change(file_field.field_type, field.field_type):
+                    read_type = field.field_type
+                else:
+                    read_type = promote(file_field.field_type, field.field_type)
+                return values.cast(schema_to_pyarrow(read_type, include_field_ids=self._include_field_ids))
 
         return values
 

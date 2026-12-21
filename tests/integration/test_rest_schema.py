@@ -598,8 +598,6 @@ def test_update_types_case_insensitive(catalog: Catalog) -> None:
 
 
 allowed_promotions = [
-    (StringType(), BinaryType()),
-    (BinaryType(), StringType()),
     (IntegerType(), LongType()),
     (FloatType(), DoubleType()),
     (DecimalType(9, 2), DecimalType(18, 2)),
@@ -1592,7 +1590,7 @@ def test_add_field_to_map_key(nested_table: Table) -> None:
 @pytest.mark.integration
 def test_alter_map_key(nested_table: Table) -> None:
     with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as schema_update:
+        with nested_table.update_schema(allow_incompatible_changes=True) as schema_update:
             schema_update.update_column(("quux", "key"), BinaryType())
 
     assert "Cannot update map keys" in str(exc_info.value)
