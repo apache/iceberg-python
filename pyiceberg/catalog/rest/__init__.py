@@ -542,7 +542,7 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     """
 
     # HTTPAdapter pickles only the attributes listed in `__attrs__`.
-    __attrs__ = (*HTTPAdapter.__attrs__, "_timeout")
+    __attrs__ = [*HTTPAdapter.__attrs__, "_timeout"]  # noqa: RUF012
 
     def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
         self._timeout = timeout
