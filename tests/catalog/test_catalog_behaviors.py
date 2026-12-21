@@ -43,7 +43,7 @@ from pyiceberg.exceptions import (
     TableAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
-from pyiceberg.expressions import NotEqualTo
+from pyiceberg.expressions import EqualTo, NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
@@ -55,6 +55,7 @@ from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
+    BinaryType,
     BooleanType,
     DoubleType,
     FloatType,
@@ -62,6 +63,7 @@ from pyiceberg.types import (
     ListType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
     TimestampNanoType,
     TimestampType,
@@ -1892,6 +1894,57 @@ def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
     tbl.delete(NotEqualTo("s.x", 1))
 
     assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "file_type, file_arrow_type, table_type, table_arrow_type",
+    [
+        (StringType(), pa.string(), BinaryType(), pa.binary()),
+        (BinaryType(), pa.binary(), StringType(), pa.string()),
+    ],
+)
+def test_rewrite_manifests_after_identity_partition_type_change(
+    catalog: Catalog,
+    file_type: PrimitiveType,
+    file_arrow_type: pa.DataType,
+    table_type: PrimitiveType,
+    table_arrow_type: pa.DataType,
+) -> None:
+    """Deletes, overwrites and a merging append rewrite manifests written before a partition column changed type."""
+    catalog.create_namespace("default")
+
+    def value(s: str) -> str | bytes:
+        return s.encode() if isinstance(table_type, BinaryType) else s
+
+    new_row = pa.table({"id": pa.array([4], pa.int64()), "s": pa.array([value("abx")], table_arrow_type)})
+    for operation, expected in [
+        ("delete", [1, 3]),
+        ("overwrite", [1, 3, 4]),
+        ("dynamic_partition_overwrite", [1, 3, 4]),
+        ("append", [1, 2, 3, 4]),
+    ]:
+        identifier = f"default.rewrite_after_partition_type_change_{operation}"
+        tbl = catalog.create_table(
+            identifier,
+            schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "s", file_type, required=False)),
+            partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="s")),
+            properties={TableProperties.MANIFEST_MERGE_ENABLED: "true", TableProperties.MANIFEST_MIN_MERGE_COUNT: "2"},
+        )
+        tbl.append(pa.table({"id": pa.array([1, 2, 3], pa.int64()), "s": pa.array(["abc", "abx", "xyz"]).cast(file_arrow_type)}))
+        with tbl.update_schema() as update:
+            update.update_column("s", table_type)
+        tbl = catalog.load_table(identifier)
+
+        if operation == "delete":
+            tbl.delete(EqualTo("s", value("abx")))
+        elif operation == "overwrite":
+            tbl.overwrite(new_row, overwrite_filter=EqualTo("s", value("abx")))
+        elif operation == "dynamic_partition_overwrite":
+            tbl.dynamic_partition_overwrite(new_row)
+        else:
+            tbl.append(new_row)
+
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected, operation
 
 
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:

@@ -3820,6 +3820,37 @@ def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalo
     assert table.scan().to_arrow()["k"].to_pylist() == [3]
 
 
+@pytest.mark.parametrize(
+    "file_type, file_value, table_type, table_value",
+    [
+        (StringType(), "abx", BinaryType(), b"abx"),
+        (BinaryType(), b"abx", StringType(), "abx"),
+        (FixedType(16), uuid.UUID(int=7).bytes, UUIDType(), uuid.UUID(int=7)),
+    ],
+)
+def test_partition_position_delete_applies_after_partition_column_type_change(
+    catalog: Catalog, file_type: PrimitiveType, file_value: Any, table_type: PrimitiveType, table_value: Any
+) -> None:
+    """A delete file written after the change matches data files of the same partition written before it."""
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "k", LongType(), required=False), NestedField(2, "p", file_type, required=False))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="p"))
+    table = catalog.create_table("default.position_delete_after_type_change", schema=schema, partition_spec=spec)
+    table.append(pa.table({"k": pa.array([1, 2], pa.int64()), "p": pa.array([file_value] * 2, schema_to_pyarrow(file_type))}))
+    with table.update_schema() as update:
+        update.update_column("p", table_type)
+    data_file = next(iter(table.scan().plan_files())).file
+
+    commit_partition_position_delete(table, Record(table_value), data_file.file_path, pos=0)
+
+    assert table.scan().to_arrow()["k"].to_pylist() == [2]
+    assert table.scan().count() == 1
+
+
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
     seen_locations: list[str | None] = []
     real_load_file_io = load_file_io

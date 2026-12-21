@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import threading
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from copy import copy
@@ -56,6 +57,7 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    UUIDType,
 )
 from pyiceberg.utils.config import Config
 
@@ -943,6 +945,7 @@ class ManifestFile(Record):
         io: FileIO,
         discard_deleted: bool = True,
         entry_filter: Callable[[ManifestEntry], bool] | None = None,
+        partition_type: StructType | None = None,
     ) -> list[ManifestEntry]:
         """
         Read the manifest entries from the manifest file, decrypting it when it has key metadata.
@@ -951,6 +954,7 @@ class ManifestFile(Record):
             io: The FileIO to fetch the file.
             discard_deleted: Filter on live entries.
             entry_filter: Optional predicate to filter manifest entries.
+            partition_type: Optional partition type of the current schema to read the partition values as.
 
         Returns:
             An Iterator of manifest entries.
@@ -970,6 +974,8 @@ class ManifestFile(Record):
             for entry in reader:
                 if discard_deleted and not entry.is_live():
                     continue
+                if partition_type is not None:
+                    _resolve_partition(entry.data_file.partition, partition_type)
                 _inherit_from_manifest(entry, self)
 
                 # Inherit first row IDs, which are only valid when a data manifest has a first_row_id
@@ -1106,6 +1112,23 @@ def read_manifest_list(input_file: InputFile) -> Iterator[ManifestFile]:
         read_enums={517: ManifestContent},
     ) as reader:
         yield from reader
+
+
+def _resolve_partition(partition: Record, partition_type: StructType) -> None:
+    """Convert the partition values to the given partition type.
+
+    A manifest keeps the partition types of the schema it was written with. promote() also allows string <-> binary
+    and fixed(16) -> uuid, which keep the bytes of a value but change its Python type, so a manifest written before
+    such a change decodes the value as the old type, and it would not compare equal to a value of the new type.
+    """
+    for pos, field in enumerate(partition_type.fields[: len(partition)]):
+        value = partition[pos]
+        if isinstance(field.field_type, BinaryType) and isinstance(value, str):
+            partition[pos] = value.encode("utf-8")
+        elif isinstance(field.field_type, StringType) and isinstance(value, bytes):
+            partition[pos] = value.decode("utf-8", errors="surrogateescape")
+        elif isinstance(field.field_type, UUIDType) and isinstance(value, bytes):
+            partition[pos] = uuid.UUID(bytes=value)
 
 
 def _inherit_from_manifest(entry: ManifestEntry, manifest: ManifestFile) -> ManifestEntry:

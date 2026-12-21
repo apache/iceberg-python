@@ -446,7 +446,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
 
     def fetch_manifest_entry(self, manifest: ManifestFile, discard_deleted: bool = True) -> list[ManifestEntry]:
-        return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)
+        # Read the partition values as the type the manifest writers use, as a column type change can make them differ
+        partition_type = self.spec(manifest.partition_spec_id).partition_type(self.schema())
+        return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted, partition_type=partition_type)
 
     def commit(self) -> None:
         self._transaction._register_snapshot_producer(self)
@@ -678,7 +680,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                             # It is relevant, let's check out the content
                             deleted_entries = []
                             existing_entries = []
-                            for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
+                            for entry in self.fetch_manifest_entry(manifest_file, discard_deleted=True):
                                 # An explicit delete drops exactly the requested files. A predicate
                                 # delete uses the planned set on retries, so a file is dropped only
                                 # if it was planned originally and concurrently added files survive.
@@ -859,7 +861,7 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
                 entries_to_write: set[ManifestEntry] = set()
                 found_deleted_entries: set[ManifestEntry] = set()
 
-                for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
+                for entry in self.fetch_manifest_entry(manifest_file, discard_deleted=True):
                     if entry.data_file in self._deleted_data_files:
                         found_deleted_entries.add(entry)
                     else:
@@ -918,7 +920,7 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
                         file_sequence_number=entry.file_sequence_number,
                         data_file=entry.data_file,
                     )
-                    for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True)
+                    for entry in self.fetch_manifest_entry(manifest, discard_deleted=True)
                     if entry.data_file.content == DataFileContent.DATA and entry.data_file in self._deleted_data_files
                 ]
 
