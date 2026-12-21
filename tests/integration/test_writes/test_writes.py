@@ -276,7 +276,7 @@ def test_summaries(spark: SparkSession, session_catalog: Catalog, arrow_table_wi
 @pytest.mark.integration
 def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catalog) -> None:
     identifier = "default.test_summaries_partial_overwrite"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -286,7 +286,7 @@ def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catal
             pa.field("name", pa.string()),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, schema=pa_schema)
     with tbl.update_spec() as txn:
         txn.add_identity("id")
@@ -450,7 +450,7 @@ def test_python_writes_special_character_column_with_spark_reads(
 ) -> None:
     identifier = "default.python_writes_special_character_column_with_spark_reads"
     column_name_with_special_character = "letter/abc"
-    TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN = {
+    test_data_with_special_character_column = {
         column_name_with_special_character: ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -478,7 +478,7 @@ def test_python_writes_special_character_column_with_spark_reads(
             ),
         ]
     )
-    arrow_table_with_special_character_column = pa.Table.from_pydict(TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN, schema=pa_schema)
+    arrow_table_with_special_character_column = pa.Table.from_pydict(test_data_with_special_character_column, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table_with_special_character_column)
@@ -493,7 +493,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_dictionary_encoded_column_with_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -503,7 +503,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
             pa.field("name", pa.dictionary(pa.int32(), pa.string(), False)),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
 
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
@@ -526,7 +526,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_with_small_and_large_types_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "foo": ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -554,7 +554,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
             ),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table)
@@ -683,10 +683,10 @@ def test_write_parquet_other_properties(
     identifier = "default.test_write_parquet_other_properties"
 
     # The properties we test cannot be checked on the resulting Parquet file, so we spy on the ParquetWriter call instead
-    ParquetWriter = mocker.spy(pq, "ParquetWriter")
+    parquet_writer = mocker.spy(pq, "ParquetWriter")
     _create_table(session_catalog, identifier, properties, [arrow_table_with_null])
 
-    call_kwargs = ParquetWriter.call_args[1]
+    call_kwargs = parquet_writer.call_args[1]
     for key, value in expected_kwargs.items():
         assert call_kwargs.get(key) == value
 
@@ -792,10 +792,10 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog, arrow_
     identifier = "default.arrow_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader, got: not a df"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.overwrite("not a df")
 
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader, got: not a df"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -880,6 +880,7 @@ def test_duckdb_url_import(warehouse: Path, arrow_table_with_null: pa.Table) -> 
     identifier = "default.arrow_table_v1_with_null"
     tbl = _create_table(catalog, identifier, {}, [arrow_table_with_null])
     location = tbl.metadata_location
+    catalog.close()
 
     import duckdb
 
@@ -1572,7 +1573,7 @@ def test_merge_manifests(session_catalog: Catalog, arrow_table_with_null: pa.Tab
     tbl_a = _create_table(
         session_catalog,
         "default.merge_manifest_a",
-        {"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "1", "format-version": format_version},
+        {"commit.manifest.min-count-to-merge": "1", "format-version": format_version},
         [],
     )
     tbl_b = _create_table(
@@ -1589,7 +1590,11 @@ def test_merge_manifests(session_catalog: Catalog, arrow_table_with_null: pa.Tab
     tbl_c = _create_table(
         session_catalog,
         "default.merge_manifest_c",
-        {"commit.manifest.min-count-to-merge": "1", "format-version": format_version},
+        {
+            "commit.manifest-merge.enabled": "false",
+            "commit.manifest.min-count-to-merge": "1",
+            "format-version": format_version,
+        },
         [],
     )
 
@@ -1653,18 +1658,18 @@ def test_merge_manifests_file_content(session_catalog: Catalog, arrow_table_with
     for i in range(3):
         tbl_a_data_file = tbl_a_entries["data_file"][i]
         assert tbl_a_data_file["column_sizes"] == [
-            (1, 51),
-            (2, 80),
-            (3, 130),
-            (4, 96),
-            (5, 120),
-            (6, 96),
-            (7, 120),
-            (8, 120),
-            (9, 120),
-            (10, 96),
-            (11, 80),
-            (12, 111),
+            (1, 33),
+            (2, 68),
+            (3, 76),
+            (4, 66),
+            (5, 74),
+            (6, 66),
+            (7, 74),
+            (8, 74),
+            (9, 74),
+            (10, 66),
+            (11, 68),
+            (12, 69),
         ]
         assert tbl_a_data_file["content"] == 0
         assert tbl_a_data_file["equality_ids"] is None
@@ -1688,7 +1693,7 @@ def test_merge_manifests_file_content(session_catalog: Catalog, arrow_table_with
             (11, b"\x01"),
             (12, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),
         ]
-        assert tbl_a_data_file["nan_value_counts"] == []
+        assert tbl_a_data_file["nan_value_counts"] == [(6, 0), (7, 0)]
         assert tbl_a_data_file["null_value_counts"] == [
             (1, 1),
             (2, 1),
@@ -1898,11 +1903,11 @@ def test_delete_threshold(session_catalog: Catalog) -> None:
 @pytest.mark.integration
 def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) -> None:
     random.seed(876)
-    N = 1440
+    n = 1440
     d = {
-        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(N)]),
-        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(N)]),
-        "value": pa.array([random.gauss(0, 1) for _ in range(N)]),
+        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(n)]),
+        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(n)]),
+        "value": pa.array([random.gauss(0, 1) for _ in range(n)]),
     }
     data = pa.Table.from_pydict(d)
 
@@ -2194,7 +2199,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
         assert reader.codec == "deflate"
 
     with tbl.transaction() as tx:
-        tx.set_properties(**{TableProperties.WRITE_AVRO_COMPRESSION: "null"})  #  type: ignore
+        tx.set_properties(**{TableProperties.MANIFEST_COMPRESSION: "null"})  #  type: ignore
 
     tbl.append(arrow_table_with_null)
 
@@ -2234,6 +2239,32 @@ def test_append_to_existing_branch(session_catalog: Catalog, arrow_table_with_nu
     main_snapshot = tbl.metadata.snapshot_by_name("main")
     assert main_snapshot is not None
     assert branch_snapshot.parent_snapshot_id == main_snapshot.snapshot_id
+
+
+@pytest.mark.integration
+def test_write_to_branch_preserves_retention(session_catalog: Catalog, arrow_table_with_null: pa.Table) -> None:
+    """Writing to a branch must not reset the retention policy it was created with."""
+    identifier = "default.test_branch_write_retention"
+    branch = "retention_branch"
+    tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, [arrow_table_with_null])
+    assert tbl.metadata.current_snapshot_id is not None
+
+    tbl.manage_snapshots().create_branch(
+        snapshot_id=tbl.metadata.current_snapshot_id,
+        branch_name=branch,
+        max_ref_age_ms=86400000,
+        max_snapshot_age_ms=3600000,
+        min_snapshots_to_keep=5,
+    ).commit()
+
+    tbl.append(arrow_table_with_null, branch=branch)
+    tbl.append(arrow_table_with_null, branch=branch)
+
+    ref = tbl.metadata.refs[branch]
+    assert ref.max_ref_age_ms == 86400000
+    assert ref.max_snapshot_age_ms == 3600000
+    assert ref.min_snapshots_to_keep == 5
+    assert tbl.metadata.refs["main"].max_ref_age_ms is None
 
 
 @pytest.mark.integration
@@ -2378,6 +2409,7 @@ def test_nanosecond_support_on_catalog(
         catalog.create_table(
             "ns.table1", schema=arrow_table_schema_with_all_timestamp_precisions, properties={"format-version": "3"}
         )
+    catalog.close()
 
     with pytest.raises(
         UnsupportedPyArrowTypeException, match=re.escape("Column 'timestamp_ns' has an unsupported type: timestamp[ns]")

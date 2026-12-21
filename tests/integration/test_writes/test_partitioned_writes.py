@@ -373,7 +373,8 @@ def test_dynamic_partition_overwrite_non_identity_transform(
     with pytest.raises(
         ValueError,
         match=(
-            "For now dynamic overwrite does not support a table with non-identity-transform field in the latest partition spec: *"
+            r"For now dynamic overwrite does not support a table with non-identity-transform field "
+            r"in the latest partition spec: *"
         ),
     ):
         tbl.dynamic_partition_overwrite(arrow_table_with_null.slice(0, 1))
@@ -386,7 +387,7 @@ def test_dynamic_partition_overwrite_invalid_on_unpartitioned_table(
     identifier = "default.arrow_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table."):
+    with pytest.raises(ValueError, match=r"Cannot apply dynamic overwrite on an unpartitioned table."):
         tbl.dynamic_partition_overwrite(arrow_table_with_null)
 
 
@@ -748,8 +749,11 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
     tbl.dynamic_partition_overwrite(arrow_table)
     result = tbl.scan().to_arrow()
 
-    assert result["place"].to_pylist() == ["Groningen", "Amsterdam", "Drachten"]
-    assert result["inhabitants"].to_pylist() == [238147, 921402, 44940]
+    assert sorted(zip(result["place"].to_pylist(), result["inhabitants"].to_pylist(), strict=True)) == [
+        ("Amsterdam", 921402),
+        ("Drachten", 44940),
+        ("Groningen", 238147),
+    ]
 
 
 @pytest.mark.integration
@@ -768,7 +772,7 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog) -> Non
         properties={"format-version": "1"},
     )
 
-    with pytest.raises(ValueError, match="Expected pa.Table or pa.RecordBatchReader, got: not a df"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -981,7 +985,7 @@ def test_append_ymd_transform_partitioned(
     format_version: int,
 ) -> None:
     # Given
-    identifier = f"default.arrow_table_v{format_version}_with_{str(transform)}_partition_on_col_{part_col}"
+    identifier = f"default.arrow_table_v{format_version}_with_{transform!s}_partition_on_col_{part_col}"
     nested_field = TABLE_SCHEMA.find_field(part_col)
 
     if isinstance(transform, YearTransform):
@@ -1046,7 +1050,7 @@ def test_append_transform_partition_verify_partitions_count(
 ) -> None:
     # Given
     part_col = "timestamptz"
-    identifier = f"default.arrow_table_v{format_version}_with_{str(transform)}_transform_partitioned_on_col_{part_col}"
+    identifier = f"default.arrow_table_v{format_version}_with_{transform!s}_transform_partitioned_on_col_{part_col}"
     nested_field = table_date_timestamps_schema.find_field(part_col)
 
     if isinstance(transform, YearTransform):

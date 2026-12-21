@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import logging
 import uuid
+import weakref
 from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
@@ -57,6 +58,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -80,10 +82,11 @@ from pyiceberg.table.update import (
     UpdatesAndRequirements,
     UpdateTableMetadata,
 )
-from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Record
+from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.datetime import datetime_to_millis
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -107,30 +110,42 @@ def _new_manifest_list_file_name(snapshot_id: int, attempt: int, commit_uuid: uu
 class CommitWindow:
     """Tracks the commit range to validate against during retry.
 
-    base: The snapshot when the operation began (exclusive lower bound, fixed across retries).
+    base_id: The starting snapshot id (exclusive lower bound, fixed across retries). It is kept
+        even when the refreshed metadata no longer exposes the snapshot.
     head: The branch HEAD snapshot after metadata refresh (inclusive upper bound).
     """
 
-    base: Snapshot | None
+    base_id: int | None
     head: Snapshot | None
 
     @classmethod
     def resolve(cls, metadata: TableMetadata, base_id: int | None, branch: str | None) -> CommitWindow:
         """Resolve a CommitWindow from metadata, starting snapshot ID, and target branch."""
-        head = metadata.snapshot_by_name(branch)
-        base = metadata.snapshot_by_id(base_id) if base_id is not None else None
-        if base_id is not None and base is None:
-            raise ValidationException(f"Cannot find starting snapshot {base_id}")
-        return cls(base=base, head=head)
+        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch))
 
     def is_empty(self) -> bool:
         """Return True if no concurrent commits occurred (validation can be skipped).
 
-        A None base means the operation started on a table with no snapshots. If a head
-        exists, another writer landed the first snapshot concurrently, so the window is not
-        empty and validation must run against the whole history.
+        A None base_id means the operation started on a table with no snapshots. If a head
+        exists, another writer landed a snapshot concurrently, so the window is not empty.
         """
-        return self.head is None or (self.base is not None and self.base.snapshot_id == self.head.snapshot_id)
+        return self.head is None or (self.base_id is not None and self.base_id == self.head.snapshot_id)
+
+
+def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
+    from pyiceberg.table import TableProperties
+
+    if TableProperties.MANIFEST_COMPRESSION not in properties and TableProperties.WRITE_AVRO_COMPRESSION in properties:
+        deprecation_message(
+            deprecated_in="0.13.0",
+            removed_in="0.14.0",
+            help_message=f"Using {TableProperties.WRITE_AVRO_COMPRESSION} for manifests is deprecated. "
+            f"Set {TableProperties.MANIFEST_COMPRESSION} instead.",
+        )
+    return properties.get(  # type: ignore
+        TableProperties.MANIFEST_COMPRESSION,
+        properties.get(TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.MANIFEST_COMPRESSION_DEFAULT),
+    )
 
 
 class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
@@ -152,6 +167,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     _uncommitted_manifests: list[str]
     _written_manifest_lists: list[str]
     _isolation_operation: Operation
+    _retry_validator: Callable[[], None] | None
 
     def __init__(
         self,
@@ -174,11 +190,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._written_manifests = []
         self._uncommitted_manifests = []
         self._written_manifest_lists = []
-        from pyiceberg.table import TableProperties
-
-        self._compression = self._transaction.table_metadata.properties.get(  # type: ignore
-            TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT
-        )
+        self._compression = _manifest_compression(self._transaction.table_metadata.properties)
         self._target_branch = self._validate_target_branch(branch=branch)
         self._parent_snapshot_id = self._current_branch_head_id()
         self._starting_snapshot_id = self._parent_snapshot_id
@@ -186,6 +198,16 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._case_sensitive = True
         self._commit_window = None
         self._isolation_operation: Operation = Operation.DELETE
+        self._retry_validator = None
+
+    def _set_retry_validator(self, validator: Callable[[], None]) -> None:
+        self._retry_validator = validator
+
+    def _validate_concurrency(self) -> None:
+        """Validate retry-specific invariants and conflicts with concurrent changes."""
+        if self._retry_validator is not None:
+            self._retry_validator()
+        self._validate_concurrent_changes()
 
     def _validate_target_branch(self, branch: str | None) -> str | None:
         # if branch is none, write will be written into a staging snapshot
@@ -235,20 +257,24 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     def _manifests(self) -> list[ManifestFile]:
         def _write_added_manifest() -> list[ManifestFile]:
             if self._added_data_files:
-                with self.new_manifest_writer(
-                    spec=self._transaction.table_metadata.spec(),
-                ) as writer:
-                    for data_file in self._added_data_files:
-                        writer.add(
-                            ManifestEntry.from_args(
-                                status=ManifestEntryStatus.ADDED,
-                                snapshot_id=self._snapshot_id,
-                                sequence_number=None,
-                                file_sequence_number=None,
-                                data_file=data_file,
+                added_manifests = []
+                partition_groups: dict[int, list[DataFile]] = defaultdict(list)
+                for data_file in self._added_data_files:
+                    partition_groups[data_file.spec_id].append(data_file)
+                for spec_id, data_files in partition_groups.items():
+                    with self.new_manifest_writer(self.spec(spec_id)) as writer:
+                        for data_file in data_files:
+                            writer.add(
+                                ManifestEntry.from_args(
+                                    status=ManifestEntryStatus.ADDED,
+                                    snapshot_id=self._snapshot_id,
+                                    sequence_number=None,
+                                    file_sequence_number=None,
+                                    data_file=data_file,
+                                )
                             )
-                        )
-                return [writer.to_manifest_file()]
+                    added_manifests.append(writer.to_manifest_file())
+                return added_manifests
             else:
                 return []
 
@@ -286,7 +312,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         # avoid copying metadata for each data file
         table_metadata = self._transaction.table_metadata
         schema = table_metadata.schema()
-        default_spec = table_metadata.spec()
+        specs = table_metadata.specs()
 
         partition_summary_limit = int(
             table_metadata.properties.get(
@@ -298,12 +324,11 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         for data_file in self._added_data_files:
             ssc.add_file(
                 data_file=data_file,
-                partition_spec=default_spec,
+                partition_spec=specs[data_file.spec_id],
                 schema=schema,
             )
 
         if len(self._deleted_data_files) > 0:
-            specs = table_metadata.specs()
             for data_file in self._deleted_data_files:
                 ssc.remove_file(
                     data_file=data_file,
@@ -317,7 +342,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return update_snapshot_summaries(
             summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
-            previous_summary=previous_snapshot.summary if previous_snapshot is not None else None,
+            previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
     def _commit(self) -> UpdatesAndRequirements:
@@ -330,8 +355,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             attempt=0,
             commit_uuid=self.commit_uuid,
         )
-        location_provider = self._transaction._table.location_provider()
-        manifest_list_file_path = location_provider.new_metadata_location(file_name)
+        manifest_list_file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifest_lists.append(manifest_list_file_path)
 
         with write_manifest_list(
@@ -367,14 +391,17 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                 (),
             )
         else:
+            existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
             return (
                 (
                     add_snapshot_update,
                     SetSnapshotRefUpdate(
                         snapshot_id=self._snapshot_id,
-                        parent_snapshot_id=self._parent_snapshot_id,
                         ref_name=self._target_branch,
                         type=SnapshotRefType.BRANCH,
+                        max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+                        max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+                        min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                     ),
                 ),
                 (
@@ -408,11 +435,15 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
     def new_manifest_output(self) -> OutputFile:
-        location_provider = self._transaction._table.location_provider()
         file_name = _new_manifest_file_name(num=next(self._manifest_num_counter), commit_uuid=self.commit_uuid)
-        file_path = location_provider.new_metadata_location(file_name)
+        file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifests.append(file_path)
         return self._io.new_output(file_path)
+
+    def _location_provider(self) -> LocationProvider:
+        # Use the metadata of the transaction, as for data files, in case it changed the location or properties
+        table_metadata = self._transaction.table_metadata
+        return load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
 
     def fetch_manifest_entry(self, manifest: ManifestFile, discard_deleted: bool = True) -> list[ManifestEntry]:
         return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)
@@ -465,7 +496,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._manifest_num_counter = itertools.count(0)
         self.commit_uuid = uuid.uuid4()
 
-    def _validate_concurrency(self) -> None:
+    def _validate_concurrent_changes(self) -> None:
         """Validate that concurrent changes do not conflict with this operation.
 
         Uses the CommitWindow to determine which catalog commits to validate against.
@@ -488,7 +519,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             return
 
         catalog_head = self._commit_window.head
-        starting_snapshot = self._commit_window.base
+        starting_snapshot_id = self._commit_window.base_id
 
         if catalog_head is None:
             return
@@ -497,21 +528,27 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         isolation_level = table.metadata.isolation_level(self._isolation_operation)
         conflict_detection_filter = self._predicate if self._predicate != AlwaysFalse() else None
 
-        if isolation_level == IsolationLevel.SERIALIZABLE:
-            _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot)
+        if isolation_level == IsolationLevel.SERIALIZABLE and self._conflicts_with_added_data_files():
+            _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive)
 
         if self._predicate != AlwaysFalse():
             # partition_set is None, so any concurrently committed delete file counts as
             # a conflict even in unrelated partitions. Scope this via partition projection
             # (as Java does) when delete-file write support lands.
-            _validate_no_new_delete_files(table, catalog_head, conflict_detection_filter, None, starting_snapshot)
-            _validate_deleted_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot)
+            _validate_no_new_delete_files(
+                table, catalog_head, conflict_detection_filter, None, starting_snapshot_id, self._case_sensitive
+            )
+            _validate_deleted_data_files(
+                table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive
+            )
 
         if self._deleted_data_files:
-            _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot)
-            _validate_no_new_deletes_for_data_files(
-                table, catalog_head, conflict_detection_filter, self._deleted_data_files, starting_snapshot
-            )
+            _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+            _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this operation."""
+        return True
 
     def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
         project = inclusive_projection(self.schema(), self.spec(spec_id), self._case_sensitive)
@@ -519,7 +556,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     @cached_property
     def partition_filters(self) -> KeyDefaultDict[int, BooleanExpression]:
-        return KeyDefaultDict(self._build_partition_projection)
+        """Cache partition projections by spec ID with a weak reference to the producer."""
+        producer = weakref.proxy(self)
+        return KeyDefaultDict(lambda spec_id: producer._build_partition_projection(spec_id))
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         return manifest_evaluator(self.spec(spec_id), self.schema(), self.partition_filters[spec_id], self._case_sensitive)
@@ -558,6 +597,27 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
     # The set of data files this delete was planned to drop, frozen at first plan.
     # Reused across retries so the delete is not replanned against a newer head.
     _planned_delete_files: set[DataFile] | None = None
+
+    # The exact files requested by a path-based delete. Unlike a predicate delete, these files
+    # must all be present even when the operation is retried against a newer snapshot.
+    _explicit_delete_files: set[DataFile] | None
+
+    def __init__(
+        self,
+        operation: Operation,
+        transaction: Transaction,
+        io: FileIO,
+        commit_uuid: uuid.UUID | None = None,
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+        explicit_delete_files: set[DataFile] | None = None,
+    ) -> None:
+        super().__init__(operation, transaction, io, commit_uuid, snapshot_properties, branch)
+        self._explicit_delete_files = set(explicit_delete_files) if explicit_delete_files is not None else None
+
+    def _conflicts_with_added_data_files(self) -> bool:
+        """Return whether a concurrent append conflicts with this path-based delete."""
+        return self._explicit_delete_files is None
 
     def _commit(self) -> UpdatesAndRequirements:
         # Only produce a commit when there is something to delete
@@ -601,6 +661,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         total_deleted_entries = []
         partial_rewrites_needed = False
         self._deleted_data_files = set()
+        explicit_files = self._explicit_delete_files
 
         # Determine the snapshot to read manifests from for deletion
         # Should be the current tip of the _target_branch
@@ -610,7 +671,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             if snapshot:  # Ensure snapshot is found
                 for manifest_file in snapshot.manifests(io=self._io):
                     if manifest_file.content == ManifestContent.DATA:
-                        if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
+                        if explicit_files is None and not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                             # If the manifest isn't relevant, we can just keep it in the manifest-list
                             existing_manifests.append(manifest_file)
                         else:
@@ -618,12 +679,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                             deleted_entries = []
                             existing_entries = []
                             for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
-                                # On the first plan the predicate decides which files are dropped. On a
-                                # retry the planned set is frozen, so a file is dropped only if it was
-                                # planned for deletion originally. This keeps concurrently added files
-                                # (which the writer never saw) from being dropped when the delete is
-                                # replanned against a newer head under snapshot isolation.
-                                if self._planned_delete_files is not None:
+                                # An explicit delete drops exactly the requested files. A predicate
+                                # delete uses the planned set on retries, so a file is dropped only
+                                # if it was planned originally and concurrently added files survive.
+                                if explicit_files is not None:
+                                    should_delete = entry.data_file in explicit_files
+                                elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
                                 else:
                                     should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
@@ -636,7 +697,8 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
                                     if (
-                                        self._planned_delete_files is None
+                                        explicit_files is None
+                                        and self._planned_delete_files is None
                                         and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
                                     ):
                                         partial_rewrites_needed = True
@@ -654,6 +716,11 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 existing_manifests.append(manifest_file)
                     else:
                         existing_manifests.append(manifest_file)
+
+        if explicit_files is not None:
+            found_paths = {data_file.file_path for data_file in self._deleted_data_files}
+            if missing := {data_file.file_path for data_file in explicit_files} - found_paths:
+                raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
 
         if self._planned_delete_files is None:
             # Freeze the set of files this delete operates on so retries reuse it instead of replanning.
@@ -687,7 +754,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
 
 
 class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
-    def _validate_concurrency(self) -> None:
+    def _validate_concurrent_changes(self) -> None:
         """Skip validation; appends do not conflict with other operations."""
 
     def _existing_manifests(self) -> list[ManifestFile]:
@@ -740,12 +807,12 @@ class _MergeAppendFiles(_FastAppendFiles):
             table_properties,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES_DEFAULT,
-        )  # type: ignore
+        )
         self._min_count_to_merge = property_as_int(
             table_properties,
             TableProperties.MANIFEST_MIN_MERGE_COUNT,
             TableProperties.MANIFEST_MIN_MERGE_COUNT_DEFAULT,
-        )  # type: ignore
+        )
         self._merge_enabled = property_as_bool(
             table_properties,
             TableProperties.MANIFEST_MERGE_ENABLED,
@@ -939,6 +1006,16 @@ class UpdateSnapshot:
             snapshot_properties=self._snapshot_properties,
         )
 
+    def delete_files(self, data_files: set[DataFile]) -> _DeleteFiles:
+        return _DeleteFiles(
+            operation=Operation.DELETE,
+            transaction=self._transaction,
+            io=self._io,
+            branch=self._branch,
+            snapshot_properties=self._snapshot_properties,
+            explicit_delete_files=data_files,
+        )
+
 
 class _ManifestMergeManager(Generic[U]):
     _target_size_bytes: int
@@ -970,7 +1047,7 @@ class _ManifestMergeManager(Generic[U]):
                     elif entry.status == ManifestEntryStatus.ADDED and entry.snapshot_id == self._snapshot_producer.snapshot_id:
                         # added entries from this snapshot are still added, otherwise they should be existing
                         writer.add(entry)
-                    elif entry.status != ManifestEntryStatus.DELETED:
+                    elif entry.is_live():
                         # add all non-deleted files from the old manifest as existing files
                         writer.existing(entry)
 
@@ -1008,7 +1085,7 @@ class _ManifestMergeManager(Generic[U]):
         groups = self._group_by_spec(manifests)
 
         merged_manifests = []
-        for spec_id in reversed(groups.keys()):
+        for spec_id in reversed(groups):
             merged_manifests.extend(self._merge_group(first_manifest, spec_id, groups[spec_id]))
 
         return merged_manifests
@@ -1112,7 +1189,12 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
 
         Returns:
             This for method chaining
+
+        Raises:
+            ValueError: If a branch or tag with this name already exists.
         """
+        if tag_name in self._effective_refs():
+            raise ValueError(f"Ref {tag_name} already exists")
         update, requirement = self._transaction._set_ref_snapshot(
             snapshot_id=snapshot_id,
             ref_name=tag_name,
@@ -1131,8 +1213,87 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             tag_name (str): name of tag to remove
         Returns:
             This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the tag does not exist.
+            SnapshotRefTypeError: If the name belongs to a branch.
         """
+        ref = self._effective_refs().get(tag_name)
+        if ref is None:
+            raise NoSuchSnapshotRefError(f"Tag does not exist: {tag_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.TAG:
+            raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
         return self._remove_ref_snapshot(ref_name=tag_name)
+
+    def replace_tag(self, tag_name: str, snapshot_id: int) -> ManageSnapshots:
+        """
+        Replace the tag with the given name to point to the specified snapshot.
+
+        The tag max ref age is preserved.
+
+        Args:
+            tag_name (str): Tag to replace
+            snapshot_id (int): new snapshot id for the given tag
+
+        Returns:
+            This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the tag does not exist.
+            SnapshotRefTypeError: If the name belongs to a branch.
+        """
+        # Stage pending updates so that the transaction metadata reflects earlier operations in the chain
+        self._commit_if_ref_updates_exist()
+
+        ref = self._transaction.table_metadata.refs.get(tag_name)
+        if ref is None:
+            raise NoSuchSnapshotRefError(f"Tag does not exist: {tag_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.TAG:
+            raise SnapshotRefTypeError(f"Ref {tag_name} is a branch, not a tag")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=snapshot_id,
+            ref_name=tag_name,
+            type=SnapshotRefType.TAG,
+            max_ref_age_ms=ref.max_ref_age_ms,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def replace_branch(self, branch_name: str, snapshot_id: int) -> ManageSnapshots:
+        """
+        Replace the branch with the given name to point to the specified snapshot.
+
+        The branch retention settings are preserved.
+
+        Args:
+            branch_name (str): Branch to replace
+            snapshot_id (int): new snapshot id for the given branch
+
+        Returns:
+            This for method chaining
+
+        Raises:
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
 
     def create_branch(
         self,
@@ -1153,7 +1314,12 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             min_snapshots_to_keep (Optional[int]): min number of snapshots to keep for the branch
         Returns:
             This for method chaining
+
+        Raises:
+            ValueError: If a branch or tag with this name already exists.
         """
+        if branch_name in self._effective_refs():
+            raise ValueError(f"Ref {branch_name} already exists")
         update, requirement = self._transaction._set_ref_snapshot(
             snapshot_id=snapshot_id,
             ref_name=branch_name,
@@ -1174,8 +1340,159 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             branch_name (str): name of branch to remove
         Returns:
             This for method chaining
+
+        Raises:
+            ValueError: If the branch is main.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
         """
+        if branch_name == MAIN_BRANCH:
+            raise ValueError("Cannot remove main branch")
+        ref = self._effective_refs().get(branch_name)
+        if ref is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
         return self._remove_ref_snapshot(ref_name=branch_name)
+
+    def rename_branch(self, name: str, new_name: str) -> ManageSnapshots:
+        """
+        Rename a branch.
+
+        Args:
+            name (str): name of branch to rename
+            new_name (str): the desired new name of the branch
+        Returns:
+            This for method chaining
+
+        Raises:
+            ValueError: If the branch is main, or a ref with the new name already exists.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if name == MAIN_BRANCH:
+            raise ValueError("Cannot rename main branch")
+
+        refs = self._effective_refs()
+        if (ref := refs.get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {name} is a tag, not a branch")
+        if new_name in refs:
+            raise ValueError(f"Ref {new_name} already exists")
+
+        return self.create_branch(
+            snapshot_id=ref.snapshot_id,
+            branch_name=new_name,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        ).remove_branch(name)
+
+    def set_max_snapshot_age_ms(self, branch_name: str, max_snapshot_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of snapshots to keep for a branch.
+
+        Other branch settings are preserved.
+
+        Args:
+            branch_name: Branch to update.
+            max_snapshot_age_ms: Maximum snapshot age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_snapshot_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if max_snapshot_age_ms <= 0:
+            raise ValueError(f"Max snapshot age must be greater than 0 ms: {max_snapshot_age_ms}")
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def set_min_snapshots_to_keep(self, branch_name: str, min_snapshots_to_keep: int) -> ManageSnapshots:
+        """Set the minimum number of snapshots to keep for a branch.
+
+        Other branch settings are preserved.
+
+        Args:
+            branch_name: Branch to update.
+            min_snapshots_to_keep: Minimum number of snapshots to keep, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If min_snapshots_to_keep is not greater than 0.
+            NoSuchSnapshotRefError: If the branch does not exist.
+            SnapshotRefTypeError: If the name belongs to a tag.
+        """
+        if min_snapshots_to_keep <= 0:
+            raise ValueError(f"Min snapshots to keep must be greater than 0: {min_snapshots_to_keep}")
+        if (ref := self._effective_refs().get(branch_name)) is None:
+            raise NoSuchSnapshotRefError(f"Branch does not exist: {branch_name}")
+        if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+            raise SnapshotRefTypeError(f"Ref {branch_name} is a tag, not a branch")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=branch_name,
+            type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=ref.max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def set_max_ref_age_ms(self, name: str, max_ref_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of a branch or tag before it is expired.
+
+        Other ref settings are preserved.
+
+        Args:
+            name: Branch or tag to update.
+            max_ref_age_ms: Maximum ref age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_ref_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the ref does not exist.
+        """
+        if max_ref_age_ms <= 0:
+            raise ValueError(f"Max reference age must be greater than 0 ms: {max_ref_age_ms}")
+        if (ref := self._effective_refs().get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Ref does not exist: {name}")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=name,
+            type=ref.snapshot_ref_type,
+            max_ref_age_ms=max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
 
     def set_current_snapshot(self, snapshot_id: int | None = None, ref_name: str | None = None) -> ManageSnapshots:
         """Set the current snapshot to a specific snapshot ID or ref.
@@ -1206,10 +1523,14 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         if self._transaction.table_metadata.snapshot_by_id(target_snapshot_id) is None:
             raise ValueError(f"Cannot set current snapshot to unknown snapshot id: {target_snapshot_id}")
 
+        existing_ref = self._transaction.table_metadata.refs.get(MAIN_BRANCH)
         update, requirement = self._transaction._set_ref_snapshot(
             snapshot_id=target_snapshot_id,
             ref_name=MAIN_BRANCH,
             type=SnapshotRefType.BRANCH,
+            max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+            max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+            min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
         )
         self._transaction._stage(update, requirement)
         return self
@@ -1337,7 +1658,13 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _snapshot_ids_to_expire: set[int]
 
     def __init__(self, transaction: Transaction) -> None:
+        from pyiceberg.table import TableProperties
+
         super().__init__(transaction)
+        if not property_as_bool(
+            transaction.table_metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT
+        ):
+            raise ValidationException("Cannot expire snapshots: GC is disabled (deleting files may corrupt other tables)")
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
@@ -1418,11 +1745,14 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
 
         Args:
             dt (datetime): Only snapshots with datetime < this value will be expired.
+                A naive datetime is read as local time, like datetime.now() returns it.
 
         Returns:
             This for method chaining.
         """
         protected_ids = self._get_protected_snapshot_ids()
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
         expire_from = datetime_to_millis(dt)
         for snapshot in self._transaction.table_metadata.snapshots:
             if snapshot.timestamp_ms < expire_from and snapshot.snapshot_id not in protected_ids:

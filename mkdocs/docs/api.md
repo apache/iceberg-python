@@ -150,10 +150,11 @@ catalog.create_table(
     schema=schema,
     partition_spec=partition_spec,
     sort_order=sort_order,
+    properties={"comment": "Bid prices per symbol"},
 )
 ```
 
-When the table is created, all IDs in the schema are re-assigned to ensure uniqueness.
+When the table is created, all IDs in the schema are re-assigned to ensure uniqueness. The `comment` property sets the table's description, which engines such as Spark and Trino read as the table comment, and the same property describes a namespace.
 
 To create a table using a pyarrow schema:
 
@@ -161,7 +162,7 @@ To create a table using a pyarrow schema:
 import pyarrow as pa
 
 schema = pa.schema([
-        pa.field("foo", pa.string(), nullable=True),
+        pa.field("foo", pa.string(), nullable=True, metadata={"doc": "Description of foo"}),
         pa.field("bar", pa.int32(), nullable=False),
         pa.field("baz", pa.bool_(), nullable=True),
 ])
@@ -171,6 +172,8 @@ catalog.create_table(
     schema=schema,
 )
 ```
+
+With a PyArrow schema, a column's description is read only from the `doc` key in the field's metadata and stored as the field's `doc` in the Iceberg schema. [`union_by_name`](#union-by-name) reads the same key, and reading a table back into PyArrow sets it on each field that has a description.
 
 Another API to create a table is using the `create_table_transaction`. This follows the same APIs when making updates to a table. This is a friendly API for both setting the partition specification and sort-order, because you don't have to deal with field-IDs.
 
@@ -280,6 +283,8 @@ To drop a table and purge all data and metadata files:
 catalog.purge_table("docs_example.bids")
 ```
 
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
+
 ## Write to a table
 
 Reading and writing is being done using [Apache Arrow](https://arrow.apache.org/). Arrow is an in-memory columnar format for fast data interchange and in-memory analytics. Let's consider the following Arrow Table:
@@ -311,8 +316,8 @@ Next, write the data to the table. Both `append` and `overwrite` produce the sam
 
 <!-- prettier-ignore-start -->
 
-!!! note inline end "Fast append"
-    PyIceberg defaults to the [fast append](https://iceberg.apache.org/spec/#snapshots) to minimize the amount of data written. This enables fast commit operations, reducing the possibility of conflicts. The downside of the fast append is that it creates more metadata than a merge commit. [Compaction is planned](https://github.com/apache/iceberg-python/issues/270) and will automatically rewrite all the metadata when a threshold is hit, to maintain performant reads.
+!!! note inline end "Merge and fast append"
+    PyIceberg defaults to [merge append](https://iceberg.apache.org/spec/#snapshots), which automatically merges manifests when the configured threshold is reached to keep metadata compact and reads performant. Fast append remains available by setting the table property `commit.manifest-merge.enabled` to `False`. Fast append minimizes the metadata written during a commit, enabling faster commits and reducing the possibility of conflicts, but accumulates more manifest metadata over time.
 
 <!-- prettier-ignore-end -->
 
@@ -365,6 +370,57 @@ for buf in tbl.scan().to_arrow_batch_reader():
     print(f"Buffer contains {len(buf)} rows")
 ```
 
+### Write API modes: `Table` and `Transaction`
+
+Every write operation is available through two APIs.
+
+The **`Table` API** exposes each operation directly on the table object: `tbl.append(...)`, `tbl.overwrite(...)`, `tbl.delete(...)`, `tbl.dynamic_partition_overwrite(...)` and `tbl.upsert(...)`. Each call opens a transaction, applies the operation, and commits atomically. This is the simplest mode and the right default when you only need a single write.
+
+The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together to readers of the current table state. On failure, none of the operations become visible.
+
+```python
+with tbl.transaction() as txn:
+    txn.delete(delete_filter="city == 'Paris'")
+    txn.append(df_new_cities)
+    # both changes commit together when the block exits
+```
+
+A transaction can also combine data and metadata changes, for example evolving the schema and writing in the same commit:
+
+```python
+from pyiceberg.types import LongType
+
+with tbl.transaction() as txn:
+    with txn.update_schema() as update_schema:
+        update_schema.add_column("population", LongType())
+    txn.append(df_with_population)
+```
+
+If any statement inside the block raises, the whole transaction is discarded and the table is left untouched. The examples in the rest of this section use the `Table` API for brevity; each one has an equivalent method on the transaction object.
+
+#### Multiple snapshots in one commit
+
+A single atomic commit can publish multiple snapshots. A delete that drops an entire data file and rewrites another can publish a `delete` snapshot followed by an `overwrite` snapshot. An upsert that updates and inserts rows can also publish multiple snapshots. The commit advances the table's current snapshot directly to the final one. After the commit, readers can still query an intermediate snapshot by ID while it remains in table metadata.
+
+This example creates a new table in an existing `default` namespace and appends two batches separately. The delete drops the file with `[1, 2]` and rewrites the file with `[2, 3]` to keep `[3]`.
+
+```python
+import pyarrow as pa
+
+first = pa.table({"id": [1, 2]})
+example = catalog.create_table("default.delete_example", schema=first.schema)
+example.append(first)
+example.append(pa.table({"id": [2, 3]}))
+
+snapshot_count = len(example.snapshots())
+example.delete("id < 3")
+delete_snapshot, overwrite_snapshot = example.snapshots()[snapshot_count:]
+
+assert example.current_snapshot() == overwrite_snapshot
+assert example.scan().to_arrow()["id"].to_pylist() == [3]
+assert example.scan(snapshot_id=delete_snapshot.snapshot_id).to_arrow()["id"].to_pylist() == [2, 3]
+```
+
 ### Streaming writes from a `RecordBatchReader`
 
 `tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and microbatches it into Parquet files of approximately `write.target-file-size-bytes` (default 512 MiB), keeping memory usage bounded by the target size. All files are committed in a single snapshot.
@@ -386,6 +442,8 @@ df = pa.Table.from_pylist(
 tbl.append(df)
 ```
 
+### Delete
+
 You can delete some of the data from the table by calling `tbl.delete()` with a desired `delete_filter`. This will use the Iceberg metadata to only open up the Parquet files that contain relevant information.
 
 ```python
@@ -406,6 +464,27 @@ long: [[4.896029,-122.431297,6.0989],[6.56667]]
 ```
 
 In the case of `tbl.delete(delete_filter="city == 'Groningen'")`, the whole Parquet file will be dropped without checking it contents, since from the Iceberg metadata PyIceberg can derive that all the content in the file matches the predicate.
+
+### Arrow PyCapsule interface
+
+<!-- markdown-link-check-disable-next-line -->
+`tbl.append()` and `tbl.overwrite()` accept any object that implements the [Arrow PyCapsule stream interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`), so a dataframe from a library such as Polars can be written without converting it to PyArrow first:
+
+```python
+import polars as pl
+
+tbl.append(pl.DataFrame({"city": ["Groningen"], "lat": [53.21917], "long": [6.56667]}))
+```
+
+Such an object is streamed into an unpartitioned table, and read into memory as a `pa.Table` for a partitioned one.
+
+The stream's schema must match the table's, including nullability. Polars exports every column as optional, so a Polars dataframe cannot be written to a table with required fields.
+
+Scans implement the same interface, so any Arrow consumer can read one directly:
+
+```python
+df = pl.DataFrame(tbl.scan(row_filter="lat > 50"))
+```
 
 ### Partial overwrites
 
@@ -895,6 +974,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -985,6 +1070,7 @@ split_offsets: list<item: int64>
 equality_ids: list<item: int32>
   child 0, item: int32
 sort_order_id: int32
+first_row_id: int64
 readable_metrics: struct<city: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: large_string, upper_bound: large_string> not null, lat: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: double, upper_bound: double> not null, long: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: double, upper_bound: double> not null>
   child 0, city: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: string, upper_bound: string> not null
       child 0, column_size: int64
@@ -1024,6 +1110,7 @@ key_metadata: [[0100,0100]]
 split_offsets:[[[],[]]]
 equality_ids:[[[],[]]]
 sort_order_id:[[[],[]]]
+first_row_id:[[null,null]]
 readable_metrics: [
   -- is_valid: all not null
   -- child 0 type: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: large_string, upper_bound: large_string>
@@ -1087,7 +1174,7 @@ Expert Iceberg users may choose to commit existing parquet files to the Iceberg 
     - **Files without field IDs**: When field IDs are absent, the table must have a [Name Mapping](https://iceberg.apache.org/spec/?h=name+mapping#name-mapping-serialization) to map field names to Iceberg field IDs. `add_files` will automatically create a Name Mapping based on the table's current schema if one doesn't already exist.
 
 !!! note "Partitions"
-    `add_files` only requires the client to read the existing parquet files' metadata footer to infer the partition value of each file. This implementation also supports adding files to Iceberg tables with partition transforms like `MonthTransform`, and `TruncateTransform` which preserve the order of the values after the transformation (Any Transform that has the `preserves_order` property set to True is supported). Please note that if the column statistics of the `PartitionField`'s source column are not present in the parquet metadata, the partition value is inferred as `None`.
+    `add_files` only requires the client to read the existing parquet files' metadata footer to infer the partition value of each file. This implementation also supports adding files to Iceberg tables with partition transforms like `MonthTransform`, and `TruncateTransform` which preserve the order of the values after the transformation (Any Transform that has the `preserves_order` property set to True is supported). Please note that if the column statistics of the `PartitionField`'s source column are not present in the parquet metadata, the partition value is inferred as `None`. For identity partitions whose source column is not present in the file, the partition value is inferred from a Hive-style `key=value` directory in the file path instead.
 
 !!! warning "Maintenance Operations"
     Because `add_files` commits the existing parquet files to the Iceberg Table as any other data file, destructive maintenance operations like expiring snapshots will remove them.
@@ -1153,6 +1240,33 @@ assert tbl.name_mapping() is not None
 # Verify that the snapshot property was set correctly
 assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 ```
+
+## Delete Files
+
+Data files can be removed from the current snapshot by path without rewriting the remaining files. Every path must reference a live data file in the target branch.
+
+| Parameter               | Required? | Type           | Description                                                             |
+| ----------------------- | --------- | -------------- | ----------------------------------------------------------------------- |
+| `file_paths`            | ✔️      | List[str]      | The full paths of the data files to remove                              |
+| `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
+| `branch`                |           | str            | Branch to remove the files from. Defaults to `main`                     |
+
+### Removing files by path
+
+```python
+# Assume an existing Iceberg table object `tbl`
+
+file_paths = [
+    "s3a://warehouse/default/existing-1.parquet",
+]
+
+tbl.delete_files(file_paths=file_paths)
+
+# The files are no longer part of the current snapshot and their rows are not scanned
+```
+
+!!! note "Concurrent changes"
+    A concurrent append is retried against the new snapshot with the same files. If a listed file was removed concurrently, the commit fails with a `ValidationException`; reload the table and retry.
 
 ## Schema evolution
 
@@ -1451,6 +1565,15 @@ table.manage_snapshots().create_tag(
 ).commit()
 ```
 
+Replace an existing tag to point to another snapshot. The max reference age is preserved:
+
+```python
+table.manage_snapshots().replace_tag(
+    tag_name="v1.0.0",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing tag:
 
 ```python
@@ -1480,11 +1603,58 @@ table.manage_snapshots().create_branch(
 ).commit()
 ```
 
+Replace an existing branch to point to another snapshot. The retention settings are preserved:
+
+```python
+table.manage_snapshots().replace_branch(
+    branch_name="dev",
+    snapshot_id=new_snapshot_id
+).commit()
+```
+
 Remove an existing branch:
 
 ```python
 table.manage_snapshots().remove_branch("dev").commit()
 ```
+
+Rename an existing branch, keeping its snapshot and retention policies (`main` cannot be renamed):
+
+```python
+table.manage_snapshots().rename_branch("dev", "staging").commit()
+```
+
+Set the maximum age of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_max_snapshot_age_ms("dev", 259200000).commit()
+```
+
+Set the minimum number of snapshots to keep for a branch, preserving its other retention policies:
+
+```python
+table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
+```
+
+Set the maximum age of a branch or tag, preserving its other settings:
+
+```python
+table.manage_snapshots().set_max_ref_age_ms("dev", 259200000).commit()
+```
+
+#### Scanning a branch or tag
+
+Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
+
+```python
+# Scan the latest snapshot of the dev branch
+table.scan().use_ref("dev").to_arrow()
+
+# Scan the snapshot a tag points to
+table.scan().use_ref("v1.0.0").to_arrow()
+```
+
+Scanning an unknown ref raises a `ValueError`, and so does calling `use_ref` when the scan already has a snapshot id set, for example `table.scan(snapshot_id=...).use_ref("dev")`.
 
 #### Fast-forwarding a branch
 
@@ -1575,8 +1745,7 @@ table.append(new_rows, branch="audit")
 
 # 2. AUDIT — scan the audit branch and run whatever validation your data-quality contract requires.
 #    Nothing on `main` has changed yet, so readers of `main` still see the pre-write state.
-audit_snapshot_id = table.refs()["audit"].snapshot_id
-audit_data = table.scan(snapshot_id=audit_snapshot_id).to_arrow()
+audit_data = table.scan().use_ref("audit").to_arrow()
 
 assert audit_data.num_rows > 0, "audit branch is empty"
 assert pc.all(pc.greater(audit_data["amount"], 0)).as_py(), \
@@ -1596,7 +1765,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -1730,6 +1899,14 @@ sql_representation = view.sql_for("spark")
 print(sql_representation.sql)
 ```
 
+With the REST catalog, pass `referenced_by` when loading a table or view through a view, so the server can authorize access through the view. List the views outermost first:
+
+```python
+table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
+```
+
+Refreshing the returned table does not resend `referenced_by`; load it again instead.
+
 ## Check if a view exists
 
 To check whether the `some_view` view exists:
@@ -1787,6 +1964,30 @@ with table.update_statistics() as update:
     update.set_statistics(statistics_file)
     update.remove_statistics(snapshot_id2)
 ```
+
+## Table Partition Statistics Management
+
+Manage partition statistics files with operations through the `Table` API:
+
+```python
+# Setting a file for a snapshot replaces the file already set for that snapshot
+table.update_partition_statistics().set_partition_statistics(
+    snapshot_id=snapshot_id, statistics_path="s3://bucket/partition-stats.parquet", file_size_in_bytes=1024
+).commit()
+table.update_partition_statistics().remove_partition_statistics(snapshot_id).commit()
+```
+
+You can also use context managers to make more changes:
+
+```python
+with table.update_partition_statistics() as update:
+    update.set_partition_statistics(
+        snapshot_id=snapshot_id, statistics_path="s3://bucket/partition-stats.parquet", file_size_in_bytes=1024
+    )
+    update.remove_partition_statistics(snapshot_id)
+```
+
+Within one update, sets are applied before removals, as in Java, so a removal wins over a set for the same snapshot regardless of the order of the calls. Removing partition statistics for a snapshot that has no file is a no-op.
 
 ## Query the data
 
@@ -2227,69 +2428,6 @@ shape: (11, 4)
 │ 20        ┆ 565         ┆ Unable to download invoice ┆ 2022-04-17 08:29:20 │
 │ 21        ┆ 566         ┆ Incorrect billing amount   ┆ 2022-04-17 10:53:20 │
 └───────────┴─────────────┴────────────────────────────┴─────────────────────┘
-```
-
-### Apache DataFusion
-
-PyIceberg integrates with [Apache DataFusion](https://datafusion.apache.org/) through the Custom Table Provider interface ([FFI_TableProvider](https://datafusion.apache.org/python/user-guide/io/table_provider.html)) exposed through `iceberg-rust`.
-
-<!-- prettier-ignore-start -->
-
-!!! note "Requirements"
-    This requires [`datafusion` and `pyiceberg-core` to be installed](index.md).
-
-<!-- prettier-ignore-end -->
-
-<!-- markdownlint-disable MD046 -- Allowing indented multi-line formatting in admonition-->
-
-!!! warning "Experimental Feature"
-    The DataFusion integration is considered **experimental**.
-
-    The integration has a few caveats:
-
-    - Only works with `datafusion == 53`, aligns with the version used in `pyiceberg-core`
-    - Depends directly on `iceberg-rust` instead of PyIceberg's implementation
-    - Has limited features compared to the full PyIceberg API
-
-    The integration will improve as both DataFusion and `iceberg-rust` matures.
-
-<!-- markdownlint-enable MD046 -->
-
-PyIceberg tables can be registered directly with DataFusion's SessionContext using the table provider interface.
-
-```python
-from datafusion import SessionContext
-from pyiceberg.catalog import load_catalog
-import pyarrow as pa
-
-# Load catalog and create/load a table
-catalog = load_catalog("catalog", type="in-memory")
-catalog.create_namespace_if_not_exists("default")
-
-# Create some sample data
-data = pa.table({"x": [1, 2, 3], "y": [4, 5, 6]})
-iceberg_table = catalog.create_table("default.test", schema=data.schema)
-iceberg_table.append(data)
-
-# Register the table with DataFusion
-ctx = SessionContext()
-ctx.register_table("test", iceberg_table)
-
-# Query the table using DataFusion SQL
-ctx.table("test").show()
-```
-
-This will output:
-
-```python
-DataFrame()
-+---+---+
-| x | y |
-+---+---+
-| 1 | 4 |
-| 2 | 5 |
-| 3 | 6 |
-+---+---+
 ```
 
 ## Type mapping

@@ -77,7 +77,7 @@ def test_error_handler_overrides_default_mapping() -> None:
     body = _error_body("Table does not exist: ns.tbl", "NoSuchTableException", 404)
     exc = _make_http_error(404, body=body)
 
-    with pytest.raises(NoSuchTableError, match="NoSuchTableException: Table does not exist: ns.tbl"):
+    with pytest.raises(NoSuchTableError, match=r"NoSuchTableException: Table does not exist: ns.tbl"):
         _handle_non_200_response(exc, {404: NoSuchTableError})
 
 
@@ -106,7 +106,8 @@ def test_empty_body_bypasses_pydantic() -> None:
 
 def test_empty_body_falls_back_to_http_status_phrase() -> None:
     exc = _make_http_error(503, body="")
-    exc.response.reason = None
+    assert exc.response is not None
+    exc.response.reason = None  # ty: ignore[invalid-assignment]
 
     with pytest.raises(ServiceUnavailableError, match="ServiceUnavailableError: RestError: Service Unavailable"):
         _handle_non_200_response(exc, {})
@@ -143,7 +144,7 @@ def test_oauth_error_without_description() -> None:
     body = json.dumps({"error": "invalid_grant"})
     exc = _make_http_error(401, body=body)
 
-    with pytest.raises(OAuthError, match="^invalid_grant$"):
+    with pytest.raises(OAuthError, match=r"^invalid_grant$"):
         _handle_non_200_response(exc, {401: OAuthError})
 
 

@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from functools import cached_property, singledispatch
 from typing import Annotated, Any, Generic, TypeVar
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, unquote
 
 from pydantic import (
     BeforeValidator,
@@ -49,7 +49,9 @@ from pyiceberg.transforms import (
 )
 from pyiceberg.typedef import IcebergBaseModel, Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
+    FixedType,
     IcebergType,
     NestedField,
     PrimitiveType,
@@ -66,6 +68,11 @@ from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, datetime_
 
 INITIAL_PARTITION_SPEC_ID = 0
 PARTITION_FIELD_ID_START: int = 1000
+
+
+def _url_encode(value: str) -> str:
+    # Unlike quote_plus, java.net.URLEncoder leaves "*" as is and escapes "~"
+    return quote_plus(value, safe="*").replace("~", "%7E")
 
 
 class PartitionField(IcebergBaseModel):
@@ -110,17 +117,16 @@ class PartitionField(IcebergBaseModel):
     @model_validator(mode="before")
     @classmethod
     def map_source_ids_onto_source_id(cls, data: Any) -> Any:
-        if isinstance(data, dict):
-            if "source-ids" in data:
-                if "source-id" in data:
-                    raise ValueError("source-id and source-ids are mutually exclusive")
-                source_ids = data["source-ids"]
-                if isinstance(source_ids, list):
-                    if len(source_ids) == 0:
-                        raise ValueError("Empty source-ids is not allowed")
-                    if len(source_ids) > 1:
-                        raise ValueError("Multi argument transforms are not yet supported")
-                    data["source-id"] = source_ids[0]
+        if isinstance(data, dict) and "source-ids" in data:
+            if "source-id" in data:
+                raise ValueError("source-id and source-ids are mutually exclusive")
+            source_ids = data["source-ids"]
+            if isinstance(source_ids, list):
+                if len(source_ids) == 0:
+                    raise ValueError("Empty source-ids is not allowed")
+                if len(source_ids) > 1:
+                    raise ValueError("Multi argument transforms are not yet supported")
+                data["source-id"] = source_ids[0]
         return data
 
     def __str__(self) -> str:
@@ -149,7 +155,7 @@ class PartitionSpec(IcebergBaseModel):
             data["fields"] = tuple(fields)
         super().__init__(**data)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """
         Produce a boolean to return True if two objects are considered equal.
 
@@ -232,11 +238,13 @@ class PartitionSpec(IcebergBaseModel):
         schema_ids = schema._lazy_id_to_field
         for field in self.fields:
             if source_field := schema_ids.get(field.source_id):
-                result_type = field.transform.result_type(source_field.field_type)
-                nested_fields.append(NestedField(field.field_id, field.name, result_type, required=source_field.required))
+                source_type = source_field.field_type
             else:
-                # Since the source field has been drop we cannot determine the type
-                nested_fields.append(NestedField(field.field_id, field.name, UnknownType()))
+                # Source field dropped: transforms with a fixed result type still work
+                source_type = UnknownType()
+            nested_fields.append(
+                NestedField(field.field_id, field.name, field.transform.result_type(source_type), required=False)
+            )
         return StructType(*nested_fields)
 
     def partition_to_path(self, data: Record, schema: Schema) -> str:
@@ -249,11 +257,63 @@ class PartitionSpec(IcebergBaseModel):
             partition_field = self.fields[pos]
             value_str = partition_field.transform.to_human_string(field_types[pos].field_type, value=data[pos])
 
-            value_strs.append(quote_plus(value_str, safe=""))
-            field_strs.append(quote_plus(partition_field.name, safe=""))
+            value_strs.append(_url_encode(value_str))
+            field_strs.append(_url_encode(partition_field.name))
 
         path = "/".join([field_str + "=" + value_str for field_str, value_str in zip(field_strs, value_strs, strict=True)])
         return path
+
+    def _partition_from_path(self, location: str, schema: Schema) -> Record | None:
+        """Infer a partition Record from a Hive-style path (trailing key=value dirs).
+
+        Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
+        Returns None otherwise or for a non-Hive-style path, so the caller can fall back
+        to another inference strategy.
+        """
+        from pyiceberg.conversions import partition_to_py
+
+        if self.is_unpartitioned():
+            return None
+
+        for field in self.fields:
+            if not isinstance(field.transform, IdentityTransform):
+                return None
+            source_field = schema.find_field(field.source_id)
+            if isinstance(source_field.field_type, (FixedType, BinaryType)):
+                # base64-encoded in the path, not decodable back to bytes
+                return None
+
+        segments = [segment for segment in location.split("/") if segment]
+
+        partition_size = len(self.fields)
+        partition_end_index_exclusive = len(segments) - 1  # exclude the file name
+        partition_start_index = partition_end_index_exclusive - partition_size
+        if partition_start_index < 0:
+            return None
+
+        partition_segments = segments[partition_start_index:partition_end_index_exclusive]
+        if not all("=" in segment for segment in partition_segments):
+            return None
+
+        partition_type = self.partition_type(schema)
+        field_types = partition_type.fields
+
+        values = []
+        for partition_field, segment, field_type in zip(self.fields, partition_segments, field_types, strict=True):
+            key, _, raw_value = segment.partition("=")
+            key = unquote(key)
+            if key.lower() != partition_field.name.lower():
+                return None
+
+            value_str = unquote(raw_value)
+            try:
+                value = partition_to_py(field_type.field_type, value_str) if value_str else None
+            except (ValueError, ArithmeticError):
+                # e.g. calendar strings for date/time types are not supported yet
+                return None
+            values.append(value)
+
+        return Record(*values)
 
     def check_compatible(self, schema: Schema, allow_missing_fields: bool = False) -> None:
         # if the underlying field is dropped, we cannot check they are compatible -- continue
@@ -300,6 +360,14 @@ def validate_partition_name(
     partition_names: set[str],
 ) -> None:
     """Validate that a partition field name doesn't conflict with schema field names."""
+    if not field_name:
+        raise ValueError("Undefined name")
+    if field_name in partition_names:
+        raise ValueError(f"Partition name has to be unique: {field_name}")
+    if schema.find_column_name(source_id) is None:
+        # No conflict if the source column was dropped: the field belongs to a historical spec or is a v1 void field
+        return
+
     try:
         schema_field = schema.find_field(field_name)
     except ValueError:
@@ -311,14 +379,11 @@ def validate_partition_name(
             raise ValueError(f"Cannot create identity partition sourced from different field in schema: {field_name}")
     else:
         raise ValueError(f"Cannot create partition with a name that exists in schema: {field_name}")
-    if not field_name:
-        raise ValueError("Undefined name")
-    if field_name in partition_names:
-        raise ValueError(f"Partition name has to be unique: {field_name}")
 
 
 def assign_fresh_partition_spec_ids(spec: PartitionSpec, old_schema: Schema, fresh_schema: Schema) -> PartitionSpec:
     partition_fields = []
+    partition_names: set[str] = set()
     for pos, field in enumerate(spec.fields):
         original_column_name = old_schema.find_column_name(field.source_id)
         if original_column_name is None:
@@ -327,7 +392,8 @@ def assign_fresh_partition_spec_ids(spec: PartitionSpec, old_schema: Schema, fre
         if fresh_field is None:
             raise ValueError(f"Could not find field in fresh schema: {original_column_name}")
 
-        validate_partition_name(field.name, field.transform, fresh_field.field_id, fresh_schema, set())
+        validate_partition_name(field.name, field.transform, fresh_field.field_id, fresh_schema, partition_names)
+        partition_names.add(field.name)
 
         partition_fields.append(
             PartitionField(
@@ -343,7 +409,7 @@ def assign_fresh_partition_spec_ids(spec: PartitionSpec, old_schema: Schema, fre
 T = TypeVar("T")
 
 
-class PartitionSpecVisitor(Generic[T], ABC):
+class PartitionSpecVisitor(ABC, Generic[T]):
     @abstractmethod
     def identity(self, field_id: int, source_name: str, source_id: int) -> T:
         """Visit identity partition field."""
@@ -463,13 +529,9 @@ class PartitionKey:
     def partition(self) -> Record:  # partition key transformed with iceberg internal representation as input
         iceberg_typed_key_values = []
         for raw_partition_field_value in self.field_values:
-            partition_fields = self.partition_spec.source_id_to_fields_map[raw_partition_field_value.field.source_id]
-            if len(partition_fields) != 1:
-                raise ValueError(f"Cannot have redundant partitions: {partition_fields}")
-            partition_field = partition_fields[0]
             iceberg_typed_key_values.append(
                 partition_record_value(
-                    partition_field=partition_field,
+                    partition_field=raw_partition_field_value.field,
                     value=raw_partition_field_value.value,
                     schema=self.schema,
                 )
@@ -485,7 +547,7 @@ def partition_record_value(partition_field: PartitionField, value: Any, schema: 
     Return the Partition Record representation of the value.
 
     The value is first converted to internal partition representation.
-    For example, UUID is converted to bytes[16], DateType to days since epoch, etc.
+    For example, UUID values become uuid.UUID, and DateType values become days since epoch.
 
     Then the corresponding PartitionField's transform is applied to return
     the final partition record value.
@@ -496,7 +558,7 @@ def partition_record_value(partition_field: PartitionField, value: Any, schema: 
 
 @singledispatch
 def _to_partition_representation(type: IcebergType, value: Any) -> Any:
-    """Strip the logical type into the physical type.
+    """Return the internal partition representation of a value.
 
     It can be that the value is already transformed into its physical type,
     in this case it will return the original value. Keep in mind that the
@@ -546,18 +608,25 @@ def _(type: IcebergType, value: int | date | None) -> int | None:
 
 
 @_to_partition_representation.register(TimeType)
-def _(type: IcebergType, value: time | None) -> int | None:
-    return time_to_micros(value) if value is not None else None
+def _(type: IcebergType, value: int | time | None) -> int | None:
+    if value is None:
+        return None
+    elif isinstance(value, int):
+        return value
+    elif isinstance(value, time):
+        return time_to_micros(value)
+    else:
+        raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(UUIDType)
-def _(type: IcebergType, value: uuid.UUID | int | bytes | None) -> bytes | int | None:
+def _(type: IcebergType, value: uuid.UUID | int | bytes | None) -> uuid.UUID | int | None:
     if value is None:
         return None
     elif isinstance(value, bytes):
-        return value  # IdentityTransform
+        return uuid.UUID(bytes=value)  # IdentityTransform
     elif isinstance(value, uuid.UUID):
-        return value.bytes  # IdentityTransform
+        return value  # IdentityTransform
     elif isinstance(value, int):
         return value  # BucketTransform
     else:

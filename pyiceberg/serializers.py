@@ -27,12 +27,17 @@ from pyiceberg.typedef import UTF8
 from pyiceberg.utils.config import Config
 
 GZIP = "gzip"
+NONE = "none"
+
+# Suffix before ".metadata.json" for each write.metadata.compression-codec value
+METADATA_FILE_EXTENSIONS = {NONE: "", GZIP: ".gz"}
 
 
 class Compressor(ABC):
     @staticmethod
     def get_compressor(location: str) -> Compressor:
-        return GzipCompressor() if location.endswith(".gz.metadata.json") else NOOP_COMPRESSOR
+        # ".metadata.json.gz" is the legacy name, still readable like Java's TableMetadataParser
+        return GzipCompressor() if location.endswith((".gz.metadata.json", ".metadata.json.gz")) else NOOP_COMPRESSOR
 
     @abstractmethod
     def stream_decompressor(self, inp: InputStream) -> InputStream:

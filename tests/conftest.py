@@ -138,11 +138,11 @@ def _isolate_pyiceberg_config() -> None:
     Without this, tests will attempt to resolve a local ~/.pyiceberg.yaml while running pytest.
     This replaces the global catalog config once at session start with an env-only config.
     """
-    import pyiceberg.catalog as _catalog_module
-    from pyiceberg.utils.config import Config
+    from pyiceberg.utils.config import Config, get_env_config
 
+    get_env_config.cache_clear()
     with mock.patch.object(Config, "_from_configuration_files", return_value=None):
-        _catalog_module._ENV_CONFIG = Config()
+        _ = get_env_config().config
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -852,7 +852,7 @@ def example_table_metadata_v2_with_extensive_snapshots() -> dict[str, Any]:
         "format-version": 2,
         "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
         "location": "s3://bucket/test/location",
-        "last-sequence-number": 34,
+        "last-sequence-number": 1999,
         "last-updated-ms": 1602638573590,
         "last-column-id": 3,
         "current-schema-id": 1,
@@ -972,7 +972,7 @@ EXAMPLE_TABLE_METADATA_V3: dict[str, Any] = {
                 {"id": 1, "name": "x", "required": True, "type": "long"},
                 {"id": 2, "name": "y", "required": True, "type": "long", "doc": "comment"},
                 {"id": 3, "name": "z", "required": True, "type": "long"},
-                {"id": 4, "name": "u", "required": True, "type": "unknown"},
+                {"id": 4, "name": "u", "required": False, "type": "unknown"},
                 {"id": 5, "name": "ns", "required": True, "type": "timestamp_ns"},
                 {"id": 6, "name": "nstz", "required": True, "type": "timestamptz_ns"},
             ],
@@ -2488,7 +2488,7 @@ UNIFIED_AWS_SESSION_PROPERTIES = {
 
 
 @pytest.fixture(name="_bucket_initialize")
-def fixture_s3_bucket(_s3) -> None:  # type: ignore
+def fixture_s3_bucket(_s3: Any) -> None:
     _s3.create_bucket(Bucket=BUCKET_NAME)
 
 
@@ -2649,6 +2649,79 @@ def table_v3(example_table_metadata_v3: dict[str, Any]) -> Table:
         metadata_location=f"{table_metadata.location}/uuid.metadata.json",
         io=load_file_io(),
         catalog=NoopCatalog("NoopCatalog"),
+    )
+
+
+@pytest.fixture
+def example_table_metadata_v3_encrypted() -> dict[str, Any]:
+    """Metadata of an encrypted table written by iceberg-rust, whose manifest list is in tests/table/encryption."""
+    manifest_list = Path(__file__).parent / "table" / "encryption" / "manifest-list-v3-encrypted.avro"
+    return {
+        "format-version": 3,
+        "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+        "location": "memory:///table",
+        "last-sequence-number": 0,
+        "last-updated-ms": 1602638573590,
+        "last-column-id": 1,
+        "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "x", "required": True, "type": "long"}]}],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 1000,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {"encryption.key-id": "master-1"},
+        "current-snapshot-id": 1,
+        "snapshots": [
+            {
+                "snapshot-id": 1,
+                "sequence-number": 0,
+                "timestamp-ms": 0,
+                "manifest-list": str(manifest_list),
+                "summary": {"operation": "append"},
+                "schema-id": 0,
+                "key-id": "1fb95f04-7f98-4b1f-a08f-e810cfb907ff",
+            }
+        ],
+        "encryption-keys": [
+            {
+                "key-id": "5b29941b-b3b4-4d57-8758-a9d1bf340b39",
+                "encrypted-key-metadata": "WVMIPwafypGJRgXOICFKcL+m8K4B40gEIJFsgC7rlitqN9PUpDeT19OZPs8=",
+                "encrypted-by-id": "master-1",
+                "properties": {"KEY_TIMESTAMP": "1781172301703"},
+            },
+            {
+                "key-id": "1fb95f04-7f98-4b1f-a08f-e810cfb907ff",
+                "encrypted-key-metadata": (
+                    "XcrqLxxyf9a7FAFXM63u3MEH8CSWqh6g1H8fJD2/6zx0EjcPzPaP/5AtRpO2s6p2isV8s7a4m77zj+GIqNmIpbA2Xw=="
+                ),
+                "encrypted-by-id": "5b29941b-b3b4-4d57-8758-a9d1bf340b39",
+            },
+        ],
+        "snapshot-log": [{"snapshot-id": 1, "timestamp-ms": 0}],
+        "metadata-log": [],
+        "refs": {"main": {"snapshot-id": 1, "type": "branch"}},
+        "next-row-id": 0,
+    }
+
+
+@pytest.fixture
+def table_v3_encrypted(example_table_metadata_v3_encrypted: dict[str, Any]) -> Table:
+    from pyiceberg.catalog.noop import NoopCatalog
+    from pyiceberg.encryption.ciphers import SecureKey
+    from tests.encryption.memory_kms import MemoryKeyManagementClient
+
+    kms = MemoryKeyManagementClient()
+    kms.add_master_key("master-1", SecureKey(bytes(range(16))))
+
+    table_metadata = TableMetadataV3(**example_table_metadata_v3_encrypted)
+    return Table(
+        identifier=("database", "table"),
+        metadata=table_metadata,
+        metadata_location=f"{table_metadata.location}/uuid.metadata.json",
+        io=load_file_io(),
+        catalog=NoopCatalog("NoopCatalog"),
+        kms_client=kms,
     )
 
 
@@ -3127,9 +3200,8 @@ def ray_session() -> Generator[Any, None, None]:
     """Fixture to manage Ray initialization and shutdown for tests."""
     import ray
 
-    ray.init(
-        ignore_reinit_error=True,
-    )
+    # Ray's automatic CPU detection can leave the cgroup CPU quota file unclosed.
+    ray.init(num_cpus=2, ignore_reinit_error=True)
     yield ray
     ray.shutdown()
 
@@ -3184,6 +3256,7 @@ def catalog(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[Catalog
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(params=list(_CATALOG_FACTORIES.keys()))
@@ -3196,6 +3269,7 @@ def catalog_with_warehouse(
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(name="random_table_identifier")

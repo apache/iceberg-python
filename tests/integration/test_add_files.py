@@ -22,6 +22,7 @@ import re
 import threading
 from collections.abc import Iterator
 from datetime import date
+from pathlib import Path
 from unittest import mock
 
 import pyarrow as pa
@@ -212,7 +213,7 @@ def test_add_files_to_unpartitioned_table_raises_file_not_found(
 
     # add the parquet files as data files
     with pytest.raises(FileNotFoundError):
-        tbl.add_files(file_paths=file_paths + ["s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
+        tbl.add_files(file_paths=[*file_paths, "s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
 
 
 @pytest.mark.integration
@@ -553,7 +554,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
     identifier = f"default.table_schema_mismatch_fails_v{format_version}"
 
     tbl = _create_table(session_catalog, identifier, format_version)
-    WRONG_SCHEMA = pa.schema(
+    wrong_schema = pa.schema(
         [
             ("foo", pa.bool_()),
             ("bar", pa.string()),
@@ -565,7 +566,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
     # write parquet files
     fo = tbl.io.new_output(file_path)
     with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=WRONG_SCHEMA) as writer:
+        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
             writer.write_table(
                 pa.Table.from_pylist(
                     [
@@ -582,7 +583,7 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
                             "qux": date(2024, 3, 7),
                         },
                     ],
-                    schema=WRONG_SCHEMA,
+                    schema=wrong_schema,
                 )
             )
 
@@ -612,7 +613,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
 
     # All fields are renamed and reordered but have matching field IDs, so they should be compatible
     # except for 'baz' which has the wrong type
-    WRONG_SCHEMA = pa.schema(
+    wrong_schema = pa.schema(
         [
             pa.field("qux_", pa.date32(), metadata={"PARQUET:field_id": "4"}),
             pa.field("baz_", pa.string(), metadata={"PARQUET:field_id": "3"}),  # Wrong type: should be int32
@@ -624,7 +625,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
     # write parquet files
     fo = tbl.io.new_output(file_path)
     with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=WRONG_SCHEMA) as writer:
+        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
             writer.write_table(
                 pa.Table.from_pylist(
                     [
@@ -641,7 +642,7 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
                             "foo_": True,
                         },
                     ],
-                    schema=WRONG_SCHEMA,
+                    schema=wrong_schema,
                 )
             )
 
@@ -1010,6 +1011,78 @@ def test_add_files_hour_transform(session_catalog: Catalog) -> None:
 
 
 @pytest.mark.integration
+def test_add_files_infers_partition_from_hive_style_path(
+    spark: SparkSession, session_catalog: Catalog, format_version: int
+) -> None:
+    identifier = f"default.partitioned_table_hive_style_path_v{format_version}"
+
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=4, field_id=1000, transform=IdentityTransform(), name="baz"),
+        spec_id=0,
+    )
+
+    tbl = _create_table(session_catalog, identifier, format_version, partition_spec)
+
+    # The files do not contain the partition column, so the value can only come from the path.
+    file_schema = pa.schema([field for field in ARROW_SCHEMA if field.name != "baz"])
+    file_paths = [
+        f"s3://warehouse/default/partitioned_table_hive_style_path/v{format_version}/baz=123/test-{i}.parquet" for i in range(2)
+    ]
+    for file_path in file_paths:
+        fo = tbl.io.new_output(file_path)
+        with fo.create(overwrite=True) as fos:
+            with pq.ParquetWriter(fos, schema=file_schema) as writer:
+                writer.write_table(
+                    pa.Table.from_pylist(
+                        [{"foo": True, "bar": "bar_string", "qux": date(2024, 3, 7)}],
+                        schema=file_schema,
+                    )
+                )
+
+    tbl.add_files(file_paths=file_paths)
+
+    partition_rows = spark.sql(f"SELECT partition, record_count, file_count FROM {identifier}.partitions").collect()
+    assert [row.record_count for row in partition_rows] == [2]
+    assert [row.file_count for row in partition_rows] == [2]
+    assert [row.partition.baz for row in partition_rows] == [123]
+
+    assert len(tbl.scan(row_filter="baz == 123").to_arrow()) == 2, "Expected 2 rows"
+
+
+@pytest.mark.integration
+def test_add_files_prefers_file_stats_over_hive_style_path(
+    spark: SparkSession, session_catalog: Catalog, format_version: int
+) -> None:
+    identifier = f"default.partitioned_table_stats_over_hive_style_path_v{format_version}"
+
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="bar"),
+        spec_id=0,
+    )
+
+    tbl = _create_table(session_catalog, identifier, format_version, partition_spec)
+
+    # The files contain the partition column, so the stats win over the path.
+    base_path = f"s3://warehouse/default/partitioned_table_stats_over_hive_style_path/v{format_version}"
+    files = {f"{base_path}/bar=null/test-0.parquet": None, f"{base_path}/bar=other/test-1.parquet": "bar_string"}
+    for file_path, bar in files.items():
+        fo = tbl.io.new_output(file_path)
+        with fo.create(overwrite=True) as fos:
+            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+                writer.write_table(
+                    pa.Table.from_pylist(
+                        [{"foo": True, "bar": bar, "baz": 123, "qux": date(2024, 3, 7)}],
+                        schema=ARROW_SCHEMA,
+                    )
+                )
+
+    tbl.add_files(file_paths=list(files))
+
+    partition_rows = spark.sql(f"SELECT partition FROM {identifier}.partitions").collect()
+    assert {row.partition.bar for row in partition_rows} == {None, "bar_string"}
+
+
+@pytest.mark.integration
 def test_add_files_to_branch(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = f"default.test_add_files_branch_v{format_version}"
     branch = "branch1"
@@ -1040,3 +1113,60 @@ def test_add_files_to_branch(spark: SparkSession, session_catalog: Catalog, form
 
     for col in branch_df.columns:
         assert branch_df.filter(branch_df[col].isNotNull()).count() == 6, "Expected all 6 rows to be non-null"
+
+
+def _create_table_with_branch(catalog: Catalog, branch: str) -> Table:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table("default.test_add_files_branch_duplicate", schema=TABLE_SCHEMA)
+    tbl.append(ARROW_TABLE)
+    assert tbl.metadata.current_snapshot_id is not None
+    tbl.manage_snapshots().create_branch(snapshot_id=tbl.metadata.current_snapshot_id, branch_name=branch).commit()
+    return tbl
+
+
+@pytest.mark.integration
+def test_add_files_to_branch_rejects_file_already_referenced_by_branch(catalog: Catalog, tmp_path: Path) -> None:
+    branch = "branch1"
+    tbl = _create_table_with_branch(catalog, branch)
+    file_path = f"file://{tmp_path}/duplicate.parquet"
+    _write_parquet(tbl.io, file_path, ARROW_SCHEMA, ARROW_TABLE)
+
+    tbl.add_files(file_paths=[file_path], branch=branch)
+    with pytest.raises(ValueError, match="already referenced by table"):
+        tbl.add_files(file_paths=[file_path], branch=branch)
+
+    # the branch holds the row from main and the row from the file, each exactly once
+    branch_rows = tbl.scan(snapshot_id=tbl.metadata.refs[branch].snapshot_id).to_arrow().to_pylist()
+    assert branch_rows == ARROW_TABLE.to_pylist() * 2
+
+
+@pytest.mark.integration
+def test_add_files_to_branch_rejects_file_added_earlier_in_transaction(catalog: Catalog, tmp_path: Path) -> None:
+    branch = "branch1"
+    tbl = _create_table_with_branch(catalog, branch)
+    file_path = f"file://{tmp_path}/duplicate.parquet"
+    _write_parquet(tbl.io, file_path, ARROW_SCHEMA, ARROW_TABLE)
+
+    with tbl.transaction() as tx:
+        tx.add_files(file_paths=[file_path], branch=branch)
+        with pytest.raises(ValueError, match="already referenced by table"):
+            tx.add_files(file_paths=[file_path], branch=branch)
+
+    branch_rows = tbl.scan(snapshot_id=tbl.metadata.refs[branch].snapshot_id).to_arrow().to_pylist()
+    assert branch_rows == ARROW_TABLE.to_pylist() * 2
+
+
+@pytest.mark.integration
+def test_add_files_to_branch_accepts_distinct_file_with_same_rows(catalog: Catalog, tmp_path: Path) -> None:
+    branch = "branch1"
+    tbl = _create_table_with_branch(catalog, branch)
+    first_path = f"file://{tmp_path}/first.parquet"
+    second_path = f"file://{tmp_path}/second.parquet"
+    _write_parquet(tbl.io, first_path, ARROW_SCHEMA, ARROW_TABLE)
+    _write_parquet(tbl.io, second_path, ARROW_SCHEMA, ARROW_TABLE)
+
+    tbl.add_files(file_paths=[first_path], branch=branch)
+    tbl.add_files(file_paths=[second_path], branch=branch)
+
+    branch_rows = tbl.scan(snapshot_id=tbl.metadata.refs[branch].snapshot_id).to_arrow().to_pylist()
+    assert branch_rows == ARROW_TABLE.to_pylist() * 3

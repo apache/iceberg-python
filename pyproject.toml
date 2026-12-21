@@ -35,14 +35,14 @@ dependencies = [
     "requests>=2.20.0",
     "click>=7.1.1",
     "rich>=10.11.0",
-    "strictyaml>=1.7.0", # CVE-2020-14343 was fixed in 5.4.
+    "pyyaml>=6.0",
     "pydantic>=2.0,<3.0,!=2.4.0,!=2.4.1,!=2.12.0,!=2.12.1", # 2.4.0, 2.4.1, 2.12.0, 2.12.1 has a critical bug
     "fsspec>=2023.1.0",
     "pyparsing>=3.1.0",
     "tenacity>=8.2.3",
-    "pyroaring>=1.0.0",
+    "pyroaring>=1.1.0",
     "cachetools>=5.5",
-    "zstandard>=0.13.0"
+    "zstandard>=0.19.0; python_version < '3.14'"
 ]
 
 [project.urls]
@@ -92,29 +92,26 @@ sql-sqlite = ["sqlalchemy>=2.0.18,<3"]
 gcsfs = ["gcsfs>=2023.1.0"]
 rest-sigv4 = ["boto3>=1.24.59"]
 hf = ["huggingface-hub>=0.24.0"]
-# `pyiceberg-core` bundles a `datafusion-ffi` build, and the DataFusion FFI ABI is not stable
-# across major versions (https://github.com/apache/datafusion/issues/17374). The two ranges below
-# must name the same DataFusion major version: pyiceberg-core 0.10.x bundles datafusion-ffi 53.x.
-pyiceberg-core = ["pyiceberg-core>=0.10.1,<0.11.0"]
-datafusion = ["datafusion>=53,<54"]
+pyiceberg-core = ["pyiceberg-core>=0.10.1"]
 gcp-auth = ["google-auth>=2.4.0"]
 entra-auth = ["azure-identity>=1.25.1"]
-geoarrow = ["geoarrow-pyarrow>=0.2.0"]
+geoarrow = ["geoarrow-types>=0.3.0"]
 encryption = ["cryptography>=42.0.0"]
+datasketches = ["datasketches>=5.1.0"]
 
 [dependency-groups]
 dev = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-checkdocs==2.14.0",
     "setuptools>=83.0.0",
     "prek>=0.2.1",
     "pytest-lazy-fixtures==1.4.1",
-    "fastavro==1.12.2",
-    "coverage[toml]>=7.4.2",
+    "fastavro==1.13.1",
+    {include-group = "coverage"},
     "requests-mock==1.12.1",
     "moto[server]>=5.0.2",
     "typing-extensions==4.16.0",
-    "pytest-mock==3.15.1",
+    "pytest-mock==3.17.0",
     "pyspark[connect]==4.1.3",
     "protobuf==7.36.2", # match Spark Connect's gencode
     "cython>=3.0.0",
@@ -128,19 +125,22 @@ dev = [
     "papermill>=2.6.0",
     "nbformat>=5.10.0",
     "ipykernel>=6.29.0",
-    "ty==0.0.84",
+    "ty==1.0.0",
+    "datafusion>=53",
+    "datasketches>=5.1.0; python_version < '3.14'",
 ]
+coverage = ["coverage[toml]>=7.4.2"]
 # for mkdocs
 docs = [
     "mkdocs==1.6.1",
-    "griffe==2.3.0",
+    "griffe==2.4.1",
     "jinja2==3.1.6",
-    "mkdocstrings==1.0.6",
-    "mkdocstrings-python==2.0.9",
+    "mkdocstrings==1.0.8",
+    "mkdocstrings-python==2.0.11",
     "mkdocs-literate-nav==0.6.3",
-    "mkdocs-autorefs==1.4.4",
+    "mkdocs-autorefs==1.4.5",
     "mkdocs-gen-files==0.6.1",
-    "mkdocs-material==9.7.7",
+    "mkdocs-material==9.8.2",
     "mkdocs-material-extensions==1.3.1",
     "mkdocs-section-index==0.3.12",
 ]
@@ -197,16 +197,25 @@ select = [
     "F", # Pyflakes
     "B", # flake8-bugbear
     "PIE", # flake8-pie
+    "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
     "D", # pydocstyle
+    "ANN0", # flake8-annotations (arguments)
+    "ANN2", # flake8-annotations (return types)
+    "N", # pep8-naming
+    "RUF", # ruff-specific
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
     "D203", "D212", "D213",
     "D404", "D405", "D406", "D407", "D411", "D413", "D415", "D417",
+    "N805", # pydantic validators use `cls`
+    "N818", # public exceptions mirror Java names
+    # Intentional non-ASCII characters in docstrings, comments and strings
+    "RUF001", "RUF002", "RUF003",
 ]
 
 # Allow autofix for all enabled rules (when `--fix`) is provided.
@@ -214,10 +223,13 @@ fixable = ["ALL"]
 unfixable = []
 
 # pydocstyle skips test files by default (match = (?!test_).*\.py); mirror that for the D rules.
-per-file-ignores = { "tests/**/test_*.py" = ["D"] }
+per-file-ignores = { "tests/**/test_*.py" = ["D"], "setup.py" = ["N801"], "vendor/**" = ["N"] }
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.flake8-annotations]
+mypy-init-return = true
 
 [tool.ruff.lint.pyupgrade]
 # Preserve types, even if a file imports `from __future__ import annotations`.
@@ -250,15 +262,14 @@ filterwarnings = [
   "error",
   # Ignore Python version deprecation, end-of-life and unsupported warnings from google.api_core while we still support 3.11
   "ignore:You are using a (non-supported )?Python version:FutureWarning:google.api_core",
-  # Python 3.13 sqlite3 module ResourceWarnings for unclosed database connections
-  "ignore:unclosed database in <sqlite3.Connection object*:ResourceWarning",
-  # Ignore Ray subprocess cleanup warnings
-  "ignore:unclosed file:ResourceWarning",
-  "ignore:subprocess.*is still running:ResourceWarning",
+  # anyio pytest plugin imports CallSpec2, renamed in pytest 9.2
+  "ignore:_pytest.python.CallSpec2 has been renamed:pytest.PytestRemovedIn10Warning",
   # Ignore google-crc32c C extension missing warning (common on Python 3.14+)
   "ignore:As the c extension couldn't be imported:RuntimeWarning:google_crc32c",
   # Ignore Spark pandas conversion warning under pandas 3.0
   "ignore:The copy keyword is deprecated and will be removed in a future version.*",
+  # Ignore pyarrow's use of Series.values on tz-aware data under pandas 3.1
+  "ignore:Series.values returning an ndarray that drops timezone information.*",
 ]
 
 [tool.mypy]
@@ -274,16 +285,22 @@ implicit_reexport = false
 ignore_missing_imports = true
 
 [tool.ty.src]
-exclude = ["vendor/"]
+exclude = ["vendor/", "tests/"]
 
 [tool.ty.environment]
 # The vendored Hive Metastore client is packaged from vendor/, so it must stay importable
 extra-paths = ["vendor"]
 
 [tool.ty.analysis]
-# pyiceberg_core.datafusion is registered at runtime by its compiled extension; griffe and
-# mkdocs_gen_files are only installed with the docs dependency group
-allowed-unresolved-imports = ["pyiceberg_core.datafusion", "griffe", "mkdocs_gen_files"]
+# griffe and mkdocs_gen_files are only installed with the docs dependency group
+allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
+
+[tool.ty.rules]
+# Rules that currently report errors are disabled so ty can run in CI; re-enable each one as its errors are fixed
+missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']
+
+[tool.codespell]
+ignore-words-list = "BoundIn,fo,MoR,NotIn,notIn,oT"

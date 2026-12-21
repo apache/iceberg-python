@@ -15,8 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import gzip
 import json
+import re
+import sys
 import uuid
+import warnings
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -27,26 +31,34 @@ from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
-from pyiceberg.exceptions import CommitFailedException
+from pyiceberg.exceptions import CommitFailedException, ValidationException
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
     EqualTo,
     In,
+    IsNaN,
+    IsNull,
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
+from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import ToOutputFile
 from pyiceberg.table import (
     CommitTableRequest,
+    FileScanTask,
     StagedTable,
     StaticTable,
     Table,
     TableIdentifier,
+    TableProperties,
 )
+from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
+from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID, project_schema, split_selected_fields
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     MetadataLogEntry,
@@ -56,6 +68,7 @@ from pyiceberg.table.snapshots import (
     Summary,
 )
 from pyiceberg.table.sorting import (
+    UNSORTED_SORT_ORDER,
     NullOrder,
     SortDirection,
     SortField,
@@ -65,6 +78,7 @@ from pyiceberg.table.statistics import BlobMetadata, PartitionStatisticsFile, St
 from pyiceberg.table.update import (
     AddEncryptionKeyUpdate,
     AddPartitionSpecUpdate,
+    AddSchemaUpdate,
     AddSnapshotUpdate,
     AddSortOrderUpdate,
     AssertCreate,
@@ -83,7 +97,9 @@ from pyiceberg.table.update import (
     RemoveSnapshotRefUpdate,
     RemoveSnapshotsUpdate,
     RemoveStatisticsUpdate,
+    SetCurrentSchemaUpdate,
     SetDefaultSortOrderUpdate,
+    SetDefaultSpecUpdate,
     SetPartitionStatisticsUpdate,
     SetPropertiesUpdate,
     SetSnapshotRefUpdate,
@@ -96,7 +112,9 @@ from pyiceberg.table.update import (
 from pyiceberg.table.update.schema import UpdateSchema
 from pyiceberg.transforms import (
     BucketTransform,
+    DayTransform,
     IdentityTransform,
+    VoidTransform,
 )
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
@@ -107,6 +125,7 @@ from pyiceberg.types import (
     DoubleType,
     FixedType,
     FloatType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -120,6 +139,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
+from tests.table.test_commit_retry import commit_partition_position_delete
 
 
 def test_schema(table_v2: Table) -> None:
@@ -193,6 +213,10 @@ def test_location(table_v2: Table) -> None:
     assert table_v2.location() == "s3://bucket/test/location"
 
 
+def test_labels_default_to_empty(table_v2: Table) -> None:
+    assert table_v2.labels == Labels()
+
+
 def test_current_snapshot(table_v2: Table) -> None:
     assert table_v2.current_snapshot() == Snapshot(
         snapshot_id=3055729675574597004,
@@ -228,6 +252,34 @@ def test_snapshot_by_timestamp(table_v2: Table) -> None:
         schema_id=None,
     )
     assert table_v2.snapshot_as_of_timestamp(1515100955770, inclusive=False) is None
+
+
+def test_snapshot_by_timestamp_with_unordered_snapshot_log(table_v2: Table) -> None:
+    # Writers with slightly skewed clocks can append snapshot log entries out of timestamp order
+    first, second = table_v2.metadata.snapshot_log
+    now = second.timestamp_ms
+    log = [
+        SnapshotLogEntry(snapshot_id=second.snapshot_id, timestamp_ms=now),
+        SnapshotLogEntry(snapshot_id=first.snapshot_id, timestamp_ms=now - 10_000),
+    ]
+    table_v2.metadata = table_v2.metadata.model_copy(update={"snapshot_log": log})
+
+    latest = table_v2.snapshot_as_of_timestamp(now)
+    assert latest is not None
+    assert latest.snapshot_id == second.snapshot_id
+
+    earlier = table_v2.snapshot_as_of_timestamp(now - 5_000)
+    assert earlier is not None
+    assert earlier.snapshot_id == first.snapshot_id
+
+    assert table_v2.snapshot_as_of_timestamp(now - 10_000, inclusive=False) is None
+
+    # On equal timestamps the later entry wins
+    tied = [SnapshotLogEntry(snapshot_id=first.snapshot_id, timestamp_ms=now), log[0]]
+    table_v2.metadata = table_v2.metadata.model_copy(update={"snapshot_log": tied})
+    result = table_v2.snapshot_as_of_timestamp(now)
+    assert result is not None
+    assert result.snapshot_id == second.snapshot_id
 
 
 def test_snapshot_by_id_does_not_exist(table_v2: Table) -> None:
@@ -314,6 +366,17 @@ def test_table_scan_missing_snapshot_zero(table_v2: Table) -> None:
     assert table_v2.scan(snapshot_id=0).snapshot() is None
 
 
+def test_table_scan_plan_files_missing_snapshot(table_v2: Table) -> None:
+    # table_v2 has no snapshot with id 0, so planning raises the same error as projection() and to_arrow()
+    scan = table_v2.scan(snapshot_id=0)
+
+    with pytest.raises(ValueError, match="Snapshot not found: 0"):
+        scan.plan_files()
+
+    with pytest.raises(ValueError, match="Snapshot not found: 0"):
+        scan.count()
+
+
 @pytest.mark.parametrize("snapshot_id", [0, 3051729675574597004])
 def test_table_scan_ref_cannot_override_snapshot(table_v2: Table, snapshot_id: int) -> None:
     with pytest.raises(ValueError, match=f"Cannot override ref, already set snapshot id={snapshot_id}"):
@@ -361,6 +424,59 @@ def test_table_scan_projection_single_column_case_sensitive(table_v2: Table) -> 
     assert projection_schema.schema_id == 1
 
 
+def test_case_insensitive_operations_raise_on_case_variant_columns(catalog: Catalog) -> None:
+    """A case-insensitive lookup of ID on a table with ID and id raises, instead of acting on the id column."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "ID", LongType(), required=False), NestedField(2, "id", LongType(), required=False))
+    table = catalog.create_table("default.case_variants", schema=schema)
+    table.append(pa.table({"ID": pa.array([5, 6], pa.int64()), "id": pa.array([7, 5], pa.int64())}))
+    collision = "Cannot build lower case index: ID and id collide"
+
+    with pytest.raises(ValueError, match=collision):
+        table.delete("ID = 5", case_sensitive=False)
+    with pytest.raises(ValueError, match=collision):
+        table.scan(row_filter=EqualTo("ID", 5), case_sensitive=False).to_arrow()
+    with pytest.raises(ValueError, match=collision):
+        table.update_sort_order(case_sensitive=False).asc("ID", IdentityTransform()).commit()
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.delete_column("ID")
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.rename_column("ID", "key")
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.add_column("Id", LongType())
+    with pytest.raises(ValueError, match=collision):
+        with table.update_schema(case_sensitive=False) as update:
+            update.move_first("ID")
+
+    reloaded = catalog.load_table("default.case_variants")
+    assert reloaded.schema() == schema
+    assert sorted((row["ID"], row["id"]) for row in reloaded.scan().to_arrow().to_pylist()) == [(5, 7), (6, 5)]
+
+
+def test_case_sensitive_and_unambiguous_operations_are_unchanged(catalog: Catalog) -> None:
+    """Exact-case lookups still resolve each column on a table with ID and id, and unambiguous names work case-insensitively."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "ID", LongType(), required=False), NestedField(2, "id", LongType(), required=False))
+    table = catalog.create_table("default.case_variants_exact", schema=schema)
+    table.append(pa.table({"ID": pa.array([5, 6], pa.int64()), "id": pa.array([7, 5], pa.int64())}))
+
+    assert table.scan(row_filter=EqualTo("ID", 5)).to_arrow()["id"].to_pylist() == [7]
+    table.delete("ID = 5")
+    assert sorted((row["ID"], row["id"]) for row in table.scan().to_arrow().to_pylist()) == [(6, 5)]
+
+    unambiguous = catalog.create_table("default.unambiguous", schema=Schema(NestedField(1, "ID", LongType(), required=False)))
+    unambiguous.append(pa.table({"ID": pa.array([5, 6], pa.int64())}))
+    unambiguous.delete("id = 5", case_sensitive=False)
+    assert unambiguous.scan().to_arrow()["ID"].to_pylist() == [6]
+
+
 def test_table_scan_projection_unknown_column(table_v2: Table) -> None:
     scan = table_v2.scan()
 
@@ -368,6 +484,51 @@ def test_table_scan_projection_unknown_column(table_v2: Table) -> None:
         _ = scan.select("a").projection()
 
     assert "Could not find column: 'a'" in str(exc_info.value)
+
+
+def test_table_scan_projection_row_lineage_columns(table_v3: Table) -> None:
+    projection_schema = table_v3.scan().select("x", "_row_id", "_last_updated_sequence_number").projection()
+    assert projection_schema == Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        ROW_ID,
+        LAST_UPDATED_SEQUENCE_NUMBER,
+        identifier_field_ids=[1],
+    )
+    assert projection_schema.schema_id == 1
+
+
+def test_table_scan_projection_row_lineage_columns_with_star(table_v3: Table) -> None:
+    projection_schema = table_v3.scan(selected_fields=("*", "_row_id")).projection()
+    assert projection_schema.fields == (*table_v3.schema().fields, ROW_ID)
+
+
+def test_table_scan_projection_row_lineage_columns_case_insensitive(table_v3: Table) -> None:
+    projection_schema = table_v3.scan().with_case_sensitive(False).select("X", "_ROW_ID").projection()
+    assert [field.name for field in projection_schema.fields] == ["x", "_row_id"]
+
+
+def test_table_scan_projection_row_lineage_columns_case_sensitive(table_v3: Table) -> None:
+    with pytest.raises(ValueError, match="Could not find column: '_ROW_ID'"):
+        table_v3.scan().select("x", "_ROW_ID").projection()
+
+
+def test_table_scan_projection_row_lineage_columns_before_v3(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Cannot select _row_id: row lineage requires format version 3"):
+        table_v2.scan().select("x", "_row_id").projection()
+
+
+def test_incremental_append_scan_projection_row_lineage_columns(table_v3: Table) -> None:
+    projection_schema = table_v3.incremental_append_scan(selected_fields=("x", "_row_id")).projection()
+    assert [field.name for field in projection_schema.fields] == ["x", "_row_id"]
+
+
+def test_project_schema_prefers_schema_column_over_metadata_column() -> None:
+    schema = Schema(NestedField(field_id=1, name="_row_id", field_type=LongType(), required=True))
+    assert project_schema(schema, ("_row_id",), case_sensitive=True, format_version=3) == schema
+    assert split_selected_fields(schema, ("_row_id", "_last_updated_sequence_number"), case_sensitive=True) == (
+        ("_row_id",),
+        (LAST_UPDATED_SEQUENCE_NUMBER,),
+    )
 
 
 def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snapshot_v1: dict[str, Any]) -> None:
@@ -384,6 +545,68 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert list(scan.plan_files()) == []
     assert scan.count() == 0
     assert len(scan.to_arrow()) == 0
+
+
+def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.count_limit", schema=schema)
+    for start in (0, 5, 10):
+        table.append(pa.Table.from_pylist([{"id": i} for i in range(start, start + 5)], schema=schema.as_arrow()))
+
+    # Counted from the file metadata
+    for limit, expected in [(1, 1), (5, 5), (7, 7), (15, 15), (20, 15)]:
+        assert table.scan(limit=limit).count() == expected
+
+    # Counted by reading the files, as the residual filter has to be evaluated
+    assert table.scan(row_filter="id >= 3").count() == 12
+    for limit, expected in [(1, 1), (4, 4), (12, 12), (20, 12)]:
+        assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
+
+
+def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.negative_limit", schema=schema)
+    table.append(pa.Table.from_pylist([{"id": i} for i in range(5)], schema=schema.as_arrow()))
+
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.scan().update(limit=-3)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan(limit=-1)
+    with pytest.raises(ValueError, match="Limit must be non-negative"):
+        table.incremental_append_scan().update(limit=-3)
+
+    assert table.scan(limit=0).count() == 0
+    assert table.scan(limit=2).count() == 2
+
+
+def test_data_scan_count_without_pyarrow(table_v2: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_file = DataFile.from_args(
+        file_path="s3://bucket/data.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=1,
+    )
+    tasks = [FileScanTask(data_file)]
+    scan = table_v2.scan()
+    monkeypatch.setattr(scan, "plan_files", lambda: tasks)
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # Without a residual or delete files, the record count of the file is used
+    assert scan.count() == 3
+
+    # Otherwise the file has to be read
+    tasks.append(FileScanTask(data_file, residual=EqualTo("x", 1)))
+    with pytest.raises(ModuleNotFoundError):
+        scan.count()
 
 
 def test_incremental_append_scan_default(table_v2: Table) -> None:
@@ -477,13 +700,13 @@ def test_incremental_append_scan_inclusive_from_resolves_to_parent(table_v2: Tab
     bad_scan = table_v2.incremental_append_scan(to_snapshot_id_inclusive=older_snapshot_id).from_snapshot_id_inclusive(
         current_snapshot_id
     )
-    with pytest.raises(ValueError, match="Starting snapshot .inclusive. .* is not an ancestor"):
+    with pytest.raises(ValueError, match=r"Starting snapshot .inclusive. .* is not an ancestor"):
         bad_scan._validate_and_resolve_snapshots()
 
     # Unlike an exclusive start (which admits an expired snapshot), an inclusive start must be
     # present in the metadata, since its parent is needed to form the exclusive boundary.
     missing_scan = table_v2.incremental_append_scan().from_snapshot_id_inclusive(42)
-    with pytest.raises(ValueError, match="Start snapshot .inclusive. not found in table metadata: 42"):
+    with pytest.raises(ValueError, match=r"Start snapshot .inclusive. not found in table metadata: 42"):
         missing_scan._validate_and_resolve_snapshots()
 
 
@@ -612,6 +835,31 @@ def test_incremental_append_scan_staged_table_raises(table_v2: Table) -> None:
         staged_table.incremental_append_scan()
 
 
+def test_incremental_append_scan_dictionary_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "label", StringType(), required=False),
+    )
+    table = catalog.create_table("default.incremental_dictionary_columns", schema=schema)
+    for rows in ([(1, "a")], [(2, "b"), (3, "b")], [(4, "a")]):
+        table.append(pa.Table.from_pylist([{"id": i, "label": label} for i, label in rows], schema=schema_to_pyarrow(schema)))
+
+    # Excludes the first append, so the scan spans the files added by the last two.
+    scan = table.incremental_append_scan(from_snapshot_id_exclusive=table.snapshots()[0].snapshot_id)
+    for result in (
+        scan.to_arrow(dictionary_columns=("label",)),
+        scan.to_arrow_batch_reader(dictionary_columns=("label",)).read_all(),
+    ):
+        assert pa.types.is_dictionary(result.schema.field("label").type)
+        assert result.schema.field("id").type == pa.int32()
+        assert sorted(zip(result["id"].to_pylist(), result["label"].to_pylist(), strict=True)) == [(2, "b"), (3, "b"), (4, "a")]
+
+
 def test_static_table_same_as_table(table_v2: Table, metadata_location: str) -> None:
     static_table = StaticTable.from_metadata(metadata_location)
     assert isinstance(static_table, Table)
@@ -621,6 +869,17 @@ def test_static_table_same_as_table(table_v2: Table, metadata_location: str) -> 
 def test_static_table_gz_same_as_table(table_v2: Table, metadata_location_gz: str) -> None:
     static_table = StaticTable.from_metadata(metadata_location_gz)
     assert isinstance(static_table, Table)
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_legacy_gz_name_same_as_table(table_v2: Table, tmp_path: Path) -> None:
+    # Java still reads the legacy "<name>.metadata.json.gz" file name
+    metadata_location = str(tmp_path / f"{uuid.uuid4()}.metadata.json.gz")
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(metadata_location)
+    assert static_table.metadata_location == metadata_location
     assert static_table.metadata == table_v2.metadata
 
 
@@ -638,6 +897,44 @@ def test_static_table_version_hint_same_as_table(
         static_table = StaticTable.from_metadata(table_location)
         assert isinstance(static_table, Table)
         assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    metadata_location = metadata_dir / f"{uuid.uuid4()}.metadata.json.gz"
+    with gzip.open(metadata_location, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text(metadata_location.name, encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
+    assert static_table.metadata == table_v2.metadata
+
+
+@pytest.mark.parametrize("metadata_file", ["v3.gz.metadata.json", "v3.metadata.json.gz"])
+def test_static_table_numeric_version_hint_gz(table_v2: Table, tmp_path: Path, metadata_file: str) -> None:
+    # Like Java's HadoopTableOperations, a numeric version hint also finds gzip metadata files
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    with gzip.open(metadata_dir / metadata_file, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_file}"
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_numeric_version_hint_prefers_uncompressed(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "v3.metadata.json").write_text(table_v2.metadata.model_dump_json(), encoding="utf-8")
+    (metadata_dir / "v3.gz.metadata.json").write_bytes(b"not read")
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/v3.metadata.json"
 
 
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
@@ -658,6 +955,31 @@ def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path)
         static_table = StaticTable.from_metadata(table_root)
         assert static_table.metadata_location == metadata_location
         assert static_table.metadata == table_v2.metadata
+
+
+@pytest.mark.parametrize(
+    "version_hint_content,metadata_file",
+    [
+        ("3\n", "v3.metadata.json"),
+        ("3\r\n", "v3.metadata.json"),
+        ("3\nignored second line\n", "v3.metadata.json"),
+        ("v3.metadata.json\n", "v3.metadata.json"),
+        ("some-uuid\n", "some-uuid.metadata.json"),
+    ],
+)
+def test_static_table_version_hint_trailing_newline(
+    table_v2: Table, tmp_path: Path, version_hint_content: str, metadata_file: str
+) -> None:
+    table_root = f"file://{tmp_path}"
+    file_io = load_file_io(location=table_root)
+    metadata_location = f"{table_root}/metadata/{metadata_file}"
+    ToOutputFile.table_metadata(table_v2.metadata, file_io.new_output(metadata_location), overwrite=True)
+    with file_io.new_output(f"{table_root}/metadata/version-hint.text").create(overwrite=True) as f:
+        f.write(version_hint_content.encode("utf-8"))
+
+    static_table = StaticTable.from_metadata(table_root)
+    assert static_table.metadata_location == metadata_location
+    assert static_table.metadata == table_v2.metadata
 
 
 def test_static_table_io_does_not_exist(metadata_location: str) -> None:
@@ -694,21 +1016,328 @@ def test_add_column(table_v2: Table) -> None:
     assert apply_schema.highest_field_id == 4
 
 
+@pytest.mark.parametrize(
+    "field_type, value",
+    [
+        (IntegerType(), 2**31),
+        (IntegerType(), -(2**31) - 1),
+        (LongType(), 2**63),
+        (LongType(), -(2**63) - 1),
+        (FloatType(), 1e39),
+        (DateType(), 2**31),
+    ],
+)
+def test_default_value_out_of_range(table_v2: Table, field_type: IcebergType, value: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        UpdateSchema(transaction=table_v2.transaction()).add_column("d", field_type, default_value=value)
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=Schema(NestedField(1, "d", field_type)))
+    with pytest.raises(ValueError, match=re.escape(f"Invalid default value: {value!r} is out of range for {field_type}")):
+        update.set_default_value("d", value)
+
+
+def test_default_value_bounds_are_valid(table_v2: Table) -> None:
+    new_schema = UpdateSchema(transaction=table_v2.transaction()).add_column("d", IntegerType(), default_value=2**31 - 1)._apply()
+    assert new_schema.find_field("d").initial_default == 2**31 - 1
+
+
+def test_add_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.b"):
+        update.add_column(("a", "b", "c"), IntegerType())
+
+
+def test_add_column_under_deleted_ancestor_with_list(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(NestedField(2, "l", ListType(3, StructType(NestedField(4, "x", IntegerType())), element_required=False))),
+        )
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l\.element"):
+        update.add_column(("a", "l", "element", "y"), IntegerType())
+    with pytest.raises(ValueError, match=r"Cannot add to a column that will be deleted: a\.l"):
+        update.add_column(("a", "l", "y"), IntegerType())
+
+
+def test_add_column_under_surviving_ancestor(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.add_column(("a", "b", "c"), IntegerType())
+    assert update._apply().find_field("a.b.c").field_type == IntegerType()
+
+
+def test_add_column_to_deleted_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "a", IntegerType()))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("s")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: s"):
+        update.add_column(("s", "b"), IntegerType())
+
+
+def test_add_column_to_deleted_list_of_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("l")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: l"):
+        update.add_column(("l", "b"), IntegerType())
+
+
+def test_add_column_to_deleted_map_with_struct_value(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("m")
+    with pytest.raises(ValueError, match="Cannot add to a column that will be deleted: m"):
+        update.add_column(("m", "b"), IntegerType())
+
+
+def test_delete_list_of_struct_with_addition(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "l", ListType(2, StructType(NestedField(3, "a", IntegerType())), element_required=False)))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("l", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: l"):
+        update.delete_column("l")
+
+
+def test_delete_map_with_struct_value_with_addition(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "m", MapType(2, StringType(), 3, StructType(NestedField(4, "a", IntegerType())), value_required=False))
+    )
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("m", "b"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: m"):
+        update.delete_column("m")
+
+
+def test_delete_struct_with_addition_to_nested_struct(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "a", StructType(NestedField(2, "b", StructType(NestedField(3, "x", IntegerType()))))))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("a", "b", "c"), IntegerType())
+    with pytest.raises(ValueError, match="Cannot delete a column that has additions: a"):
+        update.delete_column("a")
+
+
+def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.delete_column("z")
+    update.add_column(path="z", field_type=StringType())
+    update.move_after("z", "x")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        identifier_field_ids=[1, 2],
+    )
+
+
+def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction(), case_sensitive=False)
+    update.delete_column("z")
+    update.add_column(path="Z", field_type=StringType())
+    update.move_first("z")
+    update.move_after("y", "z")
+    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+
+    assert apply_schema == Schema(
+        NestedField(field_id=4, name="Z", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        identifier_field_ids=[1, 2],
+    )
+
+
+def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "person", StructType(NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType()))),
+        NestedField(4, "points", ListType(5, StructType(NestedField(6, "x", DoubleType()), NestedField(7, "y", DoubleType())))),
+        NestedField(
+            8,
+            "attrs",
+            MapType(9, StringType(), 10, StructType(NestedField(11, "x", DoubleType()), NestedField(12, "y", DoubleType()))),
+        ),
+    )
+
+    # A list or map as the parent: the added field by the path as passed in and by its name in the schema, also when a
+    # deleted field had that name
+    for column, struct, x_id in (("points", "points.element", 6), ("attrs", "attrs.value", 11)):
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.add_column((column, "z"), DoubleType())
+        update.move_before((column, "z"), (column, "x"))
+        update.delete_column((column, "y"))
+        update.add_column((column, "y"), StringType())
+        update.move_before(f"{struct}.y", f"{struct}.z")
+        new_schema = update._apply()  # pylint: disable=W0212
+
+        assert new_schema.find_type(struct) == StructType(
+            NestedField(14, "y", StringType()), NestedField(13, "z", DoubleType()), NestedField(x_id, "x", DoubleType())
+        )
+
+    # The parent struct spelled in another case
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("Person", "email"), StringType())
+    update.move_before(("Person", "email"), ("Person", "name"))
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("person") == StructType(
+        NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
+    )
+
+    # A field added to a struct named "" is named ".z" in the schema, so "z" is still the top-level column
+    schema = Schema(NestedField(1, "", StructType(NestedField(2, "x", IntegerType()))), NestedField(3, "z", IntegerType()))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.add_column(("", "z"), StringType())
+    update.move_first("z")
+
+    assert update._apply().as_struct() == StructType(  # pylint: disable=W0212
+        NestedField(3, "z", IntegerType()),
+        NestedField(1, "", StructType(NestedField(2, "x", IntegerType()), NestedField(4, "z", StringType()))),
+    )
+
+
+def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "points", ListType(2, StructType(NestedField(3, "x", DoubleType()), NestedField(4, "y", DoubleType())))),
+        NestedField(5, "struct", StructType(NestedField(6, "field1", StringType()))),
+    )
+
+    # The added field as the anchor, and two fields added under differently cased parents
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.add_column(("points", "z"), DoubleType())
+    update.move_after(("points", "x"), ("points", "z"))
+    update.add_column(("struct", "field2"), IntegerType())
+    update.add_column(("STRUCT", "field3"), DoubleType())
+    update.move_before("STRUCT.FIELD3", "struct.FIELD2")
+    new_schema = update._apply()  # pylint: disable=W0212
+
+    assert new_schema.find_type("points.element") == StructType(
+        NestedField(4, "y", DoubleType()), NestedField(7, "z", DoubleType()), NestedField(3, "x", DoubleType())
+    )
+    assert new_schema.find_type("struct") == StructType(
+        NestedField(6, "field1", StringType()), NestedField(9, "field3", DoubleType()), NestedField(8, "field2", IntegerType())
+    )
+
+    # A field of another struct is still rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
+    with pytest.raises(ValueError, match=r"Cannot move field points.z to a different struct"):
+        update.move_before(("points", "z"), ("struct", "field1"))
+
+
+def test_update_schema_moves_column_properties(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "email", StringType(), required=False),
+        NestedField(2, "n", LongType(), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "lat", DoubleType(), required=False)), required=False),
+    )
+    properties = {"write.metadata.metrics.column.email": "none", "write.metadata.metrics.column.location.lat": "none"}
+    table = catalog.create_table("default.column_properties", schema=schema, properties=properties)
+
+    with table.update_schema() as update:
+        update.rename_column("email", "contact_email")
+        update.rename_column("location", "loc")
+    assert table.properties == {
+        "write.metadata.metrics.column.contact_email": "none",
+        "write.metadata.metrics.column.loc.lat": "none",
+    }
+
+    # The metrics mode still applies to the renamed columns, so only n has a value count
+    table.append(pa.table({"contact_email": ["bob@example.com"], "n": pa.array([1], pa.int64()), "loc": [{"lat": 1.0}]}))
+    assert [task.file.value_counts for task in table.scan().plan_files()] == [{2: 1}]
+
+    # Dropping a column removes its properties, also when a new column takes its name
+    with table.update_schema() as update:
+        update.delete_column("contact_email")
+        update.add_column("contact_email", StringType())
+        update.delete_column("loc")
+    assert catalog.load_table("default.column_properties").properties == {}
+
+
+def test_update_schema_column_properties_in_transaction(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(*(NestedField(field_id, name, LongType(), required=False) for field_id, name in enumerate("abc", start=1)))
+    table = catalog.create_table("default.column_properties", schema=schema)
+    prefixes = [
+        "write.metadata.metrics.column",
+        "write.parquet.bloom-filter-enabled.column",
+        "write.parquet.bloom-filter-fpp.column",
+        "write.parquet.bloom-filter-ndv.column",
+        "write.parquet.stats-enabled.column",
+        "write.parquet.compression-codec.column",
+        "write.parquet.compression-level.column",
+        "write.parquet.dict-encoding-enabled.column",
+    ]
+
+    with table.transaction() as txn:
+        txn.set_properties({f"{prefix}.{name}": name for prefix in prefixes for name in ["a", "b", "B", "c", "missing"]})
+        with txn.update_schema() as update:
+            update.delete_column("a")
+            update.rename_column("b", "a")
+            update.rename_column("c", "missing")
+
+    # The properties of b and c move to their new names, the ones of the dropped a are removed, and B matches no column
+    assert catalog.load_table("default.column_properties").properties == {
+        f"{prefix}.{name}": value for prefix in prefixes for name, value in [("a", "b"), ("B", "B"), ("missing", "c")]
+    }
+
+
+def test_update_schema_prefers_full_name_column_property(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    lat = NestedField(3, "lat", LongType(), required=False)
+    schema = Schema(NestedField(1, "points", ListType(2, StructType(lat), element_required=False), required=False))
+    full_name = {"write.metadata.metrics.column.points.element.lat": "none"}
+    short_name = {"write.metadata.metrics.column.points.lat": "full"}
+
+    orders = {"default.full_first": {**full_name, **short_name}, "default.short_first": {**short_name, **full_name}}
+    for identifier, column_properties in orders.items():
+        properties = {"write.metadata.metrics.default": "none", **column_properties}
+        table = catalog.create_table(identifier, schema=schema, properties=properties)
+        with table.update_schema() as update:
+            update.rename_column("points", "pts")
+        assert table.properties == {
+            "write.metadata.metrics.default": "none",
+            "write.metadata.metrics.column.pts.element.lat": "none",
+        }
+
+        # The writer applies the full-name key, so lat still has no metrics
+        table.append(pa.table({"pts": [[{"lat": 1}]]}))
+        assert [task.file.value_counts for task in table.scan().plan_files()] == [{}]
+
+    # A short-name key alone moves to the full name, as in Java
+    table = catalog.create_table("default.short_only", schema=schema, properties=short_name)
+    with table.update_schema() as update:
+        update.rename_column("points", "pts")
+    assert table.properties == {"write.metadata.metrics.column.pts.element.lat": "full"}
+
+
 def test_update_column(table_v1: Table, table_v2: Table) -> None:
     """
     Table should be able to update existing property `doc`
     Table should also be able to update property `required`, if the field is not an identifier field.
     """
-    COMMENT2 = "comment2"
+    comment2 = "comment2"
     for table in [table_v1, table_v2]:
         original_schema = table.schema()
         # update existing doc to a new doc
         assert original_schema.find_field("y").doc == "comment"
-        new_schema = table.transaction().update_schema().update_column("y", doc=COMMENT2)._apply()
-        assert new_schema.find_field("y").doc == COMMENT2, "failed to update existing field doc"
+        new_schema = table.transaction().update_schema().update_column("y", doc=comment2)._apply()
+        assert new_schema.find_field("y").doc == comment2, "failed to update existing field doc"
 
         # update existing doc to an empty string
-        assert new_schema.find_field("y").doc == COMMENT2
+        assert new_schema.find_field("y").doc == comment2
         new_schema2 = table.transaction().update_schema().update_column("y", doc="")._apply()
         assert new_schema2.find_field("y").doc == "", "failed to remove existing field doc"
 
@@ -910,6 +1539,171 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
+    """The requirement check compares against the pending update, not the original column."""
+    update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
+    update.update_column("x", required=False).update_column("x", required=True)
+    assert update._apply().find_field("x").required
+
+
+def test_update_column_required_after_pending_optional_fails_without_allow_incompatible(table_v2: Table) -> None:
+    update = UpdateSchema(transaction=table_v2.transaction())
+    update.update_column("x", required=False)
+    with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
+        update.update_column("x", required=True)
+
+
+def test_set_default_value_pending_optional(table_v2: Table) -> None:
+    """The default value check compares against the pending update, not the original column."""
+    schema = Schema(NestedField(1, "d", IntegerType(), required=True, initial_default=10, write_default=10))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.make_column_optional("d").set_default_value("d", None)
+    field = update._apply().find_field("d")
+    assert not field.required
+    assert field.write_default is None
+
+
+def test_set_default_value_pending_restore_original(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "d", IntegerType(), required=True, initial_default=10, write_default=10))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.set_default_value("d", 20).set_default_value("d", 10)
+    assert update._apply().find_field("d").write_default == 10
+
+
+def test_set_default_value_pending_type(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "d", IntegerType()))
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.update_column("d", LongType()).set_default_value("d", 2**40)
+    field = update._apply().find_field("d")
+    assert field.field_type == LongType()
+    assert field.write_default == 2**40
+
+
+def test_modify_column_under_deleted_ancestor(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(
+            1,
+            "a",
+            StructType(
+                NestedField(2, "b", StructType(NestedField(3, "x", IntegerType(), required=True))),
+                NestedField(
+                    4,
+                    "l",
+                    ListType(5, StructType(NestedField(6, "y", IntegerType(), required=True)), element_required=False),
+                ),
+            ),
+        )
+    )
+    cases: list[tuple[str | tuple[str, ...], str | tuple[str, ...]]] = [
+        ("a", ("a", "b", "x")),
+        (("a", "b"), ("a", "b", "x")),
+        ("a", "a.b.x"),
+        ("a", ("a", "l", "element", "y")),
+        (("a", "l"), ("a", "l", "element", "y")),
+    ]
+    for deleted, target in cases:
+        update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+        update.delete_column(deleted)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.update_column(target, doc="d")
+        with pytest.raises(ValueError, match="Cannot rename a column that will be deleted"):
+            update.rename_column(target, "z")
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.make_column_optional(target)
+        with pytest.raises(ValueError, match="Cannot update a column that will be deleted"):
+            update.set_default_value(target, 1)
+        parent = tuple(target.split(".")) if isinstance(target, str) else target
+        with pytest.raises(ValueError, match="Cannot add to a column that will be deleted"):
+            update.add_column((*parent[:-1], "c"), IntegerType())
+
+    # a deleted descendant does not block changes to its ancestors
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column(("a", "b", "x"))
+    update.update_column(("a", "b"), doc="d")
+    assert update._apply().find_field("a.b").doc == "d"
+
+
+def test_move_deleted_column_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "a", IntegerType()),
+        NestedField(2, "b", IntegerType()),
+        NestedField(3, "s", StructType(NestedField(4, "x", IntegerType()), NestedField(5, "y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: a"):
+        update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot move b after missing column: a"):
+        update.move_after("b", "a")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_before("a", "b")
+    with pytest.raises(ValueError, match="Cannot move missing column: a"):
+        update.move_after("a", "b")
+
+    # Moving a column under a deleted ancestor is also rejected
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: s\.x"):
+        update.move_first(("s", "x"))
+
+    # Deleting a column referenced by a pending move is rejected
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first("a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_before("b", "a")
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: a"):
+        update.delete_column("a")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.move_first(("s", "x"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: s"):
+        update.delete_column("s")
+
+    # Re-adding a deleted column with the same name allows moving the new column
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema)
+    update.delete_column("a")
+    update.add_column("a", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["a", "b", "s"]
+
+
+def test_move_deleted_column_case_insensitive_fails(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "A", IntegerType()),
+        NestedField(2, "B", IntegerType()),
+        NestedField(3, "S", StructType(NestedField(4, "X", IntegerType()), NestedField(5, "Y", IntegerType()))),
+    )
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    with pytest.raises(ValueError, match="Cannot move missing column: A"):
+        update.move_first("A")
+    with pytest.raises(ValueError, match="Cannot move b before missing column: A"):
+        update.move_before("b", "A")
+    with pytest.raises(ValueError, match="Cannot move B after missing column: a"):
+        update.move_after("B", "a")
+
+    update.delete_column("s")
+    with pytest.raises(ValueError, match=r"Cannot move missing column: S\.x"):
+        update.move_first(("S", "x"))
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.move_first(("s", "X"))
+    with pytest.raises(ValueError, match="Cannot delete a column that has moves: S"):
+        update.delete_column("S")
+
+    update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
+    update.delete_column("a")
+    update.add_column("A", IntegerType())
+    update.move_first("a")
+    assert [f.name for f in update._apply().fields] == ["A", "B", "S"]
+
+
 def test_update_map_key_fails(table_v2: Table) -> None:
     """Test that updating map keys is not allowed."""
     # Add a map column
@@ -1045,6 +1839,59 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
 
 
+def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    # The property already has this value, so nothing changes and nothing is recorded
+    unchanged = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728"}),))
+    assert unchanged == base_metadata
+
+    # A new key, or a new value for an existing key, is a real change
+    added = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"test_a": "test_a"}),))
+    assert added.properties == {"read.split.target.size": "134217728", "test_a": "test_a"}
+
+    changed = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "1"}),))
+    assert changed.properties == {"read.split.target.size": "1"}
+
+    # Mixed: one unchanged key and one new key still commits both
+    mixed = update_table_metadata(
+        base_metadata, (SetPropertiesUpdate(updates={"read.split.target.size": "134217728", "test_b": "test_b"}),)
+    )
+    assert mixed.properties == {"read.split.target.size": "134217728", "test_b": "test_b"}
+
+
+@pytest.mark.parametrize("table_fixture", ["table_v1", "table_v2"])
+@pytest.mark.parametrize("property_name", ["encryption.key-id", "encryption.data-key-length"])
+def test_apply_set_properties_update_rejects_encryption_before_v3(
+    table_fixture: str, property_name: str, request: pytest.FixtureRequest
+) -> None:
+    table: Table = request.getfixturevalue(table_fixture)
+
+    with pytest.raises(ValueError, match=rf"Invalid properties for v{table.format_version}: \['{property_name}'\]"):
+        update_table_metadata(table.metadata, (SetPropertiesUpdate(updates={property_name: "value"}),))
+
+
+def test_apply_set_properties_update_allows_encryption_on_v3(table_v3: Table) -> None:
+    new_metadata = update_table_metadata(
+        table_v3.metadata,
+        (SetPropertiesUpdate(updates={"encryption.key-id": "key", "encryption.data-key-length": "32"}),),
+    )
+
+    assert new_metadata.properties["encryption.key-id"] == "key"
+    assert new_metadata.properties["encryption.data-key-length"] == "32"
+
+
+def test_apply_remove_encryption_property_before_v3(table_v2: Table) -> None:
+    # A pre-v3 table that already has encryption.key-id must be repairable
+    base_metadata = table_v2.metadata.model_copy(
+        update={"properties": {**table_v2.metadata.properties, "encryption.key-id": "key"}}
+    )
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["encryption.key-id"]),))
+
+    assert "encryption.key-id" not in new_metadata.properties
+
+
 def test_apply_remove_properties_update(table_v2: Table) -> None:
     base_metadata = update_table_metadata(
         table_v2.metadata,
@@ -1065,6 +1912,33 @@ def test_apply_remove_properties_update(table_v2: Table) -> None:
         "test_d": "test_d",
     }
     assert new_metadata.properties == {"read.split.target.size": "134217728", "test_b": "test_b", "test_d": "test_d"}
+
+
+def test_apply_remove_properties_update_ignores_unset_keys(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+
+    new_metadata_no_removal = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["test_a"]),))
+
+    # Removing only unset keys is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata_no_removal == base_metadata
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["read.split.target.size", "test_a"]),))
+
+    assert base_metadata.properties == {"read.split.target.size": "134217728"}
+    assert new_metadata.properties == {}
+    assert new_metadata.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_apply_remove_properties_update_removes_empty_string_value(table_v2: Table) -> None:
+    base_metadata = update_table_metadata(table_v2.metadata, (SetPropertiesUpdate(updates={"empty": ""}),))
+    assert base_metadata.properties["empty"] == ""
+
+    new_metadata = update_table_metadata(base_metadata, (RemovePropertiesUpdate(removals=["empty"]),))
+
+    # A property set to an empty string is still a set property, so removing it is a real change
+    assert "empty" not in new_metadata.properties
+    assert new_metadata != base_metadata
 
 
 def test_apply_add_schema_update(table_v2: Table) -> None:
@@ -1090,6 +1964,35 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
     assert test_context.is_added_schema(2)
 
 
+def test_apply_add_schema_update_with_id_of_a_different_schema(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    other_schema = Schema(
+        *existing_schema.fields,
+        NestedField(field_id=4, name="extra", field_type=LongType(), required=False),
+        schema_id=existing_schema.schema_id,
+    )
+
+    with pytest.raises(ValueError, match="Schema with id 1 already exists"):
+        update_table_metadata(table_v2.metadata, (AddSchemaUpdate(schema_=other_schema),))
+
+
+def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Table) -> None:
+    existing_schema = table_v2.metadata.schema_by_id(1)
+    assert existing_schema is not None
+    test_context = _TableMetadataUpdateContext()
+
+    new_metadata = _apply_table_update(
+        AddSchemaUpdate(schema_=existing_schema), base_metadata=table_v2.metadata, context=test_context
+    )
+
+    assert new_metadata == table_v2.metadata
+    assert [schema.schema_id for schema in new_metadata.schemas] == [0, 1]
+    assert new_metadata.last_column_id == table_v2.metadata.last_column_id
+    # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
+    assert test_context.is_added_schema(1)
+
+
 def test_update_metadata_table_schema(table_v2: Table) -> None:
     transaction = table_v2.transaction()
     update = transaction.update_schema()
@@ -1112,6 +2015,20 @@ def test_update_metadata_table_schema(table_v2: Table) -> None:
     assert new_metadata.current_schema_id == 2
 
 
+def test_transaction_table_metadata_without_staged_updates(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    assert transaction.table_metadata is table_v2.metadata
+
+
+def test_transaction_table_metadata_with_staged_updates(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    transaction.set_properties(test_a="test_a")
+
+    assert transaction.table_metadata.properties["test_a"] == "test_a"
+    assert transaction.table_metadata is not table_v2.metadata
+    assert "test_a" not in table_v2.metadata.properties
+
+
 def test_update_metadata_add_snapshot(table_v2: Table) -> None:
     new_snapshot = Snapshot(
         snapshot_id=25,
@@ -1128,6 +2045,42 @@ def test_update_metadata_add_snapshot(table_v2: Table) -> None:
     assert new_metadata.snapshots[-1] == new_snapshot
     assert new_metadata.last_sequence_number == new_snapshot.sequence_number
     assert new_metadata.last_updated_ms == new_snapshot.timestamp_ms
+
+
+def test_update_metadata_drops_intermediate_snapshots_from_snapshot_log(table_v2: Table) -> None:
+    metadata = table_v2.metadata
+    timestamp_ms = metadata.last_updated_ms + 1_000
+
+    updates: list[TableUpdate] = []
+    for offset, snapshot_id in enumerate((25, 26)):
+        updates += [
+            AddSnapshotUpdate(
+                snapshot=Snapshot(
+                    snapshot_id=snapshot_id,
+                    parent_snapshot_id=metadata.current_snapshot_id,
+                    sequence_number=metadata.last_sequence_number + 1 + offset,
+                    timestamp_ms=timestamp_ms + offset,
+                    manifest_list="s3:/a/b/c.avro",
+                    summary=Summary(Operation.APPEND),
+                    schema_id=1,
+                )
+            ),
+            SetSnapshotRefUpdate(ref_name=MAIN_BRANCH, type="branch", snapshot_id=snapshot_id),
+        ]
+
+    # Snapshot 25 is replaced by 26 in the same commit, so it was never the current snapshot
+    table_v2.metadata = update_table_metadata(metadata, tuple(updates))
+    assert table_v2.history() == [*metadata.snapshot_log, SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1)]
+    assert table_v2.snapshot_by_id(25) is not None
+    assert table_v2.snapshot_as_of_timestamp(timestamp_ms) == table_v2.snapshot_by_id(metadata.snapshot_log[-1].snapshot_id)
+    assert table_v2.snapshot_as_of_timestamp(timestamp_ms + 1) == table_v2.snapshot_by_id(26)
+
+    # Committed separately, both snapshots have been current
+    assert update_table_metadata(update_table_metadata(metadata, tuple(updates[:2])), tuple(updates[2:])).snapshot_log == [
+        *metadata.snapshot_log,
+        SnapshotLogEntry(snapshot_id=25, timestamp_ms=timestamp_ms),
+        SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1),
+    ]
 
 
 def test_update_metadata_set_ref_snapshot(table_v2: Table) -> None:
@@ -1178,25 +2131,61 @@ def test_update_metadata_set_snapshot_ref(table_v2: Table) -> None:
     )
 
 
+def test_update_metadata_set_snapshot_ref_rejects_main_tag(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="main", type="tag", snapshot_id=3051729675574597004)
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, (update,))
+
+
+def test_manage_snapshots_create_tag_main_when_main_is_absent(table_v2: Table) -> None:
+    # Dropping the current snapshot removes main but keeps the other snapshots and refs
+    table_v2.metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[3055729675574597004]),))
+    assert "main" not in table_v2.metadata.refs
+
+    updates = table_v2.manage_snapshots().create_tag(3051729675574597004, "main")._updates
+
+    with pytest.raises(ValueError, match="Cannot set main to a tag, it must be a branch"):
+        update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_set_snapshot_ref_allows_other_tags(table_v2: Table) -> None:
+    update = SetSnapshotRefUpdate(ref_name="v1", type="tag", snapshot_id=3051729675574597004)
+
+    new_metadata = update_table_metadata(table_v2.metadata, (update,))
+
+    assert new_metadata.refs["v1"] == SnapshotRef(snapshot_id=3051729675574597004, snapshot_ref_type="tag")
+    assert new_metadata.current_snapshot_id == table_v2.metadata.current_snapshot_id
+    assert new_metadata.snapshot_log == table_v2.metadata.snapshot_log
+
+
 def test_update_remove_snapshots(table_v2: Table) -> None:
-    REMOVE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    remove_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
     # assert fixture data to easily understand the test assumptions
     assert len(table_v2.metadata.snapshots) == 2
     assert len(table_v2.metadata.snapshot_log) == 2
     assert len(table_v2.metadata.refs) == 2
-    update = RemoveSnapshotsUpdate(snapshot_ids=[REMOVE_SNAPSHOT])
+    update = RemoveSnapshotsUpdate(snapshot_ids=[remove_snapshot])
     new_metadata = update_table_metadata(table_v2.metadata, (update,))
     assert len(new_metadata.snapshots) == 1
-    assert new_metadata.snapshots[0].snapshot_id == KEEP_SNAPSHOT
-    # REMOVE_SNAPSHOT is KEEP_SNAPSHOT's parent in the fixture; the parent id is kept even though it now dangles
-    assert new_metadata.snapshots[0].parent_snapshot_id == REMOVE_SNAPSHOT
-    assert new_metadata.current_snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshots[0].snapshot_id == keep_snapshot
+    # remove_snapshot is keep_snapshot's parent in the fixture; the parent id is kept even though it now dangles
+    assert new_metadata.snapshots[0].parent_snapshot_id == remove_snapshot
+    assert new_metadata.current_snapshot_id == keep_snapshot
     assert new_metadata.last_updated_ms > table_v2.metadata.last_updated_ms
     assert len(new_metadata.snapshot_log) == 1
-    assert new_metadata.snapshot_log[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshot_log[0].snapshot_id == keep_snapshot
     assert len(new_metadata.refs) == 1
-    assert new_metadata.refs["main"].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.refs["main"].snapshot_id == keep_snapshot
+
+
+def test_update_remove_snapshots_with_no_snapshot_ids(table_v2: Table) -> None:
+    new_metadata = update_table_metadata(table_v2.metadata, (RemoveSnapshotsUpdate(snapshot_ids=[]),))
+
+    # Removing no snapshots is a no-op: nothing is recorded, so last_updated_ms is not bumped
+    # and the catalogs' skip-commit check still recognizes the metadata as unchanged
+    assert new_metadata == table_v2.metadata
 
 
 def test_update_remove_snapshots_doesnt_exist(table_v2: Table) -> None:
@@ -1245,6 +2234,201 @@ def test_update_metadata_update_sort_order_invalid(table_v2: Table) -> None:
         update_table_metadata(table_v2.metadata, (SetDefaultSortOrderUpdate(sort_order_id=invalid_order_id),))
 
 
+def _schema_with_added_columns() -> Schema:
+    return Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True, doc="comment"),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="w", field_type=LongType(), required=False),
+        NestedField(field_id=5, name="l", field_type=ListType(element_id=6, element_type=IntegerType()), required=False),
+        schema_id=2,
+    )
+
+
+@pytest.mark.parametrize(
+    "spec, error",
+    [
+        (
+            PartitionSpec(PartitionField(source_id=99, field_id=1001, transform=IdentityTransform(), name="u"), spec_id=1),
+            "Cannot find source column for partition field",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=1, field_id=1001, transform=DayTransform(), name="x_day"), spec_id=1),
+            "Invalid source field x with type long for transform: day",
+        ),
+    ],
+)
+def test_update_metadata_add_partition_spec_invalid(table_v2: Table, spec: PartitionSpec, error: str) -> None:
+    with pytest.raises(IcebergValidationError, match=error):
+        update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=spec),))
+
+
+@pytest.mark.parametrize(
+    "set_current_schema_first, source_id, error",
+    [
+        (True, 4, None),
+        (True, 5, "Cannot partition by non-primitive source field"),
+        (False, 4, "Cannot find source column for partition field"),
+    ],
+)
+def test_update_metadata_add_partition_spec_uses_current_schema(
+    table_v2: Table, set_current_schema_first: bool, source_id: int, error: str | None
+) -> None:
+    spec = PartitionSpec(PartitionField(source_id=source_id, field_id=1001, transform=IdentityTransform(), name="p"), spec_id=1)
+    schema_updates: tuple[TableUpdate, ...] = (
+        AddSchemaUpdate(schema_=_schema_with_added_columns()),
+        SetCurrentSchemaUpdate(schema_id=-1),
+    )
+    spec_update = AddPartitionSpecUpdate(spec=spec)
+    updates = (*schema_updates, spec_update) if set_current_schema_first else (schema_updates[0], spec_update, schema_updates[1])
+
+    if error is None:
+        assert update_table_metadata(table_v2.metadata, updates).partition_specs[-1] == spec
+    else:
+        with pytest.raises(IcebergValidationError, match=error):
+            update_table_metadata(table_v2.metadata, updates)
+
+
+@pytest.mark.parametrize(
+    "sort_order, error",
+    [
+        (
+            SortOrder(SortField(source_id=99, transform=IdentityTransform()), order_id=4),
+            "Cannot find source column for sort field",
+        ),
+        (
+            SortOrder(SortField(source_id=1, transform=DayTransform()), order_id=4),
+            "Invalid source field x with type long for transform: day",
+        ),
+    ],
+)
+def test_update_metadata_add_sort_order_invalid(table_v2: Table, sort_order: SortOrder, error: str) -> None:
+    with pytest.raises(IcebergValidationError, match=error):
+        update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=sort_order),))
+
+
+@pytest.mark.parametrize(
+    "set_current_schema_first, source_id, error",
+    [
+        (True, 4, None),
+        (True, 5, "Cannot sort by non-primitive source field"),
+        (False, 4, "Cannot find source column for sort field"),
+    ],
+)
+def test_update_metadata_add_sort_order_uses_current_schema(
+    table_v2: Table, set_current_schema_first: bool, source_id: int, error: str | None
+) -> None:
+    sort_order = SortOrder(SortField(source_id=source_id, transform=IdentityTransform()), order_id=4)
+    schema_updates: tuple[TableUpdate, ...] = (
+        AddSchemaUpdate(schema_=_schema_with_added_columns()),
+        SetCurrentSchemaUpdate(schema_id=-1),
+    )
+    sort_order_update = AddSortOrderUpdate(sort_order=sort_order)
+    updates = (
+        (*schema_updates, sort_order_update)
+        if set_current_schema_first
+        else (schema_updates[0], sort_order_update, schema_updates[1])
+    )
+
+    if error is None:
+        assert update_table_metadata(table_v2.metadata, updates).sort_orders[-1] == sort_order
+    else:
+        with pytest.raises(IcebergValidationError, match=error):
+            update_table_metadata(table_v2.metadata, updates)
+
+
+def test_update_metadata_re_adding_existing_partition_spec_is_not_checked_again(table_v2: Table) -> None:
+    # The existing spec is identity(x), and x is dropped from the current schema before the spec is re-added
+    existing_spec = table_v2.metadata.spec()
+    schema_without_x = Schema(
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddPartitionSpecUpdate(spec=PartitionSpec(spec_id=1)),
+        SetDefaultSpecUpdate(spec_id=-1),
+        AddSchemaUpdate(schema_=schema_without_x),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddPartitionSpecUpdate(spec=existing_spec),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_re_adding_existing_sort_order_is_not_checked_again(table_v2: Table) -> None:
+    # The existing sort order sorts by y and bucket(z), and z is dropped from the current schema before it is re-added
+    existing_sort_order = table_v2.metadata.sort_order_by_id(3)
+    assert existing_sort_order is not None
+    schema_without_z = Schema(
+        NestedField(field_id=1, name="x", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        schema_id=2,
+    )
+    updates = (
+        AddSortOrderUpdate(sort_order=UNSORTED_SORT_ORDER),
+        SetDefaultSortOrderUpdate(sort_order_id=UNSORTED_SORT_ORDER.order_id),
+        AddSchemaUpdate(schema_=schema_without_z),
+        SetCurrentSchemaUpdate(schema_id=-1),
+        AddSortOrderUpdate(sort_order=existing_sort_order),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_re_adding_existing_partition_spec_does_not_duplicate_it(table_v2: Table) -> None:
+    existing_spec = table_v2.metadata.spec()
+    new_spec = PartitionSpec(spec_id=1)
+
+    added = update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=new_spec),))
+    re_added = update_table_metadata(added, (AddPartitionSpecUpdate(spec=new_spec), AddPartitionSpecUpdate(spec=existing_spec)))
+
+    assert [spec.spec_id for spec in added.partition_specs] == [0, 1]
+    assert re_added.model_copy(update={"last_updated_ms": added.last_updated_ms}) == added
+
+
+def test_update_metadata_re_adding_existing_partition_spec_can_be_set_as_default(table_v2: Table) -> None:
+    new_spec = PartitionSpec(spec_id=1)
+    added = update_table_metadata(table_v2.metadata, (AddPartitionSpecUpdate(spec=new_spec),))
+
+    # Spec 1 already exists, so adding it again must still let "the last added spec" resolve to it
+    updated = update_table_metadata(added, (AddPartitionSpecUpdate(spec=new_spec), SetDefaultSpecUpdate(spec_id=-1)))
+
+    assert updated.default_spec_id == 1
+    assert [spec.spec_id for spec in updated.partition_specs] == [0, 1]
+
+
+def test_update_metadata_re_adding_existing_sort_order_does_not_duplicate_it(table_v2: Table) -> None:
+    existing_sort_order = table_v2.metadata.sort_order_by_id(3)
+    assert existing_sort_order is not None
+    new_sort_order = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+
+    added = update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=new_sort_order),))
+    re_added = update_table_metadata(
+        added, (AddSortOrderUpdate(sort_order=new_sort_order), AddSortOrderUpdate(sort_order=existing_sort_order))
+    )
+
+    assert [sort_order.order_id for sort_order in added.sort_orders] == [
+        table_order.order_id for table_order in table_v2.metadata.sort_orders
+    ] + [4]
+    assert re_added.model_copy(update={"last_updated_ms": added.last_updated_ms}) == added
+
+
+def test_update_metadata_re_adding_existing_sort_order_can_be_set_as_default(table_v2: Table) -> None:
+    new_sort_order = SortOrder(SortField(source_id=2, transform=IdentityTransform()), order_id=4)
+    added = update_table_metadata(table_v2.metadata, (AddSortOrderUpdate(sort_order=new_sort_order),))
+
+    # Order 4 already exists, so adding it again must still let "the last added order" resolve to it
+    updated = update_table_metadata(
+        added, (AddSortOrderUpdate(sort_order=new_sort_order), SetDefaultSortOrderUpdate(sort_order_id=-1))
+    )
+
+    assert updated.default_sort_order_id == 4
+    assert [sort_order.order_id for sort_order in updated.sort_orders] == [
+        sort_order.order_id for sort_order in added.sort_orders
+    ]
+
+
 def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
     base_metadata = table_v1.metadata
     transaction = table_v1.transaction()
@@ -1262,7 +2446,7 @@ def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
         snapshot_id=25,
         parent_snapshot_id=19,
         sequence_number=200,
-        timestamp_ms=1602638573590,
+        timestamp_ms=1602638593590,
         manifest_list="s3:/a/b/c.avro",
         summary=Summary(Operation.APPEND),
         schema_id=3,
@@ -1305,7 +2489,7 @@ def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
     assert len(new_metadata.snapshot_log) == 1
     assert new_metadata.snapshot_log[0].snapshot_id == 25
     assert new_metadata.current_snapshot_id == 25
-    assert new_metadata.last_updated_ms == 1602638573590
+    assert new_metadata.last_updated_ms == 1602638593590
     assert new_metadata.refs["main"] == SnapshotRef(
         snapshot_id=25,
         snapshot_ref_type="branch",
@@ -1387,6 +2571,20 @@ def test_metadata_isolation_from_illegal_updates(table_v1: Table) -> None:
 
     # The original metadata should not be affected by the illegal update on the new metadata
     assert len(base_metadata.partition_specs) == 1
+
+
+def test_update_metadata_shares_unchanged_models(table_v2: Table) -> None:
+    base_metadata = table_v2.metadata
+    new_metadata = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"test_a": "test_a"}),))
+
+    # The containers are copied, so a list append or dict assignment cannot reach the base metadata
+    assert new_metadata.snapshots is not base_metadata.snapshots
+    assert new_metadata.refs is not base_metadata.refs
+    assert new_metadata.properties is not base_metadata.properties
+    # The frozen models they hold are shared, so the cost does not grow with the table history
+    assert all(new is base for new, base in zip(new_metadata.snapshots, base_metadata.snapshots, strict=True))
+    assert all(new is base for new, base in zip(new_metadata.schemas, base_metadata.schemas, strict=True))
+    assert "test_a" not in base_metadata.properties
 
 
 def test_generate_snapshot_id(table_v2: Table) -> None:
@@ -1500,6 +2698,22 @@ def test_last_assigned_partition_id(table_v2: Table) -> None:
         AssertLastAssignedPartitionId(last_assigned_partition_id=1).validate(base_metadata)
 
 
+def test_update_spec_rejects_duplicate_partition_name(table_v2: Table) -> None:
+    txn = table_v2.transaction()
+    txn.update_spec().add_field("y", BucketTransform(16), "y_bucket").commit()
+
+    with pytest.raises(ValueError, match="Partition name has to be unique: y_bucket"):
+        txn.update_spec().rename_field("x", "y_bucket").commit()
+
+    with pytest.raises(ValueError, match="Partition name has to be unique: z_bucket"):
+        txn.update_spec().rename_field("y_bucket", "z_bucket").add_field("z", BucketTransform(16), "z_bucket").commit()
+
+
+def test_update_spec_rejects_empty_partition_name(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Undefined name"):
+        table_v2.transaction().update_spec().add_field("z", BucketTransform(16), "").commit()
+
+
 @pytest.mark.parametrize("table", [lf("table_v2"), lf("table_v3")])
 def test_update_spec_reuses_removed_partition_field_id(table: Table) -> None:
     txn = table.transaction()
@@ -1522,6 +2736,96 @@ def test_update_spec_remove_and_add_same_field_reuses_id(table: Table) -> None:
         PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"),
     )
     assert txn.table_metadata.last_partition_id == 1000
+
+
+def test_update_spec_remove_and_add_field_with_same_name(table_v1: Table, table_v2: Table) -> None:
+    for table in [table_v1, table_v2]:
+        txn = table.transaction()
+        txn.update_spec().add_field("y", BucketTransform(16), "y_shard").commit()
+        txn.update_spec().remove_field("y_shard").add_field("y", BucketTransform(32), "y_shard").commit()
+
+        if table.format_version == 1:
+            assert txn.table_metadata.spec().fields == (
+                PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"),
+                PartitionField(source_id=2, field_id=1001, transform=VoidTransform(), name="y_shard_1001"),
+                PartitionField(source_id=2, field_id=1002, transform=BucketTransform(32), name="y_shard"),
+            )
+        else:
+            assert txn.table_metadata.spec().fields == (
+                PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"),
+                PartitionField(source_id=2, field_id=1002, transform=BucketTransform(32), name="y_shard"),
+            )
+
+
+def test_update_spec_rename_onto_removed_partition_field_name(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "x", IntegerType(), required=False),
+        NestedField(2, "y", IntegerType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    table = catalog.create_table(
+        "default.rename_onto_removed", schema=schema, partition_spec=spec, properties={"format-version": "1"}
+    )
+    table.update_spec().add_field("y", BucketTransform(16), "y_shard").commit()
+    table.update_spec().remove_field("y_shard").commit()
+    table.update_spec().rename_field("x", "y_shard").commit()
+
+    assert catalog.load_table("default.rename_onto_removed").spec().fields == (
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="y_shard"),
+        PartitionField(source_id=2, field_id=1001, transform=VoidTransform(), name="y_shard_1001"),
+    )
+
+
+def test_update_spec_rename_onto_explicit_void_partition_field_name(table_v2: Table) -> None:
+    txn = table_v2.transaction()
+    txn.update_spec().add_field("y", VoidTransform(), "y_shard").commit()
+    txn.update_spec().rename_field("x", "y_shard").commit()
+
+    assert txn.table_metadata.spec().fields == (
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="y_shard"),
+        PartitionField(source_id=2, field_id=1001, transform=VoidTransform(), name="y_shard_1001"),
+    )
+
+
+def test_update_spec_rename_to_unused_partition_field_name(table_v2: Table) -> None:
+    txn = table_v2.transaction()
+    txn.update_spec().rename_field("x", "x_shard").commit()
+
+    assert txn.table_metadata.spec().fields == (
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x_shard"),
+    )
+
+
+def test_update_spec_rename_onto_void_rejects_removal_in_same_update(table_v1: Table, table_v2: Table) -> None:
+    for table in (table_v1, table_v2):
+        txn = table.transaction()
+        txn.update_spec().add_field("y", VoidTransform(), "y_shard").commit()
+
+        with pytest.raises(ValueError, match=r"^Cannot delete and rename partition field y_shard$"):
+            txn.update_spec().remove_field("y_shard").rename_field("x", "y_shard").commit()
+
+        with pytest.raises(ValueError, match=r"^Cannot rename and delete field y_shard$"):
+            txn.update_spec().rename_field("x", "y_shard").remove_field("y_shard").commit()
+
+
+def test_update_spec_cascades_void_name_collisions(table_v2: Table) -> None:
+    for add_field in (False, True):
+        txn = table_v2.transaction()
+        txn.update_spec().add_field("y", VoidTransform(), "y_shard").add_field("z", VoidTransform(), "y_shard_1001").commit()
+
+        expected: tuple[PartitionField, ...] = (
+            PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x" if add_field else "y_shard"),
+            PartitionField(source_id=2, field_id=1001, transform=VoidTransform(), name="y_shard_1001"),
+            PartitionField(source_id=3, field_id=1002, transform=VoidTransform(), name="y_shard_1001_1002"),
+        )
+        if add_field:
+            txn.update_spec().add_field("y", BucketTransform(16), "y_shard").commit()
+            expected += (PartitionField(source_id=2, field_id=1003, transform=BucketTransform(16), name="y_shard"),)
+        else:
+            txn.update_spec().rename_field("x", "y_shard").commit()
+
+        assert txn.table_metadata.spec().fields == expected
 
 
 def test_assert_default_spec_id(table_v2: Table) -> None:
@@ -1691,6 +2995,23 @@ def test_update_metadata_log(table_v2: Table) -> None:
         table_v2.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),), False, table_v2.metadata_location
     )
     assert len(new_metadata.metadata_log) == 2
+
+
+def test_update_metadata_last_updated_ms_not_before_metadata_log(table_v2: Table) -> None:
+    stale_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=200,
+        timestamp_ms=table_v2.metadata.last_updated_ms - 61_000,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+    )
+
+    new_metadata = update_table_metadata(
+        table_v2.metadata, (AddSnapshotUpdate(snapshot=stale_snapshot),), False, table_v2.metadata_location
+    )
+    assert new_metadata.last_updated_ms > new_metadata.metadata_log[-1].timestamp_ms
 
 
 def test_update_metadata_log_overflow(table_v2: Table) -> None:
@@ -1909,14 +3230,18 @@ def test_remove_statistics_update(table_v2_with_statistics: Table) -> None:
 
     assert len(remove_metadata.statistics) == 1
 
-    with pytest.raises(
-        ValueError,
-        match="Statistics with snapshot id 123456789 does not exist",
-    ):
-        update_table_metadata(
-            table_v2_with_statistics.metadata,
-            (RemoveStatisticsUpdate(snapshot_id=123456789),),
-        )
+
+def test_remove_statistics_update_without_file_is_noop(table_v2_with_statistics: Table) -> None:
+    # Removing statistics that do not exist leaves the metadata unchanged, also when repeated
+    new_metadata = update_table_metadata(
+        table_v2_with_statistics.metadata,
+        (
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+            RemoveStatisticsUpdate(snapshot_id=123456789),
+        ),
+    )
+
+    assert new_metadata == table_v2_with_statistics.metadata
 
 
 def test_set_partition_statistics_update(table_v2_with_statistics: Table) -> None:
@@ -1987,16 +3312,17 @@ def test_remove_partition_statistics_update(table_v2_with_statistics: Table) -> 
     assert len(remove_metadata.partition_statistics) == 0
 
 
-def test_remove_partition_statistics_update_with_invalid_snapshot_id(table_v2_with_statistics: Table) -> None:
-    # Remove the same partition statistics file.
-    with pytest.raises(
-        ValueError,
-        match="Partition Statistics with snapshot id 123456789 does not exist",
-    ):
-        update_table_metadata(
-            table_v2_with_statistics.metadata,
-            (RemovePartitionStatisticsUpdate(snapshot_id=123456789),),
-        )
+def test_remove_partition_statistics_update_without_file_is_noop(table_v2_with_statistics: Table) -> None:
+    # Removing a partition statistics file that does not exist leaves the metadata unchanged, also when repeated
+    new_metadata = update_table_metadata(
+        table_v2_with_statistics.metadata,
+        (
+            RemovePartitionStatisticsUpdate(snapshot_id=123456789),
+            RemovePartitionStatisticsUpdate(snapshot_id=123456789),
+        ),
+    )
+
+    assert new_metadata == table_v2_with_statistics.metadata
 
 
 def test_add_encryption_key_update(table_v3: Table) -> None:
@@ -2066,6 +3392,64 @@ def test_serialize_encryption_key_updates() -> None:
     assert json.loads(remove.model_dump_json()) == {"action": "remove-encryption-key", "key-id": "a"}
     assert TypeAdapter(TableUpdate).validate_json(add.model_dump_json()) == add
     assert TypeAdapter(TableUpdate).validate_json(remove.model_dump_json()) == remove
+
+
+def test_encryption_manager_of_unencrypted_table(table_v3: Table) -> None:
+    assert table_v3.encryption_manager is None
+
+
+def test_encryption_manager_requires_kms_client(example_table_metadata_v3_encrypted: dict[str, Any]) -> None:
+    table_metadata = TableMetadataUtil.parse_obj(example_table_metadata_v3_encrypted)
+    table = Table(("database", "table"), table_metadata, "s3://bucket/metadata.json", load_file_io(), NoopCatalog("noop"))
+
+    with pytest.raises(ValueError, match="no key management client was provided"):
+        table.scan()
+
+
+def test_encryption_manager_follows_current_metadata(table_v3_encrypted: Table) -> None:
+    assert table_v3_encrypted.encryption_manager is not None
+
+    # Catalogs must not let encryption.key-id be removed, but removing it shows the manager follows the current metadata
+    table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy(update={"properties": {}})
+
+    assert table_v3_encrypted.encryption_manager is None
+
+
+def test_encryption_manager_is_reused_until_metadata_changes(table_v3_encrypted: Table, monkeypatch: pytest.MonkeyPatch) -> None:
+    kms = table_v3_encrypted._kms_client
+    assert kms is not None
+    unwrap_key = kms.unwrap_key
+    calls = []
+
+    def _spy(wrapped_key: bytes, wrapping_key_id: str) -> bytes:
+        calls.append(wrapping_key_id)
+        return unwrap_key(wrapped_key, wrapping_key_id)
+
+    monkeypatch.setattr(kms, "unwrap_key", _spy)
+
+    for _ in range(3):
+        list(table_v3_encrypted.scan().plan_files())
+    table_v3_encrypted.inspect.manifests()
+    table_v3_encrypted.inspect.all_manifests()
+    assert len(calls) == 1
+
+    table_v3_encrypted.metadata = table_v3_encrypted.metadata.model_copy()
+    list(table_v3_encrypted.scan().plan_files())
+    assert len(calls) == 2
+
+
+def test_scan_encrypted_table(table_v3_encrypted: Table) -> None:
+    """The manifest list was encrypted by iceberg-rust, and lists no manifests."""
+    assert list(table_v3_encrypted.scan().plan_files()) == []
+    assert list(table_v3_encrypted.incremental_append_scan().plan_files()) == []
+    assert table_v3_encrypted.scan().to_arrow().num_rows == 0
+
+
+def test_inspect_encrypted_table(table_v3_encrypted: Table) -> None:
+    assert table_v3_encrypted.inspect.manifests().num_rows == 0
+    assert table_v3_encrypted.inspect.all_manifests().num_rows == 0
+    assert table_v3_encrypted.inspect.entries().num_rows == 0
+    assert table_v3_encrypted.inspect.partitions().num_rows == 0
 
 
 def test_add_snapshot_update_fails_without_first_row_id(table_v3: Table) -> None:
@@ -2146,6 +3530,110 @@ def test_add_snapshot_update_updates_next_row_id(table_v3: Table) -> None:
     assert new_metadata.next_row_id == 11
 
 
+def test_add_snapshot_update_fails_without_added_rows(table_v3: Table) -> None:
+    new_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=200,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+        first_row_id=2,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Cannot add snapshot without added rows",
+    ):
+        update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+
+
+def test_add_snapshot_update_keeps_next_row_id_unset_below_v3(table_v2: Table) -> None:
+    new_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=3055729675574597004,
+        sequence_number=200,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+    )
+
+    new_metadata = update_table_metadata(table_v2.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+    assert "next-row-id" not in json.loads(new_metadata.model_dump_json())
+
+
+@pytest.mark.parametrize("table", [lf("table_v1"), lf("table_v2")])
+def test_add_snapshot_update_rejects_v3_fields_before_v3(table: Table) -> None:
+    cases: list[tuple[int | None, int | None, str | None, list[str]]] = [
+        (0, None, None, ["first-row-id"]),
+        (None, 0, None, ["added-rows"]),
+        (None, None, "key-1", ["key-id"]),
+        (2, 10, "key-1", ["added-rows", "first-row-id", "key-id"]),
+    ]
+
+    for first_row_id, added_rows, key_id, expected_fields in cases:
+        new_snapshot = Snapshot(
+            snapshot_id=25,
+            parent_snapshot_id=table.metadata.current_snapshot_id,
+            sequence_number=table.metadata.next_sequence_number(),
+            timestamp_ms=1602638593590,
+            manifest_list="s3:/a/b/c.avro",
+            summary=Summary(Operation.APPEND),
+            schema_id=table.metadata.current_schema_id,
+            first_row_id=first_row_id,
+            added_rows=added_rows,
+            key_id=key_id,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match=re.escape(f"Invalid snapshot fields for v{table.format_version}: {expected_fields}"),
+        ):
+            update_table_metadata(table.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+
+
+def test_add_snapshot_update_allows_v3_fields_on_v3(table_v3: Table) -> None:
+    new_snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=200,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+
+    new_metadata = update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
+    assert new_metadata.snapshots[-1].key_id == "key-1"
+    assert new_metadata.snapshots[-1].first_row_id == 2
+    assert new_metadata.snapshots[-1].added_rows == 10
+    assert new_metadata.next_row_id == 11
+
+
+def test_remove_snapshot_with_v3_fields_before_v3(table_v2: Table) -> None:
+    invalid_snapshot = Snapshot(
+        snapshot_id=999,
+        parent_snapshot_id=table_v2.metadata.current_snapshot_id,
+        sequence_number=table_v2.metadata.next_sequence_number(),
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=table_v2.metadata.current_schema_id,
+        first_row_id=2,
+        added_rows=10,
+        key_id="key-1",
+    )
+    base_metadata = table_v2.metadata.model_copy(update={"snapshots": [*table_v2.metadata.snapshots, invalid_snapshot]})
+
+    new_metadata = update_table_metadata(base_metadata, (RemoveSnapshotsUpdate(snapshot_ids=[999]),))
+    assert new_metadata.snapshot_by_id(999) is None
+
+
 def model_roundtrips(model: BaseModel) -> bool:
     """Helper assertion that tests if a pydantic model roundtrips
     successfully.
@@ -2187,6 +3675,54 @@ def test_build_large_partition_predicate(table_v2: Table) -> None:
     bind(table_v2.metadata.schema(), expr, case_sensitive=True)
 
 
+def test_build_partition_predicate_with_nan_and_null(table_v2: Table) -> None:
+    with table_v2.transaction() as tx:
+        expr = tx._build_partition_predicate(
+            partition_records={Record(float("nan"), None, 1.0)},
+            partition_fields=["a", "b", "c"],
+        )
+
+    assert expr == And(IsNaN("a"), IsNull("b"), EqualTo("c", 1.0))
+
+
+def test_write_null_partition_value_of_required_field_in_null_struct(catalog: Catalog) -> None:
+    """A required field inside a NULL optional struct is NULL, and so is its partition value."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    address = StructType(NestedField(3, "zip", LongType(), required=True))
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "address", address, required=False))
+    rows = pa.Table.from_pylist([{"id": 1, "address": {"zip": 94107}}, {"id": 2, "address": None}], schema=schema.as_arrow())
+    for field in [
+        PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="zip"),
+        PartitionField(source_id=3, field_id=1000, transform=BucketTransform(4), name="zip_bucket"),
+    ]:
+        table = catalog.create_table(f"default.{field.name}", schema=schema, partition_spec=PartitionSpec(field))
+
+        table.append(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+        # The overwrite also rewrites the manifest entry that holds the NULL partition value
+        table.overwrite(rows)
+        assert table.scan().to_arrow().sort_by("id").to_pylist() == rows.to_pylist(), field.name
+
+
+def test_append_after_removing_v1_partition_field_on_required_column(catalog: Catalog) -> None:
+    """A v1 table keeps a removed partition field as a void transform, which always produces NULL."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "category", StringType(), required=True))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.v1_void", schema=schema, partition_spec=spec, properties={"format-version": "1"})
+    table.append(pa.Table.from_pylist([{"id": 1, "category": "a"}], schema=schema.as_arrow()))
+    with table.update_spec() as update:
+        update.remove_field("category")
+    assert isinstance(table.spec().fields[0].transform, VoidTransform)
+
+    table.append(pa.Table.from_pylist([{"id": 2, "category": "b"}], schema=schema.as_arrow()))
+    assert table.scan().to_arrow().sort_by("id").to_pylist() == [{"id": 1, "category": "a"}, {"id": 2, "category": "b"}]
+
+
 def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> None:
     """Delete a data file without projecting its already-transformed partition value again."""
     import pyarrow as pa
@@ -2209,6 +3745,100 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
             overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_without_pyarrow(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "category", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category"))
+    table = catalog.create_table("default.delete_without_pyarrow", schema=schema, partition_spec=spec)
+    table.append(pa.table({"id": [1, 2, 3, 4], "category": ["a", "a", "b", "b"]}, schema=schema_to_pyarrow(schema)))
+
+    monkeypatch.setitem(sys.modules, "pyiceberg.io.pyarrow", None)
+
+    # The file of category a only holds matching rows, so it is dropped without reading it
+    table.delete(EqualTo("category", "a"))
+
+    # The file of category b also holds a row to keep, so it has to be rewritten
+    with pytest.raises(ModuleNotFoundError):
+        table.delete(EqualTo("id", 3))
+
+    assert len(table.snapshots()) == 2
+    assert [(task.file.partition, task.file.record_count) for task in table.scan().plan_files()] == [(Record("b"), 2)]
+
+
+def test_delete_files_removes_data_files(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files", schema=schema)
+    table.append(pa.table({"x": [1, 2]}, schema=schema_to_pyarrow(schema)))
+    table.append(pa.table({"x": [3]}, schema=schema_to_pyarrow(schema)))
+    table = catalog.load_table("default.delete_files")
+
+    files = table.inspect.files().to_pylist()
+    assert len(files) == 2
+    file_to_delete = next(data_file["file_path"] for data_file in files if data_file["record_count"] == 1)
+
+    table.delete_files([file_to_delete], snapshot_properties={"source": "test"})
+
+    table = catalog.load_table("default.delete_files")
+    assert table.scan().to_arrow().to_pylist() == [{"x": 1}, {"x": 2}]
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.summary is not None
+    assert snapshot.summary.additional_properties["source"] == "test"
+    assert snapshot.summary.operation == Operation.DELETE
+
+
+def test_delete_files_rejects_missing_and_duplicate_paths(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    table = catalog.create_table("default.delete_files_errors", schema=schema)
+    table.append(pa.table({"x": [1]}, schema=schema_to_pyarrow(schema)))
+    file_path = next(data_file["file_path"] for data_file in table.inspect.files().to_pylist())
+
+    with pytest.raises(ValueError, match="File paths must be unique"):
+        table.delete_files([file_path, file_path])
+
+    with pytest.raises(ValidationException, match="Missing required files to delete"):
+        table.delete_files(["file:///missing.parquet"])
+
+    with pytest.raises(ValueError, match="Branch does not exist: missing"):
+        table.delete_files([file_path], branch="missing")
+
+
+def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalog) -> None:
+    """Rewriting a file applies all of its delete files, not only those whose bounds can match the delete filter."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "k", LongType(), required=False), NestedField(2, "v", StringType(), required=False))
+    table = catalog.create_table("default.partial_delete", schema=schema, properties={"format-version": "2"})
+    table.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    data_file = next(iter(table.scan().plan_files())).file
+
+    # The delete file stores the deleted row (2, 'b'), so a scan for k = 1 skips it.
+    commit_partition_position_delete(table, Record(), data_file.file_path, pos=1, row={"k": 2, "v": "b"})
+    assert [task.delete_files for task in table.scan(row_filter="k = 1").plan_files()] == [set()]
+
+    table.delete("k = 1")
+
+    assert table.scan().to_arrow()["k"].to_pylist() == [3]
 
 
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2256,3 +3886,88 @@ def test_table_to_polars_forwards_kwargs(table_v2: Table, monkeypatch: pytest.Mo
         table_v2,
         {"storage_options": storage_options, "snapshot_id": 12345, "reader_override": "native"},
     )
+
+
+def test_dynamic_partition_overwrite_after_update_spec_in_transaction(catalog: Catalog) -> None:
+    """Partition the new files with the spec staged in the transaction, not the committed one."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a"))
+    table = catalog.create_table("default.overwrite_staged_spec", schema=schema, partition_spec=spec)
+
+    def to_arrow(*rows: tuple[int, int]) -> pa.Table:
+        return pa.Table.from_pylist([{"a": a, "b": b} for a, b in rows], schema=schema.as_arrow())
+
+    table.append(to_arrow((1, 9), (2, 1), (3, 2)))
+
+    with table.transaction() as tx:
+        with tx.update_spec() as update:
+            update.remove_field("a")
+            update.add_identity("b")
+        tx.dynamic_partition_overwrite(to_arrow((1, 2)))
+
+    # Only partition b = 2 is replaced, so (3, 2) becomes (1, 2) and the other rows survive
+    assert sorted((row["a"], row["b"]) for row in table.scan().to_arrow().to_pylist()) == [(1, 2), (1, 9), (2, 1)]
+    assert [(row["a"], row["b"]) for row in table.scan(row_filter="b == 2").to_arrow().to_pylist()] == [(1, 2)]
+
+
+def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Catalog) -> None:
+    """Partition the new files by a column added earlier in the same transaction."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", LongType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="a"))
+    table = catalog.create_table("default.overwrite_staged_column", schema=schema, partition_spec=spec)
+    table.append(pa.Table.from_pylist([{"a": 1, "b": 9}, {"a": 2, "b": 1}], schema=schema.as_arrow()))
+
+    with table.transaction() as tx:
+        with tx.update_schema() as update:
+            update.add_column("w", LongType())
+        with tx.update_spec() as update:
+            update.add_identity("w")
+        tx.dynamic_partition_overwrite(
+            pa.Table.from_pylist([{"a": 1, "b": 2, "w": 7}], schema=tx.table_metadata.schema().as_arrow())
+        )
+
+    result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
+    assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
+    assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
+
+
+def test_manifest_compression_codec(catalog: Catalog) -> None:
+    import fastavro
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    df = pa.table({"x": pa.array([1], pa.int64())})
+
+    for i, (properties, expected_codec) in enumerate(
+        [
+            ({}, "deflate"),
+            ({TableProperties.MANIFEST_COMPRESSION: "zstd"}, "zstandard"),
+            ({TableProperties.MANIFEST_COMPRESSION: "zstd", TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "zstandard"),
+            ({TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "null"),
+        ]
+    ):
+        table = catalog.create_table(f"default.manifest_compression_{i}", schema=schema, properties=properties)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            table.append(df)
+        deprecated = TableProperties.MANIFEST_COMPRESSION not in properties and bool(properties)
+        assert any(TableProperties.MANIFEST_COMPRESSION in str(w.message) for w in caught) == deprecated
+
+        snapshot = table.current_snapshot()
+        assert snapshot is not None
+        for path in [snapshot.manifest_list, *(m.manifest_path for m in snapshot.manifests(table.io))]:
+            with table.io.new_input(path).open() as f:
+                assert fastavro.reader(f).codec == expected_codec

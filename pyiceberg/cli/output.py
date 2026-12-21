@@ -87,18 +87,23 @@ class ConsoleOutput(Output):
     def _table(self) -> RichTable:
         return RichTable.grid(padding=(0, 2))
 
+    def _console(self, *, stderr: bool = False, soft_wrap: bool = False) -> Console:
+        # Keys, names, paths and other values rendered here come from catalogs
+        # and metadata. Markup and emoji codes stay off so bracket and colon text remains literal.
+        return Console(markup=False, emoji=False, stderr=stderr, soft_wrap=soft_wrap)
+
     def exception(self, ex: Exception) -> None:
         if self.verbose:
-            Console(stderr=True).print_exception()
+            self._console(stderr=True).print_exception()
         else:
-            Console(stderr=True).print(ex)
+            self._console(stderr=True).print(ex)
 
     def identifiers(self, identifiers: list[Identifier]) -> None:
         table = self._table
         for identifier in identifiers:
             table.add_row(".".join(identifier))
 
-        Console().print(table)
+        self._console().print(table)
 
     def describe_table(self, table: Table) -> None:
         metadata = table.metadata
@@ -126,7 +131,7 @@ class ConsoleOutput(Output):
         output_table.add_row("Current snapshot", str(table.current_snapshot()))
         output_table.add_row("Snapshots", snapshot_tree)
         output_table.add_row("Properties", table_properties)
-        Console().print(output_table)
+        self._console().print(output_table)
 
     def describe_view(self, view: View) -> None:
         metadata = view.metadata
@@ -152,7 +157,7 @@ class ConsoleOutput(Output):
         output_table.add_row("Current schema", schema_tree)
         output_table.add_row("SQL", representations_tree)
         output_table.add_row("Properties", view_properties)
-        Console().print(output_table)
+        self._console().print(output_table)
 
     def files(self, table: Table, history: bool) -> None:
         if history:
@@ -165,55 +170,56 @@ class ConsoleOutput(Output):
 
         snapshot_tree = Tree(f"Snapshots: {'.'.join(table.name())}")
         io = table.io
+        encryption_manager = table.encryption_manager
 
         for snapshot in snapshots:
             list_tree = snapshot_tree.add(
                 f"Snapshot {snapshot.snapshot_id}, schema {snapshot.schema_id}: {snapshot.manifest_list}"
             )
 
-            manifest_list = snapshot.manifests(io)
+            manifest_list = snapshot.manifests(io, encryption_manager)
             for manifest in manifest_list:
                 manifest_tree = list_tree.add(f"Manifest: {manifest.manifest_path}")
                 for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False):
                     manifest_tree.add(f"Datafile: {manifest_entry.data_file.file_path}")
-        Console().print(snapshot_tree)
+        self._console().print(snapshot_tree)
 
     def describe_properties(self, properties: Properties) -> None:
         output_table = self._table
         for k, v in properties.items():
             output_table.add_row(k, v)
-        Console().print(output_table)
+        self._console().print(output_table)
 
     def text(self, response: str) -> None:
-        Console(soft_wrap=True).print(response)
+        self._console(soft_wrap=True).print(response)
 
     def schema(self, schema: Schema) -> None:
         output_table = self._table
         for field in schema.fields:
             output_table.add_row(field.name, str(field.field_type), field.doc or "")
-        Console().print(output_table)
+        self._console().print(output_table)
 
     def spec(self, spec: PartitionSpec) -> None:
-        Console().print(str(spec))
+        self._console().print(str(spec))
 
     def uuid(self, uuid: UUID | None) -> None:
-        Console().print(str(uuid) if uuid else "missing")
+        self._console().print(str(uuid) if uuid else "missing")
 
     def version(self, version: str) -> None:
-        Console().print(version)
+        self._console().print(version)
 
-    def describe_refs(self, ref_details: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
+    def describe_refs(self, refs: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
         refs_table = RichTable(title="Snapshot Refs")
         refs_table.add_column("Ref")
         refs_table.add_column("Type")
         refs_table.add_column("Max ref age ms")
         refs_table.add_column("Min snapshots to keep")
         refs_table.add_column("Max snapshot age ms")
-        for name, type, ref_detail in ref_details:
+        for name, type, ref_detail in refs:
             refs_table.add_row(
                 name, type, ref_detail["max_ref_age_ms"], ref_detail["min_snapshots_to_keep"], ref_detail["max_snapshot_age_ms"]
             )
-        Console().print(refs_table)
+        self._console().print(refs_table)
 
 
 class JsonOutput(Output):
@@ -260,7 +266,33 @@ class JsonOutput(Output):
         print(schema.model_dump_json())
 
     def files(self, table: Table, history: bool) -> None:
-        pass
+        if history:
+            snapshots = table.metadata.snapshots
+        else:
+            snapshots = [current_snapshot] if (current_snapshot := table.current_snapshot()) else []
+
+        io = table.io
+        encryption_manager = table.encryption_manager
+        self._out(
+            [
+                {
+                    "snapshot_id": snapshot.snapshot_id,
+                    "schema_id": snapshot.schema_id,
+                    "manifest_list": snapshot.manifest_list,
+                    "manifests": [
+                        {
+                            "manifest_path": manifest.manifest_path,
+                            "data_files": [
+                                manifest_entry.data_file.file_path
+                                for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False)
+                            ],
+                        }
+                        for manifest in snapshot.manifests(io, encryption_manager)
+                    ],
+                }
+                for snapshot in snapshots
+            ]
+        )
 
     def spec(self, spec: PartitionSpec) -> None:
         print(spec.model_dump_json())

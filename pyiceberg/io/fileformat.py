@@ -21,7 +21,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, runtime_checkable
 
 from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
@@ -33,6 +34,7 @@ from pyiceberg.types import NestedField
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from pyiceberg.encryption.key_metadata import StandardKeyMetadata
     from pyiceberg.io.pyarrow import StatsAggregator
 
 
@@ -75,7 +77,9 @@ class DataFileStatistics:
                 schema=schema,
             )
         )
-        if lower_value != upper_value:
+        # A file holding a value and NULL spans two partitions
+        has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
+        if lower_value != upper_value or (lower_value is not None and has_nulls):
             raise ValueError(
                 f"Cannot infer partition value from parquet metadata as there are more than one partition values "
                 f"for Partition Field: {partition_field.name}. {lower_value=}, {upper_value=}"
@@ -128,11 +132,11 @@ class FileFormatWriter(ABC):
             raise RuntimeError("Writer has not been closed yet")
         return self._result
 
-    def __enter__(self) -> FileFormatWriter:
+    def __enter__(self) -> Self:
         """Enter the context manager."""
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager, closing the writer and caching statistics."""
         if exc_type is not None:
             try:
@@ -159,7 +163,10 @@ class FileFormatModel(Protocol):
         output_file: OutputFile,
         file_schema: Schema,
         properties: Properties,
-    ) -> FileFormatWriter: ...
+        key_metadata: StandardKeyMetadata | None = None,
+    ) -> FileFormatWriter:
+        """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
+        ...
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         """Add format-specific Arrow field metadata."""
@@ -169,7 +176,7 @@ class FileFormatModel(Protocol):
 class FileFormatFactory:
     """Registry of FileFormatModel implementations."""
 
-    _registry: dict[FileFormat, FileFormatModel] = {}
+    _registry: ClassVar[dict[FileFormat, FileFormatModel]] = {}
 
     @classmethod
     def register(cls, model: FileFormatModel) -> None:

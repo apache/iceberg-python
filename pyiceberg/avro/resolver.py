@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=arguments-renamed,unused-argument
+import builtins
 from collections.abc import Callable
 from enum import Enum
 
@@ -143,7 +144,7 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
     def schema(self, schema: Schema, struct_result: Writer) -> Writer:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[Writer]) -> Writer:
+    def struct(self, struct: StructType, field_results: builtins.list[Writer]) -> Writer:
         return StructWriter(tuple((pos, result) for pos, result in enumerate(field_results)))
 
     def field(self, field: NestedField, field_result: Writer) -> Writer:
@@ -279,7 +280,7 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
     def schema(self, file_schema: Schema, record_schema: IcebergType | None, result: Writer) -> Writer:
         return result
 
-    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: list[Writer]) -> Writer:
+    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: builtins.list[Writer]) -> Writer:
         if not isinstance(record_struct, StructType):
             raise ResolveError(f"File/write schema are not aligned for struct, got {record_struct}")
 
@@ -379,10 +380,10 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
 
 
 class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
-    __slots__ = ("read_types", "read_enums", "context")
+    __slots__ = ("context", "read_enums", "read_types")
     read_types: dict[int, Callable[..., StructProtocol]]
     read_enums: dict[int, Callable[..., Enum]]
-    context: list[int]
+    context: builtins.list[int]
 
     def __init__(
         self,
@@ -396,13 +397,13 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
     def schema(self, schema: Schema, expected_schema: IcebergType | None, result: Reader) -> Reader:
         return result
 
-    def before_field(self, field: NestedField, field_partner: NestedField | None) -> None:
+    def before_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.append(field.field_id)
 
-    def after_field(self, field: NestedField, field_partner: NestedField | None) -> None:
+    def after_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.pop()
 
-    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: list[Reader]) -> Reader:
+    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: builtins.list[Reader]) -> Reader:
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 
@@ -430,7 +431,7 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
                 if isinstance(read_field, NestedField) and read_field.initial_default is not None:
                     # The field is not in the file, but there is a default value
                     # and that one can be required
-                    results.append((pos, DefaultReader(read_field.initial_default)))
+                    results.append((pos, DefaultReader(read_field.initial_default_value)))
                 elif read_field.required:
                     raise ResolveError(f"{read_field} is non-optional, and not part of the file schema")
                 else:
@@ -548,6 +549,10 @@ class SchemaPartnerAccessor(PartnerAccessor[IcebergType]):
         raise ResolveError(f"File/read schema are not aligned for schema, got {partner}")
 
     def field_partner(self, partner: IcebergType | None, field_id: int, field_name: str) -> IcebergType | None:
+        # A file-only field has no partner; its nested fields are read and dropped
+        if partner is None:
+            return None
+
         if isinstance(partner, StructType):
             field = partner.field(field_id)
         else:
@@ -556,18 +561,27 @@ class SchemaPartnerAccessor(PartnerAccessor[IcebergType]):
         return field.field_type if field else None
 
     def list_element_partner(self, partner_list: IcebergType | None) -> IcebergType | None:
+        if partner_list is None:
+            return None
+
         if isinstance(partner_list, ListType):
             return partner_list.element_type
 
         raise ResolveError(f"File/read schema are not aligned for list, got {partner_list}")
 
     def map_key_partner(self, partner_map: IcebergType | None) -> IcebergType | None:
+        if partner_map is None:
+            return None
+
         if isinstance(partner_map, MapType):
             return partner_map.key_type
 
         raise ResolveError(f"File/read schema are not aligned for map, got {partner_map}")
 
     def map_value_partner(self, partner_map: IcebergType | None) -> IcebergType | None:
+        if partner_map is None:
+            return None
+
         if isinstance(partner_map, MapType):
             return partner_map.value_type
 
