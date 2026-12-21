@@ -4621,7 +4621,6 @@ dev = [
 docs = [
     { name = "griffe" },
     { name = "jinja2" },
-    { name = "mkdocs" },
     { name = "mkdocs-autorefs" },
     { name = "mkdocs-gen-files" },
     { name = "mkdocs-literate-nav" },
@@ -4630,6 +4629,7 @@ docs = [
     { name = "mkdocs-section-index" },
     { name = "mkdocstrings" },
     { name = "mkdocstrings-python" },
+    { name = "properdocs" },
 ]
 notebook = [
     { name = "jupyterlab" },
@@ -4720,7 +4720,6 @@ dev = [
 docs = [
     { name = "griffe", specifier = "==2.4.1" },
     { name = "jinja2", specifier = "==3.1.6" },
-    { name = "mkdocs", specifier = "==1.6.1" },
     { name = "mkdocs-autorefs", specifier = "==1.4.5" },
     { name = "mkdocs-gen-files", specifier = "==0.6.1" },
     { name = "mkdocs-literate-nav", specifier = "==0.6.3" },
@@ -4729,6 +4728,7 @@ docs = [
     { name = "mkdocs-section-index", specifier = "==0.3.12" },
     { name = "mkdocstrings", specifier = "==1.0.8" },
     { name = "mkdocstrings-python", specifier = "==2.0.11" },
+    { name = "properdocs", specifier = "==1.6.7" },
 ]
 notebook = [{ name = "jupyterlab", specifier = ">=4.0.0" }]
 
