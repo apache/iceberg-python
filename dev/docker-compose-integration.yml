@@ -42,9 +42,9 @@ services:
       - object-store:object-store
     healthcheck:
       test: ["CMD", "sh", "-c", "netstat -an | grep 15002 | grep LISTEN"]
-      interval: 30s
+      interval: 5s
       timeout: 10s
-      retries: 5
+      retries: 30
       start_period: 90s
   rest:
     image: apache/iceberg-rest-fixture
