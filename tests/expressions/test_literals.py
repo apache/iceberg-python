@@ -389,7 +389,7 @@ def test_decimal_and_string_to_decimal_with_another_scale() -> None:
 
     # A value with more digits than a decimal can hold raises ValueError, as other failed conversions do
     for lit in (literal(Decimal("1E+1000000")), literal("1E+1000000")):
-        with pytest.raises(ValueError, match="Could not convert 1E[+]1000000 into a decimal[(]10, 2[)]"):
+        with pytest.raises(ValueError, match=r"Could not convert 1E[+]1000000 into a decimal[(]10, 2[)]"):
             lit.to(DecimalType(10, 2))
 
 
