@@ -22,16 +22,18 @@ from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import PosixPath
 from typing import Any
+from unittest.mock import call, patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.conversions import to_bytes
-from pyiceberg.io import FileIO, InputFile, OutputFile
+from pyiceberg.io import InputFile, InputStream
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import TableProperties
 from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
@@ -516,28 +518,6 @@ def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMe
             getattr(tbl.inspect, method)(snapshot_id=0)
 
 
-class _DelegatingFileIO(FileIO):
-    """Delegating FileIO test double that records input reads and supports an optional hook."""
-
-    def __init__(self, delegate: FileIO, on_new_input: Callable[[str], None] | None = None) -> None:
-        super().__init__(delegate.properties)
-        self._delegate = delegate
-        self._on_new_input = on_new_input
-        self.read_locations: list[str] = []
-
-    def new_input(self, location: str) -> InputFile:
-        self.read_locations.append(location)
-        if self._on_new_input is not None:
-            self._on_new_input(location)
-        return self._delegate.new_input(location)
-
-    def new_output(self, location: str) -> OutputFile:
-        return self._delegate.new_output(location)
-
-    def delete(self, location: str | InputFile | OutputFile) -> None:
-        self._delegate.delete(location)
-
-
 def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metadata(catalog: InMemoryCatalog) -> None:
     schema = Schema(NestedField(1, "id", LongType(), required=True))
     tbl = catalog.create_table("default.metadata_log_properties", schema, properties={"key1": "value1"})
@@ -551,10 +531,8 @@ def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metada
         tx.remove_properties("key1")
     final_properties = dict(tbl.metadata.properties)
 
-    recording_io = _DelegatingFileIO(tbl.io)
-    tbl.io = recording_io
-
-    result = tbl.inspect.metadata_log_entries()
+    with patch.object(tbl.io, "new_input", autospec=True, side_effect=tbl.io.new_input) as new_input:
+        result = tbl.inspect.metadata_log_entries()
 
     assert result.column_names == [
         "timestamp",
@@ -568,11 +546,11 @@ def test_inspect_metadata_log_entries_loads_properties_and_reuses_current_metada
     assert result.schema.field("properties").nullable is True
 
     rows = result.to_pylist()
-    expected_files = [entry.metadata_file for entry in tbl.metadata.metadata_log] + [tbl.metadata_location]
-    assert [row["file"] for row in rows] == expected_files
+    historical_files = [entry.metadata_file for entry in tbl.metadata.metadata_log]
+    assert [row["file"] for row in rows] == [*historical_files, tbl.metadata_location]
     assert [dict(row["properties"]) for row in rows] == [initial_properties, updated_properties, final_properties]
-    assert sorted(recording_io.read_locations) == sorted(entry.metadata_file for entry in tbl.metadata.metadata_log)
-    assert tbl.metadata_location not in recording_io.read_locations
+    assert new_input.call_count == len(historical_files)
+    new_input.assert_has_calls([call(path) for path in historical_files], any_order=True)
 
 
 def test_inspect_metadata_log_entries_missing_historical_file_returns_null(
@@ -581,35 +559,39 @@ def test_inspect_metadata_log_entries_missing_historical_file_returns_null(
     schema = Schema(NestedField(1, "id", LongType(), required=True))
     tbl = catalog.create_table("default.metadata_log_missing_file", schema, properties={"key": "old"})
     with tbl.transaction() as tx:
+        tx.set_properties({"key": "middle"})
+    with tbl.transaction() as tx:
         tx.set_properties({"key": "new"})
 
-    previous_file = tbl.metadata.metadata_log[0].metadata_file
-    tbl.io.delete(previous_file)
+    missing, retained = tbl.metadata.metadata_log
+    tbl.io.delete(missing.metadata_file)
 
     with caplog.at_level(logging.WARNING, logger="pyiceberg.table.inspect"):
         rows = tbl.inspect.metadata_log_entries().to_pylist()
 
-    assert len(rows) == 2
-    assert rows[0]["file"] == previous_file
+    assert [row["file"] for row in rows] == [missing.metadata_file, retained.metadata_file, tbl.metadata_location]
     assert rows[0]["properties"] is None
-    assert rows[1]["file"] == tbl.metadata_location
-    assert dict(rows[1]["properties"]) == tbl.metadata.properties
-    assert any(previous_file in record.message for record in caplog.records)
+    assert dict(rows[1]["properties"]) == {"key": "middle"}
+    assert dict(rows[2]["properties"]) == tbl.metadata.properties
+    assert any(missing.metadata_file in record.message for record in caplog.records)
 
 
-def test_inspect_metadata_log_entries_propagates_read_failure(catalog: InMemoryCatalog) -> None:
+def test_inspect_metadata_log_entries_propagates_read_failure(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
     schema = Schema(NestedField(1, "id", LongType(), required=True))
     tbl = catalog.create_table("default.metadata_log_read_failure", schema, properties={"key": "old"})
     with tbl.transaction() as tx:
         tx.set_properties({"key": "new"})
 
     previous_file = tbl.metadata.metadata_log[0].metadata_file
+    input_file_cls = type(tbl.io.new_input(previous_file))
+    original_open = input_file_cls.open
 
-    def fail_on_previous(location: str) -> None:
-        if location == previous_file:
-            raise PermissionError(f"Access denied: {location}")
+    def open_with_permission_error(self: InputFile, seekable: bool = True) -> InputStream:
+        if self.location == previous_file:
+            raise PermissionError(f"Access denied: {self.location}")
+        return original_open(self, seekable=seekable)
 
-    tbl.io = _DelegatingFileIO(tbl.io, on_new_input=fail_on_previous)
+    monkeypatch.setattr(input_file_cls, "open", open_with_permission_error)
 
     with pytest.raises(PermissionError, match="Access denied"):
         tbl.inspect.metadata_log_entries()
@@ -630,35 +612,31 @@ def test_inspect_metadata_log_entries_preserves_order_with_out_of_order_parallel
         tx.set_properties({"key": "v3"})
     v3_properties = dict(tbl.metadata.properties)
 
-    assert len(tbl.metadata.metadata_log) == 2
+    first, second = tbl.metadata.metadata_log
     second_completed = threading.Event()
-    submitted_tasks = 0
 
-    class _OutOfOrderExecutor(ThreadPoolExecutor):
-        def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
-            nonlocal submitted_tasks
-            task_index = submitted_tasks
-            submitted_tasks += 1
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        submit = executor.submit
 
-            def _run() -> Any:
-                if task_index == 0:
-                    assert second_completed.wait(timeout=10.0)
-                try:
-                    return fn(*args, **kwargs)
-                finally:
-                    if task_index == 1:
-                        second_completed.set()
+        def submit_read(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+            def read() -> Any:
+                if first.metadata_file in args:
+                    assert second_completed.wait(timeout=10)
+                return fn(*args, **kwargs)
 
-            return super().submit(_run)
+            future = submit(read)
+            if second.metadata_file in args:
+                future.add_done_callback(lambda _: second_completed.set())
+            return future
 
-    with _OutOfOrderExecutor(max_workers=2) as executor:
-        monkeypatch.setattr(ExecutorFactory, "get_or_create", lambda: executor)
+        monkeypatch.setattr(executor, "submit", submit_read)
+        monkeypatch.setattr(ExecutorFactory, "get_or_create", staticmethod(lambda: executor))
         rows = tbl.inspect.metadata_log_entries().to_pylist()
 
-    assert submitted_tasks == 2
+    assert second_completed.is_set()
     assert [(row["file"], dict(row["properties"])) for row in rows] == [
-        (tbl.metadata.metadata_log[0].metadata_file, v1_properties),
-        (tbl.metadata.metadata_log[1].metadata_file, v2_properties),
+        (first.metadata_file, v1_properties),
+        (second.metadata_file, v2_properties),
         (tbl.metadata_location, v3_properties),
     ]
 
@@ -668,7 +646,7 @@ def test_inspect_metadata_log_entries_gzip_compressed_metadata(catalog: InMemory
     tbl = catalog.create_table(
         "default.metadata_log_gzip",
         schema,
-        properties={"write.metadata.compression-codec": "gzip", "key": "v1"},
+        properties={TableProperties.METADATA_COMPRESSION: "gzip", "key": "v1"},
     )
     v1_properties = dict(tbl.metadata.properties)
 
@@ -688,21 +666,24 @@ def test_inspect_metadata_log_entries_skips_historical_reads_when_properties_not
     with tbl.transaction() as tx:
         tx.set_properties({"key": "new"})
 
-    recording_io = _DelegatingFileIO(tbl.io)
-    tbl.io = recording_io
-
     expected_files = [tbl.metadata.metadata_log[0].metadata_file, tbl.metadata_location]
 
-    file_only = tbl.inspect.metadata_log_entries(selected_fields=("file",))
-    assert file_only.column_names == ["file"]
-    assert file_only.column("file").to_pylist() == expected_files
-    assert recording_io.read_locations == []
+    with patch.object(tbl.io, "new_input", autospec=True, side_effect=tbl.io.new_input) as new_input:
+        no_columns = tbl.inspect.metadata_log_entries(selected_fields=())
+        assert no_columns.num_columns == 0
+        assert no_columns.num_rows == len(expected_files)
+        new_input.assert_not_called()
 
-    # Returned columns follow canonical schema order regardless of selected_fields order
-    ts_and_file = tbl.inspect.metadata_log_entries(selected_fields=("file", "timestamp"))
-    assert ts_and_file.column_names == ["timestamp", "file"]
-    assert ts_and_file.column("file").to_pylist() == expected_files
-    assert recording_io.read_locations == []
+        file_only = tbl.inspect.metadata_log_entries(selected_fields=("file",))
+        assert file_only.column_names == ["file"]
+        assert file_only.column("file").to_pylist() == expected_files
+        new_input.assert_not_called()
+
+        # Returned columns follow canonical schema order regardless of selected_fields order
+        ts_and_file = tbl.inspect.metadata_log_entries(selected_fields=("file", "timestamp"))
+        assert ts_and_file.column_names == ["timestamp", "file"]
+        assert ts_and_file.column("file").to_pylist() == expected_files
+        new_input.assert_not_called()
 
 
 def test_inspect_metadata_log_entries_selected_fields_case_sensitivity_and_unknown_column(catalog: InMemoryCatalog) -> None:
@@ -715,13 +696,10 @@ def test_inspect_metadata_log_entries_selected_fields_case_sensitivity_and_unkno
 
     case_insensitive = tbl.inspect.metadata_log_entries(selected_fields=("FILE", "PROPERTIES"), case_sensitive=False)
     assert case_insensitive.column_names == ["file", "properties"]
-    assert [dict(props) for props in case_insensitive.column("properties").to_pylist()] == [
-        initial_properties,
-        updated_properties,
-    ]
+    assert [dict(row["properties"]) for row in case_insensitive.to_pylist()] == [initial_properties, updated_properties]
 
     with pytest.raises(ValueError, match="Could not find column: 'FILE'"):
-        tbl.inspect.metadata_log_entries(selected_fields=("FILE",), case_sensitive=True)
+        tbl.inspect.metadata_log_entries(selected_fields=("FILE",))
 
     with pytest.raises(ValueError, match="Could not find column: 'nonexistent'"):
         tbl.inspect.metadata_log_entries(selected_fields=("nonexistent",))

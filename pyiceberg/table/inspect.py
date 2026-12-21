@@ -748,6 +748,9 @@ class InspectTable:
                 ``latest_schema_id`` (int32, nullable),
                 ``latest_sequence_number`` (int64, nullable), and
                 ``properties`` (map<string, string>, nullable).
+
+        Raises:
+            ValueError: If a column name in ``selected_fields`` does not exist.
         """
         import pyarrow as pa
 
@@ -780,6 +783,10 @@ class InspectTable:
             *self.tbl.metadata.metadata_log,
             MetadataLogEntry(metadata_file=self.tbl.metadata_location, timestamp_ms=self.tbl.metadata.last_updated_ms),
         ]
+        if not projected_schema:
+            # from_pylist loses the row count when the schema has no columns.
+            return pa.Table.from_struct_array(pa.nulls(len(metadata_log_entries), type=pa.struct([])))
+
         should_load_properties = "properties" in projected_schema.names
         properties_by_metadata_file = self._load_metadata_log_properties(metadata_log_entries) if should_load_properties else {}
 
