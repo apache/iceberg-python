@@ -44,7 +44,7 @@ class MappedField(IcebergBaseModel):
 
     @field_validator("fields", mode="before")
     @classmethod
-    def convert_null_to_empty_List(cls, v: Any) -> Any:
+    def convert_null_to_empty_list(cls, v: Any) -> Any:
         return v or []
 
     @model_serializer
@@ -98,7 +98,7 @@ S = TypeVar("S")
 T = TypeVar("T")
 
 
-class NameMappingVisitor(Generic[S, T], ABC):
+class NameMappingVisitor(ABC, Generic[S, T]):
     @abstractmethod
     def mapping(self, nm: NameMapping, field_results: S) -> S:
         """Visit a NameMapping."""

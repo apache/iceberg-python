@@ -103,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _get_parquet_writer_kwargs,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -474,7 +475,7 @@ def test_pyarrow_s3_ssl_ca_cert_requires_supported_pyarrow_version() -> None:
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required"):
             PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -519,7 +520,7 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -2565,9 +2566,9 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
 
     deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=deletes_file, file_format=file_format))
     # Get the expected file path from the actual deletes keys since they might differ between formats
-    expected_file_path = list(deletes.keys())[0]
+    expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
-    assert list(deletes.values())[0] == pa.chunked_array([[1, 3, 5]])
+    assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
@@ -5667,19 +5668,21 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
     else:
         table_schema = Schema(NestedField(1, "ts_field", TimestampNanoType(), required=False))
 
-    actual_result = list(
-        _task_to_record_batches(
-            PyArrowFileIO(),
-            FileScanTask(data_file),
-            bound_row_filter=AlwaysTrue(),
-            projected_schema=table_schema,
-            table_schema=table_schema,
-            projected_field_ids={1},
-            positional_deletes=None,
-            case_sensitive=True,
-            format_version=format_version,
+    actual_result = next(
+        iter(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=AlwaysTrue(),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1},
+                positional_deletes=None,
+                case_sensitive=True,
+                format_version=format_version,
+            )
         )
-    )[0]
+    )
 
     def _expected_batch(unit: str) -> pa.RecordBatch:
         return pa.record_batch(
@@ -8024,3 +8027,23 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 
     # Values must be identical
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
+
+
+@pytest.mark.parametrize(
+    "codec, expected",
+    [
+        ("uncompressed", "UNCOMPRESSED"),
+        ("UNCOMPRESSED", "UNCOMPRESSED"),
+        ("Uncompressed", "UNCOMPRESSED"),
+        ("zstd", "ZSTD"),
+        ("ZSTD", "ZSTD"),
+        ("Snappy", "SNAPPY"),
+    ],
+)
+def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: str) -> None:
+    """Like Java, write.parquet.compression-codec is matched case-insensitively."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec})
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+
+    assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected

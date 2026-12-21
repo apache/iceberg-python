@@ -48,12 +48,12 @@ if TYPE_CHECKING:
 
 class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
     _transaction: Transaction
-    _name_to_field: dict[str, PartitionField] = {}
-    _name_to_added_field: dict[str, PartitionField] = {}
-    _transform_to_field: dict[tuple[int, str], PartitionField] = {}
-    _transform_to_added_field: dict[tuple[int, str], PartitionField] = {}
-    _renames: dict[str, str] = {}
-    _added_time_fields: dict[int, PartitionField] = {}
+    _name_to_field: dict[str, PartitionField]
+    _name_to_added_field: dict[str, PartitionField]
+    _transform_to_field: dict[tuple[int, str], PartitionField]
+    _transform_to_added_field: dict[tuple[int, str], PartitionField]
+    _renames: dict[str, str]
+    _added_time_fields: dict[int, PartitionField]
     _case_sensitive: bool
     _adds: list[PartitionField]
     _deletes: set[int]

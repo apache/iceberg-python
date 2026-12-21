@@ -373,7 +373,8 @@ def test_dynamic_partition_overwrite_non_identity_transform(
     with pytest.raises(
         ValueError,
         match=(
-            "For now dynamic overwrite does not support a table with non-identity-transform field in the latest partition spec: *"
+            r"For now dynamic overwrite does not support a table with non-identity-transform field "
+            r"in the latest partition spec: *"
         ),
     ):
         tbl.dynamic_partition_overwrite(arrow_table_with_null.slice(0, 1))
@@ -383,10 +384,10 @@ def test_dynamic_partition_overwrite_non_identity_transform(
 def test_dynamic_partition_overwrite_invalid_on_unpartitioned_table(
     session_catalog: Catalog, arrow_table_with_null: pa.Table
 ) -> None:
-    identifier = "default.arrow_data_files"
+    identifier = "default.arrow_partitioned_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table."):
+    with pytest.raises(ValueError, match=r"Cannot apply dynamic overwrite on an unpartitioned table."):
         tbl.dynamic_partition_overwrite(arrow_table_with_null)
 
 
@@ -453,7 +454,7 @@ def test_dynamic_partition_overwrite_unpartitioned_evolve_to_identity_transform(
 
 @pytest.mark.integration
 def test_summaries_with_null(spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table) -> None:
-    identifier = "default.arrow_table_summaries"
+    identifier = "default.arrow_partitioned_table_summaries"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -619,7 +620,7 @@ def test_data_files_with_table_partitioned_with_null(
     # DYNAMIC_PARTITION_OVERWRITE    ML6 = [M6, M7, M8]
     #                      ML7 = [M9, M7, M8]
 
-    identifier = "default.arrow_data_files"
+    identifier = "default.arrow_partitioned_data_files"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -757,7 +758,7 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
 
 @pytest.mark.integration
 def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog) -> None:
-    identifier = "default.arrow_data_files"
+    identifier = "default.arrow_partitioned_data_files"
 
     try:
         session_catalog.drop_table(identifier=identifier)
@@ -771,7 +772,7 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog) -> Non
         properties={"format-version": "1"},
     )
 
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -984,7 +985,7 @@ def test_append_ymd_transform_partitioned(
     format_version: int,
 ) -> None:
     # Given
-    identifier = f"default.arrow_table_v{format_version}_with_{str(transform)}_partition_on_col_{part_col}"
+    identifier = f"default.arrow_table_v{format_version}_with_{transform!s}_partition_on_col_{part_col}"
     nested_field = TABLE_SCHEMA.find_field(part_col)
 
     if isinstance(transform, YearTransform):
@@ -1049,7 +1050,7 @@ def test_append_transform_partition_verify_partitions_count(
 ) -> None:
     # Given
     part_col = "timestamptz"
-    identifier = f"default.arrow_table_v{format_version}_with_{str(transform)}_transform_partitioned_on_col_{part_col}"
+    identifier = f"default.arrow_table_v{format_version}_with_{transform!s}_transform_partitioned_on_col_{part_col}"
     nested_field = table_date_timestamps_schema.find_field(part_col)
 
     if isinstance(transform, YearTransform):

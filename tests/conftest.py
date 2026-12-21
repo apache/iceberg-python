@@ -2538,11 +2538,11 @@ def fixture_s3_client() -> boto3.client:
     yield boto3.client("s3")
 
 
-def clean_up(test_catalog: Catalog) -> None:
-    """Clean all databases and tables created during the integration test."""
+def clean_up(test_catalog: Catalog, prefix: str = "my_iceberg_database-") -> None:
+    """Clean databases and tables whose names start with the prefix."""
     for database_tuple in test_catalog.list_namespaces():
         database_name = database_tuple[0]
-        if "my_iceberg_database-" in database_name:
+        if database_name.startswith(prefix):
             for identifier in test_catalog.list_tables(database_name):
                 test_catalog.drop_table(identifier)
             try:
@@ -3200,9 +3200,8 @@ def ray_session() -> Generator[Any, None, None]:
     """Fixture to manage Ray initialization and shutdown for tests."""
     import ray
 
-    ray.init(
-        ignore_reinit_error=True,
-    )
+    # Ray's automatic CPU detection can leave the cgroup CPU quota file unclosed.
+    ray.init(num_cpus=2, ignore_reinit_error=True)
     yield ray
     ray.shutdown()
 

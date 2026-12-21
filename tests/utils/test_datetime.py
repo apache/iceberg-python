@@ -154,7 +154,7 @@ def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamp_to_nanos_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_nanos("2025-02-23T16:21:44.375612001-04:00")
 
 
@@ -194,7 +194,7 @@ def test_timestamptz_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamptz_to_nanos_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_nanos("2025-02-23T20:21:44.375612001")
 
 
@@ -242,7 +242,7 @@ def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamp_to_micros_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_micros("2025-02-23T16:21:44.375612001-04:00")
 
 
@@ -280,7 +280,7 @@ def test_timestamptz_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamptz_to_micros_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_micros("2025-02-23T20:21:44.375612001")
 
 
