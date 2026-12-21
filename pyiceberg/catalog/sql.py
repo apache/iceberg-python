@@ -21,6 +21,7 @@ import logging
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     cast,
 )
 
@@ -76,7 +77,7 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.types import strtobool
 from pyiceberg.utils.properties import get_first_property_value
 from pyiceberg.view import View
@@ -116,7 +117,7 @@ class IcebergTables(SqlCatalogBaseTable):
 class IcebergNamespaceProperties(SqlCatalogBaseTable):
     __tablename__ = "iceberg_namespace_properties"
     # Catalog minimum Namespace Properties
-    NAMESPACE_MINIMAL_PROPERTIES = {"exists": "true"}
+    NAMESPACE_MINIMAL_PROPERTIES: ClassVar[dict[str, str]] = {"exists": "true"}
 
     catalog_name: Mapped[str] = mapped_column(String(255), nullable=False, primary_key=True)
     namespace: Mapped[str] = mapped_column(String(255), nullable=False, primary_key=True)
@@ -252,7 +253,7 @@ class SqlCatalog(MetastoreCatalog):
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
         return Table(
-            identifier=Catalog.identifier_to_tuple(table_namespace) + (table_name,),
+            identifier=(*Catalog.identifier_to_tuple(table_namespace), table_name),
             metadata=metadata,
             metadata_location=metadata_location,
             io=self._load_file_io(location=metadata_location, table_properties=metadata.properties),
@@ -288,9 +289,12 @@ class SqlCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
 
         namespace_identifier = Catalog.namespace_from(identifier)
@@ -584,20 +588,20 @@ class SqlCatalog(MetastoreCatalog):
         )
 
     @override
-    def namespace_exists(self, identifier: str | Identifier) -> bool:
-        namespace_tuple = Catalog.identifier_to_tuple(identifier)
-        namespace = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
-        namespace_starts_with = namespace.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
+    def namespace_exists(self, namespace: str | Identifier) -> bool:
+        namespace_tuple = Catalog.identifier_to_tuple(namespace)
+        namespace_name = Catalog.namespace_to_string(namespace_tuple, NoSuchNamespaceError)
+        namespace_starts_with = namespace_name.replace("!", "!!").replace("_", "!_").replace("%", "!%") + ".%"
 
         # LIKE keeps the lookup index-friendly but is case-insensitive on some backends (e.g. SQLite),
         # so the prefix is also compared with "=", which follows the same rules as the exact lookups
-        prefix = f"{namespace}."
+        prefix = f"{namespace_name}."
         with Session(self.engine) as session:
             stmt = (
                 select(IcebergTables)
                 .where(
                     IcebergTables.catalog_name == self.name,
-                    (IcebergTables.table_namespace == namespace)
+                    (IcebergTables.table_namespace == namespace_name)
                     | (
                         IcebergTables.table_namespace.like(namespace_starts_with, escape="!")
                         & (func.substr(IcebergTables.table_namespace, 1, len(prefix)) == prefix)
@@ -612,7 +616,7 @@ class SqlCatalog(MetastoreCatalog):
                 select(IcebergNamespaceProperties)
                 .where(
                     IcebergNamespaceProperties.catalog_name == self.name,
-                    (IcebergNamespaceProperties.namespace == namespace)
+                    (IcebergNamespaceProperties.namespace == namespace_name)
                     | (
                         IcebergNamespaceProperties.namespace.like(namespace_starts_with, escape="!")
                         & (func.substr(IcebergNamespaceProperties.namespace, 1, len(prefix)) == prefix)
@@ -723,7 +727,7 @@ class SqlCatalog(MetastoreCatalog):
 
         with Session(self.engine) as session:
             result = session.scalars(stmt)
-            return [(Catalog.identifier_to_tuple(table.table_namespace) + (table.table_name,)) for table in result]
+            return [(*Catalog.identifier_to_tuple(table.table_namespace), table.table_name) for table in result]
 
     @override
     def list_namespaces(self, namespace: str | Identifier = ()) -> list[Identifier]:
@@ -876,6 +880,17 @@ class SqlCatalog(MetastoreCatalog):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Schema | pa.Schema,
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Schema | pa.Schema,

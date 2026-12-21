@@ -16,6 +16,7 @@
 # under the License.
 """Utility class for converting between Avro and Iceberg schemas."""
 
+import builtins
 import logging
 from typing import (
     Any,
@@ -462,8 +463,8 @@ class AvroSchemaConversion:
         fields = avro_type["items"]["fields"]
         if len(fields) != 2:
             raise ValueError(f"Invalid key-value pair schema: {avro_type['items']}")
-        key = self._convert_field(list(filter(lambda f: f["name"] == "key", fields))[0])
-        value = self._convert_field(list(filter(lambda f: f["name"] == "value", fields))[0])
+        key = self._convert_field(next(filter(lambda f: f["name"] == "key", fields)))
+        value = self._convert_field(next(filter(lambda f: f["name"] == "value", fields)))
         return MapType(
             key_id=key.field_id,
             key_type=key.field_type,
@@ -527,7 +528,7 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
     def before_map_value(self, value: NestedField) -> None:
         self.last_map_value_field_id = value.field_id
 
-    def struct(self, struct: StructType, field_results: list[AvroType]) -> AvroType:
+    def struct(self, struct: StructType, field_results: builtins.list[AvroType]) -> AvroType:
         return {"type": "record", "fields": field_results}
 
     def field(self, field: NestedField, field_result: AvroType) -> AvroType:

@@ -41,7 +41,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
 
 @pytest.fixture()
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
-    identifier = "default.__test_table"
+    identifier = "default.__test_delete_count_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])
     test_table = session_catalog.create_table(
         identifier,
@@ -60,7 +60,7 @@ def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
 @pytest.mark.integration
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_partitioned_table_delete_full_file(spark: SparkSession, session_catalog: RestCatalog, format_version: int) -> None:
-    identifier = "default.table_partitioned_delete"
+    identifier = "default.table_partitioned_delete_count"
     run_spark_commands(
         spark,
         [
@@ -93,10 +93,10 @@ def test_partitioned_table_delete_full_file(spark: SparkSession, session_catalog
     assert tbl.scan().count() == len(tbl.scan().to_arrow())
     filter = And(EqualTo("number_partitioned", 11), GreaterThanOrEqual("number", 5))
     assert tbl.scan(filter).count() == len(tbl.scan(filter).to_arrow())
-    N = 10
+    n = 10
     d = {
-        "number_partitioned": pa.array([i * 10 for i in range(N)]),
-        "number": pa.array([random.choice([10, 20, 40]) for _ in range(N)]),
+        "number_partitioned": pa.array([i * 10 for i in range(n)]),
+        "number": pa.array([random.choice([10, 20, 40]) for _ in range(n)]),
     }
     with tbl.update_spec() as update:
         update.add_field("number", transform=IdentityTransform())
@@ -109,23 +109,23 @@ def test_partitioned_table_delete_full_file(spark: SparkSession, session_catalog
 @pytest.mark.integration
 def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) -> None:
     random.seed(876)
-    N = 1440
+    n = 1440
     d = {
-        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(N)]),
-        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(N)]),
-        "value": pa.array([random.gauss(0, 1) for _ in range(N)]),
+        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(n)]),
+        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(n)]),
+        "value": pa.array([random.gauss(0, 1) for _ in range(n)]),
     }
     data = pa.Table.from_pydict(d)
 
     try:
         session_catalog.drop_table(
-            identifier="default.test_error_table",
+            identifier="default.test_delete_count_error_table",
         )
     except NoSuchTableError:
         pass
 
     table = session_catalog.create_table(
-        "default.test_error_table",
+        "default.test_delete_count_error_table",
         schema=data.schema,
     )
     with table.update_spec() as update:
