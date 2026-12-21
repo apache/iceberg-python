@@ -30,7 +30,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from pytest_lazy_fixtures import lf
 
 from pyiceberg.catalog import Catalog
-from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
@@ -1804,8 +1803,7 @@ def test_set_properties_rejects_empty_format_version(table_v1: Table, format_ver
         table_v1.transaction().set_properties({"format-version": format_version})
 
 
-def test_set_properties_format_version_commits_once(tmp_path: Path, table_schema_simple: Schema) -> None:
-    catalog = InMemoryCatalog("test", warehouse=tmp_path.as_posix())
+def test_set_properties_format_version_commits_once(catalog: Catalog, table_schema_simple: Schema) -> None:
     catalog.create_namespace("ns")
     table = catalog.create_table("ns.t", table_schema_simple, properties={"format-version": "1"})
 
