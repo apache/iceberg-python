@@ -3231,7 +3231,7 @@ def _create_sql_without_rowcount_catalog(name: str, warehouse: Path) -> Catalog:
     from pyiceberg.catalog.sql import SqlCatalog
 
     props = {
-        "uri": f"sqlite:///{warehouse.as_posix()}/sql-catalog",
+        "uri": "sqlite:///:memory:",
         "warehouse": f"file://{warehouse}",
     }
     catalog = SqlCatalog(name, **props)
