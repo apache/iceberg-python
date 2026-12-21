@@ -1098,6 +1098,13 @@ def test_string_to_long_large_scientific_notation_above_max() -> None:
     assert isinstance(literal("1e1000000").to(LongType()), LongAboveMax)
 
 
+def test_decimal_large_exponent_out_of_range() -> None:
+    assert isinstance(literal(Decimal("1E+1000000")).to(IntegerType()), IntAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(IntegerType()), IntBelowMin)
+    assert isinstance(literal(Decimal("1E+1000000")).to(LongType()), LongAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(LongType()), LongBelowMin)
+
+
 def test_decimal_to_long_above_max() -> None:
     assert isinstance(DecimalLiteral(Decimal(LongType.max + 1)).to(LongType()), LongAboveMax)
 
