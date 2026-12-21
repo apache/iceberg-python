@@ -45,7 +45,6 @@ def _match_key(col: str, value: Any) -> BooleanExpression:
     return EqualTo(col, value)
 
 
-def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpression:
 def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
     unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
     filters: list[BooleanExpression]
