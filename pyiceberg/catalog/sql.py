@@ -73,7 +73,7 @@ from pyiceberg.exceptions import (
 from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
-from pyiceberg.serializers import GZIP, METADATA_FILE_EXTENSIONS, FromInputFile, ToOutputFile
+from pyiceberg.serializers import GZIP, FromInputFile, ToOutputFile
 from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import new_table_metadata
@@ -916,13 +916,8 @@ class SqlCatalog(MetastoreCatalog):
     @staticmethod
     def _new_view_metadata_location(metadata: ViewMetadata) -> str:
         # Unlike tables, views default to gzip, see Java's ViewProperties
-        codec = metadata.properties.get(TableProperties.METADATA_COMPRESSION, GZIP)
-        if (extension := METADATA_FILE_EXTENSIONS.get(codec.lower())) is None:
-            raise ValueError(
-                f"Invalid {TableProperties.METADATA_COMPRESSION}: {codec}, expected one of {', '.join(METADATA_FILE_EXTENSIONS)}"
-            )
-        metadata_path = metadata.properties.get(TableProperties.WRITE_METADATA_PATH) or f"{metadata.location}/metadata"
-        return f"{metadata_path.rstrip('/')}/00000-{uuid.uuid4()}{extension}.metadata.json"
+        properties = {TableProperties.METADATA_COMPRESSION: GZIP, **metadata.properties}
+        return load_location_provider(metadata.location, properties).new_table_metadata_file_location()
 
     @override
     def create_view(
