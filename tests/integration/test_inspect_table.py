@@ -791,11 +791,9 @@ def test_inspect_metadata_log_entries(
 
     df = tbl.inspect.metadata_log_entries()
     spark_df = spark.sql(f"SELECT * FROM {identifier}.metadata_log_entries")
-    lhs = df.to_pandas()
-    rhs = spark_df.toPandas()
 
-    assert "properties" in df.column_names
-    assert [dict(props) for props in df["properties"].to_pylist()] == [
+    properties = [dict(row["properties"]) for row in df.to_pylist()]
+    assert properties == [
         initial_properties,
         initial_properties,
         updated_properties,
@@ -804,27 +802,22 @@ def test_inspect_metadata_log_entries(
         final_properties,
     ]
 
-    shared_columns = [column for column in df.column_names if column in spark_df.columns]
-    comparable_columns = [column for column in shared_columns if column != "properties"]
+    lhs = df.drop(["properties"]).to_pandas()
+    rhs = spark_df.toPandas()
 
     # Timestamp in the last row of `metadata_log_entries` table is based on when the table was read
     # Therefore, the timestamp of the last row for pyiceberg dataframe and spark dataframe will be different
-    left_before_last, left_last = lhs[comparable_columns][:-1], lhs[shared_columns][-1:]
-    right_before_last, right_last = rhs[comparable_columns][:-1], rhs[shared_columns][-1:]
+    left_before_last, left_last = lhs[:-1], lhs[-1:]
+    right_before_last, right_last = rhs[:-1], rhs[-1:]
 
     # compare all rows except for the last row
     assert_frame_equal(left_before_last, right_before_last, check_dtype=False)
-    if "properties" in spark_df.columns:
-        assert [dict(props) if props is not None else None for props in lhs["properties"].to_list()] == rhs[
-            "properties"
-        ].to_list()
+
     # compare the last row, except for the timestamp
-    for column in shared_columns:
+    for column in lhs.columns:
         for left, right in zip(left_last[column], right_last[column], strict=True):
             if column == "timestamp":
                 continue
-            if column == "properties" and left is not None:
-                left = dict(left)
             assert left == right, f"Difference in column {column}: {left} != {right}"
 
 
