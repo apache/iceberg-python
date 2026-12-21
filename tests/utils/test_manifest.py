@@ -425,7 +425,7 @@ def test_read_legacy_long_equality_ids(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_read_manifest_list(generated_manifest_file_file_v1: str) -> None:
     input_file = PyArrowFileIO().new_input(generated_manifest_file_file_v1)
-    manifest_list = list(read_manifest_list(input_file))[0]
+    manifest_list = next(iter(read_manifest_list(input_file)))
 
     assert manifest_list.manifest_length == 7989
     assert manifest_list.partition_spec_id == 0
@@ -479,7 +479,7 @@ def test_read_manifest_list_v3_fields(tmp_path: Path) -> None:
     ) as writer:
         writer.write_block([manifest])
 
-    read_manifest = list(read_manifest_list(io.new_input(path)))[0]
+    read_manifest = next(iter(read_manifest_list(io.new_input(path))))
     assert read_manifest.first_row_id == 34
 
 

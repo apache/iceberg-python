@@ -398,7 +398,6 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     add_snapshot_update,
                     SetSnapshotRefUpdate(
                         snapshot_id=self._snapshot_id,
-                        parent_snapshot_id=self._parent_snapshot_id,
                         ref_name=self._target_branch,
                         type=SnapshotRefType.BRANCH,
                         max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,

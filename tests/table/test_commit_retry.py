@@ -25,6 +25,7 @@ import pytest
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.expressions import EqualTo
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
@@ -60,6 +61,10 @@ def _test_schema() -> Schema:
     return Schema(NestedField(1, "x", LongType(), required=False))
 
 
+def _data_file_paths(table: Table) -> set[str]:
+    return {task.file.file_path for task in table.scan().plan_files()}
+
+
 def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
     """Verify that CommitFailedException triggers retry for append operations."""
     catalog.create_namespace("default")
@@ -80,8 +85,8 @@ def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
     # Second append should succeed via retry (append vs append never conflicts)
     import pyiceberg.table as _table_module
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
     rebuild_count = 0
 
     def counting_rebuild(self_tx: Any) -> None:
@@ -89,7 +94,7 @@ def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
         rebuild_count += 1
         original_rebuild(self_tx)
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", counting_rebuild):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", counting_rebuild):
         tbl2.append(df)
 
     assert rebuild_count == 1, "Expected exactly one retry via _rebuild_snapshot_updates"
@@ -201,14 +206,20 @@ def test_concurrent_delete_delete_raises_validation_exception(catalog: Catalog) 
 
     tbl = catalog.load_table("default.del_del_test")
     tbl.append(df)
+    deleted_path = _data_file_paths(tbl).pop()
 
     tbl1 = catalog.load_table("default.del_del_test")
     tbl2 = catalog.load_table("default.del_del_test")
 
     tbl1.delete("x == 1")
 
-    with pytest.raises(ValidationException):
+    with pytest.raises(ValidationException) as exc_info:
         tbl2.delete("x == 1")
+
+    # The message names the filter and the file that was deleted concurrently
+    assert str(exc_info.value) == (
+        f"Found conflicting deleted files that can contain records matching {EqualTo('x', 1)}: {[deleted_path]}"
+    )
 
 
 def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) -> None:
@@ -228,9 +239,15 @@ def test_concurrent_append_delete_raises_validation_exception(catalog: Catalog) 
     tbl2 = catalog.load_table("default.app_del_test")
 
     tbl1.append(df)
+    added_paths = _data_file_paths(tbl1) - _data_file_paths(tbl2)
 
-    with pytest.raises(ValidationException):
+    with pytest.raises(ValidationException) as exc_info:
         tbl2.delete("x == 1")
+
+    # The message names the filter and the file that was appended concurrently
+    assert str(exc_info.value) == (
+        f"Found conflicting files that can contain records matching {EqualTo('x', 1)}: {sorted(added_paths)}"
+    )
 
 
 def test_concurrent_append_delete_files_retries_successfully(catalog: Catalog) -> None:
@@ -386,8 +403,8 @@ def test_concurrent_delete_append_retries_successfully(catalog: Catalog) -> None
 
     import pyiceberg.table as _table_module
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
     rebuild_count = 0
 
     def counting_rebuild(self_tx: Any) -> None:
@@ -395,7 +412,7 @@ def test_concurrent_delete_append_retries_successfully(catalog: Catalog) -> None
         rebuild_count += 1
         original_rebuild(self_tx)
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", counting_rebuild):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", counting_rebuild):
         tbl2.append(df)
 
     assert rebuild_count == 1
@@ -584,14 +601,16 @@ def test_file_overwrite_validates_concurrent_file_delete(
         "different-partition": next(data_file for data_file in data_files if data_file.partition[0] == "b"),
     }[concurrently_deleted_file]
 
-    replacement_file = list(
-        _dataframe_to_data_files(
-            table_metadata=replacing_table.metadata,
-            df=pa.table({"category": ["a"], "value": [2]}),
-            io=replacing_table.io,
-            write_uuid=uuid.uuid4(),
+    replacement_file = next(
+        iter(
+            _dataframe_to_data_files(
+                table_metadata=replacing_table.metadata,
+                df=pa.table({"category": ["a"], "value": [2]}),
+                io=replacing_table.io,
+                write_uuid=uuid.uuid4(),
+            )
         )
-    )[0]
+    )
     replacing_transaction = replacing_table.transaction()
     with replacing_transaction.update_snapshot().overwrite() as overwrite:
         overwrite.delete_data_file(file_to_replace)
@@ -688,9 +707,13 @@ def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(ca
     replacing_table = catalog.load_table(identifier)
     deleting_table = catalog.load_table(identifier)
 
-    replacement_file = list(
-        _dataframe_to_data_files(table_metadata=replacing_table.metadata, df=rows, io=replacing_table.io, write_uuid=uuid.uuid4())
-    )[0]
+    replacement_file = next(
+        iter(
+            _dataframe_to_data_files(
+                table_metadata=replacing_table.metadata, df=rows, io=replacing_table.io, write_uuid=uuid.uuid4()
+            )
+        )
+    )
     replacing_transaction = replacing_table.transaction()
     with replacing_transaction.update_snapshot().overwrite() as overwrite:
         overwrite.delete_data_file(file_to_replace)
@@ -831,8 +854,8 @@ def test_uncommitted_manifests_tracked_correctly(catalog: Catalog) -> None:
 
     import pyiceberg.table as _table_module2
 
-    RuntimeTransaction2 = _table_module2.Transaction
-    original_rebuild = RuntimeTransaction2._rebuild_snapshot_updates
+    runtime_transaction2 = _table_module2.Transaction
+    original_rebuild = runtime_transaction2._rebuild_snapshot_updates
     uncommitted_count_during_rebuild = 0
 
     def checking_rebuild(self_tx: Any) -> None:
@@ -841,7 +864,7 @@ def test_uncommitted_manifests_tracked_correctly(catalog: Catalog) -> None:
         for producer in self_tx._snapshot_producers:
             uncommitted_count_during_rebuild += len(producer._uncommitted_manifests)
 
-    with patch.object(RuntimeTransaction2, "_rebuild_snapshot_updates", checking_rebuild):
+    with patch.object(runtime_transaction2, "_rebuild_snapshot_updates", checking_rebuild):
         tbl2.append(df)
 
     # After rebuild, the first attempt's manifests should be in _uncommitted_manifests
@@ -1167,10 +1190,10 @@ def test_append_retry_without_starting_snapshot(catalog: Catalog) -> None:
 
     tbl1.append(df)
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
         tbl2.append(df)
 
     assert len(catalog.load_table("default.hidden_history_append_test").scan().to_arrow()) == 9
@@ -1196,10 +1219,10 @@ def test_delete_retry_without_starting_snapshot_succeeds(catalog: Catalog) -> No
 
     tbl1.append(other_df)
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
         tbl2.delete("x == 1")
 
     result = catalog.load_table("default.hidden_history_delete_test").scan().to_arrow()
@@ -1225,11 +1248,11 @@ def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog:
 
     tbl1.delete("x == 1")
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
-        with pytest.raises(ValidationException, match="Deleted data files were found matching the filter"):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        with pytest.raises(ValidationException, match="Found conflicting deleted files that can contain records matching"):
             tbl2.delete("x == 1")
 
 
@@ -1254,10 +1277,10 @@ def test_delete_retry_without_history_raises_validation_exception(catalog: Catal
     tbl1.append(df)
     tbl2.append(df)
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
         with pytest.raises(ValidationException, match="Cannot determine history between starting snapshot"):
             tbl3.delete("x == 1")
 
@@ -1405,8 +1428,8 @@ def test_commit_retry_on_non_main_branch(catalog: Catalog) -> None:
     # tbl2 appends to the same branch (stale ref), should retry and succeed
     import pyiceberg.table as _table_module
 
-    RuntimeTransaction = _table_module.Transaction
-    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+    runtime_transaction = _table_module.Transaction
+    original_rebuild = runtime_transaction._rebuild_snapshot_updates
     rebuild_count = 0
 
     def counting_rebuild(self_tx: Any) -> None:
@@ -1414,7 +1437,7 @@ def test_commit_retry_on_non_main_branch(catalog: Catalog) -> None:
         rebuild_count += 1
         original_rebuild(self_tx)
 
-    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", counting_rebuild):
+    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", counting_rebuild):
         tbl2.append(df, branch="test-branch")
 
     assert rebuild_count == 1, "Expected exactly one retry on non-main branch"

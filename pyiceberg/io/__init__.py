@@ -37,6 +37,7 @@ from types import TracebackType
 from typing import (
     ClassVar,
     Protocol,
+    Self,
     runtime_checkable,
 )
 from urllib.parse import urlparse
@@ -217,7 +218,7 @@ class InputStream(Protocol):
     @abstractmethod
     def close(self) -> None: ...
 
-    def __enter__(self) -> InputStream:
+    def __enter__(self) -> Self:
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
