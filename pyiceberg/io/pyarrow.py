@@ -153,7 +153,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
-    _IndexByName,
+    _DuplicateFieldIdError,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -3584,6 +3584,9 @@ def _check_pyarrow_schema_compatible(
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
             format_version=format_version,
         )
+    except _DuplicateFieldIdError:
+        # Two provided columns resolve to one field ID, which is not an extra-column problem
+        raise
     except ValueError as e:
         schema_without_ids = _pyarrow_to_schema_without_ids(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
@@ -3615,16 +3618,14 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
     schema = table_metadata.schema()
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
-    file_schema = _check_pyarrow_schema_compatible(
-        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
-    )
-    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
-    names_by_id: dict[int, list[str]] = {}
-    for name, field_id in visit(file_schema, _IndexByName()).items():
-        names_by_id.setdefault(field_id, []).append(name)
-    for field_id, names in sorted(names_by_id.items()):
-        if len(names) > 1:
-            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
+    try:
+        file_schema = _check_pyarrow_schema_compatible(
+            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+        )
+    except _DuplicateFieldIdError as e:
+        # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
+        # Schema construction rejects the duplicate, so no file schema exists to inspect here.
+        raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
