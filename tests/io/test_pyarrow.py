@@ -4701,6 +4701,26 @@ def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMe
     assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
 
 
+def test_add_files_infers_partition_from_native_hive_style_path(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+    # os.path.join separates the directories with a backslash on Windows
+    catalog.create_namespace("default")
+    identifier = "default.add_files_native_hive_style_path"
+    catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "region", StringType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region")),
+    )
+    file_loc = os.path.join(tmp_path, "region=eu", "data.parquet")
+    os.makedirs(os.path.dirname(file_loc))
+    pq.write_table(pa.table({"id": pa.array([1], pa.int64())}), file_loc)
+
+    catalog.load_table(identifier).add_files([file_loc])
+
+    table = catalog.load_table(identifier)
+    assert [task.file.partition for task in table.scan().plan_files()] == [Record("eu")]
+    assert table.scan().to_arrow().to_pylist() == [{"id": 1, "region": "eu"}]
+
+
 def test_partition_for_demo() -> None:
     test_pa_schema = pa.schema([("year", pa.int64()), ("n_legs", pa.int64()), ("animal", pa.string())])
     test_schema = Schema(
