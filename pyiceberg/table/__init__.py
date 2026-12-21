@@ -2295,11 +2295,15 @@ class BaseScan(ABC):
     def select(self: A, *field_names: str) -> A:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        selected = list(self.selected_fields)
-        for name in field_names:
-            if name not in selected:
-                selected.append(name)
-        return self.update(selected_fields=tuple(selected))
+        if "*" in field_names:
+            # "*" means all columns, so narrowing the current selection by it keeps that selection.
+            return self.update(selected_fields=self.selected_fields)
+
+        requested = {name if self.case_sensitive else name.lower() for name in field_names}
+        selected = tuple(
+            name for name in dict.fromkeys(self.selected_fields) if (name if self.case_sensitive else name.lower()) in requested
+        )
+        return self.update(selected_fields=selected)
 
     def filter(self: A, expr: str | BooleanExpression) -> A:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))

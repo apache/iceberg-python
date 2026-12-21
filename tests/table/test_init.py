@@ -320,15 +320,30 @@ def test_table_scan_select(table_fixture: Table) -> None:
     scan = table_fixture.scan()
     assert scan.selected_fields == ("*",)
     assert scan.select("a", "b").selected_fields == ("a", "b")
-    # chained select is cumulative (union), not intersecting: later selects add columns
-    assert scan.select("a", "c").select("a").selected_fields == ("a", "c")
-    assert scan.select("a").select("b").selected_fields == ("a", "b")
-    assert scan.select("a").select("a", "b").selected_fields == ("a", "b")
+    assert scan.select("a", "c").select("a").selected_fields == ("a",)
 
 
-def test_table_scan_select_case_insensitive_chained(table_v2: Table) -> None:
+def test_table_scan_select_chained_narrowing(table_v2: Table, table_v3: Table) -> None:
+    # Chained selects narrow the current selection: names match as the scan matches columns, so a
+    # case-insensitive scan keeps the column whatever case the chained select uses, with the spelling
+    # of the first select.
     scan = table_v2.scan().with_case_sensitive(False)
-    assert scan.select("Y").select("Z").selected_fields == ("Y", "Z")
+    assert scan.select("X", "Y").select("x").selected_fields == ("X",)
+    assert scan.select("x", "Y").select("y").selected_fields == ("Y",)
+    assert scan.select("X").select("x").selected_fields == ("X",)
+    assert [field.name for field in scan.select("X", "Y").select("x").projection().fields] == ["x"]
+
+    # A case-sensitive scan only matches exact names, and narrowing keeps the current selection order.
+    assert table_v2.scan().select("x", "y").select("X").selected_fields == ()
+    assert table_v2.scan().select("y", "x").select("x", "y").selected_fields == ("y", "x")
+
+    # A chained "*" means all columns: narrowing the current selection by it keeps that selection
+    # instead of appending a literal "*" that would project every column.
+    assert table_v2.scan().select("x", "y").select("*").selected_fields == ("x", "y")
+    assert table_v2.scan().select("x", "y").select("*", "y").selected_fields == ("x", "y")
+    assert table_v2.scan().select("x").select("*").projection().fields == (table_v2.schema().find_field("x"),)
+    assert table_v3.scan().select("_row_id").select("*").selected_fields == ("_row_id",)
+    assert table_v3.scan().select("_row_id").select("*").projection().fields == (ROW_ID,)
 
 
 def test_table_scan_row_filter(table_v2: Table) -> None:
