@@ -1540,6 +1540,30 @@ def test_register_table_with_given_location(
 
 
 @mock_aws
+def test_register_table_properties(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(
+        identifier=identifier, schema=table_schema_nested, properties={"comment": "test_description", "test_a": "test_a"}
+    )
+    test_catalog.drop_table(identifier)
+
+    test_catalog.register_table(identifier, table.metadata_location)
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
+    assert table_info["Table"]["Description"] == "test_description"
+    assert table_info["Table"]["Parameters"]["test_a"] == "test_a"
+
+
+@mock_aws
 def test_glue_endpoint_override(_bucket_initialize: None, moto_endpoint_url: str, database_name: str) -> None:
     catalog_name = "glue"
     test_endpoint = "https://test-endpoint"
