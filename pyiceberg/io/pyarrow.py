@@ -3262,6 +3262,16 @@ def data_file_statistics_from_parquet_metadata(
                             if statistics.max_raw is not None
                             else None
                         )
+                    elif isinstance(
+                        stats_col.iceberg_type,
+                        (DateType, TimeType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType),
+                    ):
+                        # Read the stored days or time units: Python's date and datetime only hold years 1 to 9999.
+                        # TIMESTAMP(MILLIS) files from add_files get their bounds in micros, the unit a scan returns.
+                        scale = 1_000 if json.loads(statistics.logical_type.to_json()).get("timeUnit") == "milliseconds" else 1
+                        min_raw, max_raw = statistics.min_raw, statistics.max_raw
+                        col_aggs[field_id].update_min(min_raw * scale if min_raw is not None else None)
+                        col_aggs[field_id].update_max(max_raw * scale if max_raw is not None else None)
                     else:
                         col_aggs[field_id].update_min(statistics.min)
                         col_aggs[field_id].update_max(statistics.max)

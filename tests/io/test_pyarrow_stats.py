@@ -755,6 +755,76 @@ def test_metrics_primitive_types() -> None:
     assert not any(key in datafile.upper_bounds.keys() for key in [16, 17, 18])
 
 
+@pytest.mark.parametrize(
+    "type_name, values, expected",
+    [
+        # The limits of Python's date and datetime, 0001-01-01 and 9999-12-31
+        ("date", pa.array([date.min, date.max]), (date_to_days(date.min), date_to_days(date.max))),
+        (
+            "timestamp",
+            pa.array([datetime.min, datetime.max], pa.timestamp("us")),
+            (datetime_to_micros(datetime.min), datetime_to_micros(datetime.max)),
+        ),
+        # One day or microsecond past those limits
+        (
+            "date",
+            pa.array([date_to_days(date.min) - 1, 0, date_to_days(date.max) + 1], pa.int32()).cast(pa.date32()),
+            (date_to_days(date.min) - 1, date_to_days(date.max) + 1),
+        ),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        (
+            "timestamptz",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us", tz="UTC")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        # 0001-01-01T00:00:00+01:00 is in year 0 in UTC
+        (
+            "timestamptz",
+            pa.array(["2024-01-01T00:00:00+00:00", "0001-01-01T00:00:00+01:00"]).cast(pa.timestamp("us", tz="UTC")),
+            (datetime_to_micros(datetime.min) - 3_600_000_000, 1_704_067_200_000_000),
+        ),
+        # TIMESTAMP(MILLIS) files, which add_files accepts, get bounds in micros
+        ("timestamp", pa.array([-1, 7], pa.int64()).cast(pa.timestamp("ms")), (-1_000, 7_000)),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) // 1_000 - 1, 7], pa.int64()).cast(pa.timestamp("ms")),
+            (datetime_to_micros(datetime.min) - 1_000, 7_000),
+        ),
+        # Nanoseconds, which datetime cannot hold either
+        ("timestamp_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns")), (1, 1_500)),
+        ("timestamptz_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns", tz="UTC")), (1, 1_500)),
+    ],
+)
+def test_temporal_bounds_outside_python_range(type_name: str, values: pa.Array, expected: tuple[int, int]) -> None:
+    schema = Schema(NestedField(1, "value", type_name, required=False), NestedField(2, "no_stats", type_name, required=False))
+    table = pa.table({"value": values, "no_stats": values})
+    metadata_collector: list[Any] = []
+    with pa.BufferOutputStream() as f:
+        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=["value"]) as writer:
+            # One row group per value, so the min and max come from different row groups
+            writer.write_table(table, row_group_size=1)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, {}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    # Dates are stored as 4-byte ints and timestamps as 8-byte longs
+    pack = STRUCT_INT32.pack if type_name == "date" else STRUCT_INT64.pack
+    assert datafile.lower_bounds == {1: pack(expected[0])}
+    assert datafile.upper_bounds == {1: pack(expected[1])}
+
+
 def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,

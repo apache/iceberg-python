@@ -4265,6 +4265,59 @@ def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalo
         assert result.to_pylist() == [Decimal("-3.50")]
 
 
+def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Python's date and datetime only hold years 1 to 9999, while the bounds are day and time unit counts
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "d", DateType(), required=False),
+        NestedField(2, "ts", TimestampType(), required=False),
+        NestedField(3, "tstz", TimestamptzType(), required=False),
+    )
+    table = catalog.create_table("default.temporal_bounds", schema=schema)
+    # 0000-12-31 and 10000-01-01, and 0001-01-01T00:00:00+01:00, which is in year 0 in UTC
+    days = [-719_163, 2_932_897]
+    micros = [-62_135_596_800_000_001, 253_402_300_800_000_000]
+    utc_micros = [-62_135_600_400_000_000, 253_402_300_800_000_000]
+    table.append(
+        pa.table(
+            {
+                "d": pa.array(days, pa.int32()).cast(pa.date32()),
+                "ts": pa.array(micros, pa.int64()).cast(pa.timestamp("us")),
+                "tstz": pa.array(utc_micros, pa.int64()).cast(pa.timestamp("us", tz="UTC")),
+            }
+        )
+    )
+    # add_files takes TIMESTAMP(MILLIS) files, whose bounds are scaled to micros
+    file_loc = f"{tmp_path}/millis.parquet"
+    millis = [micros[0] // 1_000, 7]
+    pq.write_table(
+        pa.table(
+            {"d": pa.array(days, pa.int32()).cast(pa.date32()), "ts": pa.array(millis, pa.int64()).cast(pa.timestamp("ms"))}
+        ),
+        file_loc,
+    )
+    table.add_files([file_loc])
+
+    table = catalog.load_table("default.temporal_bounds")
+    data_files = {task.file.file_path: task.file for task in table.scan().plan_files()}
+    added_file = data_files.pop(file_loc)
+    (appended_file,) = data_files.values()
+    assert appended_file.lower_bounds == {
+        1: to_bytes(DateType(), days[0]),
+        2: to_bytes(TimestampType(), micros[0]),
+        3: to_bytes(TimestamptzType(), utc_micros[0]),
+    }
+    assert appended_file.upper_bounds == {
+        1: to_bytes(DateType(), days[1]),
+        2: to_bytes(TimestampType(), micros[1]),
+        3: to_bytes(TimestamptzType(), utc_micros[1]),
+    }
+    assert added_file.lower_bounds == {1: to_bytes(DateType(), days[0]), 2: to_bytes(TimestampType(), millis[0] * 1_000)}
+    assert added_file.upper_bounds == {1: to_bytes(DateType(), days[1]), 2: to_bytes(TimestampType(), millis[1] * 1_000)}
+    result = table.scan(row_filter="ts >= '1970-01-01T00:00:00.007'").to_arrow()
+    assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
+
+
 def test_partition_for_demo() -> None:
     test_pa_schema = pa.schema([("year", pa.int64()), ("n_legs", pa.int64()), ("animal", pa.string())])
     test_schema = Schema(
