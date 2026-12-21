@@ -1075,7 +1075,7 @@ class SqlCatalog(MetastoreCatalog):
 
         io = load_file_io(properties=self.properties, location=metadata_location)
         return View(
-            identifier=namespace_identifier + (view_name,),
+            identifier=(*namespace_identifier, view_name),
             metadata=FromInputFile.view_metadata(io.new_input(metadata_location)),
             metadata_location=metadata_location,
         )
