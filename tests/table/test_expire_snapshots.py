@@ -150,8 +150,8 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": SnapshotRef(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type=SnapshotRefType.BRANCH),
-                "mytag": SnapshotRef(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type=SnapshotRefType.TAG),
+                "main": SnapshotRef(snapshot_id=head_snapshot, snapshot_ref_type=SnapshotRefType.BRANCH),
+                "mytag": SnapshotRef(snapshot_id=tagged_snapshot, snapshot_ref_type=SnapshotRefType.TAG),
             },
             "snapshots": [
                 SimpleNamespace(snapshot_id=head_snapshot, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
@@ -199,7 +199,7 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
     expire_snapshot_ms = 1515100955770
 
     table_v2.metadata = table_v2.metadata.model_copy(
-        update={"refs": {"main": SnapshotRef(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type=SnapshotRefType.BRANCH)}}
+        update={"refs": {"main": SnapshotRef(snapshot_id=keep_snapshot, snapshot_ref_type=SnapshotRefType.BRANCH)}}
     )
 
     # A zone east of UTC, so reading local time as UTC moves the cutoff nine hours earlier
