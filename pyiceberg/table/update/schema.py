@@ -116,14 +116,14 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
     _identifier_field_ids: set[int]
     _identifier_field_names: set[str]
 
-    _adds: dict[int, list[NestedField]] = {}
-    _updates: dict[int, NestedField] = {}
-    _deletes: set[int] = set()
-    _moves: dict[int, list[_Move]] = {}
+    _adds: dict[int, list[NestedField]]
+    _updates: dict[int, NestedField]
+    _deletes: set[int]
+    _moves: dict[int, list[_Move]]
 
-    _added_name_to_id: dict[str, int] = {}
+    _added_name_to_id: dict[str, int]
     # Part of https://github.com/apache/iceberg/pull/8393
-    _id_to_parent: dict[int, str] = {}
+    _id_to_parent: dict[int, str]
     _allow_incompatible_changes: bool
     _case_sensitive: bool
 
@@ -189,6 +189,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         format_version: TableVersion | None = None,
     ) -> UpdateSchema:
         """Merge new_schema into the existing schema by field name.
+
+        Columns that are not in the existing schema are added as optional, also when new_schema requires them.
 
         Args:
             new_schema: The schema to merge, a PyIceberg or a PyArrow schema.
@@ -575,7 +577,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 if self._id_to_parent.get(move.field_id) != self._id_to_parent.get(move.other_field_id):
                     raise ValueError(f"Cannot move field {move.full_name} to a different struct")
 
-            self._moves[parent_field.field_id] = self._moves.get(parent_field.field_id, []) + [move]
+            self._moves[parent_field.field_id] = [*self._moves.get(parent_field.field_id, []), move]
         else:
             # In the top level field
             if move.op == _MoveOperation.After or move.op == _MoveOperation.Before:
@@ -585,7 +587,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 if other_struct := self._id_to_parent.get(move.other_field_id):
                     raise ValueError(f"Cannot move field {move.full_name} to a different struct: {other_struct}")
 
-            self._moves[TABLE_ROOT_ID] = self._moves.get(TABLE_ROOT_ID, []) + [move]
+            self._moves[TABLE_ROOT_ID] = [*self._moves.get(TABLE_ROOT_ID, []), move]
 
     def move_first(self, path: str | tuple[str, ...]) -> UpdateSchema:
         """Move the field to the first position of the parent struct.
@@ -976,7 +978,8 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
         else:
             path = (field.name,)
 
-        self.update_schema.add_column(path=path, field_type=field.field_type, required=field.required, doc=field.doc)
+        # Always add as optional, as Java does: rows written before this column was added have no value for it
+        self.update_schema.add_column(path=path, field_type=field.field_type, required=False, doc=field.doc)
 
     def _update_column(self, field: NestedField, existing_field: NestedField) -> None:
         full_name = self.existing_schema.find_column_name(existing_field.field_id)
@@ -1110,7 +1113,7 @@ def _move_fields(fields: tuple[NestedField, ...], moves: list[_Move]) -> tuple[N
         reordered = [field for field in reordered if field.field_id != move.field_id]
 
         if move.op == _MoveOperation.First:
-            reordered = [field] + reordered
+            reordered = [field, *reordered]
         elif move.op == _MoveOperation.Before or move.op == _MoveOperation.After:
             other_field_id = move.other_field_id
             other_field_pos = next(i for i, field in enumerate(reordered) if field.field_id == other_field_id)

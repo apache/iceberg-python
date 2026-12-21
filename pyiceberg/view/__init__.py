@@ -16,7 +16,6 @@
 # under the License.
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
 
 from pyiceberg.schema import Schema
@@ -94,7 +93,7 @@ class View:
             None,
         )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the View class."""
         return (
             self.name() == other.name() and self.metadata == other.metadata and self.metadata_location == other.metadata_location

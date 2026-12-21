@@ -231,7 +231,7 @@ class Record(StructProtocol):
         """Fetch a value from a Record."""
         return self._data[pos]
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare records, treating NaN floats at the same position as equal."""
         if not isinstance(other, Record) or len(self._data) != len(other._data):
             return False

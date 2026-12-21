@@ -100,7 +100,7 @@ def _check_nanos_range(nanos: int, source: int | str) -> int:
     return nanos
 
 
-class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
+class Literal(IcebergRootModel[L], ABC, Generic[L]):  # type: ignore
     """Literal which has a value and can be converted between types."""
 
     root: L = Field()
@@ -135,13 +135,13 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
         """Return a hashed representation of the Literal class."""
         return hash(self.value)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Literal class."""
         if not isinstance(other, Literal):
             return False
         return self.value == other.value
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         """Return the inequality of two instances of the Literal class."""
         return not self.__eq__(other)
 
@@ -199,7 +199,7 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, time):
         result = TimeLiteral(time_to_micros(value))
     else:
-        raise TypeError(f"Invalid literal value: {repr(value)}")
+        raise TypeError(f"Invalid literal value: {value!r}")
     return cast(Literal[L], result)
 
 
@@ -417,7 +417,7 @@ class FloatLiteral(Literal[float]):
             value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
         return self.value == other
 
@@ -844,7 +844,7 @@ class StringLiteral(Literal[str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the StringLiteral class."""
-        return f"literal({repr(self.value)})"
+        return f"literal({self.value!r})"
 
 
 class UUIDLiteral(Literal[UUID]):

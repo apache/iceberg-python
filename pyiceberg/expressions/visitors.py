@@ -79,7 +79,7 @@ from pyiceberg.utils.datetime import micros_to_timestamp, micros_to_timestamptz
 T = TypeVar("T")
 
 
-class BooleanExpressionVisitor(Generic[T], ABC):
+class BooleanExpressionVisitor(ABC, Generic[T]):
     @abstractmethod
     def visit_true(self) -> T:
         """Visit method for an AlwaysTrue boolean expression.
