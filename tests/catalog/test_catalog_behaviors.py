@@ -2577,6 +2577,17 @@ def test_drop_view(catalog: Catalog, table_schema_simple: Schema) -> None:
         catalog.drop_view("default.my_view")
 
 
+def test_drop_view_with_missing_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    load_file_io(location=view.metadata_location).delete(view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+
+
 def test_drop_view_keeps_metadata_when_gc_disabled(catalog: Catalog, table_schema_simple: Schema) -> None:
     catalog.create_namespace("default")
     view = catalog.create_view(
