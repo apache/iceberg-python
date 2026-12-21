@@ -960,7 +960,7 @@ class SqlCatalog(MetastoreCatalog):
 
         self._insert_view_row(namespace, view_name, metadata_location)
         return View(
-            identifier=namespace_identifier + (view_name,),
+            identifier=(*namespace_identifier, view_name),
             metadata=metadata,
             metadata_location=metadata_location,
         )
