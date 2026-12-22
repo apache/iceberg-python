@@ -153,7 +153,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
-    _IndexByName,
+    _DuplicateFieldIdError,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -1340,6 +1340,8 @@ def pyarrow_to_schema(
             schema, _ConvertToIceberg(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version)
         )
     if name_mapping is not None:
+        # Name mapping discards the file's field IDs, so reject duplicates before they are lost
+        visit_pyarrow(schema, _RejectDuplicateFieldIds())
         schema_without_ids = _pyarrow_to_schema_without_ids(
             schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
@@ -1538,6 +1540,67 @@ class _HasIds(PyArrowSchemaVisitor[bool]):
 
     def primitive(self, primitive: pa.DataType) -> bool:
         return True
+
+
+class _RejectDuplicateFieldIds(PyArrowSchemaVisitor[None]):
+    """Reject duplicate explicit field IDs before any name-mapping fallback."""
+
+    def __init__(self) -> None:
+        self._id_to_name: dict[int, str] = {}
+        self._field_names: builtins.list[str] = []
+
+    def before_field(self, field: pa.Field) -> None:
+        self._field_names.append(field.name)
+
+    def after_field(self, field: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_list_element(self, element: pa.Field) -> None:
+        self._field_names.append(element.name)
+
+    def after_list_element(self, element: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_map_key(self, key: pa.Field) -> None:
+        self._field_names.append(key.name)
+
+    def after_map_key(self, key: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_map_value(self, value: pa.Field) -> None:
+        self._field_names.append(value.name)
+
+    def after_map_value(self, value: pa.Field) -> None:
+        self._field_names.pop()
+
+    def schema(self, schema: pa.Schema, struct_result: None) -> None:
+        return None
+
+    def struct(self, struct: pa.StructType, field_results: builtins.list[None]) -> None:
+        return None
+
+    def field(self, field: pa.Field, field_result: None) -> None:
+        self._check(field)
+
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: None) -> None:
+        self._check(list_type.value_field)
+
+    def map(self, map_type: pa.MapType, key_result: None, value_result: None) -> None:
+        self._check(map_type.key_field)
+        self._check(map_type.item_field)
+
+    def primitive(self, primitive: pa.DataType) -> None:
+        return None
+
+    def _check(self, field: pa.Field) -> None:
+        field_id = _get_field_id(field)
+        # Field ID -1 marks fields that have not been assigned an ID yet, so it can repeat.
+        if field_id is None or field_id == -1:
+            return
+        full_name = ".".join([*self._field_names, field.name])
+        if field_id in self._id_to_name:
+            raise _DuplicateFieldIdError(field_id, self._id_to_name[field_id], full_name)
+        self._id_to_name[field_id] = full_name
 
 
 def _geoarrow_crs_to_iceberg(crs: object) -> str:
@@ -3596,6 +3659,9 @@ def _check_pyarrow_schema_compatible(
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
             format_version=format_version,
         )
+    except _DuplicateFieldIdError:
+        # Two provided columns resolve to one field ID, which is not an extra-column problem
+        raise
     except ValueError as e:
         schema_without_ids = _pyarrow_to_schema_without_ids(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
@@ -3627,16 +3693,14 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
     schema = table_metadata.schema()
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
-    file_schema = _check_pyarrow_schema_compatible(
-        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
-    )
-    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
-    names_by_id: dict[int, list[str]] = {}
-    for name, field_id in visit(file_schema, _IndexByName()).items():
-        names_by_id.setdefault(field_id, []).append(name)
-    for field_id, names in sorted(names_by_id.items()):
-        if len(names) > 1:
-            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
+    try:
+        file_schema = _check_pyarrow_schema_compatible(
+            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+        )
+    except _DuplicateFieldIdError as e:
+        # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
+        # Schema construction rejects the duplicate, so no file schema exists to inspect here.
+        raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)

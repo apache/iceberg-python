@@ -1119,11 +1119,21 @@ def _index_parents(schema_or_type: Schema | IcebergType) -> dict[int, int]:
     return visit(schema_or_type, _IndexParents())
 
 
+class _DuplicateFieldIdError(ValueError):
+    """Two fields in a schema share one field ID."""
+
+    def __init__(self, field_id: int, first_name: str, second_name: str) -> None:
+        super().__init__(f"Invalid schema, multiple fields for id {field_id}: {first_name} and {second_name}")
+        self.field_id = field_id
+        self.field_names = (first_name, second_name)
+
+
 class _IndexByName(SchemaVisitor[dict[str, int]]):
     """A schema visitor for generating a field name to field ID index."""
 
     def __init__(self) -> None:
         self._index: dict[str, int] = {}
+        self._id_to_name: dict[int, str] = {}
         self._short_name_to_id: dict[str, int] = {}
         self._combined_index: dict[str, int] = {}
         self._field_names: list[str] = []
@@ -1190,7 +1200,7 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
             field_id (int): The field ID.
 
         Raises:
-            ValueError: If the field name is already contained in the index.
+            ValueError: If the field name or field ID is already contained in the index.
         """
         full_name = name
 
@@ -1199,6 +1209,12 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
 
         if full_name in self._index:
             raise ValueError(f"Invalid schema, multiple fields for name {full_name}: {self._index[full_name]} and {field_id}")
+        # Field ID -1 marks fields that have not been assigned an ID yet, so it can repeat.
+        # A duplicate full name already raised above, so a repeated ID here is another field.
+        if field_id != -1:
+            if field_id in self._id_to_name:
+                raise _DuplicateFieldIdError(field_id, self._id_to_name[field_id], full_name)
+            self._id_to_name[field_id] = full_name
         self._index[full_name] = field_id
 
         if self._short_field_names:
@@ -1368,17 +1384,10 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], IcebergType]]) -> StructType:
         new_ids = [self._get_and_increment(field.field_id) for field in struct.fields]
-        new_fields = []
-        for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True):
-            new_fields.append(
-                NestedField(
-                    field_id=field_id,
-                    name=field.name,
-                    field_type=field_type(),
-                    required=field.required,
-                    doc=field.doc,
-                )
-            )
+        new_fields = [
+            field.model_copy(update={"field_id": field_id, "field_type": field_type()})
+            for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True)
+        ]
         return StructType(*new_fields)
 
     def field(self, field: NestedField, field_result: Callable[[], IcebergType]) -> IcebergType:

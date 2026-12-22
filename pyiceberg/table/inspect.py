@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,6 @@ from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.snapshots import Snapshot, ancestors_of
 from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
-from pyiceberg.utils.singleton import _convert_to_hashable_type
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -36,6 +36,13 @@ if TYPE_CHECKING:
     from pyiceberg.table import Table
 
 ALWAYS_TRUE = AlwaysTrue()
+
+
+def _partition_value_key(value: Any) -> Any:
+    """Return a key that groups partition values like Java: NaN equals NaN, and -0.0 differs from 0.0."""
+    if isinstance(value, float):
+        return (float, "NaN" if math.isnan(value) else value.hex())
+    return value
 
 
 def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
@@ -462,7 +469,10 @@ class InspectTable:
             partition_record_dict: Maps partition field names to their values.
             snapshot: The owning snapshot, used to track last-updated timestamps.
         """
-        partition_record_key = (file.spec_id, _convert_to_hashable_type(partition_record_dict))
+        partition_record_key = (
+            file.spec_id,
+            tuple((name, _partition_value_key(value)) for name, value in partition_record_dict.items()),
+        )
         if partition_record_key not in partitions_map:
             partitions_map[partition_record_key] = {
                 "partition": partition_record_dict,

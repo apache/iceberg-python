@@ -673,6 +673,92 @@ def test_simple_schema_has_missing_ids_partial() -> None:
     assert not has_ids
 
 
+def test_pyarrow_to_schema_rejects_duplicate_explicit_ids_with_missing_ids() -> None:
+    schema = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    name_mapping = NameMapping(
+        [
+            MappedField(field_id=1, names=["a"]),
+            MappedField(field_id=2, names=["b"]),
+            MappedField(field_id=3, names=["c"]),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for id 1: a and b"):
+        pyarrow_to_schema(schema, name_mapping=name_mapping)
+
+    duplicate_schemas = [
+        # Nested fields sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "s",
+                        pa.struct(
+                            [
+                                pa.field("x", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                                pa.field("y", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                            ]
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: s.x and s.y",
+        ),
+        # List element sharing the list field's ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "l",
+                        pa.list_(pa.field("element", pa.int64(), metadata={"PARQUET:field_id": "1"})),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 1: l.element and l",
+        ),
+        # Map key and value sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "m",
+                        pa.map_(
+                            pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+                            pa.field("value", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: m.key and m.value",
+        ),
+    ]
+    for duplicate_schema, message in duplicate_schemas:
+        with pytest.raises(ValueError, match=re.escape(message)):
+            pyarrow_to_schema(duplicate_schema, name_mapping=name_mapping)
+
+    # Repeated -1 is the unassigned marker, not a duplicate
+    unassigned = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    assert [field.field_id for field in pyarrow_to_schema(unassigned, name_mapping=name_mapping).fields] == [1, 2, 3]
+
+
 def test_nested_schema_has_missing_ids() -> None:
     schema = pa.schema(
         [

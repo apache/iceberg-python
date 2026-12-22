@@ -1607,11 +1607,14 @@ def test_update_added_column_doc(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+    with tbl.update_schema() as schema_update:
         schema_update.add_column("value", LongType())
         schema_update.update_column("value", doc="a value")
 
-    assert "Could not find field with name value, case_sensitive=True" in str(exc_info.value)
+    assert tbl.schema() == Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=True),
+        NestedField(field_id=2, name="value", field_type=LongType(), required=False, doc="a value"),
+    )
 
 
 @pytest.mark.integration
