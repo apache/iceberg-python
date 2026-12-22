@@ -30,7 +30,6 @@ from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.metadata import (
-    INITIAL_ROW_ID,
     SUPPORTED_TABLE_FORMAT_VERSION,
     EncryptedKey,
     TableMetadata,
@@ -538,7 +537,6 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
     elif (
         base_metadata.format_version >= 3
         and update.snapshot.first_row_id is not None
-        and base_metadata.next_row_id is not None
         and update.snapshot.first_row_id < base_metadata.next_row_id
     ):
         raise ValueError(
@@ -556,7 +554,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
     if base_metadata.format_version >= 3:
         if update.snapshot.added_rows is None:
             raise ValueError("Cannot add snapshot without added rows")
-        metadata_updates["next_row_id"] = (base_metadata.next_row_id or INITIAL_ROW_ID) + update.snapshot.added_rows
+        metadata_updates["next_row_id"] = base_metadata.next_row_id + update.snapshot.added_rows
 
     return base_metadata.model_copy(update=metadata_updates)
 
