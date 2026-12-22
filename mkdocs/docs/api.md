@@ -1530,10 +1530,12 @@ Manage snapshots with operations through the `Table` API:
 # To run a specific operation
 table.manage_snapshots().create_tag(snapshot_id, "tag123").commit()
 # To run multiple operations
-table.manage_snapshots()
+(
+    table.manage_snapshots()
     .create_tag(snapshot_id1, "tag123")
     .create_tag(snapshot_id2, "tag456")
     .commit()
+)
 # Operations are applied on commit.
 ```
 
@@ -1950,10 +1952,12 @@ Manage table statistics with operations through the `Table` API:
 # To run a specific operation
 table.update_statistics().set_statistics(statistics_file=statistics_file).commit()
 # To run multiple operations
-table.update_statistics()
-  .set_statistics(statistics_file1)
-  .remove_statistics(snapshot_id2)
-  .commit()
+(
+    table.update_statistics()
+    .set_statistics(statistics_file1)
+    .remove_statistics(snapshot_id2)
+    .commit()
+)
 # Operations are applied on commit.
 ```
 
