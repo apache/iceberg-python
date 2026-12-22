@@ -459,27 +459,31 @@ class SqlCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist.
+            CommitFailedException: If the metadata location changed concurrently.
         """
         namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
         table_name = Catalog.table_name_from(identifier)
+        table = self.load_table(identifier)
+        filters = [
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.table_name == table_name,
+            IcebergTables.metadata_location == table.metadata_location,
+        ]
+        if (type_filter := self._iceberg_type_filter()) is not None:
+            filters.append(type_filter)
+        error_message = f"Cannot unregister table {namespace}.{table_name}: metadata location has changed or table was dropped"
         with Session(self.engine) as session:
-            query = (
-                session.query(IcebergTables)
-                .with_for_update(of=IcebergTables)
-                .filter(
-                    IcebergTables.catalog_name == self.name,
-                    IcebergTables.table_namespace == namespace,
-                    IcebergTables.table_name == table_name,
-                )
-            )
-            if (type_filter := self._iceberg_type_filter()) is not None:
-                query = query.filter(type_filter)
-            try:
-                row = query.one()
-            except NoResultFound as e:
-                raise NoSuchTableError(f"Table does not exist: {namespace}.{table_name}") from e
-            table = self._convert_orm_to_iceberg(row)
-            session.delete(row)
+            if self.engine.dialect.supports_sane_rowcount:
+                result = cast(CursorResult[Any], session.execute(delete(IcebergTables).where(*filters)))
+                if result.rowcount < 1:
+                    raise CommitFailedException(error_message)
+            else:
+                try:
+                    row = session.query(IcebergTables).with_for_update(of=IcebergTables).filter(*filters).one()
+                except NoResultFound as e:
+                    raise CommitFailedException(error_message) from e
+                session.delete(row)
             session.commit()
         return table.metadata_location, table.metadata
 
