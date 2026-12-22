@@ -424,11 +424,11 @@ def test_string_to_timestamp_literal() -> None:
     # Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
     timestamp_str = literal("2017-08-18T14:21")
     timestamp = timestamp_str.to(TimestampType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
     timestamp_str = literal("2017-08-18T14:21+00:00")
     timestamp = timestamp_str.to(TimestamptzType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
 
 def test_timestamp_with_zone_without_zone_in_literal() -> None:
@@ -586,7 +586,7 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)
+    assert abs(decimal_lit.value.as_tuple().exponent) == 3
     assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 

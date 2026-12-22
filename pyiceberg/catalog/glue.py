@@ -309,9 +309,10 @@ def _description_from_properties(properties: Properties) -> str | None:
 def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
     # "Description" is the legacy key for the Glue description, map it to "comment"
     updates = dict(updates)
-    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
-        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
-            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
     removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
     return updates, removals
 

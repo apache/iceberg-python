@@ -634,14 +634,13 @@ def manifest_entry(index: int) -> ManifestEntry:
 
 @pytest.mark.parametrize("sync_interval", [0, -1])
 def test_avro_output_file_rejects_non_positive_sync_interval(sync_interval: int) -> None:
-    with TemporaryDirectory() as tmpdir:
-        with pytest.raises(ValueError, match="Sync interval must be positive"):
-            avro.AvroOutputFile[ManifestEntry](
-                output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
-                file_schema=MANIFEST_ENTRY_SCHEMAS[2],
-                schema_name="manifest_entry",
-                sync_interval=sync_interval,
-            )
+    with TemporaryDirectory() as tmpdir, pytest.raises(ValueError, match="Sync interval must be positive"):
+        avro.AvroOutputFile[ManifestEntry](
+            output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
+            file_schema=MANIFEST_ENTRY_SCHEMAS[2],
+            schema_name="manifest_entry",
+            sync_interval=sync_interval,
+        )
 
 
 def test_avro_output_file_writes_no_block_without_records() -> None:
@@ -694,16 +693,18 @@ def test_avro_output_file_round_trips_across_blocks(sync_interval: int) -> None:
 
 
 def test_avro_output_file_tell_includes_buffered_records() -> None:
-    with TemporaryDirectory() as tmpdir:
-        with avro.AvroOutputFile[ManifestEntry](
+    with (
+        TemporaryDirectory() as tmpdir,
+        avro.AvroOutputFile[ManifestEntry](
             output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
             file_schema=MANIFEST_ENTRY_SCHEMAS[2],
             schema_name="manifest_entry",
-        ) as out:
-            after_header = out.tell()
-            out.write_block([manifest_entry(0)])
+        ) as out,
+    ):
+        after_header = out.tell()
+        out.write_block([manifest_entry(0)])
 
-            assert out.tell() > after_header
+        assert out.tell() > after_header
 
 
 def test_zstd_fallback_when_stdlib_missing() -> None:

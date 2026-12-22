@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import re
@@ -646,10 +647,8 @@ class Catalog(ABC):
             namespace (str | Identifier): Namespace identifier.
             properties (Properties): A string dictionary of properties for the given namespace.
         """
-        try:
+        with contextlib.suppress(NamespaceAlreadyExistsError):
             self.create_namespace(namespace, properties)
-        except NamespaceAlreadyExistsError:
-            pass
 
     @abstractmethod
     def drop_namespace(self, namespace: str | Identifier) -> None:

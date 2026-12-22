@@ -440,18 +440,14 @@ def test_case_insensitive_operations_raise_on_case_variant_columns(catalog: Cata
         table.scan(row_filter=EqualTo("ID", 5), case_sensitive=False).to_arrow()
     with pytest.raises(ValueError, match=collision):
         table.update_sort_order(case_sensitive=False).asc("ID", IdentityTransform()).commit()
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.delete_column("ID")
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.rename_column("ID", "key")
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.add_column("Id", LongType())
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.move_first("ID")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.delete_column("ID")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.rename_column("ID", "key")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.add_column("Id", LongType())
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.move_first("ID")
 
     reloaded = catalog.load_table("default.case_variants")
     assert reloaded.schema() == schema
@@ -3719,9 +3715,8 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
     table.append(pa.Table.from_pylist([{"tenant_id": "tenant-a", "value": 1}], schema=schema_to_pyarrow(schema)))
     data_file = next(iter(table.scan().plan_files())).file
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(data_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
 

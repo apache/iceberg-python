@@ -218,9 +218,11 @@ def test_google_auth_manager_refreshes_expiring_token(google_mock: Mocker, googl
 
 def test_google_auth_manager_import_error() -> None:
     """Test GoogleAuthManager raises ImportError if google-auth is not installed."""
-    with patch.dict("sys.modules", {"google.auth": None, "google.auth.transport.requests": None}):
-        with pytest.raises(ImportError, match=r"Google Auth libraries not found. Please install 'google-auth'."):
-            GoogleAuthManager()
+    with (
+        patch.dict("sys.modules", {"google.auth": None, "google.auth.transport.requests": None}),
+        pytest.raises(ImportError, match=r"Google Auth libraries not found. Please install 'google-auth'."),
+    ):
+        GoogleAuthManager()
 
 
 @patch("azure.identity.DefaultAzureCredential")
@@ -295,9 +297,11 @@ def test_entra_auth_manager_custom_scopes(mock_default_cred: MagicMock, rest_moc
 
 def test_entra_auth_manager_import_error() -> None:
     """Test EntraAuthManager raises ImportError if azure-identity is not installed."""
-    with patch.dict("sys.modules", {"azure.identity": None}):
-        with pytest.raises(ImportError, match="Azure Identity library not found"):
-            EntraAuthManager()
+    with (
+        patch.dict("sys.modules", {"azure.identity": None}),
+        pytest.raises(ImportError, match="Azure Identity library not found"),
+    ):
+        EntraAuthManager()
 
 
 @patch("azure.identity.DefaultAzureCredential")

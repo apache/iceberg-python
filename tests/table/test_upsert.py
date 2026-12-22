@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import contextlib
 from collections.abc import Generator
 from datetime import datetime
 from pathlib import PosixPath
@@ -46,10 +47,8 @@ def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
 
 
 def _drop_table(catalog: Catalog, identifier: str) -> None:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
 
 def show_iceberg_table(table: Table, ctx: SessionContext) -> None:
@@ -836,10 +835,12 @@ def test_transaction(catalog: Catalog) -> None:
 
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
-        with table.transaction() as tx:
-            tx.delete(delete_filter=AlwaysTrue())
-            tx.upsert(df=source_df, join_cols=["order_id"])
+    with (
+        pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"),
+        table.transaction() as tx,
+    ):
+        tx.delete(delete_filter=AlwaysTrue())
+        tx.upsert(df=source_df, join_cols=["order_id"])
 
     df = table.scan().to_arrow()
 

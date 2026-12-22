@@ -19,6 +19,7 @@
 Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -167,15 +168,11 @@ def test_create_table_without_namespace(catalog: Catalog, table_schema_nested: S
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_create_table_transaction(catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_create_table_transaction_{catalog.name}_{format_version}"
-    try:
+    with contextlib.suppress(NamespaceAlreadyExistsError):
         catalog.create_namespace("default")
-    except NamespaceAlreadyExistsError:
-        pass
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -818,10 +815,12 @@ def test_concurrent_commit_table(catalog: Catalog, table_schema_nested: Schema, 
     with table_a.update_schema() as update:
         update.add_column(path="b", field_type=IntegerType())
 
-    with pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 0, found 1"):
-        # This one should fail since it already has been updated
-        with table_b.update_schema() as update:
-            update.add_column(path="c", field_type=IntegerType())
+    # This one should fail since it already has been updated
+    with (
+        pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 0, found 1"),
+        table_b.update_schema() as update,
+    ):
+        update.add_column(path="c", field_type=IntegerType())
 
 
 def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema, random_table_identifier: Identifier) -> None:
@@ -832,9 +831,8 @@ def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema,
     original_metadata_location = table.metadata_location
 
     for i in range(5):
-        with table.transaction() as transaction:
-            with transaction.update_schema() as update:
-                update.add_column(path=f"new_column_{i}", field_type=IntegerType())
+        with table.transaction() as transaction, transaction.update_schema() as update:
+            update.add_column(path=f"new_column_{i}", field_type=IntegerType())
 
     assert len(table.metadata.metadata_log) == 5
     assert os.path.exists(original_metadata_location[len("file://") :])
@@ -853,9 +851,8 @@ def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema,
     updated_metadata_1, updated_metadata_2 = table.metadata.metadata_log
 
     # new metadata log was added, so earlier metadata logs are removed.
-    with table.transaction() as transaction:
-        with transaction.update_schema() as update:
-            update.add_column(path="new_column_x", field_type=IntegerType())
+    with table.transaction() as transaction, transaction.update_schema() as update:
+        update.add_column(path="new_column_x", field_type=IntegerType())
 
     assert len(table.metadata.metadata_log) == 2
     assert not os.path.exists(original_metadata_location[len("file://") :])
@@ -1257,9 +1254,11 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
     # A case-insensitive union fails on the table's ID and id, and the table is left unchanged
     # An id-only schema adds nothing, so only the struct lookup can raise here
     id_only = Schema(NestedField(1, "id", LongType(), required=False))
-    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
-        with table.update_schema(case_sensitive=False) as update:
-            update.union_by_name(id_only)
+    with (
+        pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"),
+        table.update_schema(case_sensitive=False) as update,
+    ):
+        update.union_by_name(id_only)
     assert catalog.load_table("default.case_variants").schema() == schema
 
     # The case-sensitive union matches id exactly and adds name
@@ -1283,9 +1282,11 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
     nested_schema = Schema(NestedField(1, "profile", profile, required=False))
     nested = catalog.create_table("default.nested_variants", schema=nested_schema)
     incoming_profile = Schema(NestedField(4, "id", LongType(), required=False)).as_struct()
-    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
-        with nested.update_schema(case_sensitive=False) as update:
-            update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
+    with (
+        pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"),
+        nested.update_schema(case_sensitive=False) as update,
+    ):
+        update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
     assert catalog.load_table("default.nested_variants").schema() == nested_schema
 
 
@@ -1319,15 +1320,11 @@ def test_transaction_writes_manifests_to_staged_metadata_path(
 def test_write_and_evolve(catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_write_data_and_evolve_schema_v{format_version}"
 
-    try:
+    with contextlib.suppress(NamespaceAlreadyExistsError):
         catalog.create_namespace("default")
-    except NamespaceAlreadyExistsError:
-        pass
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -1366,10 +1363,8 @@ def test_merge_manifests_local_file_system(catalog: Catalog, arrow_table_with_nu
     # To catch manifest file name collision bug during merge:
     # https://github.com/apache/iceberg-python/pull/363#discussion_r1660691918
     catalog.create_namespace_if_not_exists("default")
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table("default.test_merge_manifest")
-    except NoSuchTableError:
-        pass
     tbl = catalog.create_table(
         "default.test_merge_manifest",
         arrow_table_with_null.schema,
@@ -1461,10 +1456,9 @@ def test_update_schema_with_statement_does_not_commit_on_exception(
     catalog.create_namespace(namespace)
     table = catalog.create_table(random_table_identifier, table_schema_simple)
 
-    with pytest.raises(ValueError):
-        with table.update_schema() as tx:
-            tx.add_column(path="should_not_commit", field_type=IntegerType())
-            int("boom")
+    with pytest.raises(ValueError), table.update_schema() as tx:
+        tx.add_column(path="should_not_commit", field_type=IntegerType())
+        int("boom")
 
     assert table.schema() == table_schema_simple
     assert table.schema().schema_id == 0
@@ -1662,7 +1656,7 @@ def test_update_namespace_properties(catalog: Catalog, test_namespace: Identifie
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     catalog.create_namespace(test_namespace, test_properties)
     update_report = catalog.update_namespace_properties(test_namespace, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":

@@ -211,11 +211,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     def _validate_target_branch(self, branch: str | None) -> str | None:
         # if branch is none, write will be written into a staging snapshot
-        if branch is not None:
-            if branch in self._transaction.table_metadata.refs:
-                ref = self._transaction.table_metadata.refs[branch]
-                if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
-                    raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
+        if branch is not None and branch in self._transaction.table_metadata.refs:
+            ref = self._transaction.table_metadata.refs[branch]
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+                raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
         return branch
 
     def _current_branch_head_id(self) -> int | None:

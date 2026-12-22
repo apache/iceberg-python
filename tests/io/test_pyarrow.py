@@ -1937,9 +1937,8 @@ def test_identity_transform_column_projection(tmp_path: str, catalog: InMemoryCa
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     schema = pa.schema([("other_field", pa.string()), ("partition_id", pa.int32())])
     assert table.scan().to_arrow() == pa.table(
@@ -2025,9 +2024,8 @@ def test_identity_transform_column_projection_with_falsy_value(
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     expected_schema = pa.schema([("other_field", pa.string()), ("partition_col", arrow_partition_type)])
     assert table.scan().to_arrow() == pa.table(
@@ -2077,9 +2075,8 @@ def test_identity_transform_column_projection_uuid(tmp_path: str, catalog: InMem
         key_metadata=None,
         **statistics.to_serialized_dict(),
     )
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(data_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(data_file)
 
     for row_filter, expected in [
         (f"partition_col = '{partition_value}'", ["foo", "bar"]),
@@ -2232,9 +2229,8 @@ def test_identity_transform_columns_projection(tmp_path: str, catalog: InMemoryC
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     assert (
         str(table.scan().to_arrow())
@@ -3160,15 +3156,15 @@ def test_read_specified_bytes_for_file_gcs(pyarrow_fileio_gcs: PyArrowFileIO) ->
     input_file = pyarrow_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_gcs.delete(input_file)
 
@@ -3344,15 +3340,15 @@ def test_read_specified_bytes_for_file_adls(pyarrow_fileio_adls: PyArrowFileIO) 
     input_file = pyarrow_fileio_adls.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_adls.delete(input_file)
 
@@ -6064,9 +6060,8 @@ def test_read_encrypted_parquet_fails_closed(tmp_path: Path) -> None:
         (encrypted_path, None, "no decryption found in reader's properties"),
         (plaintext_path, key_metadata.to_bytes(), "Applying decryption properties on plaintext file"),
     ]:
-        with pytest.raises(OSError, match=error):
-            with open(path, "rb") as f:
-                _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
+        with pytest.raises(OSError, match=error), open(path, "rb") as f:
+            _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
 
     delete_file = DataFile.from_args(file_path="deletes", file_format=FileFormat.ORC, key_metadata=key_metadata.to_bytes())
     with pytest.raises(ValueError, match="file deletes: only Parquet and Puffin are supported"):
@@ -6535,11 +6530,9 @@ def test_orc_record_batching_streaming(tmp_path: Path) -> None:
     )
 
     processed_rows = 0
-    batch_count = 0
     file_data_counts = dict.fromkeys(range(num_files), 0)
 
-    for batch in scan.to_record_batches(scan_tasks):
-        batch_count += 1
+    for batch_count, batch in enumerate(scan.to_record_batches(scan_tasks), start=1):
         processed_rows += batch.num_rows
 
         # Count rows per file in this batch

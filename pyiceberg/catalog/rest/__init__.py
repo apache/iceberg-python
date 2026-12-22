@@ -736,9 +736,8 @@ class RestCatalog(Catalog):
 
         best_match: StorageCredential | None = None
         for cred in storage_credentials:
-            if location.startswith(cred.prefix):
-                if best_match is None or len(cred.prefix) > len(best_match.prefix):
-                    best_match = cred
+            if location.startswith(cred.prefix) and (best_match is None or len(cred.prefix) > len(best_match.prefix)):
+                best_match = cred
 
         return best_match.config if best_match else {}
 

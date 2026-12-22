@@ -225,15 +225,15 @@ def test_fsspec_read_specified_bytes_for_file(fsspec_fileio: FsspecFileIO) -> No
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio.delete(input_file)
 
@@ -662,15 +662,15 @@ def test_fsspec_read_specified_bytes_for_file_adls(adls_fsspec_fileio: FsspecFil
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     adls_fsspec_fileio.delete(input_file)
 
@@ -1044,15 +1044,15 @@ def test_fsspec_read_specified_bytes_for_file_gcs(fsspec_fileio_gcs: FsspecFileI
     input_file = fsspec_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio_gcs.delete(input_file)
 

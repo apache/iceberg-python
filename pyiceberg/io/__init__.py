@@ -191,9 +191,12 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
             if (encryption := S3_SSE_TYPE_TO_ENCRYPTION.get(normalized_sse_type)) is None:
                 raise ValueError(f"Unsupported {S3_SSE_TYPE}: {sse_type}")
             resolved[S3_SERVER_SIDE_ENCRYPTION] = encryption
-            if normalized_sse_type in ("kms", "dsse-kms") and S3_SSE_KMS_KEY_ID not in resolved:
-                if (sse_key := resolved.get(S3_SSE_KEY)) not in (None, ""):
-                    resolved[S3_SSE_KMS_KEY_ID] = sse_key
+            if (
+                normalized_sse_type in ("kms", "dsse-kms")
+                and S3_SSE_KMS_KEY_ID not in resolved
+                and (sse_key := resolved.get(S3_SSE_KEY)) not in (None, "")
+            ):
+                resolved[S3_SSE_KMS_KEY_ID] = sse_key
 
     return resolved
 

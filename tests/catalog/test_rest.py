@@ -673,10 +673,7 @@ def test_list_page_size_paginated(
     )
 
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "1"})
-    if list_method == "list_namespaces":
-        result = catalog.list_namespaces()
-    else:
-        result = getattr(catalog, list_method)("examples")
+    result = catalog.list_namespaces() if list_method == "list_namespaces" else getattr(catalog, list_method)("examples")
     assert result == expected
 
 
