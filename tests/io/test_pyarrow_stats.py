@@ -807,10 +807,12 @@ def test_temporal_bounds_outside_python_range(type_name: str, values: pa.Array, 
     schema = Schema(NestedField(1, "value", type_name, required=False), NestedField(2, "no_stats", type_name, required=False))
     table = pa.table({"value": values, "no_stats": values})
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=["value"]) as writer:
-            # One row group per value, so the min and max come from different row groups
-            writer.write_table(table, row_group_size=1)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=["value"]) as writer,
+    ):
+        # One row group per value, so the min and max come from different row groups
+        writer.write_table(table, row_group_size=1)
 
     statistics = data_file_statistics_from_parquet_metadata(
         parquet_metadata=metadata_collector[0],
