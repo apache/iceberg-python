@@ -66,7 +66,7 @@ from pyiceberg.types import (
     UUIDType,
 )
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewVersion
-from utils import TABLE_SCHEMA, _create_table
+from utils import TABLE_SCHEMA, _create_table, _null_counts
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -151,9 +151,9 @@ def test_query_count(spark: SparkSession, format_version: int) -> None:
 def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 1, f"Expected 1 row for {col}"
+        assert non_nulls == 2, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -161,9 +161,9 @@ def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table,
 def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_without_data"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 0, f"Expected 0 row for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 0, f"Expected 0 row for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -171,9 +171,9 @@ def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: p
 def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_only_nulls"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 2 rows for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 2 rows for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -181,9 +181,9 @@ def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.
 def test_query_filter_appended_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -193,9 +193,9 @@ def test_query_filter_v1_v2_append_null(
 ) -> None:
     identifier = "default.arrow_table_v1_v2_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -276,7 +276,7 @@ def test_summaries(spark: SparkSession, session_catalog: Catalog, arrow_table_wi
 @pytest.mark.integration
 def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catalog) -> None:
     identifier = "default.test_summaries_partial_overwrite"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -286,7 +286,7 @@ def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catal
             pa.field("name", pa.string()),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, schema=pa_schema)
     with tbl.update_spec() as txn:
         txn.add_identity("id")
@@ -450,7 +450,7 @@ def test_python_writes_special_character_column_with_spark_reads(
 ) -> None:
     identifier = "default.python_writes_special_character_column_with_spark_reads"
     column_name_with_special_character = "letter/abc"
-    TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN = {
+    test_data_with_special_character_column = {
         column_name_with_special_character: ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -478,7 +478,7 @@ def test_python_writes_special_character_column_with_spark_reads(
             ),
         ]
     )
-    arrow_table_with_special_character_column = pa.Table.from_pydict(TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN, schema=pa_schema)
+    arrow_table_with_special_character_column = pa.Table.from_pydict(test_data_with_special_character_column, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table_with_special_character_column)
@@ -493,7 +493,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_dictionary_encoded_column_with_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -503,7 +503,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
             pa.field("name", pa.dictionary(pa.int32(), pa.string(), False)),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
 
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
@@ -526,7 +526,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_with_small_and_large_types_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "foo": ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -554,7 +554,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
             ),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table)
@@ -683,10 +683,10 @@ def test_write_parquet_other_properties(
     identifier = "default.test_write_parquet_other_properties"
 
     # The properties we test cannot be checked on the resulting Parquet file, so we spy on the ParquetWriter call instead
-    ParquetWriter = mocker.spy(pq, "ParquetWriter")
+    parquet_writer = mocker.spy(pq, "ParquetWriter")
     _create_table(session_catalog, identifier, properties, [arrow_table_with_null])
 
-    call_kwargs = ParquetWriter.call_args[1]
+    call_kwargs = parquet_writer.call_args[1]
     for key, value in expected_kwargs.items():
         assert call_kwargs.get(key) == value
 
@@ -792,10 +792,10 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog, arrow_
     identifier = "default.arrow_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.overwrite("not a df")
 
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -880,6 +880,7 @@ def test_duckdb_url_import(warehouse: Path, arrow_table_with_null: pa.Table) -> 
     identifier = "default.arrow_table_v1_with_null"
     tbl = _create_table(catalog, identifier, {}, [arrow_table_with_null])
     location = tbl.metadata_location
+    catalog.close()
 
     import duckdb
 
@@ -1902,11 +1903,11 @@ def test_delete_threshold(session_catalog: Catalog) -> None:
 @pytest.mark.integration
 def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) -> None:
     random.seed(876)
-    N = 1440
+    n = 1440
     d = {
-        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(N)]),
-        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(N)]),
-        "value": pa.array([random.gauss(0, 1) for _ in range(N)]),
+        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(n)]),
+        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(n)]),
+        "value": pa.array([random.gauss(0, 1) for _ in range(n)]),
     }
     data = pa.Table.from_pydict(d)
 
@@ -2198,7 +2199,7 @@ def test_avro_compression_codecs(session_catalog: Catalog, arrow_table_with_null
         assert reader.codec == "deflate"
 
     with tbl.transaction() as tx:
-        tx.set_properties(**{TableProperties.WRITE_AVRO_COMPRESSION: "null"})  #  type: ignore
+        tx.set_properties(**{TableProperties.MANIFEST_COMPRESSION: "null"})  #  type: ignore
 
     tbl.append(arrow_table_with_null)
 
@@ -2408,6 +2409,7 @@ def test_nanosecond_support_on_catalog(
         catalog.create_table(
             "ns.table1", schema=arrow_table_schema_with_all_timestamp_precisions, properties={"format-version": "3"}
         )
+    catalog.close()
 
     with pytest.raises(
         UnsupportedPyArrowTypeException, match=re.escape("Column 'timestamp_ns' has an unsupported type: timestamp[ns]")

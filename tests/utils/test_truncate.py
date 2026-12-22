@@ -51,3 +51,20 @@ def test_upper_bound_string_truncation_walks_back_past_max_code_point() -> None:
     # incremented and the code points after it are dropped, like Java's setLength
     value = chr(0xD7FF) + chr(0x10FFFF) + "x"
     assert truncate_upper_bound_text_string(value, 2) == chr(0xE000)
+
+
+def test_upper_bound_binary_truncation_walks_back_past_max_byte() -> None:
+    # trailing 0xFF bytes overflow when incremented, so the preceding byte is incremented
+    # and the bytes after it are dropped, like Java's BinaryUtil.truncateBinaryMax
+    assert truncate_upper_bound_binary_string(b"\x01\xff\x02", 2) == b"\x02"
+    assert truncate_upper_bound_binary_string(b"\x01\x02\xff\xff\x00", 4) == b"\x01\x03"
+    assert truncate_upper_bound_binary_string(b"\xff\x01\xff\x00", 3) == b"\xff\x02"
+    assert truncate_upper_bound_binary_string(b"\xfe\xff\x00", 2) == b"\xff"
+
+
+def test_upper_bound_binary_truncation_boundary_lengths() -> None:
+    assert truncate_upper_bound_binary_string(b"\x01\x02", 2) == b"\x01\x02"
+    assert truncate_upper_bound_binary_string(b"\x01\x02", 5) == b"\x01\x02"
+    assert truncate_upper_bound_binary_string(b"\x01\x02", None) == b"\x01\x02"
+    assert truncate_upper_bound_binary_string(b"", 2) == b""
+    assert truncate_upper_bound_binary_string(b"\x01\x02", 0) is None

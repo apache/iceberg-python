@@ -23,6 +23,7 @@ import threading
 import uuid
 import warnings
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -65,6 +66,25 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
                 f.write(b"foo")
         except Exception:
             pytest.fail("Failed to write to file without parent directory")
+
+
+@pytest.mark.parametrize("as_uri", [False, True], ids=["path", "file-uri"])
+def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path, as_uri: bool) -> None:
+    """Test that exists() and create(overwrite=False) work for local paths with and without the file scheme"""
+    file_path = tmp_path / "foo.txt"
+    location = file_path.as_uri() if as_uri else str(file_path)
+
+    assert not fsspec_fileio.new_input(location).exists()
+    assert not fsspec_fileio.new_output(location).exists()
+
+    with fsspec_fileio.new_output(location).create() as f:
+        f.write(b"foo")
+
+    assert fsspec_fileio.new_input(location).exists()
+    assert fsspec_fileio.new_output(location).exists()
+    with pytest.raises(FileExistsError):
+        fsspec_fileio.new_output(location).create(overwrite=False)
+    assert file_path.read_bytes() == b"foo"
 
 
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
@@ -369,6 +389,88 @@ def test_fsspec_s3_session_properties_force_virtual_addressing(
             },
             config_kwargs=config_kwargs,
         )
+
+
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.path-style-access": "false",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        config_kwargs = mock_s3fs.call_args.kwargs["config_kwargs"]
+        assert config_kwargs["s3"] == {"addressing_style": "virtual"}
+        assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
+        assert config_kwargs["connect_timeout"] == 1.5
+        assert config_kwargs["read_timeout"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("sse_type", "server_side_encryption", "kms_key_id"),
+    [
+        ("s3", "AES256", None),
+        ("kms", "aws:kms", "test-key"),
+        ("dsse-kms", "aws:kms:dsse", "test-key"),
+        ("none", None, None),
+    ],
+)
+def test_fsspec_s3_accepts_java_sse_type(sse_type: str, server_side_encryption: str | None, kms_key_id: str | None) -> None:
+    session_properties: Properties = {
+        "s3.sse.type": sse_type,
+        "s3.sse.key": "test-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs.get("s3_additional_kwargs", {})
+        assert additional_kwargs.get("ServerSideEncryption") == server_side_encryption
+        assert additional_kwargs.get("SSEKMSKeyId") == kms_key_id
+
+
+def test_fsspec_s3_native_sse_takes_precedence_over_java_sse_type() -> None:
+    session_properties: Properties = {
+        "s3.sse.type": "kms",
+        "s3.sse.key": "java-key",
+        "s3.server-side-encryption": "AES256",
+        "s3.sse-kms-key-id": "native-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs["s3_additional_kwargs"]
+        assert additional_kwargs["ServerSideEncryption"] == "AES256"
+        assert additional_kwargs["SSEKMSKeyId"] == "native-key"
+
+
+def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
+    with pytest.raises(ValueError, match=r"Unsupported s3.sse.type: custom"):
+        FsspecFileIO(properties={"s3.sse.type": "custom"})
 
 
 def test_fsspec_s3_session_properties_with_anonymous() -> None:
@@ -685,6 +787,36 @@ def test_adls_account_name_sas_token_extraction() -> None:
         )
 
 
+def test_fsspec_adls_accepts_java_shared_key_properties() -> None:
+    session_properties: Properties = {
+        "adls.auth.shared-key.account.name": "testaccount",
+        "adls.auth.shared-key.account.key": "test-key",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "testaccount"
+        assert client_kwargs["account_key"] == "test-key"
+
+
+def test_fsspec_adls_native_shared_key_properties_take_precedence() -> None:
+    session_properties: Properties = {
+        "adls.account-name": "native",
+        "adls.account-key": "native-secret",
+        "adls.auth.shared-key.account.name": "java",
+        "adls.auth.shared-key.account.key": "java-secret",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "native"
+        assert client_kwargs["account_key"] == "native-secret"
+
+
 def test_adls_account_name_extracted_from_uri_hostname() -> None:
     """Test that account_name is extracted from the ABFSS URI hostname when not in properties."""
     session_properties: Properties = {
@@ -799,7 +931,7 @@ def test_adls_anon_rejects_invalid_value() -> None:
     with mock.patch("adlfs.AzureBlobFileSystem"):
         adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
 
-        with pytest.raises(ValueError, match="adls.anon"):
+        with pytest.raises(ValueError, match=r"adls.anon"):
             adls_fileio.new_input(location="abfss://tests/foo.parquet")
 
 
@@ -1419,6 +1551,29 @@ def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker)
     # The headers from the remote signing config take precedence over the header.* properties.
     assert requests_mock.last_request.headers["X-Custom-Header"] == "a, b"
     assert requests_mock.last_request.json()["properties"] == {"key": "value"}
+
+
+def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "ssl": {"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},
+        }
+    )
+
+    signer(_head_request())
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_s3v4_rest_signer_rejects_a_non_dict_ssl() -> None:
+    with pytest.raises(ValueError, match=r"^`ssl` must be a mapping, got: str$"):
+        S3V4RestSigner(properties={"uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign", "ssl": "/ca.pem"})
 
 
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:

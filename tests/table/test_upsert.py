@@ -14,17 +14,17 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Generator
 from datetime import datetime
 from pathlib import PosixPath
 
 import pyarrow as pa
 import pytest
 from datafusion import SessionContext
-from pyarrow import Table as pa_table
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -38,10 +38,11 @@ from tests.catalog.test_base import InMemoryCatalog
 
 
 @pytest.fixture
-def catalog(tmp_path: PosixPath) -> InMemoryCatalog:
+def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     catalog = InMemoryCatalog("test.in_memory.catalog", warehouse=tmp_path.absolute().as_posix())
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 def _drop_table(catalog: Catalog, identifier: str) -> None:
@@ -61,14 +62,14 @@ def show_iceberg_table(table: Table, ctx: SessionContext) -> None:
     ctx.sql(f"SELECT * FROM {table_name} limit 5").show()
 
 
-def show_df(df: pa_table, ctx: SessionContext) -> None:
+def show_df(df: pa.Table, ctx: SessionContext) -> None:
     import pyarrow.dataset as ds
 
     ctx.register_dataset("df", ds.dataset(df))
     ctx.sql("select * from df limit 10").show()
 
 
-def gen_source_dataset(start_row: int, end_row: int, composite_key: bool, add_dup: bool, ctx: SessionContext) -> pa_table:
+def gen_source_dataset(start_row: int, end_row: int, composite_key: bool, add_dup: bool, ctx: SessionContext) -> pa.Table:
     additional_columns = ", t.order_id + 1000 as order_line_id" if composite_key else ""
 
     dup_row = (
@@ -304,7 +305,7 @@ def test_merge_source_dups(catalog: Catalog) -> None:
     table = gen_target_iceberg_table(1, 10, False, ctx, catalog, identifier)
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
+    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
         table.upsert(df=source_df, join_cols=["order_id"])
 
 
@@ -512,9 +513,33 @@ def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
     )
 
     with pytest.raises(
-        ValueError, match="Join columns could not be found, please set identifier-field-ids or pass in explicitly."
+        ValueError, match=r"Join columns could not be found, please set identifier-field-ids or pass in explicitly."
     ):
         tbl.upsert(df)
+
+
+def test_upsert_with_case_insensitive_join_cols(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_case_insensitive_join_cols"
+    _drop_table(catalog, identifier)
+
+    schema = pa.schema([("Id", pa.int64()), ("Name", pa.string())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"Id": 1, "Name": "a"}, {"Id": 2, "Name": "b"}], schema=schema))
+
+    source = pa.Table.from_pylist([{"Id": 2, "Name": "B"}, {"Id": 3, "Name": "c"}], schema=schema)
+    result = table.upsert(source, join_cols=["id"], case_sensitive=False)
+
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda r: r["Id"]) == [
+        {"Id": 1, "Name": "a"},
+        {"Id": 2, "Name": "B"},
+        {"Id": 3, "Name": "c"},
+    ]
+
+    # The duplicate check uses the resolved column as well
+    duplicates = pa.Table.from_pylist([{"Id": 4, "Name": "d"}, {"Id": 4, "Name": "e"}], schema=schema)
+    with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        table.upsert(duplicates, join_cols=["ID"], case_sensitive=False)
 
 
 def test_upsert_with_struct_field_as_non_join_key(catalog: Catalog) -> None:
@@ -674,6 +699,51 @@ def test_upsert_with_struct_field_as_join_key(catalog: Catalog) -> None:
         _ = tbl.upsert(update_data, join_cols=["nested_type"])
 
 
+def test_create_match_filter_null_keys() -> None:
+    single = pa.table({"k": pa.array(["a", None], type=pa.string())})
+    assert create_match_filter(single, ["k"]) == Or(IsNull("k"), In("k", ["a"]))
+    assert create_match_filter(pa.table({"k": pa.array([None], type=pa.string())}), ["k"]) == IsNull("k")
+
+    composite = pa.table({"k": pa.array([None], type=pa.string()), "j": [1]})
+    assert create_match_filter(composite, ["k", "j"]) == And(IsNull("k"), EqualTo("j", 1))
+
+
+def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_null_join_keys"
+    _drop_table(catalog, identifier)
+
+    schema = pa.schema([("k", pa.string()), ("j", pa.int64()), ("v", pa.int64())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": None, "j": 2, "v": 2}], schema=schema))
+
+    def rows() -> list[dict[str, object]]:
+        return sorted(table.scan().to_arrow().to_pylist(), key=lambda r: (str(r["k"]), str(r["j"])))
+
+    # single join column: the null key matches and is updated
+    result = table.upsert(pa.Table.from_pylist([{"k": None, "j": 2, "v": 9}], schema=schema), join_cols=["k"])
+    assert (result.rows_updated, result.rows_inserted) == (1, 0)
+
+    # composite key with a null part: unchanged row is skipped, new key is inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 1}, {"k": "b", "j": None, "v": 3}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (0, 1)
+
+    # a new null key next to a matched key must still be inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": "a", "j": None, "v": 4}, {"k": None, "j": None, "v": 5}], schema=schema),
+        join_cols=["k", "j"],
+    )
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+    assert rows() == [
+        {"k": None, "j": 2, "v": 9},
+        {"k": None, "j": None, "v": 5},
+        {"k": "a", "j": None, "v": 4},
+        {"k": "b", "j": None, "v": 3},
+    ]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)
@@ -741,7 +811,7 @@ def test_upsert_on_table_partitioned_by_transform(catalog: Catalog) -> None:
     # DayTransform were applied a second time.
     ts = datetime(2026, 1, 6, 12)
 
-    def rows(pairs: list[tuple[str, int]]) -> pa_table:
+    def rows(pairs: list[tuple[str, int]]) -> pa.Table:
         return pa.Table.from_pylist([{"k": k, "v": v, "ts": ts} for k, v in pairs], schema=arrow_schema)
 
     table.append(rows([("a", 1), ("b", 1)]))
@@ -766,7 +836,7 @@ def test_transaction(catalog: Catalog) -> None:
 
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
+    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
         with table.transaction() as tx:
             tx.delete(delete_filter=AlwaysTrue())
             tx.upsert(df=source_df, join_cols=["order_id"])

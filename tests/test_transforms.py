@@ -72,6 +72,7 @@ from pyiceberg.expressions.literals import (
     DateLiteral,
     DecimalLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     literal,
 )
 from pyiceberg.partitioning import _to_partition_representation
@@ -417,6 +418,9 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
+        (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
+        (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
         (LongType(), -1234567890000, "-1234567890000"),
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
@@ -463,6 +467,21 @@ def test_identity_method(type_var: PrimitiveType) -> None:
 def test_truncate_integer(type_var: PrimitiveType, input_var: int, expected: int) -> None:
     trunc = TruncateTransform(10)  # type: ignore
     assert trunc.transform(type_var)(input_var) == expected
+
+
+@pytest.mark.parametrize(
+    "type_var,input_var,expected",
+    [
+        (IntegerType(), -(2**31), 2147483296),
+        (IntegerType(), -(2**31) + 100, 2147483296),
+        (IntegerType(), -(2**31) + 1000, -2147483000),
+        (LongType(), -(2**63), 9223372036854775616),
+        (LongType(), -(2**63) + 100, 9223372036854775616),
+        (LongType(), -(2**63) + 1000, -9223372036854775000),
+    ],
+)
+def test_truncate_integer_overflow(type_var: PrimitiveType, input_var: int, expected: int) -> None:
+    assert TruncateTransform(1000).transform(type_var)(input_var) == expected  # type: ignore
 
 
 @pytest.mark.parametrize(
@@ -802,6 +821,22 @@ def test_projection_day_literal(bound_reference_timestamp: BoundReference) -> No
     ) == EqualTo(term="name", literal=19)
 
 
+def test_projection_timestamp_ns() -> None:
+    term = BoundReference(
+        field=NestedField(1, "field", TimestampNanoType(), required=False), accessor=Accessor(position=0, inner=None)
+    )
+    # Midnight of 2022-11-06, so one nanosecond earlier is in the previous day and hour
+    midnight = TimestampNanoLiteral(1667692800_000_000_000)
+
+    for transform, ordinal in [(DayTransform(), 19302), (HourTransform(), 463248)]:
+        assert transform.project("name", BoundEqualTo(term, midnight)) == EqualTo("name", ordinal)
+        assert transform.project("name", BoundLessThan(term, midnight)) == LessThanOrEqual("name", ordinal - 1)
+        assert transform.project("name", BoundLessThanOrEqual(term, midnight)) == LessThanOrEqual("name", ordinal)
+        assert transform.project("name", BoundGreaterThan(term, midnight.decrement())) == GreaterThanOrEqual("name", ordinal)
+        assert transform.strict_project("name", BoundGreaterThanOrEqual(term, midnight)) == GreaterThan("name", ordinal - 1)
+        assert transform.strict_project("name", BoundLessThan(term, midnight)) == LessThan("name", ordinal)
+
+
 def test_projection_day_set_same_day(bound_reference_timestamp: BoundReference) -> None:
     assert DayTransform().project(
         "name",
@@ -987,61 +1022,83 @@ def test_projection_truncate_string_set_not_in(bound_reference_str: BoundReferen
 
 def test_projection_truncate_decimal_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_decimal_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal(19.25)), literal(Decimal(18.15))})
+        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal("19.25")), literal(Decimal("18.15"))})
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
     )
 
 
 def test_projection_truncate_long_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_long_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal(19.25)), DecimalLiteral(Decimal(18.15))})
+        "name",
+        BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal("19.25")), DecimalLiteral(Decimal("18.15"))}),
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
+    )
+
+
+def test_projection_truncate_int_overflow_equal(bound_reference_int: BoundReference) -> None:
+    value = literal(-(2**31)).to(IntegerType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_int, literal=value)) == EqualTo(
+        term="name", literal=2147483296
+    )
+
+
+def test_projection_truncate_int_overflow_in(bound_reference_int: BoundReference) -> None:
+    literals = {literal(-(2**31)).to(IntegerType()), literal(5).to(IntegerType())}
+    assert TruncateTransform(1000).project("name", BoundIn(term=bound_reference_int, literals=literals)) == In(
+        term="name", literals={2147483296, 0}
+    )
+
+
+def test_projection_truncate_long_overflow_equal(bound_reference_long: BoundReference) -> None:
+    value = literal(-(2**63)).to(LongType())
+    assert TruncateTransform(1000).project("name", BoundEqualTo(term=bound_reference_long, literal=value)) == EqualTo(
+        term="name", literal=9223372036854775616
     )
 
 
@@ -1787,7 +1844,7 @@ def test_truncate_pyarrow_transforms(
     "transform", [BucketTransform(num_buckets=5), TruncateTransform(width=5), YearTransform(), MonthTransform(), DayTransform()]
 )
 def test_calling_pyarrow_transform_without_pyiceberg_core_installed_correctly_raises_not_imported_error(
-    transform, mocker: MockFixture
+    transform: Transform[Any, Any], mocker: MockFixture
 ) -> None:
     mocker.patch.dict("sys.modules", {"pyiceberg_core": None})
 

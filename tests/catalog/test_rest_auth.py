@@ -25,6 +25,7 @@ import pytest
 import requests
 from requests_mock import Mocker
 
+from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     BasicAuthManager,
@@ -218,7 +219,7 @@ def test_google_auth_manager_refreshes_expiring_token(google_mock: Mocker, googl
 def test_google_auth_manager_import_error() -> None:
     """Test GoogleAuthManager raises ImportError if google-auth is not installed."""
     with patch.dict("sys.modules", {"google.auth": None, "google.auth.transport.requests": None}):
-        with pytest.raises(ImportError, match="Google Auth libraries not found. Please install 'google-auth'."):
+        with pytest.raises(ImportError, match=r"Google Auth libraries not found. Please install 'google-auth'."):
             GoogleAuthManager()
 
 
@@ -316,6 +317,36 @@ def test_entra_auth_manager_token_failure(mock_default_cred: MagicMock, rest_moc
     # Verify no requests were made with a blank/missing auth header
     history = rest_mock.request_history
     assert len(history) == 0
+
+
+def test_oauth2_token_provider_uses_ssl_settings(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    provider = OAuth2TokenProvider(
+        client_id="client", client_secret="secret", token_url=token_url, verify="/ca.pem", cert=("/cert.pem", "/key.pem")
+    )
+
+    provider.get_token()
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_rest_catalog_passes_ssl_settings_to_oauth2_token_request(rest_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    rest_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        ssl={"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},  # type: ignore[arg-type]
+        auth={"type": "oauth2", "oauth2": {"client_id": "client", "client_secret": "secret", "token_url": token_url}},  # type: ignore[arg-type]
+    )
+
+    assert catalog._session.auth.auth_manager.auth_header() == "Bearer token"  # type: ignore[union-attr]
+
+    assert rest_mock.last_request.verify == "/ca.pem"
+    assert rest_mock.last_request.cert == ("/cert.pem", "/key.pem")
 
 
 def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:

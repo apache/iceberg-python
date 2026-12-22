@@ -25,6 +25,7 @@ from pyiceberg.io import InputFile, InputStream, OutputFile
 from pyiceberg.table.metadata import TableMetadata, TableMetadataUtil
 from pyiceberg.typedef import UTF8
 from pyiceberg.utils.config import Config
+from pyiceberg.view.metadata import ViewMetadata
 
 GZIP = "gzip"
 NONE = "none"
@@ -36,7 +37,8 @@ METADATA_FILE_EXTENSIONS = {NONE: "", GZIP: ".gz"}
 class Compressor(ABC):
     @staticmethod
     def get_compressor(location: str) -> Compressor:
-        return GzipCompressor() if location.endswith(".gz.metadata.json") else NOOP_COMPRESSOR
+        # ".metadata.json.gz" is the legacy name, still readable like Java's TableMetadataParser
+        return GzipCompressor() if location.endswith((".gz.metadata.json", ".metadata.json.gz")) else NOOP_COMPRESSOR
 
     @abstractmethod
     def stream_decompressor(self, inp: InputStream) -> InputStream:
@@ -98,6 +100,22 @@ class FromByteStream:
 
         return TableMetadataUtil.parse_raw(metadata)
 
+    @staticmethod
+    def view_metadata(byte_stream: InputStream, encoding: str = UTF8, compression: Compressor = NOOP_COMPRESSOR) -> ViewMetadata:
+        """Instantiate a ViewMetadata object from a byte stream.
+
+        Args:
+            byte_stream: A file-like byte stream object.
+            encoding (default "utf-8"): The byte encoder to use for the reader.
+            compression: Optional compression method
+        """
+        with compression.stream_decompressor(byte_stream) as byte_stream:
+            reader = codecs.getreader(encoding)
+            json_bytes = reader(byte_stream)
+            metadata = json_bytes.read()
+
+        return ViewMetadata.model_validate_json(metadata)
+
 
 class FromInputFile:
     """A collection of methods that deserialize InputFiles into Iceberg objects."""
@@ -119,6 +137,22 @@ class FromInputFile:
                 byte_stream=input_stream, encoding=encoding, compression=Compressor.get_compressor(location=input_file.location)
             )
 
+    @staticmethod
+    def view_metadata(input_file: InputFile, encoding: str = UTF8) -> ViewMetadata:
+        """Create a ViewMetadata instance from an input file.
+
+        Args:
+            input_file (InputFile): A custom implementation of the iceberg.io.file.InputFile abstract base class.
+            encoding (str): Encoding to use when loading bytestream.
+
+        Returns:
+            ViewMetadata: A view metadata instance.
+        """
+        with input_file.open() as input_stream:
+            return FromByteStream.view_metadata(
+                byte_stream=input_stream, encoding=encoding, compression=Compressor.get_compressor(location=input_file.location)
+            )
+
 
 class ToOutputFile:
     """A collection of methods that serialize Iceberg objects into files given an OutputFile instance."""
@@ -136,5 +170,18 @@ class ToOutputFile:
             exclude_none = False if Config().get_bool("legacy-current-snapshot-id") else True
 
             json_bytes = metadata.model_dump_json(exclude_none=exclude_none).encode(UTF8)
+            json_bytes = Compressor.get_compressor(output_file.location).bytes_compressor()(json_bytes)
+            output_stream.write(json_bytes)
+
+    @staticmethod
+    def view_metadata(metadata: ViewMetadata, output_file: OutputFile, overwrite: bool = False) -> None:
+        """Write a ViewMetadata instance to an output file.
+
+        Args:
+            output_file (OutputFile): A custom implementation of the iceberg.io.file.OutputFile abstract base class.
+            overwrite (bool): Where to overwrite the file if it already exists. Defaults to `False`.
+        """
+        with output_file.create(overwrite=overwrite) as output_stream:
+            json_bytes = metadata.model_dump_json().encode(UTF8)
             json_bytes = Compressor.get_compressor(output_file.location).bytes_compressor()(json_bytes)
             output_stream.write(json_bytes)

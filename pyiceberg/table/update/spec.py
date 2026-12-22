@@ -48,12 +48,12 @@ if TYPE_CHECKING:
 
 class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
     _transaction: Transaction
-    _name_to_field: dict[str, PartitionField] = {}
-    _name_to_added_field: dict[str, PartitionField] = {}
-    _transform_to_field: dict[tuple[int, str], PartitionField] = {}
-    _transform_to_added_field: dict[tuple[int, str], PartitionField] = {}
-    _renames: dict[str, str] = {}
-    _added_time_fields: dict[int, PartitionField] = {}
+    _name_to_field: dict[str, PartitionField]
+    _name_to_added_field: dict[str, PartitionField]
+    _transform_to_field: dict[tuple[int, str], PartitionField]
+    _transform_to_added_field: dict[tuple[int, str], PartitionField]
+    _renames: dict[str, str]
+    _added_time_fields: dict[int, PartitionField]
     _case_sensitive: bool
     _adds: list[PartitionField]
     _deletes: set[int]
@@ -91,7 +91,21 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
             raise ValueError(f"{transform} cannot transform {output_type} values from {bound_ref.field.name}")
 
         transform_key = (bound_ref.field.field_id, repr(transform))
+        if partition_field_name is not None and partition_field_name in self._name_to_added_field:
+            raise ValueError(f"Already added partition field with name: {partition_field_name}")
+
         existing_partition_field = self._transform_to_field.get(transform_key)
+        if (
+            existing_partition_field
+            and existing_partition_field.field_id in self._deletes
+            and existing_partition_field.transform == transform
+        ):
+            # Re-adding a field this update deletes keeps the existing field (renaming it if needed)
+            self._deletes.remove(existing_partition_field.field_id)
+            if partition_field_name is not None and existing_partition_field.name != partition_field_name:
+                self.rename_field(existing_partition_field.name, partition_field_name)
+            return self
+
         if existing_partition_field and self._is_duplicate_partition(transform, existing_partition_field):
             raise ValueError(f"Duplicate partition field for ${ref.name}=${ref}, ${existing_partition_field} already exists")
 

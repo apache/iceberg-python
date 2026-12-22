@@ -161,7 +161,9 @@ def test_hive_preserves_hms_specific_properties(catalog: Catalog) -> None:
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
         # Add HMS-specific properties that aren't managed by Iceberg
+        assert hive_table.parameters is not None
         hive_table.parameters["table_category"] = "production"
+        assert hive_table.parameters is not None
         hive_table.parameters["data_owner"] = "data_team"
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -240,6 +242,7 @@ def test_iceberg_metadata_is_source_of_truth(catalog: Catalog) -> None:
     # External tool modifies the same property in HMS
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["my_prop"] = "hms_value"  # Conflicting value
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -281,6 +284,7 @@ def test_hive_critical_properties_always_from_iceberg(catalog: Catalog) -> None:
     # Try to tamper with critical properties via HMS
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["EXTERNAL"] = "FALSE"  # Try to change
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -312,6 +316,7 @@ def test_hive_native_properties_cannot_be_deleted_via_iceberg(catalog: Catalog) 
     # Set an HMS-native property directly (not through Iceberg)
     with hive_client as open_client:
         hive_table = _get_hive_table(open_client)
+        assert hive_table.parameters is not None
         hive_table.parameters["hms_native_prop"] = "native_value"
         open_client.alter_table(TABLE_NAME[0], TABLE_NAME[1], hive_table)
 
@@ -991,8 +996,8 @@ def test_upgrade_table_version(catalog: Catalog) -> None:
 def test_sanitize_character(catalog: Catalog) -> None:
     table_test_table_sanitized_character = catalog.load_table("default.test_table_sanitized_character")
     arrow_table = table_test_table_sanitized_character.scan().to_arrow()
-    assert len(arrow_table.schema.names), 1
-    assert len(table_test_table_sanitized_character.schema().fields), 1
+    assert len(arrow_table.schema.names) == 1
+    assert len(table_test_table_sanitized_character.schema().fields) == 1
     assert arrow_table.schema.names[0] == table_test_table_sanitized_character.schema().fields[0].name
 
 
@@ -1022,7 +1027,7 @@ def test_hive_locking(session_catalog_hive: HiveCatalog) -> None:
         lock: LockResponse = open_client.lock(blocking_lock_request)
         assert lock.state == LockState.ACQUIRED
         try:
-            with pytest.raises(CommitFailedException, match="(Failed to acquire lock for).*"):
+            with pytest.raises(CommitFailedException, match=r"(Failed to acquire lock for).*"):
                 table.transaction().set_properties(lock="fail").commit_transaction()
         finally:
             open_client.unlock(UnlockRequest(lock.lockid))
@@ -1127,7 +1132,7 @@ def test_table_scan_keep_types(catalog: Catalog) -> None:
 
     tbl.append(arrow_table)
 
-    with tbl.update_schema() as update_schema:
+    with tbl.update_schema(allow_incompatible_changes=True) as update_schema:
         update_schema.update_column("string-to-binary", BinaryType())
 
     result_table = tbl.scan().to_arrow()

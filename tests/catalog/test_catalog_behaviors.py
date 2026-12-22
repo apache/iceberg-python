@@ -40,28 +40,36 @@ from pyiceberg.exceptions import (
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
+    ViewAlreadyExistsError,
 )
-from pyiceberg.io import FileIO, InputFile, OutputFile
+from pyiceberg.exceptions import ValidationError as IcebergValidationError
+from pyiceberg.expressions import NotEqualTo
+from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
-from pyiceberg.transforms import BucketTransform, IdentityTransform, TruncateTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
     BooleanType,
     DoubleType,
+    FloatType,
     IntegerType,
+    ListType,
     LongType,
     NestedField,
     StringType,
     TimestampNanoType,
+    TimestampType,
     UnknownType,
 )
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 
 # Name parsing tests
@@ -117,6 +125,16 @@ def test_create_table_raises_error_when_table_already_exists(
     catalog.create_table(test_table_identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         catalog.create_table(test_table_identifier, table_schema_nested)
+
+
+def test_create_table_transaction_raises_error_when_table_already_exists(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    catalog.create_table(test_table_identifier, table_schema_nested)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table_transaction(test_table_identifier, table_schema_nested)
 
 
 def test_table_exists(catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema) -> None:
@@ -326,6 +344,74 @@ def test_create_table_location_override(
     )
     assert catalog.load_table(test_table_identifier) == table
     assert table.location() == new_location
+
+
+@pytest.mark.parametrize(
+    "partition_spec, sort_order, error",
+    [
+        (
+            PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="l")),
+            UNSORTED_SORT_ORDER,
+            "Cannot partition by non-primitive source field",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="s_day")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field s with type string for transform: day",
+        ),
+        (
+            PartitionSpec(PartitionField(source_id=5, field_id=1000, transform=BucketTransform(4), name="d_bucket")),
+            UNSORTED_SORT_ORDER,
+            "Invalid source field d with type double for transform: bucket",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=3, transform=IdentityTransform())),
+            "Cannot sort by non-primitive source field",
+        ),
+        (
+            UNPARTITIONED_PARTITION_SPEC,
+            SortOrder(SortField(source_id=2, transform=DayTransform())),
+            "Invalid source field s with type string for transform: day",
+        ),
+    ],
+)
+def test_create_table_rejects_incompatible_spec_or_sort_order(
+    catalog: Catalog,
+    test_table_identifier: Identifier,
+    partition_spec: PartitionSpec,
+    sort_order: SortOrder,
+    error: str,
+) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "s", StringType(), required=False),
+        NestedField(3, "l", ListType(4, IntegerType()), required=False),
+        NestedField(5, "d", DoubleType(), required=False),
+    )
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    with pytest.raises(IcebergValidationError, match=error):
+        catalog.create_table(test_table_identifier, schema, partition_spec=partition_spec, sort_order=sort_order)
+
+    assert not catalog.table_exists(test_table_identifier)
+
+
+def test_create_table_with_compatible_spec_and_sort_order(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=True), NestedField(2, "ts", TimestampType(), required=False))
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+
+    table = catalog.create_table(
+        test_table_identifier,
+        schema,
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day")),
+        sort_order=SortOrder(SortField(source_id=1, transform=IdentityTransform())),
+    )
+
+    assert table.spec().fields[0].transform == DayTransform()
+    assert table.sort_order().fields[0].transform == IdentityTransform()
 
 
 def test_create_table_removes_trailing_slash_from_location(
@@ -574,6 +660,38 @@ def test_purge_table(catalog: Catalog, table_schema_simple: Schema, test_table_i
         catalog.load_table(test_table_identifier)
 
 
+@pytest.mark.parametrize(
+    "gc_enabled, data_files_kept",
+    [
+        (None, False),
+        ("true", False),
+        ("false", True),
+    ],
+)
+def test_purge_table_respects_gc_enabled(
+    catalog: Catalog,
+    table_schema_simple: Schema,
+    test_table_identifier: Identifier,
+    gc_enabled: str | None,
+    data_files_kept: bool,
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    properties = {"gc.enabled": gc_enabled} if gc_enabled is not None else {}
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties=properties)
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    metadata_location = table.metadata_location
+    assert data_file_paths
+
+    catalog.purge_table(test_table_identifier)
+
+    with pytest.raises(NoSuchTableError):
+        catalog.load_table(test_table_identifier)
+    # Data files can be shared with another table when gc.enabled is false, so they are kept. Metadata is always removed.
+    assert [table.io.new_input(path).exists() for path in data_file_paths] == [data_files_kept] * len(data_file_paths)
+    assert not table.io.new_input(metadata_location).exists()
+
+
 def test_purge_encrypted_table_without_kms_client(
     catalog: Catalog, test_table_identifier: Identifier, example_table_metadata_v3_encrypted: dict[str, Any], tmp_path: Path
 ) -> None:
@@ -674,6 +792,7 @@ def test_catalog_commit_table_applies_schema_updates(
         NestedField(2, "y", LongType(), doc="comment"),
         NestedField(3, "z", LongType()),
         NestedField(4, "add", LongType()),
+        schema_id=1,
     )
 
     response = table.catalog.commit_table(
@@ -830,6 +949,23 @@ def test_remove_properties_already_removed_by_concurrent_commit(
     assert catalog.load_table(test_table_identifier).properties == {}
 
 
+def test_remove_unset_properties_writes_no_new_metadata(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple, properties={"a": "1"})
+
+    metadata_location = table.metadata_location
+    table.transaction().remove_properties("missing", "also-missing").commit_transaction()
+
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.properties == {"a": "1"}
+    # Nothing was removed, so the staged metadata equals the current metadata and the
+    # catalog must skip the commit instead of writing a metadata version that changes nothing
+    assert loaded.metadata_location == metadata_location
+
+
 def test_set_unchanged_properties_writes_no_new_metadata(
     catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
 ) -> None:
@@ -974,6 +1110,21 @@ def test_table_writes_metadata_to_default_path(
     assert location_provider.new_metadata_location("").startswith(metadata_path)
     assert manifests[0].manifest_path.startswith(metadata_path)
     assert table.metadata_location.startswith(metadata_path)
+
+
+def test_table_writes_metadata_without_existence_check(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_simple: Schema, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject_existence_check(self: object) -> bool:
+        raise PermissionError("existence check rejected by the storage")
+
+    monkeypatch.setattr("pyiceberg.io.pyarrow.PyArrowFile.exists", reject_existence_check)
+    namespace = Catalog.namespace_from(test_table_identifier)
+    catalog.create_namespace(namespace)
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    table.transaction().set_properties(a="1").commit_transaction()
+
+    assert catalog.load_table(test_table_identifier).properties == {"a": "1"}
 
 
 def test_table_metadata_writes_reflect_latest_path(
@@ -1349,7 +1500,7 @@ def test_create_namespace_if_not_exists(catalog: Catalog, database_name: str) ->
 
 
 def test_create_namespaces_sharing_same_prefix(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     # Parent first
     catalog.create_namespace(test_namespace)
     # Then child
@@ -1616,7 +1767,7 @@ def test_drop_namespace_raises_error_when_namespace_not_empty(
 
 
 def test_drop_namespace_raises_error_when_namespace_has_child_namespaces(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     catalog.create_namespace(test_namespace)
     catalog.create_namespace(child_namespace)
     with pytest.raises(NamespaceNotEmptyError, match=f"Namespace {'.'.join(test_namespace)} is not empty. 1 namespaces exist."):
@@ -1735,6 +1886,17 @@ def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
         assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
 
 
+def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", pa.struct([pa.field("x", pa.int32())]))])
+    tbl = catalog.create_table(identifier=f"default.delete_nested_struct_field_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1, 2], "s": [{"x": 1}, {"x": 7}]}, schema=arrow_schema))
+
+    tbl.delete(NotEqualTo("s.x", 1))
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
+
+
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.overwrite_history", schema=pa.schema([("x", pa.int64())]))
@@ -1775,7 +1937,7 @@ def test_append_invalid_input_type_raises(catalog: Catalog) -> None:
     identifier = f"default.append_invalid_input_{catalog.name}"
     pa_table = _simple_arrow_table()
     tbl = catalog.create_table(identifier=identifier, schema=pa_table.schema)
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not an arrow object")
 
 
@@ -1827,6 +1989,65 @@ def test_update_schema_rejects_initial_default_before_v3(catalog: Catalog, forma
 
     with pytest.raises(ValueError, match="Non-null initial-default for d is only supported in 3 or higher"):
         tbl.update_schema().add_column("d", IntegerType(), default_value=5).commit()
+
+
+def test_readd_column_after_identity_partition_drop(catalog: Catalog) -> None:
+    # Follows Java's TestAlterTablePartitionFields.testReaddColumnAfterIdentityPartitionDrop
+    catalog.create_namespace("default")
+    identifier = f"default.readd_column_after_identity_partition_drop_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+            NestedField(3, "data", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+    )
+    tbl.update_spec().remove_field("category").commit()
+    tbl.update_schema().rename_column("category", "old_category").commit()
+
+    # The removed partition field still has its source column, so a new column cannot take its name
+    with pytest.raises(ValueError, match="Cannot create identity partition sourced from different field in schema: category"):
+        tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.update_schema().delete_column("old_category").commit()
+    tbl.update_schema().add_column("category", StringType()).commit()
+
+    tbl.append(pa.Table.from_pydict({"id": [1], "data": ["a"], "category": ["books"]}, schema=schema_to_pyarrow(tbl.schema())))
+    assert tbl.scan().to_arrow().to_pylist() == [{"id": 1, "data": "a", "category": "books"}]
+
+
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_evolve_table_after_partition_source_name_reused(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.evolve_table_after_partition_source_name_reused_v{format_version}_{catalog.name}"
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "category", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="category")),
+        properties={"format-version": str(format_version)},
+    )
+    tbl.update_spec().remove_field("category").commit()
+    # The column is dropped and re-added by another engine, such as Spark with Iceberg 1.11
+    re_added = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(3, "category", StringType(), required=False),
+        schema_id=1,
+    )
+    catalog.commit_table(tbl, requirements=(), updates=(AddSchemaUpdate(schema=re_added), SetCurrentSchemaUpdate()))
+    tbl.refresh()
+
+    tbl.update_schema().union_by_name(tbl.schema()).commit()
+    tbl.update_schema().add_column("data", StringType()).commit()
+    assert [(field.field_id, field.name) for field in tbl.schema().fields] == [(1, "id"), (3, "category"), (4, "data")]
+
+    # On v1 the removed field stays in the current spec as a void field, which update_spec checks too
+    tbl.update_spec().add_identity("id").commit()
+    assert tbl.spec().fields[-1].name == "id"
 
 
 def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
@@ -2091,6 +2312,34 @@ def test_delete_keeps_nan_rows_that_do_not_match_the_filter(catalog: Catalog) ->
     assert tbl.scan().to_arrow()["id"].to_pylist() == [2]
 
 
+def test_delete_keeps_nan_rows_of_an_added_file(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    identifier = f"default.delete_keeps_nan_rows_of_an_added_file_{catalog.name}"
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    tbl = catalog.create_table(identifier=identifier, schema=iceberg_schema)
+    file_path = f"{tbl.location()}/data/added.parquet"
+    with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+        pq.write_table(
+            pa.Table.from_pydict(
+                {"id": [1, 2, 3], "value": [1.0, float("nan"), 2.0]},
+                schema=schema_to_pyarrow(iceberg_schema),
+            ),
+            fos,
+        )
+    # Parquet statistics have no NaN count, so the added file has none
+    tbl.add_files([file_path])
+
+    # NaN < 5.0 is false, so the NaN row must survive and the file cannot be dropped as a whole
+    tbl.delete("value < 5.0")
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [2]
+
+
 def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.scan_integer_decimal_literal_{catalog.name}"
@@ -2101,7 +2350,7 @@ def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     assert sorted(tbl.scan(row_filter="x > 2.0").to_arrow()["x"].to_pylist()) == [3, 4]
     assert tbl.scan(row_filter="x = 2.0").to_arrow()["x"].to_pylist() == [2]
     # Rounding 2.6 to 3 would turn x > 2.6 into x > 3 and silently drop x = 3
-    with pytest.raises(ValueError, match="Could not convert 2.6 into a int"):
+    with pytest.raises(ValueError, match=r"Could not convert 2.6 into a int"):
         tbl.scan(row_filter="x > 2.6").to_arrow()
 
 
@@ -2198,3 +2447,231 @@ def test_record_batch_reader_schema_mismatch_writes_no_files(catalog: Catalog) -
     # _append_snapshot_producer opens.
     assert tbl.metadata.current_snapshot() is None
     assert len(tbl.scan().to_arrow()) == 0
+
+
+def _create_float_table(catalog: Catalog, name: str, partitioned: bool) -> Table:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", FloatType(), required=False),
+    )
+    partition_spec = (
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+        if partitioned
+        else UNPARTITIONED_PARTITION_SPEC
+    )
+    tbl = catalog.create_table(identifier=f"default.{name}_{catalog.name}", schema=iceberg_schema, partition_spec=partition_spec)
+    # 0.1 and 0.7 are not exact in float32, and they end up as the bounds of the data file (or as partition values)
+    tbl.append(pa.Table.from_pydict({"id": [1, 2, 3], "value": [0.1, 0.4, 0.7]}, schema=schema_to_pyarrow(iceberg_schema)))
+    return tbl
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_scan_float_column_by_value(catalog: Catalog, partitioned: bool) -> None:
+    tbl = _create_float_table(catalog, "scan_float_column", partitioned)
+
+    assert tbl.scan(row_filter="value = 0.1").to_arrow()["id"].to_pylist() == [1]
+    assert tbl.scan(row_filter="value <= 0.1").to_arrow()["id"].to_pylist() == [1]
+    assert tbl.scan(row_filter="value >= 0.7").to_arrow()["id"].to_pylist() == [3]
+    assert sorted(tbl.scan(row_filter="value in (0.1, 0.7)").to_arrow()["id"].to_pylist()) == [1, 3]
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("delete_filter, remaining", [("value != 0.1", [1]), ("value = 0.1", [2, 3])])
+def test_delete_float_column_by_value(catalog: Catalog, partitioned: bool, delete_filter: str, remaining: list[int]) -> None:
+    tbl = _create_float_table(catalog, "delete_float_column", partitioned)
+
+    tbl.delete(delete_filter)
+
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining
+
+
+# View tests
+def _view_version(*dialects: str) -> ViewVersion:
+    return ViewVersion(
+        schema_id=7,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect=dialect)) for dialect in dialects],
+        default_namespace=("default",),
+    )
+
+
+def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"), properties={"key": "value"})
+
+    assert view.name() == ("default", "my_view")
+    assert view.metadata_location is not None
+    assert view.metadata_location.endswith(".gz.metadata.json")
+    assert view.location().endswith("/default/my_view")
+    assert view.properties == {"key": "value"}
+    assert view.current_version().version_id == 1
+    assert view.current_version().schema_id == view.schema().schema_id == 0
+    assert view.sql_for("spark") == SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
+    assert catalog.load_view("default.my_view") == view
+    assert catalog.view_exists("default.my_view")
+    assert catalog.list_views("default") == [("default", "my_view")]
+    assert catalog.list_tables("default") == []
+    assert not catalog.table_exists("default.my_view")
+
+
+def test_create_view_with_uncompressed_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view",
+        table_schema_simple,
+        _view_version("spark"),
+        properties={TableProperties.METADATA_COMPRESSION: "none"},
+    )
+
+    assert view.metadata_location is not None
+    assert not view.metadata_location.endswith(".gz.metadata.json")
+    assert catalog.load_view("default.my_view") == view
+
+
+def test_create_view_conflicts(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_view("default.my_table", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table("default.my_view", table_schema_simple)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.create_view("missing.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version("spark", "Spark"))
+    with pytest.raises(ValueError, match="Cannot create view without specifying a query"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version())
+
+
+def test_load_view_does_not_exist(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    for identifier in ["default.missing", "default.my_table"]:
+        assert not catalog.view_exists(identifier)
+        with pytest.raises(NoSuchViewError):
+            catalog.load_view(identifier)
+
+
+def test_list_views_namespace_does_not_exist(catalog: Catalog) -> None:
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.list_views("missing")
+
+
+def test_drop_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    io = load_file_io(location=view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert not io.new_input(view.metadata_location).exists()
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_view")
+
+
+def test_drop_view_with_missing_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    load_file_io(location=view.metadata_location).delete(view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+
+
+def test_drop_view_keeps_metadata_when_gc_disabled(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view", table_schema_simple, _view_version("spark"), properties={TableProperties.GC_ENABLED: "false"}
+    )
+    assert view.metadata_location is not None
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert load_file_io(location=view.metadata_location).new_input(view.metadata_location).exists()
+
+
+def test_drop_view_does_not_drop_table(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_table")
+    assert catalog.table_exists("default.my_table")
+
+
+def test_rename_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_namespace("other")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    catalog.rename_view("default.my_view", "other.renamed_view")
+
+    assert not catalog.view_exists("default.my_view")
+    renamed = catalog.load_view("other.renamed_view")
+    assert renamed.name() == ("other", "renamed_view")
+    assert renamed.metadata == view.metadata
+
+
+def test_rename_view_errors(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    catalog.create_view("default.other_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.missing", "default.new_view")
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.my_table", "default.new_view")
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.rename_view("default.my_view", "missing.new_view")
+    with pytest.raises(ViewAlreadyExistsError, match="Table already exists"):
+        catalog.rename_view("default.my_view", "default.my_table")
+    with pytest.raises(ViewAlreadyExistsError, match="View already exists"):
+        catalog.rename_view("default.my_view", "default.other_view")
+
+    catalog.rename_view("default.my_view", "default.my_view")
+    assert catalog.view_exists("default.my_view")
+
+
+def test_register_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+
+    registered = catalog.register_view("default.registered_view", view.metadata_location)
+
+    assert registered.name() == ("default", "registered_view")
+    assert registered.metadata == view.metadata
+    assert catalog.load_view("default.registered_view") == registered
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.register_view("default.my_view", view.metadata_location)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.register_view("default.my_table", view.metadata_location)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.register_view("missing.my_view", view.metadata_location)
+    with pytest.raises(ValueError, match="Cannot register an empty metadata file location as a view"):
+        catalog.register_view("default.other_view", "")
+
+
+def test_drop_namespace_with_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NamespaceNotEmptyError, match="1 views exist"):
+        catalog.drop_namespace("default")
+
+    catalog.drop_view("default.my_view")
+    catalog.drop_namespace("default")
+    assert not catalog.namespace_exists("default")
