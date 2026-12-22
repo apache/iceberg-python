@@ -227,12 +227,13 @@ def to_human_time(micros_from_midnight: int) -> str:
 
 def to_human_timestamptz(timestamp_micros: int) -> str:
     """Convert a TimestamptzType value to human string."""
-    return (EPOCH_TIMESTAMPTZ + timedelta(microseconds=timestamp_micros)).isoformat()
+    # The same string as for the nanosecond type, so trailing zeros of the fraction are dropped here too
+    return to_human_timestamptz_ns(micros_to_nanos(timestamp_micros))
 
 
 def to_human_timestamp(timestamp_micros: int) -> str:
     """Convert a TimestampType value to human string."""
-    return (EPOCH_TIMESTAMP + timedelta(microseconds=timestamp_micros)).isoformat()
+    return to_human_timestamp_ns(micros_to_nanos(timestamp_micros))
 
 
 def to_human_timestamp_ns(timestamp_nanos: int) -> str:

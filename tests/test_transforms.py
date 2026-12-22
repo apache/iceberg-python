@@ -418,6 +418,8 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampType(), 1512151975500000, "2017-12-01T18:12:55.5"),
+        (TimestamptzType(), 1512151975500000, "2017-12-01T18:12:55.5+00:00"),
         (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
         (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
         (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
