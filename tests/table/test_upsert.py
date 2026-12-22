@@ -629,6 +629,21 @@ def test_upsert_with_struct_field_as_non_join_key(catalog: Catalog) -> None:
     assert_upsert_result(res, expected_updated, expected_inserted)
 
 
+def test_upsert_unchanged_rows_with_nested_uuid(catalog: Catalog) -> None:
+    uuids = pa.array([b"0123456789abcdef"], pa.binary(16)).cast(pa.uuid())
+    data = pa.table({"id": pa.array([1], pa.int32()), "nested_type": pa.StructArray.from_arrays([uuids], names=["sub1"])})
+    tbl = catalog.create_table("default.test_upsert_unchanged_rows_with_nested_uuid", schema=data.schema)
+    tbl.append(data)
+
+    upd = tbl.upsert(data, join_cols=["id"])
+    assert upd.rows_updated == 0
+    assert upd.rows_inserted == 0
+
+    rows_to_update = get_rows_to_update(data, data.slice(length=0), join_cols=["id"])
+    assert rows_to_update.num_rows == 0
+    assert rows_to_update.schema == data.schema
+
+
 def test_upsert_with_struct_field_as_join_key(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_struct_field_as_join_key"
     _drop_table(catalog, identifier)

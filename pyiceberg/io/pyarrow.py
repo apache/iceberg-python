@@ -951,6 +951,10 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
             raise ValueError(f"Unsupported geography edge interpolation algorithm: {geography_type.algorithm!r}") from e
 
 
+# PyArrow has no comparison kernels for arrow.uuid, so compare the 16 bytes
+_UUID_STORAGE_TYPE = pa.binary(16)
+
+
 def _literal_arrow_type(iceberg_type: IcebergType, values: Iterable[Any]) -> pa.DataType:
     """Return the Arrow type for literals compared with a column of the given type.
 
@@ -960,6 +964,8 @@ def _literal_arrow_type(iceberg_type: IcebergType, values: Iterable[Any]) -> pa.
     if isinstance(iceberg_type, DecimalType):
         digits = [len(value.as_tuple().digits) for value in values if isinstance(value, Decimal)]
         return pa.decimal128(max([iceberg_type.precision, *digits]), iceberg_type.scale)
+    if isinstance(iceberg_type, UUIDType):
+        return _UUID_STORAGE_TYPE
     return visit(iceberg_type, _ConvertToArrowSchema())
 
 
@@ -1015,6 +1021,8 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         """Get the field, cast to the table's type when the file holds a narrower promoted type."""
         field_ref = pc.field(self._get_field_name(term))
         table_type = term.ref().field.field_type
+        if isinstance(table_type, UUIDType):
+            return field_ref.cast(_UUID_STORAGE_TYPE)
         if self._schema is not None:
             try:
                 file_type = self._schema.find_type(term.ref().field.field_id)
@@ -1833,6 +1841,18 @@ def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     return result
 
 
+class _ConvertToStorageTypes(_ConvertViewTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
+
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    """
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        if isinstance(primitive, pa.BaseExtensionType):
+            return primitive.storage_type
+        return primitive
+
+
 class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
     """
     Converts PyArrowSchema to Iceberg Schema with all -1 ids.
@@ -1922,6 +1942,7 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
+        filters_uuid = False
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so integer to long, float to double, and decimal precision promotions compare in the table's type.
@@ -1931,6 +1952,10 @@ def _task_to_record_batches(
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
             pyarrow_filter = expression_to_pyarrow(rewrite_not(file_row_filter), file_schema)
+            # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
+            filters_uuid = any(
+                isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
+            )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -1938,7 +1963,7 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None
+        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_uuid
         last_updated_index = next(
             (
                 index
@@ -1952,7 +1977,8 @@ def _task_to_record_batches(
             fragment=fragment,
             schema=physical_schema,
             # This will push down the query to Arrow.
-            # But in case there are positional deletes or row IDs, rows must be counted before filtering
+            # But in case there are positional deletes or row IDs, rows must be counted before filtering,
+            # and a filter on a UUID column can only run on the rows that were read
             filter=pyarrow_filter if not filter_after_read else None,
             columns=[col.name for col in file_project_schema.columns],
         )
@@ -2152,8 +2178,8 @@ class ArrowScan:
         try:
             first_batch = next(batches)
         except StopIteration:
-            # Empty
-            return self._arrow_schema.empty_table()
+            # Schema.empty_table() fails on an extension type nested in a struct, list or map, such as arrow.uuid
+            return pa.Table.from_batches([], schema=self._arrow_schema)
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
