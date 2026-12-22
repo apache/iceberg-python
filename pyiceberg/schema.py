@@ -1334,22 +1334,18 @@ def build_position_accessors(schema_or_type: Schema | IcebergType) -> dict[int, 
 
 
 @overload
-def assign_fresh_schema_ids(
-    schema_or_type: Schema, next_id: Callable[[], int] | None = None, *, preserve_defaults: bool = False
-) -> Schema: ...
+def assign_fresh_schema_ids(schema_or_type: Schema, next_id: Callable[[], int] | None = None) -> Schema: ...
 
 
 @overload
-def assign_fresh_schema_ids(
-    schema_or_type: IcebergType, next_id: Callable[[], int] | None = None, *, preserve_defaults: bool = False
-) -> IcebergType: ...
+def assign_fresh_schema_ids(schema_or_type: IcebergType, next_id: Callable[[], int] | None = None) -> IcebergType: ...
 
 
 def assign_fresh_schema_ids(
-    schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None, *, preserve_defaults: bool = False
+    schema_or_type: Schema | IcebergType, next_id: Callable[[], int] | None = None
 ) -> Schema | IcebergType:
-    """Assign fresh field IDs and optionally preserve field defaults."""
-    return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id, preserve_defaults=preserve_defaults))
+    """Traverses the schema, and sets new IDs."""
+    return pre_order_visit(schema_or_type, _SetFreshIDs(next_id_func=next_id))
 
 
 # The result type depends on the kind of node that is visited
@@ -1358,9 +1354,8 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     old_id_to_new_id: dict[int, int]
 
-    def __init__(self, next_id_func: Callable[[], int] | None, *, preserve_defaults: bool) -> None:
+    def __init__(self, next_id_func: Callable[[], int] | None = None) -> None:
         self.old_id_to_new_id = {}
-        self._preserve_defaults = preserve_defaults
         counter = itertools.count(1)
         self.next_id_func = next_id_func if next_id_func is not None else lambda: next(counter)
 
@@ -1377,20 +1372,10 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], IcebergType]]) -> StructType:
         new_ids = [self._get_and_increment(field.field_id) for field in struct.fields]
-        new_fields = []
-        for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True):
-            if self._preserve_defaults:
-                new_fields.append(field.model_copy(update={"field_id": field_id, "field_type": field_type()}))
-            else:
-                new_fields.append(
-                    NestedField(
-                        field_id=field_id,
-                        name=field.name,
-                        field_type=field_type(),
-                        required=field.required,
-                        doc=field.doc,
-                    )
-                )
+        new_fields = [
+            field.model_copy(update={"field_id": field_id, "field_type": field_type()})
+            for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True)
+        ]
         return StructType(*new_fields)
 
     def field(self, field: NestedField, field_result: Callable[[], IcebergType]) -> IcebergType:

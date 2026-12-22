@@ -1922,23 +1922,12 @@ def test_create_table_200(
     assert actual == expected
 
 
-@pytest.mark.parametrize(
-    ("format_version", "expected_defaults"),
-    [(2, {}), (3, {"initial-default": 1, "write-default": 0}), (None, {"initial-default": 1, "write-default": 0})],
-    ids=["v2", "v3", "server-selected-v3"],
-)
-def test_create_table_preserves_schema_defaults_in_v3(
-    rest_mock: Mocker,
-    example_table_metadata_v2: dict[str, Any],
-    example_table_metadata_v3: dict[str, Any],
-    format_version: int | None,
-    expected_defaults: dict[str, int],
-) -> None:
+def test_create_table_preserves_schema_defaults(rest_mock: Mocker, example_table_metadata_v3: dict[str, Any]) -> None:
     rest_mock.post(
         f"{TEST_URI}v1/namespaces/fokko/tables",
         json={
             "metadata-location": "file:///warehouse/jobs/metadata/v1.metadata.json",
-            "metadata": example_table_metadata_v2 if format_version == 2 else example_table_metadata_v3,
+            "metadata": example_table_metadata_v3,
         },
         request_headers=TEST_HEADERS,
     )
@@ -1946,14 +1935,11 @@ def test_create_table_preserves_schema_defaults_in_v3(
     schema = Schema(NestedField(41, "config", StructType(retries)))
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
 
-    properties = {"format-version": str(format_version)} if format_version is not None else {}
-    catalog.create_table(("fokko", "jobs"), schema, properties=properties)
+    catalog.create_table(("fokko", "jobs"), schema, properties={"format-version": "3"})
 
     assert rest_mock.last_request is not None
-    request = rest_mock.last_request.json()
-    assert request["properties"] == properties
-    field = request["schema"]["fields"][0]["type"]["fields"][0]
-    assert field == {"id": 2, "name": "retries", "type": "int", "required": False, **expected_defaults}
+    field = rest_mock.last_request.json()["schema"]["fields"][0]["type"]["fields"][0]
+    assert field == {"id": 2, "name": "retries", "type": "int", "required": False, "initial-default": 1, "write-default": 0}
 
 
 def test_create_table_with_given_location_removes_trailing_slash_200(

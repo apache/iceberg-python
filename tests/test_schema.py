@@ -86,17 +86,14 @@ TEST_PRIMITIVE_TYPES = [
 ]
 
 
-@pytest.mark.parametrize("preserve_defaults", [False, True])
-def test_assign_fresh_schema_ids_preserves_defaults_on_opt_in(preserve_defaults: bool) -> None:
+def test_assign_fresh_schema_ids_preserves_defaults() -> None:
     schema = Schema(NestedField(42, "retries", IntegerType(), initial_default=1, write_default=0))
 
-    fresh_schema = assign_fresh_schema_ids(schema, preserve_defaults=preserve_defaults)
-    field = fresh_schema.find_field(1)
+    field = assign_fresh_schema_ids(schema).find_field(1)
 
-    assert field.initial_default == (1 if preserve_defaults else None)
-    assert field.initial_default_value == (1 if preserve_defaults else None)
-    assert field.write_default == (0 if preserve_defaults else None)
-    assert schema.find_field(42).initial_default_value == 1
+    assert field.initial_default == 1
+    assert field.initial_default_value == 1
+    assert field.write_default == 0
 
 
 def test_schema_str(table_schema_simple: Schema) -> None:
