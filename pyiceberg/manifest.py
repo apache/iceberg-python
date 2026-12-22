@@ -1446,8 +1446,7 @@ def _write_delete_manifest(
 ) -> ManifestWriter:
     if format_version == 2:
         return _DeleteManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
-    else:
-        raise ValueError(f"Cannot write delete manifest for table version: {format_version}")
+    raise ValueError(f"Cannot write delete manifest for table version: {format_version}")
 
 
 class ManifestListWriter(ABC):
