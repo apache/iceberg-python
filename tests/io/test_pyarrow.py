@@ -78,6 +78,8 @@ from pyiceberg.expressions import (
     LessThanOrEqual,
     Not,
     NotEqualTo,
+    NotIn,
+    NotNull,
     Or,
     StartsWith,
 )
@@ -1199,13 +1201,13 @@ def test_uuid_expressions_to_pyarrow() -> None:
     ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
     first, second = uuid.UUID(int=1), uuid.UUID(int=2)
     literals = {literal(first), literal(second)}
-    # PyArrow builds uuid values from their 16 bytes, so compare with expressions built from bytes in either set order
+    # PyArrow has no comparison kernels for uuid, so the filters compare the 16 bytes, with the set in either order
+    field = ds.field("u").cast(pa.binary(16))
     expected_in = [
-        ds.field("u").isin(pa.array(values, type=pa.uuid()))
-        for values in ([first.bytes, second.bytes], [second.bytes, first.bytes])
+        field.isin(pa.array(values, type=pa.binary(16))) for values in ([first.bytes, second.bytes], [second.bytes, first.bytes])
     ]
     for expression, expected in [
-        (BoundEqualTo(ref, literal(first)), [ds.field("u") == pa.scalar(first.bytes, type=pa.uuid())]),
+        (BoundEqualTo(ref, literal(first)), [field == pa.scalar(first.bytes, type=pa.binary(16))]),
         (BoundIn(ref, literals), expected_in),
         (BoundNotIn(ref, literals), [~candidate for candidate in expected_in]),
     ]:
@@ -1448,6 +1450,51 @@ def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
 
     filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))
     assert filtered["id"].to_pylist() == [value.bytes]
+
+
+def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
+    """Row filters on uuid columns compare the values in the data files, also in nested fields and with nulls."""
+    first, second, third = (uuid.UUID(int=value) for value in (1, 2**127 - 1, 2**127))
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_on_uuid_column"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "u", UUIDType(), required=False),
+            NestedField(3, "s", StructType(NestedField(4, "v", UUIDType(), required=False)), required=False),
+        ),
+    )
+    uuids = pa.array([first.bytes, second.bytes, third.bytes, None], pa.binary(16)).cast(pa.uuid())
+    table.append(
+        pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "u": uuids, "s": pa.StructArray.from_arrays([uuids], names=["v"])})
+    )
+
+    for column in ("u", "s.v"):
+        for row_filter, expected in [
+            (EqualTo(column, second), [2]),
+            (EqualTo(column, str(second)), [2]),
+            (NotEqualTo(column, second), [1, 3]),
+            (LessThan(column, third), [1, 2]),
+            (LessThanOrEqual(column, second), [1, 2]),
+            (GreaterThan(column, second), [3]),
+            (GreaterThanOrEqual(column, second), [2, 3]),
+            (In(column, {first, third}), [1, 3]),
+            (NotIn(column, {first, third}), [2, 4]),
+            (IsNull(column), [4]),
+            (NotNull(column), [1, 2, 3]),
+            (And(NotNull(column), GreaterThan("id", 1)), [2, 3]),
+            (Or(EqualTo(column, first), EqualTo("id", 4)), [1, 4]),
+            (Not(EqualTo(column, first)), [2, 3]),
+        ]:
+            scan = table.scan(row_filter=row_filter, selected_fields=("id",))
+            assert sorted(scan.to_arrow()["id"].to_pylist()) == expected, row_filter
+            assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    table.delete(EqualTo("u", second))
+    remaining = catalog.load_table(identifier).scan().to_arrow()
+    assert sorted(remaining["id"].to_pylist()) == [1, 3, 4]
+    assert remaining.schema.field("u").type == pa.uuid()
 
 
 @pytest.fixture
