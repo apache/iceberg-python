@@ -522,14 +522,14 @@ def test_update_namespace_properties(test_catalog: Catalog, database_name: str) 
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
 
 
 @pytest.mark.integration
@@ -1024,9 +1024,8 @@ def test_incompatible_partitioned_schema_evolution(
     table = test_catalog.create_table(identifier, test_schema, partition_spec=test_partition_spec)
     assert test_catalog.table_exists(identifier)
 
-    with pytest.raises(ValidationError):
-        with table.update_schema() as update:
-            update.delete_column("VendorID")
+    with pytest.raises(ValidationError), table.update_schema() as update:
+        update.delete_column("VendorID")
 
     # Assert column was not dropped
     assert "VendorID" in table.schema().column_names
@@ -1078,9 +1077,8 @@ def test_incompatible_sorted_schema_evolution(
     table = test_catalog.create_table(identifier, test_schema, sort_order=test_sort_order)
     assert test_catalog.table_exists(identifier)
 
-    with pytest.raises(ValidationError):
-        with table.update_schema() as update:
-            update.delete_column("VendorID")
+    with pytest.raises(ValidationError), table.update_schema() as update:
+        update.delete_column("VendorID")
 
     assert table.schema() == Schema(
         NestedField(1, "VendorID", IntegerType(), False), NestedField(2, "tpep_pickup_datetime", TimestampType(), False)

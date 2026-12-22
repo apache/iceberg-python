@@ -16,6 +16,7 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 
+import contextlib
 import math
 from datetime import date, datetime
 from typing import Any
@@ -72,10 +73,8 @@ TABLE_SCHEMA = Schema(
 
 
 def _create_table(session_catalog: Catalog, identifier: str, properties: Properties) -> Table:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     return session_catalog.create_table(identifier=identifier, schema=TABLE_SCHEMA, properties=properties)
 
@@ -190,7 +189,7 @@ def _inspect_files_asserts(df: pa.Table, spark_df: DataFrame) -> None:
                 ]
                 assert left.keys() == right.keys()
 
-                for rm_column in left.keys():
+                for rm_column in left:
                     rm_lhs = left[rm_column]
                     rm_rhs = right[rm_column]
 
@@ -348,7 +347,7 @@ def test_inspect_entries(
         for column in df.column_names:
             for left, right in zip(lhs[column].to_list(), rhs[column].to_list(), strict=True):
                 if column == "data_file":
-                    for df_column in left.keys():
+                    for df_column in left:
                         if df_column == "partition":
                             # Spark leaves out the partition if the table is unpartitioned
                             continue
@@ -378,7 +377,7 @@ def test_inspect_entries(
 
                     assert left.keys() == right.keys()
 
-                    for rm_column in left.keys():
+                    for rm_column in left:
                         rm_lhs = left[rm_column]
                         rm_rhs = right[rm_column]
 
@@ -407,10 +406,8 @@ def test_inspect_entries(
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_inspect_entries_partitioned(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = "default.table_metadata_entries_partitioned"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -557,10 +554,8 @@ def test_inspect_partitions_unpartitioned(
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_inspect_partitions_partitioned(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = "default.table_metadata_partitions_partitioned"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -621,10 +616,8 @@ def test_inspect_partitions_partitioned(spark: SparkSession, session_catalog: Ca
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_inspect_partitions_partitioned_with_filter(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = "default.table_metadata_partitions_with_filter"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -694,10 +687,8 @@ def test_inspect_partitions_partitioned_transform_with_filter(spark: SparkSessio
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_inspect_manifests(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = "default.table_metadata_manifests"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -781,10 +772,8 @@ def test_inspect_metadata_log_entries(
     from pandas.testing import assert_frame_equal
 
     identifier = "default.table_metadata_log_entries"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = _create_table(session_catalog, identifier, properties={"format-version": format_version})
 
@@ -818,10 +807,8 @@ def test_inspect_metadata_log_entries(
 def test_inspect_history(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
     identifier = "default.table_history"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -966,10 +953,8 @@ def test_inspect_all_manifests(spark: SparkSession, session_catalog: Catalog, fo
     from pandas.testing import assert_frame_equal
 
     identifier = "default.table_metadata_all_manifests"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""
@@ -1149,10 +1134,8 @@ def test_inspect_files_partitioned(spark: SparkSession, session_catalog: Catalog
     from pandas.testing import assert_frame_equal
 
     identifier = "default.table_metadata_files_partitioned"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     spark.sql(
         f"""

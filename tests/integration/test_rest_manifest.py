@@ -39,7 +39,7 @@ from pyiceberg.utils.lazydict import LazyDict
 def todict(obj: Any, spec_keys: list[str]) -> Any:
     if type(obj) is Record:
         return {key: obj[pos] for key, pos in zip(spec_keys, range(len(obj)), strict=True)}
-    if isinstance(obj, dict) or isinstance(obj, LazyDict):
+    if isinstance(obj, (dict, LazyDict)):
         data = []
         for k, v in obj.items():
             data.append({"key": k, "value": v})

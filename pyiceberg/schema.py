@@ -227,10 +227,7 @@ class Schema(IcebergBaseModel):
         Raises:
             ValueError: When case_sensitive is False and two fields have names that differ only by case.
         """
-        if case_sensitive:
-            field_id = self._name_to_id.get(name)
-        else:
-            field_id = self._lazy_name_to_id_lower.get(name.lower())
+        field_id = self._name_to_id.get(name) if case_sensitive else self._lazy_name_to_id_lower.get(name.lower())
 
         if field_id is None:
             return None
@@ -1443,10 +1440,7 @@ def _valid_avro_name(name: str) -> bool:
     if not (first.isalpha() or first == "_"):
         return False
 
-    for character in name[1:]:
-        if not (character.isalnum() or character == "_"):
-            return False
-    return True
+    return all(character.isalnum() or character == "_" for character in name[1:])
 
 
 def _sanitize_name(name: str) -> str:
@@ -1804,12 +1798,9 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
             return False
 
         # Check type compatibility
-        if lhs.field_type == rhs.field_type:
-            self.rich_table.add_row("✅", str(lhs), str(rhs))
-            return True
         # We only check that the parent node is also of the same type.
         # We check the type of the child nodes when we traverse them later.
-        elif any(
+        if lhs.field_type == rhs.field_type or any(
             (isinstance(lhs.field_type, container_type) and isinstance(rhs.field_type, container_type))
             for container_type in {StructType, MapType, ListType}
         ):

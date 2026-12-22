@@ -1988,10 +1988,7 @@ def _task_to_record_batches(
                 if positions is not None:
                     positions = table.column(_POSITION_COLUMN).combine_chunks()
                     table = table.drop_columns([_POSITION_COLUMN])
-                if table.num_rows == 0:
-                    current_batch = current_batch.slice(0, 0)
-                else:
-                    current_batch = table.combine_chunks().to_batches()[0]
+                current_batch = current_batch.slice(0, 0) if table.num_rows == 0 else table.combine_chunks().to_batches()[0]
 
             # skip empty batches
             if current_batch.num_rows == 0:
@@ -2354,10 +2351,15 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif field.field_type == TimeType():
-                    if pa.types.is_time(target_type) and pa.types.is_time(values.type):
-                        # Downcasting of nanoseconds to microseconds
-                        if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                    # Downcasting of nanoseconds to microseconds
+                    if (
+                        pa.types.is_time(target_type)
+                        and pa.types.is_time(values.type)
+                        and target_type.unit == "us"
+                        and values.type.unit == "ns"
+                        and self._downcast_ns_timestamp_to_us
+                    ):
+                        return values.cast(target_type, safe=False)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif isinstance(field.field_type, (IntegerType, LongType)):
                     # Cast smaller integer types to target type for cross-platform compatibility
@@ -2640,12 +2642,12 @@ class StatsAggregator:
         if expected_physical_type != physical_type_string:
             # Allow promotable physical types
             # INT32 -> INT64 and FLOAT -> DOUBLE are safe type casts
-            if (physical_type_string == "INT32" and expected_physical_type == "INT64") or (
-                physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE"
+            if (
+                (physical_type_string == "INT32" and expected_physical_type == "INT64")
+                or (physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE")
+                # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
+                or (isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"))
             ):
-                pass
-            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
-            elif isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"):
                 pass
             else:
                 raise ValueError(
@@ -2906,10 +2908,7 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         else:
             metrics_mode = match_metrics_mode(self._default_mode)
 
-        if (
-            not (isinstance(primitive, StringType) or isinstance(primitive, BinaryType))
-            and metrics_mode.type == MetricModeTypes.TRUNCATE
-        ):
+        if not isinstance(primitive, (StringType, BinaryType)) and metrics_mode.type == MetricModeTypes.TRUNCATE:
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
         if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):

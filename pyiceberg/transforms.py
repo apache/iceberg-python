@@ -350,10 +350,7 @@ class BucketTransform(Transform[S, int]):
             def hash_func(v: Any) -> int:
                 # In order to bucket TimestampNano the same as Timestamp
                 # convert to micros before hashing.
-                if isinstance(v, py_datetime.datetime):
-                    v = datetime.datetime_to_micros(v)
-                else:
-                    v = datetime.nanos_to_micros(v)
+                v = datetime.datetime_to_micros(v) if isinstance(v, py_datetime.datetime) else datetime.nanos_to_micros(v)
 
                 return mmh3.hash(struct.pack("<q", v))
 
@@ -829,18 +826,17 @@ class TruncateTransform(Transform[S, S]):
         elif isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (BinaryType, StringType)):
-            if isinstance(pred, BoundLiteralPredicate):
-                if isinstance(pred, BoundNotStartsWith):
-                    literal_width = len(pred.literal.value)
-                    if literal_width < self.width:
-                        return pred.as_unbound(name, pred.literal.value)
-                    elif literal_width == self.width:
-                        return NotEqualTo(name, pred.literal.value)
-                    else:
-                        return None
+        elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
+            if isinstance(pred, BoundNotStartsWith):
+                literal_width = len(pred.literal.value)
+                if literal_width < self.width:
+                    return pred.as_unbound(name, pred.literal.value)
+                elif literal_width == self.width:
+                    return NotEqualTo(name, pred.literal.value)
                 else:
-                    return _truncate_array(name, pred, self.transform(field_type))
+                    return None
+            else:
+                return _truncate_array(name, pred, self.transform(field_type))
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         field_type = pred.term.ref().field.field_type

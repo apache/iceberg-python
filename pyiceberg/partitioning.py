@@ -238,11 +238,8 @@ class PartitionSpec(IcebergBaseModel):
         nested_fields = []
         schema_ids = schema._lazy_id_to_field
         for field in self.fields:
-            if source_field := schema_ids.get(field.source_id):
-                source_type = source_field.field_type
-            else:
-                # Source field dropped: transforms with a fixed result type still work
-                source_type = UnknownType()
+            # Source field dropped: transforms with a fixed result type still work
+            source_type = source_field.field_type if (source_field := schema_ids.get(field.source_id)) else UnknownType()
             nested_fields.append(
                 NestedField(field.field_id, field.name, field.transform.result_type(source_type), required=False)
             )

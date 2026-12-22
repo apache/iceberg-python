@@ -710,16 +710,18 @@ def test_write_empty_manifest() -> None:
     with TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp_avro_file = tmpdir + "/test_write_manifest.avro"
 
-        with pytest.raises(ValueError, match="An empty manifest file has been written"):
-            with write_manifest(
+        with (
+            pytest.raises(ValueError, match="An empty manifest file has been written"),
+            write_manifest(
                 format_version=1,
                 spec=UNPARTITIONED_PARTITION_SPEC,
                 schema=test_schema,
                 output_file=io.new_output(tmp_avro_file),
                 snapshot_id=8744736658442914487,
                 avro_compression="deflate",
-            ) as _:
-                pass
+            ) as _,
+        ):
+            pass
 
 
 @pytest.mark.parametrize("format_version", [1, 2])

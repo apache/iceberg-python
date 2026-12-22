@@ -293,9 +293,12 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
             historical_fields = [field for spec in self._transaction.table_metadata.specs().values() for field in spec.fields]
 
             for field in historical_fields:
-                if field.source_id == source_id and repr(field.transform) == repr(transform):
-                    if name is None or field.name == name:
-                        return PartitionField(source_id, field.field_id, transform, field.name)
+                if (
+                    field.source_id == source_id
+                    and repr(field.transform) == repr(transform)
+                    and (name is None or field.name == name)
+                ):
+                    return PartitionField(source_id, field.field_id, transform, field.name)
 
         new_field_id = self._new_field_id()
         if name is None:
