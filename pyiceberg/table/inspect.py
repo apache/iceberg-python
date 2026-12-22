@@ -830,12 +830,9 @@ class InspectTable:
         )
         if historical_files:
             executor = ExecutorFactory.get_or_create()
-            for metadata_file, properties in zip(
-                historical_files,
-                executor.map(self._load_table_properties, historical_files),
-                strict=True,
-            ):
-                properties_by_metadata_file[metadata_file] = properties
+            properties_by_metadata_file.update(
+                zip(historical_files, executor.map(self._load_table_properties, historical_files), strict=True)
+            )
 
         return properties_by_metadata_file
 
