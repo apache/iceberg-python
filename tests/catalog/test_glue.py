@@ -1540,7 +1540,7 @@ def test_register_table_with_given_location(
 
 
 @mock_aws
-def test_register_table_properties(
+def test_register_table_description(
     _glue: boto3.client,
     _bucket_initialize: None,
     moto_endpoint_url: str,
@@ -1560,7 +1560,7 @@ def test_register_table_properties(
 
     table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
     assert table_info["Table"]["Description"] == "test_description"
-    assert table_info["Table"]["Parameters"]["test_a"] == "test_a"
+    assert "test_a" not in table_info["Table"]["Parameters"]
 
 
 @mock_aws

@@ -692,7 +692,9 @@ class GlueCatalog(MetastoreCatalog):
         io = self._load_file_io(location=metadata_location)
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
-        table_input = _construct_table_input(table_name, metadata_location, metadata.properties, metadata)
+        # only the description, Glue limits the length of parameter keys and values
+        properties = {k: v for k, v in metadata.properties.items() if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY)}
+        table_input = _construct_table_input(table_name, metadata_location, properties, metadata)
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
         return self.load_table(identifier=identifier)
 
