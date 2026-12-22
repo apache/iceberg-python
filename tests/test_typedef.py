@@ -18,7 +18,7 @@ from datetime import date
 from typing import Annotated
 
 import pytest
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
@@ -154,6 +154,16 @@ def test_id_in_validator() -> None:
 
     with pytest.raises(PydanticValidationError, match="items.0.item_id"):
         Container.model_validate({"items": [{"item_id": "not-an-int"}], "selected_id": 1})
+
+    # JSON validation path (pydantic 2.13.0 had info.data=None; 2.13.1 had info.field_name=None)
+    assert Container.model_validate_json('{"items": [{"item_id": 1}], "selected_id": 1}').selected_id == 1
+    with pytest.raises(ValidationError, match="selected_id 99 can't be found in items"):
+        Container.model_validate_json('{"items": [{"item_id": 1}], "selected_id": 99}')
+
+    # Standalone validation has info.data=None and should skip the sibling lookup rather than raising TypeError
+    standalone = TypeAdapter(Annotated[int, IdIn("items", attr="item_id")])
+    assert standalone.validate_python(99) == 99
+    assert standalone.validate_json("99") == 99
 
 
 def test_serialize_by_alias_default_and_override() -> None:

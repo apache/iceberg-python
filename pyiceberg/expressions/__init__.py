@@ -22,7 +22,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property
-from typing import Any, TypeAlias
+from typing import Any
 from typing import Literal as TypingLiteral
 
 from pydantic import ConfigDict, Field, model_validator
@@ -129,9 +129,6 @@ class BooleanExpression(IcebergBaseModel, ABC):
                 return Not(**v)
 
         return handler(v)
-
-
-SerializableBooleanExpression: TypeAlias = BooleanExpression
 
 
 def _build_balanced_tree(
@@ -308,8 +305,8 @@ class And(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["and"] = Field(default="and", alias="type")
-    left: SerializableBooleanExpression = Field()
-    right: SerializableBooleanExpression = Field()
+    left: BooleanExpression = Field()
+    right: BooleanExpression = Field()
 
     def __init__(self, left: BooleanExpression, right: BooleanExpression, *rest: BooleanExpression, **_: Any) -> None:
         if isinstance(self, And) and not hasattr(self, "left") and not hasattr(self, "right"):
@@ -360,8 +357,8 @@ class Or(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["or"] = Field(default="or", alias="type")
-    left: SerializableBooleanExpression = Field()
-    right: SerializableBooleanExpression = Field()
+    left: BooleanExpression = Field()
+    right: BooleanExpression = Field()
 
     def __init__(self, left: BooleanExpression, right: BooleanExpression, *rest: BooleanExpression, **_: Any) -> None:
         if isinstance(self, Or) and not hasattr(self, "left") and not hasattr(self, "right"):
@@ -412,7 +409,7 @@ class Not(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["not"] = Field(default="not")
-    child: SerializableBooleanExpression = Field()
+    child: BooleanExpression = Field()
 
     def __init__(self, child: BooleanExpression, **_: Any) -> None:
         super().__init__(child=child)

@@ -210,7 +210,7 @@ def IdIn(
     """Validate that an integer ID exists in a previously validated sibling collection field."""
 
     def _validate(v: int, info: ValidationInfo) -> int:
-        if v in allow or collection not in info.data:
+        if v in allow or collection not in (info.data or {}):
             return v
         items = info.data[collection]
         if any(getattr(item, attr) == v for item in items):
