@@ -500,7 +500,7 @@ def test_every_supported_pyarrow_primitive_type_maps_to_iceberg() -> None:
         (pa.int64(), LongType()),
         (pa.uint8(), IntegerType()),
         (pa.uint16(), IntegerType()),
-        (pa.uint32(), IntegerType()),
+        (pa.uint32(), LongType()),
         (pa.uint64(), LongType()),
         (pa.float16(), FloatType()),
         (pa.float32(), FloatType()),
@@ -592,6 +592,29 @@ def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
         pyarrow_type = visit(iceberg_type, _ConvertToArrowSchema())
         assert pyarrow_type == expected, iceberg_type
         assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
+
+
+def test_unsigned_32_bit_integers_map_to_long_in_nested_types_and_dictionaries() -> None:
+    # The values of a dictionary are the data, its indices are not
+    assert visit_pyarrow(pa.dictionary(pa.int8(), pa.uint32()), _ConvertToIceberg()) == LongType()
+    assert visit_pyarrow(pa.dictionary(pa.uint32(), pa.string()), _ConvertToIceberg()) == StringType()
+
+    nested = pa.schema(
+        [
+            pa.field("list", pa.list_(pa.uint32())),
+            pa.field("large_list", pa.large_list(pa.uint32())),
+            pa.field("fixed_size_list", pa.list_(pa.uint32(), 2)),
+            pa.field("map", pa.map_(pa.uint32(), pa.uint16())),
+            pa.field("struct", pa.struct([pa.field("u", pa.uint32())])),
+        ]
+    )
+    assert visit_pyarrow(nested, _ConvertToIcebergWithoutIDs()) == Schema(
+        NestedField(-1, "list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "large_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "fixed_size_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "map", MapType(-1, LongType(), -1, IntegerType(), value_required=False), required=False),
+        NestedField(-1, "struct", StructType(NestedField(-1, "u", LongType(), required=False)), required=False),
+    )
 
 
 def test_round_schema_conversion_simple(table_schema_simple: Schema) -> None:

@@ -3825,6 +3825,15 @@ def test_schema_compatible_nullability_diff(table_schema_simple: Schema) -> None
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_schema_compatible_unsigned_input(table_schema_simple: Schema) -> None:
+    # uint32 maps to long, so it does not fit an int column, in data to write and in a file for add_files
+    other_schema = table_schema_simple.as_arrow()
+    other_schema = other_schema.set(1, other_schema.field(1).with_type(pa.uint32()))
+
+    with pytest.raises(ValueError, match="Mismatch in fields"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Rich renders different box characters on Windows terminals")
 def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
     other_schema = pa.schema(
@@ -5385,6 +5394,9 @@ def test__to_requested_schema_null_map_of_structs() -> None:
         (pa.uint16(), IntegerType(), pa.int32()),
         (pa.uint32(), LongType(), pa.int64()),
         (pa.int32(), LongType(), pa.int64()),
+        # Files written before uint32 mapped to long, and uint64 files
+        (pa.uint32(), IntegerType(), pa.int32()),
+        (pa.uint64(), LongType(), pa.int64()),
     ],
 )
 def test__to_requested_schema_integer_promotion(
