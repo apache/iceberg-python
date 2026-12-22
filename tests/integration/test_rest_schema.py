@@ -1376,12 +1376,13 @@ def test_delete_then_add(catalog: Catalog) -> None:
         ),
     )
 
-    with tbl.update_schema() as schema_update:
-        schema_update.delete_column("foo")
-        schema_update.add_column("foo", StringType())
+    with pytest.raises(ValueError, match="Cannot add column 'foo': the name mapping already assigns it to field 1"):
+        with tbl.update_schema() as schema_update:
+            schema_update.delete_column("foo")
+            schema_update.add_column("foo", StringType())
 
     assert tbl.schema() == Schema(
-        NestedField(field_id=2, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=True),
     )
 
 
@@ -1402,17 +1403,18 @@ def test_delete_then_add_nested(catalog: Catalog) -> None:
         ),
     )
 
-    with tbl.update_schema() as schema_update:
-        schema_update.delete_column("preferences.feature1")
-        schema_update.add_column(("preferences", "feature1"), BooleanType())
+    with pytest.raises(ValueError, match="Cannot add column 'feature1': the name mapping already assigns it to field 2"):
+        with tbl.update_schema() as schema_update:
+            schema_update.delete_column("preferences.feature1")
+            schema_update.add_column(("preferences", "feature1"), BooleanType())
 
     assert tbl.schema() == Schema(
         NestedField(
             field_id=1,
             name="preferences",
             field_type=StructType(
+                NestedField(field_id=2, name="feature1", field_type=BooleanType()),
                 NestedField(field_id=3, name="feature2", field_type=BooleanType()),
-                NestedField(field_id=4, name="feature1", field_type=BooleanType(), required=False),
             ),
             required=True,
         ),

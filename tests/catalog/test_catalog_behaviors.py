@@ -476,6 +476,56 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     table.append(pyarrow_table)
 
 
+def test_add_column_refuses_name_still_used_by_name_mapping(
+    catalog_with_warehouse: Catalog,
+    tmp_path: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    imported = tmp_path / "imported.parquet"
+    pq.write_table(pa.table({"a": [1, 3]}), imported)
+
+    catalog_with_warehouse.create_namespace("default")
+    table = catalog_with_warehouse.create_table(
+        ("default", "add_column_refuses_name_still_used_by_name_mapping"),
+        Schema(NestedField(1, "a", LongType())),
+    )
+    table.add_files([f"file://{imported}"])
+
+    with table.update_schema() as update:
+        update.rename_column("a", "b")
+
+    with pytest.raises(ValueError, match="Cannot add column 'a': the name mapping already assigns it to field 1"):
+        with table.update_schema() as update:
+            update.add_column("a", LongType())
+
+    assert table.scan().to_arrow().to_pydict() == {"b": [1, 3]}
+
+
+def test_add_column_refuses_name_of_deleted_column(
+    catalog_with_warehouse: Catalog,
+    tmp_path: Path,
+) -> None:
+    import pyarrow.parquet as pq
+
+    imported = tmp_path / "imported.parquet"
+    pq.write_table(pa.table({"a": [1, 3], "x": [5, 6]}), imported)
+
+    catalog_with_warehouse.create_namespace("default")
+    table = catalog_with_warehouse.create_table(
+        ("default", "add_column_refuses_name_of_deleted_column"),
+        Schema(NestedField(1, "a", LongType()), NestedField(2, "x", LongType())),
+    )
+    table.add_files([f"file://{imported}"])
+
+    with pytest.raises(ValueError, match="Cannot add column 'a': the name mapping already assigns it to field 1"):
+        with table.update_schema() as update:
+            update.delete_column("a")
+            update.add_column("a", LongType())
+
+    assert table.scan().to_arrow().to_pydict() == {"a": [1, 3], "x": [5, 6]}
+
+
 @pytest.mark.parametrize(
     "schema,expected",
     [
