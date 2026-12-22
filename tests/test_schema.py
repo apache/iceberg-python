@@ -162,6 +162,86 @@ def test_schema_raise_on_duplicate_names() -> None:
     assert "Invalid schema, multiple fields for name baz: 3 and 4" in str(exc_info.value)
 
 
+def test_schema_raise_on_duplicate_field_ids() -> None:
+    # Unassigned fields carry ID -1 until fresh IDs are assigned, so -1 can repeat, also nested
+    Schema(
+        NestedField(field_id=-1, name="foo", field_type=IntegerType(), required=False),
+        NestedField(field_id=-1, name="bar", field_type=StringType(), required=False),
+        NestedField(
+            field_id=-1,
+            name="baz",
+            field_type=StructType(NestedField(field_id=-1, name="qux", field_type=IntegerType(), required=False)),
+            required=False,
+        ),
+        NestedField(
+            field_id=-1,
+            name="quux",
+            field_type=MapType(key_id=-1, key_type=StringType(), value_id=-1, value_type=IntegerType(), value_required=False),
+            required=False,
+        ),
+    )
+
+    # ID 0 is not an unassigned marker, so it cannot repeat either
+    with pytest.raises(ValueError, match="multiple fields for id 0"):
+        Schema(
+            NestedField(field_id=0, name="foo", field_type=IntegerType(), required=False),
+            NestedField(field_id=0, name="bar", field_type=StringType(), required=False),
+        )
+
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for id 1: foo and bar"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(field_id=1, name="bar", field_type=StringType(), required=False),
+        )
+
+    # Nested fields, list elements, and map keys share the same ID space
+    with pytest.raises(ValueError, match="multiple fields for id 2"):
+        Schema(
+            NestedField(
+                field_id=1,
+                name="foo",
+                field_type=StructType(
+                    NestedField(field_id=2, name="bar", field_type=IntegerType(), required=False),
+                    NestedField(field_id=2, name="baz", field_type=IntegerType(), required=False),
+                ),
+                required=False,
+            )
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=ListType(element_id=1, element_type=IntegerType(), element_required=False),
+                required=False,
+            ),
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=MapType(key_id=1, key_type=StringType(), value_id=3, value_type=IntegerType(), value_required=False),
+                required=False,
+            ),
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=MapType(key_id=3, key_type=StringType(), value_id=1, value_type=IntegerType(), value_required=False),
+                required=False,
+            ),
+        )
+
+
 def test_schema_index_by_id_visitor(table_schema_nested: Schema) -> None:
     """Test index_by_id visitor function"""
     index = index_by_id(table_schema_nested)
@@ -507,7 +587,7 @@ def test_sanitize() -> None:
                 key_id=5,
                 key_type=StringType(),
                 value_id=6,
-                value_type=MapType(key_id=7, key_type=StringType(), value_id=10, value_type=IntegerType(), value_required=True),
+                value_type=MapType(key_id=7, key_type=StringType(), value_id=20, value_type=IntegerType(), value_required=True),
                 value_required=True,
             ),
             required=True,
@@ -568,7 +648,7 @@ def test_sanitize() -> None:
                 key_id=5,
                 key_type=StringType(),
                 value_id=6,
-                value_type=MapType(key_id=7, key_type=StringType(), value_id=10, value_type=IntegerType(), value_required=True),
+                value_type=MapType(key_id=7, key_type=StringType(), value_id=20, value_type=IntegerType(), value_required=True),
                 value_required=True,
             ),
             required=True,
