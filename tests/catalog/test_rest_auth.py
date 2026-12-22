@@ -412,9 +412,9 @@ def test_oauth2_token_provider_session_headers_and_timeout(requests_mock: Mocker
         provider._refresh_token()
         assert provider._session is session
         provider.close()
-        assert provider._session is None
         # Closing again or when no session exists is a no-op
         provider.close()
+        assert provider._session is None
 
 
 def test_oauth2_auth_manager_accepts_ssl_and_client_settings(requests_mock: Mocker) -> None:
@@ -552,6 +552,6 @@ def test_rest_catalog_passes_client_settings_to_oauth2_auth_manager() -> None:
         finally:
             catalog.close()
 
-        assert provider._session is None
         assert server["token_calls"] >= 2
         assert all(ua == _user_agent() for ua in server["user_agents"])
+        assert provider._session is None
