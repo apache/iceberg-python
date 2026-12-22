@@ -81,6 +81,7 @@ from pyiceberg.table.update import (
     U,
     UpdatesAndRequirements,
     UpdateTableMetadata,
+    _RemoveInvalidSnapshotRefUpdate,
 )
 from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
@@ -1695,8 +1696,12 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         self._snapshot_ids_to_expire -= protected_ids
         # Each removal asserts the snapshot the ref had when it was judged expired, so a ref that
         # advanced in the meantime fails the commit instead of being removed.
+        metadata = self._transaction.table_metadata
         for ref_name, snapshot_id in self._refs_to_remove.items():
-            self._updates += (RemoveSnapshotRefUpdate(ref_name=ref_name),)
+            if metadata.snapshot_by_id(snapshot_id) is None:
+                self._updates += (_RemoveInvalidSnapshotRefUpdate(ref_name=ref_name),)
+            else:
+                self._updates += (RemoveSnapshotRefUpdate(ref_name=ref_name),)
             self._requirements += (AssertRefSnapshotId(ref=ref_name, snapshot_id=snapshot_id),)
         update = RemoveSnapshotsUpdate(snapshot_ids=self._snapshot_ids_to_expire)
         self._updates += (update,)

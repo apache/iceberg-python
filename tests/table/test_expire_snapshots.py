@@ -27,7 +27,9 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, ValidationException
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.schema import Schema
+from pyiceberg.serializers import ToOutputFile
 from pyiceberg.table import CommitTableResponse, Table, TableProperties
+from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
@@ -494,6 +496,29 @@ def test_remove_expired_refs_never_removes_main(catalog_with_warehouse: Catalog)
 
     table = catalog_with_warehouse.load_table("ns_main.tbl")
     assert "main" in table.metadata.refs
+    assert table.metadata.current_snapshot_id is not None
+
+
+def test_remove_expired_refs_removes_ref_to_missing_snapshot(catalog_with_warehouse: Catalog) -> None:
+    """A ref whose snapshot no longer exists is removed, as Java's RemoveSnapshots does, instead of failing the commit."""
+    catalog_with_warehouse.create_namespace("ns_orphan")
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=False))
+    table = catalog_with_warehouse.create_table("ns_orphan.tbl", schema=schema)
+    arrow_schema = schema_to_pyarrow(schema, include_field_ids=False)
+    table.append(pa.table({"id": pa.array([1], type=pa.int64())}, schema=arrow_schema))
+    table = catalog_with_warehouse.load_table("ns_orphan.tbl")
+
+    # Only metadata written elsewhere can hold such a ref, so register a copy that has one.
+    missing_snapshot_id = max(snapshot.snapshot_id for snapshot in table.metadata.snapshots) + 1
+    refs = {**table.metadata.refs, "orphan": SnapshotRef(snapshot_id=missing_snapshot_id, snapshot_ref_type=SnapshotRefType.TAG)}
+    metadata_location = f"{table.location()}/metadata/{uuid4()}-orphan-ref.metadata.json"
+    ToOutputFile.table_metadata(table.metadata.model_copy(update={"refs": refs}), table.io.new_output(metadata_location))
+    table = catalog_with_warehouse.register_table("ns_orphan.registered", metadata_location)
+
+    table.maintenance.expire_snapshots().remove_expired_refs().commit()
+
+    table = catalog_with_warehouse.load_table("ns_orphan.registered")
+    assert "orphan" not in table.metadata.refs
     assert table.metadata.current_snapshot_id is not None
 
 
