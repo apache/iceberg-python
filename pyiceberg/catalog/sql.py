@@ -77,7 +77,7 @@ from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.serializers import GZIP, FromInputFile, ToOutputFile
 from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
-from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.metadata import TableMetadata, new_table_metadata
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
 from pyiceberg.table.update import (
     TableRequirement,
@@ -447,6 +447,45 @@ class SqlCatalog(MetastoreCatalog):
                 except NoResultFound as e:
                     raise NoSuchTableError(f"Table does not exist: {namespace}.{table_name}") from e
             session.commit()
+
+    def unregister_table(self, identifier: str | Identifier) -> tuple[str, TableMetadata]:
+        """Unregister a table from the catalog without removing data or metadata files.
+
+        Args:
+            identifier (str | Identifier): Table identifier.
+
+        Returns:
+            tuple[str, TableMetadata]: The last metadata location and corresponding table metadata.
+
+        Raises:
+            NoSuchTableError: If a table with the name does not exist.
+            CommitFailedException: If the metadata location changed concurrently.
+        """
+        namespace = Catalog.namespace_to_string(Catalog.namespace_from(identifier))
+        table_name = Catalog.table_name_from(identifier)
+        table = self.load_table(identifier)
+        filters = [
+            IcebergTables.catalog_name == self.name,
+            IcebergTables.table_namespace == namespace,
+            IcebergTables.table_name == table_name,
+            IcebergTables.metadata_location == table.metadata_location,
+        ]
+        if (type_filter := self._iceberg_type_filter()) is not None:
+            filters.append(type_filter)
+        error_message = f"Cannot unregister table {namespace}.{table_name}: metadata location has changed or table was dropped"
+        with Session(self.engine) as session:
+            if self.engine.dialect.supports_sane_rowcount:
+                result = cast(CursorResult[Any], session.execute(delete(IcebergTables).where(*filters)))
+                if result.rowcount < 1:
+                    raise CommitFailedException(error_message)
+            else:
+                try:
+                    row = session.query(IcebergTables).with_for_update(of=IcebergTables).filter(*filters).one()
+                except NoResultFound as e:
+                    raise CommitFailedException(error_message) from e
+                session.delete(row)
+            session.commit()
+        return table.metadata_location, table.metadata
 
     @override
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:

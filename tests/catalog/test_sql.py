@@ -32,6 +32,7 @@ from pyiceberg.catalog.sql import (
     SqlCatalogBaseTable,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     NamespaceAlreadyExistsError,
     NoSuchNamespaceError,
     NoSuchPropertyException,
@@ -776,6 +777,66 @@ def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:
 
         with pytest.raises(NamespaceAlreadyExistsError):
             catalog_1.create_namespace("concurrent_ns")
+    finally:
+        catalog_1.close()
+        catalog_2.close()
+
+
+def test_unregister_table(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        table = catalog.create_table("ns.my_table", table_schema_simple)
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        metadata_location, metadata = catalog.unregister_table("ns.my_table")
+        assert metadata_location == table.metadata_location
+        assert metadata == table.metadata
+        assert not catalog.table_exists("ns.my_table")
+        assert Path(metadata_location.removeprefix("file://")).exists()
+
+        assert catalog.register_table("ns.my_table", metadata_location).metadata == table.metadata
+
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.missing")
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.my_view")
+        assert catalog.view_exists("ns.my_view")
+
+
+def test_unregister_table_concurrent_commit(warehouse: Path, table_schema_simple: Schema) -> None:
+    uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-unregister-table"
+    warehouse_uri = f"file://{warehouse}"
+    catalog_1 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    catalog_2 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    try:
+        catalog_1.create_namespace("ns")
+        catalog_1.create_table("ns.my_table", table_schema_simple)
+        injected = False
+
+        @event.listens_for(catalog_1.engine, "before_cursor_execute")
+        def inject_concurrent_commit(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            _parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            nonlocal injected
+            if not injected and statement.startswith("DELETE FROM iceberg_tables"):
+                injected = True
+                with catalog_2.load_table("ns.my_table").transaction() as tx:
+                    tx.set_properties(key="value")
+
+        with pytest.raises(CommitFailedException, match="metadata location has changed"):
+            catalog_1.unregister_table("ns.my_table")
+        assert injected
+        assert catalog_1.load_table("ns.my_table").properties["key"] == "value"
     finally:
         catalog_1.close()
         catalog_2.close()
