@@ -36,6 +36,7 @@ from uuid import uuid4
 
 import pyarrow
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
@@ -102,12 +103,12 @@ from pyiceberg.io.pyarrow import (
     PyArrowFileIO,
     StatsAggregator,
     _check_pyarrow_schema_compatible,
+    _ConvertToArrowExpression,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
     _get_parquet_writer_kwargs,
-    _nan_safe_filter,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -5885,21 +5886,33 @@ def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir:
             assert actual_ids == expected_ids, f"{iceberg_type}: {row_filter}"
 
 
-def test_nan_safe_filter_keeps_only_nan_safe_predicates() -> None:
+def test_convert_to_arrow_expression_nan_safe_replaces_nan_sensitive_predicates() -> None:
     from pyiceberg.expressions.visitors import bind
+    from pyiceberg.expressions.visitors import visit as boolean_expression_visit
 
     table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
-    row_filter = bind(table_schema, And(IsNaN("x"), EqualTo("id", 0)), case_sensitive=True)
-    assert _nan_safe_filter(row_filter) == bind(table_schema, EqualTo("id", 0), case_sensitive=True)
-    assert _nan_safe_filter(bind(table_schema, IsNaN("x"), case_sensitive=True)) is AlwaysTrue()
-    row_filter = bind(table_schema, And(NotEqualTo("id", 0), NotIn("id", {1, 2})), case_sensitive=True)
-    assert _nan_safe_filter(row_filter) == row_filter
-    # Or keeps its branches, so the id predicates of both branches can still prune row groups
-    row_filter = bind(table_schema, Or(And(IsNaN("x"), EqualTo("id", 7)), EqualTo("id", 8)), case_sensitive=True)
-    assert _nan_safe_filter(row_filter) == bind(table_schema, Or(EqualTo("id", 7), EqualTo("id", 8)), case_sensitive=True)
-    assert _nan_safe_filter(bind(table_schema, Or(IsNaN("x"), EqualTo("id", 8)), case_sensitive=True)) is AlwaysTrue()
-    with pytest.raises(ValueError, match="NOT should be rewritten"):
-        _nan_safe_filter(Not(bind(table_schema, IsNaN("x"), case_sensitive=True)))
+
+    def convert(expr: BooleanExpression, nan_safe: bool) -> pc.Expression:
+        bound = bind(table_schema, expr, case_sensitive=True)
+        return boolean_expression_visit(bound, _ConvertToArrowExpression(table_schema, nan_safe=nan_safe))
+
+    # IsNaN, NotEqualTo and NotIn on a float column become true only when nan_safe is set
+    assert convert(IsNaN("x"), nan_safe=True).equals(pc.scalar(True))
+    assert convert(NotEqualTo("x", 5.0), nan_safe=True).equals(pc.scalar(True))
+    assert convert(NotIn("x", {5.0, 6.0}), nan_safe=True).equals(pc.scalar(True))
+    assert convert(IsNaN("x"), nan_safe=False).equals(pc.is_nan(pc.field("x")))
+    # Other predicates, and the same predicates on an integer column, convert the same way with or without nan_safe
+    assert convert(EqualTo("x", 5.0), nan_safe=True).equals(convert(EqualTo("x", 5.0), nan_safe=False))
+    assert convert(NotNaN("x"), nan_safe=True).equals(convert(NotNaN("x"), nan_safe=False))
+    assert convert(NotEqualTo("id", 0), nan_safe=True).equals(convert(NotEqualTo("id", 0), nan_safe=False))
+    assert convert(NotIn("id", {1, 2}), nan_safe=True).equals(convert(NotIn("id", {1, 2}), nan_safe=False))
+    # And and Or keep their structure, so the id predicates of both branches can still prune row groups
+    assert convert(And(IsNaN("x"), EqualTo("id", 0)), nan_safe=True).equals(
+        pc.scalar(True) & convert(EqualTo("id", 0), nan_safe=False)
+    )
+    assert convert(Or(IsNaN("x"), EqualTo("id", 8)), nan_safe=True).equals(
+        pc.scalar(True) | convert(EqualTo("id", 8), nan_safe=False)
+    )
 
 
 @pytest.mark.parametrize(

@@ -73,22 +73,9 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import (
-    AlwaysFalse,
-    AlwaysTrue,
-    And,
-    BooleanExpression,
-    BoundIsNaN,
-    BoundNotEqualTo,
-    BoundNotIn,
-    BoundPredicate,
-    BoundTerm,
-    Or,
-    UnboundPredicate,
-)
+from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
-    BooleanExpressionVisitor,
     BoundBooleanExpressionVisitor,
     bind,
     extract_field_ids,
@@ -1002,12 +989,20 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     Args:
         schema: Optional Iceberg schema to resolve full field paths for nested fields.
                 If not provided, only the field name will be used (not dotted path).
+        nan_safe: Replace IsNaN, NotEqualTo and NotIn on a float or double term with true, so the result matches
+                  every row the expression matches. Parquet statistics exclude NaN, so pyarrow would otherwise prune
+                  a row group that holds NaN rows matching them. Apply rewrite_not first, since NOT would negate the true.
     """
 
     _schema: Schema | None
+    _nan_safe: bool
 
-    def __init__(self, schema: Schema | None = None):
+    def __init__(self, schema: Schema | None = None, nan_safe: bool = False):
         self._schema = schema
+        self._nan_safe = nan_safe
+
+    def _nan_sensitive(self, term: BoundTerm) -> bool:
+        return self._nan_safe and isinstance(term.ref().field.field_type, (FloatType, DoubleType))
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -1043,12 +1038,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return self._get_field(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
         return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         ref = pc.field(self._get_field_name(term))
         return cast(pc.Expression, pc.is_nan(ref))
 
@@ -1066,6 +1065,8 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
@@ -1889,45 +1890,6 @@ def _get_column_projection_values(
     return projected_missing_fields
 
 
-class _NaNSafeFilterVisitor(BooleanExpressionVisitor[BooleanExpression]):
-    """Weaken an expression so that pyarrow can prune on it without dropping NaN rows.
-
-    Parquet statistics exclude NaN, so a row group whose non-NaN values are all equal reports min == max. pyarrow then
-    prunes it for predicates that the NaN values satisfy: IsNaN, NotEqualTo and NotIn on a float or double column.
-    Those predicates become AlwaysTrue and the And/Or structure is kept, so the result is implied by the expression.
-    The expression must be bound and already rewritten by `rewrite_not`.
-    """
-
-    def visit_true(self) -> BooleanExpression:
-        return AlwaysTrue()
-
-    def visit_false(self) -> BooleanExpression:
-        return AlwaysFalse()
-
-    def visit_not(self, child_result: BooleanExpression) -> BooleanExpression:
-        raise ValueError(f"NOT should be rewritten: {child_result}")
-
-    def visit_and(self, left_result: BooleanExpression, right_result: BooleanExpression) -> BooleanExpression:
-        return And(left_result, right_result)
-
-    def visit_or(self, left_result: BooleanExpression, right_result: BooleanExpression) -> BooleanExpression:
-        return Or(left_result, right_result)
-
-    def visit_unbound_predicate(self, predicate: UnboundPredicate) -> BooleanExpression:
-        raise TypeError(f"Not a bound predicate: {predicate}")
-
-    def visit_bound_predicate(self, predicate: BoundPredicate) -> BooleanExpression:
-        if isinstance(predicate, (BoundIsNaN, BoundNotEqualTo, BoundNotIn)) and isinstance(
-            predicate.term.ref().field.field_type, (FloatType, DoubleType)
-        ):
-            return AlwaysTrue()
-        return predicate
-
-
-def _nan_safe_filter(expr: BooleanExpression) -> BooleanExpression:
-    return boolean_expression_visit(expr, _NaNSafeFilterVisitor())
-
-
 def _task_to_record_batches(
     io: FileIO,
     task: FileScanTask,
@@ -1990,14 +1952,11 @@ def _task_to_record_batches(
             # matches the same predicate that decided whether its file was read
             bound_file_filter = rewrite_not(file_row_filter)
             pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
-            nan_safe_filter = _nan_safe_filter(bound_file_filter)
-            if nan_safe_filter == bound_file_filter:
-                scanner_filter = pyarrow_filter
-            elif nan_safe_filter is not AlwaysTrue():
-                # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
-                # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
-                # filter that cannot drop such rows are pushed down.
-                scanner_filter = expression_to_pyarrow(nan_safe_filter, file_schema)
+            # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
+            # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
+            # filter that cannot drop such rows are pushed down.
+            nan_safe_filter = boolean_expression_visit(bound_file_filter, _ConvertToArrowExpression(file_schema, nan_safe=True))
+            scanner_filter = pyarrow_filter if nan_safe_filter.equals(pyarrow_filter) else nan_safe_filter
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
