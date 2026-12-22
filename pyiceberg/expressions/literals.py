@@ -86,11 +86,10 @@ def _parse_numeric_string(value: str) -> Decimal:
     return number
 
 
-def _to_integral(value: Decimal, type_var: IcebergType) -> int:
-    """Convert a Decimal to an int, rejecting values with a fractional part instead of rounding them."""
+def _check_integral(value: Decimal, type_var: IcebergType) -> None:
+    """Reject values with a fractional part instead of rounding them."""
     if value != value.to_integral_value():
         raise ValueError(f"Could not convert {value} into a {type_var}, value has a fractional part")
-    return int(value)
 
 
 def _check_nanos_range(nanos: int, source: int | str) -> int:
@@ -695,23 +694,24 @@ class DecimalLiteral(Literal[Decimal]):
 
     @to.register(IntegerType)
     def _(self, type_var: IntegerType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > IntegerType.max:
+        _check_integral(self.value, type_var)
+        # Compare as Decimal so a large exponent such as 1E+1000000 is not expanded into an int
+        if self.value > IntegerType.max:
             return IntAboveMax()
-        elif value_int < IntegerType.min:
+        elif self.value < IntegerType.min:
             return IntBelowMin()
         else:
-            return LongLiteral(value_int)
+            return LongLiteral(int(self.value))
 
     @to.register(LongType)
     def _(self, type_var: LongType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > LongType.max:
+        _check_integral(self.value, type_var)
+        if self.value > LongType.max:
             return LongAboveMax()
-        elif value_int < LongType.min:
+        elif self.value < LongType.min:
             return LongBelowMin()
         else:
-            return LongLiteral(value_int)
+            return LongLiteral(int(self.value))
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
@@ -747,13 +747,13 @@ class StringLiteral(Literal[str]):
             # Check the fractional part before the range check, mirroring
             # DecimalLiteral: a fractional value is not representable at all,
             # so it raises instead of returning AboveMax/BelowMin
-            value_int = _to_integral(number, type_var)
+            _check_integral(number, type_var)
 
-            if IntegerType.max < value_int:
+            if IntegerType.max < number:
                 return IntAboveMax()
-            elif IntegerType.min > value_int:
+            elif IntegerType.min > number:
                 return IntBelowMin()
-            return LongLiteral(value_int)
+            return LongLiteral(int(number))
         except (ArithmeticError, OverflowError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -761,13 +761,13 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: LongType) -> Literal[int]:
         try:
             long_value = _parse_numeric_string(self.value)
-            value_long = _to_integral(long_value, type_var)
-            if LongType.max < value_long:
+            _check_integral(long_value, type_var)
+            if LongType.max < long_value:
                 return LongAboveMax()
-            elif LongType.min > value_long:
+            elif LongType.min > long_value:
                 return LongBelowMin()
             else:
-                return LongLiteral(value_long)
+                return LongLiteral(int(long_value))
         except (ArithmeticError, OverflowError, TypeError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 

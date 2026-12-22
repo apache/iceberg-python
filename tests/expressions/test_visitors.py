@@ -2225,5 +2225,4 @@ def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
                 bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
                 resolve_missing_columns(bound_expr, file_schema)
 
-    assert (StringType(), BinaryType()) in changes
-    assert (BinaryType(), StringType()) in changes
+    assert (IntegerType(), LongType()) in changes

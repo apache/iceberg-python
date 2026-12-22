@@ -2538,11 +2538,11 @@ def fixture_s3_client() -> boto3.client:
     yield boto3.client("s3")
 
 
-def clean_up(test_catalog: Catalog) -> None:
-    """Clean all databases and tables created during the integration test."""
+def clean_up(test_catalog: Catalog, prefix: str = "my_iceberg_database-") -> None:
+    """Clean databases and tables whose names start with the prefix."""
     for database_tuple in test_catalog.list_namespaces():
         database_name = database_tuple[0]
-        if "my_iceberg_database-" in database_name:
+        if database_name.startswith(prefix):
             for identifier in test_catalog.list_tables(database_name):
                 test_catalog.drop_table(identifier)
             try:
@@ -3222,6 +3222,7 @@ def _create_sql_catalog(name: str, warehouse: Path) -> Catalog:
         name,
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
+        **{"jdbc.strict-mode": "true"},
     )
     catalog.create_tables()
     return catalog
@@ -3231,8 +3232,9 @@ def _create_sql_without_rowcount_catalog(name: str, warehouse: Path) -> Catalog:
     from pyiceberg.catalog.sql import SqlCatalog
 
     props = {
-        "uri": f"sqlite:///{warehouse.as_posix()}/sql-catalog",
+        "uri": "sqlite:///:memory:",
         "warehouse": f"file://{warehouse}",
+        "jdbc.strict-mode": "true",
     }
     catalog = SqlCatalog(name, **props)
     catalog.engine.dialect.supports_sane_rowcount = False

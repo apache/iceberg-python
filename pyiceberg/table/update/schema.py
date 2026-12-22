@@ -79,7 +79,7 @@ def _to_default_value(default_value: Any, field_type: IcebergType) -> Any:
 def _promote_default_value(default_value: Any, source_type: IcebergType, target_type: IcebergType) -> Any:
     """Convert a default value of `source_type` to `target_type` when update_column changes the column type.
 
-    promote() allows string <-> binary, where the column's bytes stay the same. A default is held as a Python str
+    With allow_incompatible_changes, a column can change between string and binary. A default is held as a Python str
     for string and bytes for binary, so it has to change with the type: passing the str on as a binary default would
     read it as hex.
     """
@@ -242,6 +242,21 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         Returns:
             This for method chaining.
         """
+        if default_value is not None:
+            default_value = _to_default_value(default_value, field_type)
+
+        return self._add_column(path, field_type, doc, required, initial_default=default_value, write_default=default_value)
+
+    def _add_column(
+        self,
+        path: str | tuple[str, ...],
+        field_type: IcebergType,
+        doc: str | None,
+        required: bool,
+        initial_default: Any,
+        write_default: Any,
+    ) -> UpdateSchema:
+        """Add a new column with defaults that are already values of `field_type`."""
         if isinstance(path, str):
             if "." in path:
                 raise ValueError(f"Cannot add column with ambiguous name: {path}, provide a tuple instead")
@@ -279,11 +294,6 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         new_id = self.assign_new_column_id()
         new_type = assign_fresh_schema_ids(field_type, self.assign_new_column_id)
 
-        if default_value is not None:
-            initial_default = _to_default_value(default_value, new_type)
-        else:
-            initial_default = default_value
-
         if (required and initial_default is None) and not self._allow_incompatible_changes:
             # Table format version 1 and 2 cannot add required column because there is no initial value
             raise ValueError(f"Incompatible change: cannot add required column: {'.'.join(path)}")
@@ -301,7 +311,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             required=required,
             doc=doc,
             initial_default=initial_default,
-            write_default=initial_default,
+            write_default=write_default,
         )
 
         if parent_id in self._adds:
@@ -520,8 +530,8 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 raise ValidationError(f"Cannot change column type: {field.field_type} is not a primitive")
 
             if not self._allow_incompatible_changes and field.field_type != field_type:
-                # promote() is the one place for the allowed type changes. It also allows string <-> binary and
-                # fixed(16) -> uuid, which are not in the spec, see the comments there.
+                # promote() is the one place for the allowed type changes. It also allows fixed(16) -> uuid, which
+                # is not in the spec, see the comment there.
                 try:
                     promote(field.field_type, field_type)
                 except ResolveError as e:
@@ -979,7 +989,14 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
             path = (field.name,)
 
         # Always add as optional, as Java does: rows written before this column was added have no value for it
-        self.update_schema.add_column(path=path, field_type=field.field_type, required=False, doc=field.doc)
+        self.update_schema._add_column(
+            path=path,
+            field_type=field.field_type,
+            doc=field.doc,
+            required=False,
+            initial_default=field.initial_default,
+            write_default=field.write_default,
+        )
 
     def _update_column(self, field: NestedField, existing_field: NestedField) -> None:
         full_name = self.existing_schema.find_column_name(existing_field.field_id)

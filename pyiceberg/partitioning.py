@@ -55,6 +55,7 @@ from pyiceberg.types import (
     IcebergType,
     NestedField,
     PrimitiveType,
+    StringType,
     StructType,
     TimestampNanoType,
     TimestampType,
@@ -307,7 +308,12 @@ class PartitionSpec(IcebergBaseModel):
 
             value_str = unquote(raw_value)
             try:
-                value = partition_to_py(field_type.field_type, value_str) if value_str else None
+                # An empty string is a real value for a string field, distinct from null
+                value = (
+                    partition_to_py(field_type.field_type, value_str)
+                    if value_str or isinstance(field_type.field_type, StringType)
+                    else None
+                )
             except (ValueError, ArithmeticError):
                 # e.g. calendar strings for date/time types are not supported yet
                 return None

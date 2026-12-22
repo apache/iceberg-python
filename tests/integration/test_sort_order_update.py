@@ -34,7 +34,7 @@ def _simple_table(catalog: Catalog, table_schema_simple: Schema, format_version:
 
 
 def _create_table_with_schema(catalog: Catalog, schema: Schema, format_version: str) -> Table:
-    tbl_name = "default.test_schema_evolution"
+    tbl_name = "default.test_sort_order_update"
     try:
         catalog.drop_table(tbl_name)
     except NoSuchTableError:
