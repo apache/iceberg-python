@@ -351,9 +351,9 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
         except FileNotFoundError:
             # The file is already gone, for example because a REST catalog server removed it
             # during the commit. The desired end state is reached, so don't warn about it.
-            logger.debug(f"{file_type.capitalize()} file {file} was already deleted")
+            logger.debug("%s file %s was already deleted", file_type.capitalize(), file)
         except OSError:
-            logger.warning(f"Failed to delete {file_type} file {file}", exc_info=logger.isEnabledFor(logging.DEBUG))
+            logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
 def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
@@ -373,7 +373,7 @@ def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> No
                 try:
                     io.delete(path)
                 except OSError:
-                    logger.warning(f"Failed to delete data file {path}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    logger.warning("Failed to delete data file %s", path, exc_info=logger.isEnabledFor(logging.DEBUG))
                 deleted_files[path] = True
 
 
@@ -387,7 +387,7 @@ def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Cat
         class_ = getattr(module, class_name)
         return class_(name, **properties)
     except ModuleNotFoundError:
-        logger.warning(f"Could not initialize Catalog: {catalog_impl}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        logger.warning("Could not initialize Catalog: %s", catalog_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
         return None
 
 

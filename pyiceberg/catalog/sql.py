@@ -1054,7 +1054,7 @@ class SqlCatalog(MetastoreCatalog):
         try:
             view = self.load_view(identifier)
         except FileNotFoundError:
-            logger.warning(f"Failed to load view metadata for view: {namespace}.{view_name}", exc_info=True)
+            logger.warning("Failed to load view metadata for view: %s.%s", namespace, view_name, exc_info=True)
 
         with Session(self.engine) as session:
             try:

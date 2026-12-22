@@ -192,7 +192,8 @@ def _import_location_provider(
         return class_(table_location, table_properties)
     except ModuleNotFoundError:
         logger.warning(
-            f"Could not initialize LocationProvider: {location_provider_impl}",
+            "Could not initialize LocationProvider: %s",
+            location_provider_impl,
             exc_info=logger.isEnabledFor(logging.DEBUG),
         )
         return None

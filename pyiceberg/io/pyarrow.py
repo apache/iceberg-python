@@ -240,7 +240,7 @@ def _cached_resolve_s3_region(bucket: str) -> str | None:
     try:
         return resolve_s3_region(bucket=bucket)
     except (OSError, TypeError):
-        logger.warning(f"Unable to resolve region for bucket {bucket}")
+        logger.warning("Unable to resolve region for bucket %s", bucket)
         return None
 
 
@@ -555,8 +555,10 @@ class PyArrowFileIO(FileIO):
             bucket_region = _cached_resolve_s3_region(bucket=netloc) or provided_region
             if provided_region is not None and bucket_region != provided_region:
                 logger.warning(
-                    f"PyArrow FileIO overriding S3 bucket region for bucket {netloc}: "
-                    f"provided region {provided_region}, actual region {bucket_region}"
+                    "PyArrow FileIO overriding S3 bucket region for bucket %s: provided region %s, actual region %s",
+                    netloc,
+                    provided_region,
+                    bucket_region,
                 )
         else:
             bucket_region = provided_region
@@ -1419,7 +1421,7 @@ def _(obj: pa.DictionaryType, visitor: PyArrowSchemaVisitor[T]) -> T:
     # as an encoding detail, not as a separate type.
     # We will follow this approach in determining the Iceberg Type,
     # as we only support parquet in PyIceberg for now.
-    logger.warning(f"Iceberg does not have a dictionary type. {type(obj)} will be inferred as {obj.value_type} on read.")
+    logger.warning("Iceberg does not have a dictionary type. %s will be inferred as %s on read.", type(obj), obj.value_type)
     return visit_pyarrow(obj.value_type, visitor)
 
 

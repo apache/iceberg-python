@@ -210,6 +210,7 @@ select = [
     "ANN2", # flake8-annotations (return types)
     "N", # pep8-naming
     "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
