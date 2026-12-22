@@ -398,7 +398,7 @@ s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd
 ### Loading a Custom Location Provider
 
 Similar to FileIO, a custom `LocationProvider` may be provided for a table by concretely subclassing the abstract base
-class [`LocationProvider`](../reference/pyiceberg/table/locations/#pyiceberg.table.locations.LocationProvider).
+class [`LocationProvider`](reference/pyiceberg/table/locations.md#pyiceberg.table.locations.LocationProvider).
 
 The table property `write.py-location-provider.impl` should be set to the fully-qualified name of the custom
 `LocationProvider` (i.e. `mymodule.MyLocationProvider`). Recall that a `LocationProvider` is configured per-table,
