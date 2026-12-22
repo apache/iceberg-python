@@ -4714,6 +4714,35 @@ def test_append_to_table_bucketed_by_time(catalog: InMemoryCatalog) -> None:
     assert table.scan(row_filter=EqualTo("event_time", "22:31:08")).to_arrow()["id"].to_pylist() == [2]
 
 
+def test_scan_without_rows_with_nested_uuid(catalog: InMemoryCatalog) -> None:
+    """A scan that returns no rows keeps the schema when a uuid is nested in a struct, list or map."""
+    value = uuid.UUID(int=1)
+    uuids = pa.array([value.bytes], pa.binary(16)).cast(pa.uuid())
+    data = pa.table(
+        {
+            "id": pa.array([1], pa.int64()),
+            "s": pa.StructArray.from_arrays([uuids], names=["v"]),
+            "l": pa.ListArray.from_arrays([0, 1], uuids),
+            "m": pa.MapArray.from_arrays([0, 1], pa.array(["key"]), uuids),
+        }
+    )
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_without_rows_with_nested_uuid", schema=data.schema)
+    assert table.scan().to_arrow().num_rows == 0
+
+    table.append(data)
+    assert table.scan().to_arrow().to_pylist() == [{"id": 1, "s": {"v": value}, "l": [value], "m": [("key", value)]}]
+
+    for scan in (table.scan(row_filter=EqualTo("id", 2)), table.scan(limit=0)):
+        result = scan.to_arrow()
+        assert result.num_rows == 0
+        assert result.schema == schema_to_pyarrow(table.schema(), include_field_ids=False)
+
+    # The bounds of the file match the filter, but none of its rows do
+    table.append(pa.concat_tables([data, data.set_column(0, "id", pa.array([3], pa.int64()))]))
+    assert table.scan(row_filter=EqualTo("id", 2)).count() == 0
+
+
 def test_scan_filters_on_infinity(catalog: InMemoryCatalog) -> None:
     schema = Schema(NestedField(id=1, name="x", field_type=FloatType(), required=False))
     catalog.create_namespace("default")
