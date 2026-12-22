@@ -44,7 +44,7 @@ class MappedField(IcebergBaseModel):
 
     @field_validator("fields", mode="before")
     @classmethod
-    def convert_null_to_empty_List(cls, v: Any) -> Any:
+    def convert_null_to_empty_list(cls, v: Any) -> Any:
         return v or []
 
     @model_serializer
@@ -98,7 +98,7 @@ S = TypeVar("S")
 T = TypeVar("T")
 
 
-class NameMappingVisitor(Generic[S, T], ABC):
+class NameMappingVisitor(ABC, Generic[S, T]):
     @abstractmethod
     def mapping(self, nm: NameMapping, field_results: S) -> S:
         """Visit a NameMapping."""
@@ -203,12 +203,10 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
     def _add_new_fields(self, mapped_fields: list[MappedField], parent_id: int) -> list[MappedField]:
         if fields_to_add := self._adds.get(parent_id):
             fields: list[MappedField] = []
-            new_fields: list[MappedField] = []
-
-            for add in fields_to_add:
-                new_fields.append(
-                    MappedField(field_id=add.field_id, names=[add.name], fields=visit(add.field_type, _CreateMapping()))
-                )
+            new_fields = [
+                MappedField(field_id=add.field_id, names=[add.name], fields=visit(add.field_type, _CreateMapping()))
+                for add in fields_to_add
+            ]
 
             reassignments = {f.name: f.field_id for f in fields_to_add}
             fields = [

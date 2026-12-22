@@ -22,7 +22,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any
+from typing import Any, ClassVar
 
 import requests
 from requests import HTTPError, PreparedRequest, Session
@@ -352,23 +352,23 @@ class AuthManagerAdapter(AuthBase):
         """
         self.auth_manager = auth_manager
 
-    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+    def __call__(self, r: PreparedRequest) -> PreparedRequest:
         """
         Modify the outgoing request to include the Authorization header.
 
         Args:
-            request (requests.PreparedRequest): The HTTP request being prepared.
+            r (requests.PreparedRequest): The HTTP request being prepared.
 
         Returns:
             requests.PreparedRequest: The modified request with Authorization header.
         """
         if auth_header := self.auth_manager.auth_header():
-            request.headers["Authorization"] = auth_header
-        return request
+            r.headers["Authorization"] = auth_header
+        return r
 
 
 class AuthManagerFactory:
-    _registry: dict[str, type["AuthManager"]] = {}
+    _registry: ClassVar[dict[str, type["AuthManager"]]] = {}
 
     @classmethod
     def register(cls, name: str, auth_manager_class: type["AuthManager"]) -> None:

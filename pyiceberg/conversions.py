@@ -109,9 +109,7 @@ def handle_none(func: Callable) -> Callable:  # type: ignore
     """
 
     def wrapper(primitive_type: PrimitiveType, value_str: str | None) -> Any:
-        if value_str is None:
-            return None
-        elif value_str == "__HIVE_DEFAULT_PARTITION__":
+        if value_str is None or value_str == "__HIVE_DEFAULT_PARTITION__":
             return None
         return func(primitive_type, value_str)
 
@@ -208,7 +206,7 @@ def _(_: PrimitiveType, value_str: str) -> bytes:
 
 @singledispatch
 def to_bytes(
-    primitive_type: PrimitiveType, _: bool | bytes | Decimal | date | datetime | float | int | str | time | uuid.UUID
+    primitive_type: PrimitiveType, _: bool | bytes | Decimal | date | datetime | float | str | time | uuid.UUID
 ) -> bytes | None:
     """Convert a built-in python value to bytes.
 
@@ -603,7 +601,7 @@ def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
         primitive_type (PrimitiveType): An implementation of the PrimitiveType base class.
         val (Any): The arbitrary JSON value to convert into the right form
     """
-    raise TypeError(f"Cannot deserialize bytes, type {primitive_type} not supported: {str(val)}")
+    raise TypeError(f"Cannot deserialize bytes, type {primitive_type} not supported: {val!s}")
 
 
 @from_json.register(BooleanType)

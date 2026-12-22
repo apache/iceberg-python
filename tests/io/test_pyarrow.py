@@ -103,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _get_parquet_writer_kwargs,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -474,7 +475,7 @@ def test_pyarrow_s3_ssl_ca_cert_requires_supported_pyarrow_version() -> None:
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required"):
             PyArrowFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -519,7 +520,7 @@ def test_pyarrow_s3_allow_delayed_open_requires_supported_pyarrow_version() -> N
     ):
         mock_s3_region_resolver.side_effect = OSError("S3 bucket is not found")
 
-        with pytest.raises(ImportError, match="pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
+        with pytest.raises(ImportError, match=r"pyarrow version >= 21.0.0 required for S3FileSystem allow_delayed_open"):
             PyArrowFileIO(properties={S3_ALLOW_DELAYED_OPEN: "true"}).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
 
 
@@ -1410,7 +1411,8 @@ def test_row_filter_after_string_binary_change(
     table.append(
         pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "s": pa.array(["abc", "abx", "xyz", None]).cast(file_arrow_type)})
     )
-    with table.update_schema() as update:
+    # The change is not allowed by default, but tables that already have it must stay readable.
+    with table.update_schema(allow_incompatible_changes=True) as update:
         update.update_column("s", table_type)
     table.append(pa.table({"id": pa.array([5, 6], pa.int64()), "s": pa.array(["abc", "zzz"]).cast(table_arrow_type)}))
     table = catalog.load_table(identifier)
@@ -1935,9 +1937,8 @@ def test_identity_transform_column_projection(tmp_path: str, catalog: InMemoryCa
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     schema = pa.schema([("other_field", pa.string()), ("partition_id", pa.int32())])
     assert table.scan().to_arrow() == pa.table(
@@ -2023,9 +2024,8 @@ def test_identity_transform_column_projection_with_falsy_value(
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     expected_schema = pa.schema([("other_field", pa.string()), ("partition_col", arrow_partition_type)])
     assert table.scan().to_arrow() == pa.table(
@@ -2075,9 +2075,8 @@ def test_identity_transform_column_projection_uuid(tmp_path: str, catalog: InMem
         key_metadata=None,
         **statistics.to_serialized_dict(),
     )
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(data_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(data_file)
 
     for row_filter, expected in [
         (f"partition_col = '{partition_value}'", ["foo", "bar"]),
@@ -2230,9 +2229,8 @@ def test_identity_transform_columns_projection(tmp_path: str, catalog: InMemoryC
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     assert (
         str(table.scan().to_arrow())
@@ -2565,9 +2563,9 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
 
     deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=deletes_file, file_format=file_format))
     # Get the expected file path from the actual deletes keys since they might differ between formats
-    expected_file_path = list(deletes.keys())[0]
+    expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
-    assert list(deletes.values())[0] == pa.chunked_array([[1, 3, 5]])
+    assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
@@ -3158,15 +3156,15 @@ def test_read_specified_bytes_for_file_gcs(pyarrow_fileio_gcs: PyArrowFileIO) ->
     input_file = pyarrow_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_gcs.delete(input_file)
 
@@ -3342,15 +3340,15 @@ def test_read_specified_bytes_for_file_adls(pyarrow_fileio_adls: PyArrowFileIO) 
     input_file = pyarrow_fileio_adls.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_adls.delete(input_file)
 
@@ -4218,6 +4216,22 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
 
         with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
             catalog.load_table(identifier).add_files([file_loc])
+
+
+def test_add_files_and_append_reject_string_binary_change(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    catalog.create_namespace("default")
+    for table_type, file_type in [(StringType(), pa.binary()), (BinaryType(), pa.string())]:
+        identifier = f"default.reject_{file_type}_into_{table_type}"
+        table = catalog.create_table(identifier, schema=Schema(NestedField(1, "s", table_type, required=False)))
+        data = pa.table({"s": pa.array(["abc"]).cast(file_type)})
+        file_loc = f"{tmp_path}/{file_type}.parquet"
+        pq.write_table(data.cast(pa.schema([pa.field("s", file_type, metadata={"PARQUET:field_id": "1"})])), file_loc)
+
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.add_files([file_loc])
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.append(data)
+        assert catalog.load_table(identifier).current_snapshot() is None
 
 
 def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalog, tmp_path: str) -> None:
@@ -5667,19 +5681,21 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
     else:
         table_schema = Schema(NestedField(1, "ts_field", TimestampNanoType(), required=False))
 
-    actual_result = list(
-        _task_to_record_batches(
-            PyArrowFileIO(),
-            FileScanTask(data_file),
-            bound_row_filter=AlwaysTrue(),
-            projected_schema=table_schema,
-            table_schema=table_schema,
-            projected_field_ids={1},
-            positional_deletes=None,
-            case_sensitive=True,
-            format_version=format_version,
+    actual_result = next(
+        iter(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=AlwaysTrue(),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1},
+                positional_deletes=None,
+                case_sensitive=True,
+                format_version=format_version,
+            )
         )
-    )[0]
+    )
 
     def _expected_batch(unit: str) -> pa.RecordBatch:
         return pa.record_batch(
@@ -6044,9 +6060,8 @@ def test_read_encrypted_parquet_fails_closed(tmp_path: Path) -> None:
         (encrypted_path, None, "no decryption found in reader's properties"),
         (plaintext_path, key_metadata.to_bytes(), "Applying decryption properties on plaintext file"),
     ]:
-        with pytest.raises(OSError, match=error):
-            with open(path, "rb") as f:
-                _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
+        with pytest.raises(OSError, match=error), open(path, "rb") as f:
+            _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
 
     delete_file = DataFile.from_args(file_path="deletes", file_format=FileFormat.ORC, key_metadata=key_metadata.to_bytes())
     with pytest.raises(ValueError, match="file deletes: only Parquet and Puffin are supported"):
@@ -6515,11 +6530,9 @@ def test_orc_record_batching_streaming(tmp_path: Path) -> None:
     )
 
     processed_rows = 0
-    batch_count = 0
     file_data_counts = dict.fromkeys(range(num_files), 0)
 
-    for batch in scan.to_record_batches(scan_tasks):
-        batch_count += 1
+    for batch_count, batch in enumerate(scan.to_record_batches(scan_tasks), start=1):
         processed_rows += batch.num_rows
 
         # Count rows per file in this batch
@@ -8024,3 +8037,23 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
 
     # Values must be identical
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
+
+
+@pytest.mark.parametrize(
+    "codec, expected",
+    [
+        ("uncompressed", "UNCOMPRESSED"),
+        ("UNCOMPRESSED", "UNCOMPRESSED"),
+        ("Uncompressed", "UNCOMPRESSED"),
+        ("zstd", "ZSTD"),
+        ("ZSTD", "ZSTD"),
+        ("Snappy", "SNAPPY"),
+    ],
+)
+def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: str) -> None:
+    """Like Java, write.parquet.compression-codec is matched case-insensitively."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec})
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+
+    assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected

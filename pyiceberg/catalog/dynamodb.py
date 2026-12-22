@@ -16,7 +16,7 @@
 #  under the License.
 import uuid
 from time import time
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import boto3
 from typing_extensions import override
@@ -64,7 +64,7 @@ from pyiceberg.table.update import (
     TableRequirement,
     TableUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.utils.properties import get_first_property_value
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
@@ -208,9 +208,12 @@ class DynamoDbCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(  # type: ignore
+        schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
@@ -585,6 +588,17 @@ class DynamoDbCatalog(MetastoreCatalog):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Union[Schema, "pa.Schema"],

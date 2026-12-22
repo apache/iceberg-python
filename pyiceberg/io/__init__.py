@@ -37,6 +37,7 @@ from types import TracebackType
 from typing import (
     ClassVar,
     Protocol,
+    Self,
     runtime_checkable,
 )
 from urllib.parse import urlparse
@@ -190,9 +191,12 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
             if (encryption := S3_SSE_TYPE_TO_ENCRYPTION.get(normalized_sse_type)) is None:
                 raise ValueError(f"Unsupported {S3_SSE_TYPE}: {sse_type}")
             resolved[S3_SERVER_SIDE_ENCRYPTION] = encryption
-            if normalized_sse_type in ("kms", "dsse-kms") and S3_SSE_KMS_KEY_ID not in resolved:
-                if (sse_key := resolved.get(S3_SSE_KEY)) not in (None, ""):
-                    resolved[S3_SSE_KMS_KEY_ID] = sse_key
+            if (
+                normalized_sse_type in ("kms", "dsse-kms")
+                and S3_SSE_KMS_KEY_ID not in resolved
+                and (sse_key := resolved.get(S3_SSE_KEY)) not in (None, "")
+            ):
+                resolved[S3_SSE_KMS_KEY_ID] = sse_key
 
     return resolved
 
@@ -217,7 +221,7 @@ class InputStream(Protocol):
     @abstractmethod
     def close(self) -> None: ...
 
-    def __enter__(self) -> InputStream:
+    def __enter__(self) -> Self:
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
@@ -465,7 +469,7 @@ def _import_file_io(io_impl: str, properties: Properties) -> FileIO | None:
         class_ = getattr(module, class_name)
         return class_(properties)
     except ModuleNotFoundError:
-        logger.warning(f"Could not initialize FileIO: {io_impl}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        logger.warning("Could not initialize FileIO: %s", io_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
         return None
 
 

@@ -134,6 +134,7 @@ TEST_SUPPORTED_ENDPOINTS = [
     Capability.V1_LOAD_VIEW,
     Capability.V1_VIEW_EXISTS,
     Capability.V1_CREATE_VIEW,
+    Capability.V1_UPDATE_VIEW,
     Capability.V1_REGISTER_VIEW,
     Capability.V1_DELETE_VIEW,
     Capability.V1_RENAME_VIEW,
@@ -675,10 +676,7 @@ def test_list_page_size_paginated(
     )
 
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "1"})
-    if list_method == "list_namespaces":
-        result = catalog.list_namespaces()
-    else:
-        result = getattr(catalog, list_method)("examples")
+    result = catalog.list_namespaces() if list_method == "list_namespaces" else getattr(catalog, list_method)("examples")
     assert result == expected
 
 
@@ -2054,7 +2052,7 @@ def test_load_table_passes_the_remote_signing_properties_to_file_io(
     )
     endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
     cases = [
-        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        ([*endpoints, str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
         # A server that does not list the signing endpoint of the table gets no endpoint property,
         # so the signer keeps the deprecated default endpoint.
         (endpoints, None),
@@ -2804,7 +2802,7 @@ def test_session_with_connection_timeout_and_retries(rest_mock: Mocker) -> None:
     http_adapter = catalog._session.adapters["http://"]
     assert isinstance(https_adapter, _RetryTimeoutHTTPAdapter)
     assert https_adapter is http_adapter
-    assert https_adapter._timeout == 65  # (5000 + 60000) ms floored to whole seconds
+    assert https_adapter._timeout == 65  # (5000 + 60000) ms in seconds
     assert https_adapter.max_retries.total == 5
     assert https_adapter.max_retries.backoff_factor == 1.0
     # Internal retry policy: transient codes and idempotent methods only.
@@ -2822,7 +2820,7 @@ def test_session_with_connection_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 5  # 5000 ms floored to whole seconds
+    assert adapter._timeout == 5  # 5000 ms in seconds
     # Default retry policy (total=0) is a no-op when only a timeout is configured.
     assert adapter.max_retries.total == 0
 
@@ -2836,7 +2834,7 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 60  # 60000 ms floored to whole seconds
+    assert adapter._timeout == 60  # 60000 ms in seconds
     assert adapter.max_retries.total == 0
 
 
@@ -2942,6 +2940,45 @@ def test_session_exhausted_retries_surfaces_typed_exception() -> None:
             catalog.list_namespaces()
         # retries=2 means 1 initial attempt + 2 retries = 3 calls
         assert server["namespace_calls"] == 3
+
+
+def test_session_timeout_keeps_fractional_seconds() -> None:
+    with _local_rest_server_503_then_200(num_failures=0) as server:
+        for timeouts, expected_timeout in (
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "500"}, 0.5),
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "1500", REST_CLIENT_SOCKET_TIMEOUT_MS: "250"}, 1.75),
+        ):
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    **timeouts,
+                },
+            )
+            adapter = catalog._session.adapters["http://"]
+            assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+            assert adapter._timeout == expected_timeout
+            assert catalog.list_namespaces() == [("foo",)]
+
+
+def test_session_timeout_survives_pickle_round_trip() -> None:
+    with _local_rest_server_503_then_200(num_failures=0, idempotency_key_lifetime="PT30M") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
+            },
+        )
+        unpickled = pickle.loads(pickle.dumps(catalog))
+
+        assert unpickled.list_namespaces() == [("foo",)]
+        adapter = unpickled._session.adapters["http://"]
+        assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+        assert adapter._timeout == 5
+        assert adapter._idempotency_key_lifetime == timedelta(minutes=30)
 
 
 def test_session_retries_keyed_post_with_the_same_key() -> None:
@@ -3136,7 +3173,7 @@ def test_session_with_invalid_connection_timeout_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_CONNECTION_TIMEOUT_MS: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.connection-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.connection-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -3146,7 +3183,7 @@ def test_session_with_invalid_socket_timeout_raises(rest_mock: Mocker) -> None:
         "token": TEST_TOKEN,
         REST_CLIENT_SOCKET_TIMEOUT_MS: "0",
     }
-    with pytest.raises(ValueError, match="`rest.client.socket-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.socket-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -3156,7 +3193,7 @@ def test_session_with_invalid_connection_retries_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_MAX_RETRIES: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.max-retries` must be non-negative"):
+    with pytest.raises(ValueError, match=r"`rest.client.max-retries` must be non-negative"):
         RestCatalog("rest", **catalog_properties)
 
 

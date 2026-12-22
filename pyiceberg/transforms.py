@@ -136,9 +136,7 @@ def _pyiceberg_transform_wrapper(
         if isinstance(array, pa.Array):
             return _cast_if_needed(transform_func(array, *args))
         elif isinstance(array, pa.ChunkedArray):
-            result_chunks = []
-            for arr in array.iterchunks():
-                result_chunks.append(_cast_if_needed(transform_func(arr, *args)))
+            result_chunks = [_cast_if_needed(transform_func(arr, *args)) for arr in array.iterchunks()]
             return cast("ArrayLike", pa.chunked_array(result_chunks))
         else:
             raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
@@ -196,7 +194,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
     def satisfies_order_of(self, other: Any) -> bool:
         return self == other
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return str(value) if value is not None else "null"
 
     @property
@@ -207,7 +205,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
         """Return the string representation of the Transform class."""
         return self.root
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Transform class."""
         if isinstance(other, Transform):
             return self.root == other.root
@@ -352,10 +350,7 @@ class BucketTransform(Transform[S, int]):
             def hash_func(v: Any) -> int:
                 # In order to bucket TimestampNano the same as Timestamp
                 # convert to micros before hashing.
-                if isinstance(v, py_datetime.datetime):
-                    v = datetime.datetime_to_micros(v)
-                else:
-                    v = datetime.nanos_to_micros(v)
+                v = datetime.datetime_to_micros(v) if isinstance(v, py_datetime.datetime) else datetime.nanos_to_micros(v)
 
                 return mmh3.hash(struct.pack("<q", v))
 
@@ -408,7 +403,7 @@ class TimeResolution(IntEnum):
     SECOND = 0
 
 
-class TimeTransform(Transform[S, int], Generic[S], Singleton):
+class TimeTransform(Transform[S, int], Singleton, Generic[S]):
     @property
     @abstractmethod
     def granularity(self) -> TimeResolution: ...
@@ -462,7 +457,7 @@ class YearTransform(TimeTransform[S]):
         47
     """
 
-    root: LiteralType["year"] = Field(default="year")  # noqa: F821
+    root: LiteralType["year"] = Field(default="year")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -500,7 +495,7 @@ class YearTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.YEAR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_year(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -523,7 +518,7 @@ class MonthTransform(TimeTransform[S]):
         575
     """
 
-    root: LiteralType["month"] = Field(default="month")  # noqa: F821
+    root: LiteralType["month"] = Field(default="month")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -561,7 +556,7 @@ class MonthTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.MONTH
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_month(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -585,7 +580,7 @@ class DayTransform(TimeTransform[S]):
         17501
     """
 
-    root: LiteralType["day"] = Field(default="day")  # noqa: F821
+    root: LiteralType["day"] = Field(default="day")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -631,7 +626,7 @@ class DayTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.DAY
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_day(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -655,7 +650,7 @@ class HourTransform(TimeTransform[S]):
         420042
     """
 
-    root: LiteralType["hour"] = Field(default="hour")  # noqa: F821
+    root: LiteralType["hour"] = Field(default="hour")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, (TimestampType, TimestamptzType)):
@@ -685,7 +680,7 @@ class HourTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.HOUR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_hour(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -713,7 +708,7 @@ class IdentityTransform(Transform[S, S]):
         'hello-world'
     """
 
-    root: LiteralType["identity"] = Field(default="identity")  # noqa: F821
+    root: LiteralType["identity"] = Field(default="identity")
 
     def __init__(self) -> None:
         super().__init__("identity")
@@ -831,18 +826,17 @@ class TruncateTransform(Transform[S, S]):
         elif isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (BinaryType, StringType)):
-            if isinstance(pred, BoundLiteralPredicate):
-                if isinstance(pred, BoundNotStartsWith):
-                    literal_width = len(pred.literal.value)
-                    if literal_width < self.width:
-                        return pred.as_unbound(name, pred.literal.value)
-                    elif literal_width == self.width:
-                        return NotEqualTo(name, pred.literal.value)
-                    else:
-                        return None
+        elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
+            if isinstance(pred, BoundNotStartsWith):
+                literal_width = len(pred.literal.value)
+                if literal_width < self.width:
+                    return pred.as_unbound(name, pred.literal.value)
+                elif literal_width == self.width:
+                    return NotEqualTo(name, pred.literal.value)
                 else:
-                    return _truncate_array(name, pred, self.transform(field_type))
+                    return None
+            else:
+                return _truncate_array(name, pred, self.transform(field_type))
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         field_type = pred.term.ref().field.field_type
@@ -922,7 +916,7 @@ class TruncateTransform(Transform[S, S]):
 
         return False
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         if value is None:
             return "null"
         elif isinstance(value, bytes):
@@ -1006,7 +1000,7 @@ class UnknownTransform(Transform[S, T]):
       source_type (IcebergType): An Iceberg `Type`.
     """
 
-    root: LiteralType["unknown"] = Field(default="unknown")  # noqa: F821
+    root: LiteralType["unknown"] = Field(default="unknown")
     _transform: str = PrivateAttr()
 
     def __init__(self, transform: str, **data: Any):
@@ -1030,7 +1024,7 @@ class UnknownTransform(Transform[S, T]):
 
     def __repr__(self) -> str:
         """Return the string representation of the UnknownTransform class."""
-        return f"UnknownTransform(transform={repr(self._transform)})"
+        return f"UnknownTransform(transform={self._transform!r})"
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         raise NotImplementedError()
@@ -1044,7 +1038,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def transform(self, source: IcebergType) -> Callable[[S | None], T | None]:
         return lambda v: None
 
-    def can_transform(self, _: IcebergType) -> bool:
+    def can_transform(self, source: IcebergType) -> bool:
         return True
 
     def result_type(self, source: IcebergType) -> IcebergType:
@@ -1056,7 +1050,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         return None
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return "null"
 
     def __repr__(self) -> str:

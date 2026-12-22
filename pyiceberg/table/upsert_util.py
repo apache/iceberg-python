@@ -19,7 +19,6 @@ import operator
 from typing import Any, cast
 
 import pyarrow as pa
-from pyarrow import Table as pyarrow_table
 from pyarrow import compute as pc
 
 from pyiceberg.expressions import (
@@ -32,7 +31,7 @@ from pyiceberg.expressions import (
 )
 
 
-def create_match_filter(df: pyarrow_table, join_cols: list[str]) -> BooleanExpression:
+def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
     unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
     filters: list[BooleanExpression]
 
@@ -67,7 +66,7 @@ def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str
     return pa.table(source_keys), pa.table(target_keys)
 
 
-def has_duplicate_rows(df: pyarrow_table, join_cols: list[str]) -> bool:
+def has_duplicate_rows(df: pa.Table, join_cols: list[str]) -> bool:
     """Check for duplicate rows in a PyArrow table based on the join columns."""
     return len(df.select(join_cols).group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
 
@@ -114,12 +113,12 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     # 1. Cannot do a join when non-join columns have complex types
     # 2. Cannot compare columns with complex types
     # See: https://github.com/apache/arrow/issues/35785
-    SOURCE_INDEX_COLUMN_NAME = "__source_index"
-    TARGET_INDEX_COLUMN_NAME = "__target_index"
+    source_index_column_name = "__source_index"
+    target_index_column_name = "__target_index"
 
-    if SOURCE_INDEX_COLUMN_NAME in join_cols or TARGET_INDEX_COLUMN_NAME in join_cols:
+    if source_index_column_name in join_cols or target_index_column_name in join_cols:
         raise ValueError(
-            f"{SOURCE_INDEX_COLUMN_NAME} and {TARGET_INDEX_COLUMN_NAME} are reserved for joining "
+            f"{source_index_column_name} and {target_index_column_name} are reserved for joining "
             f"DataFrames, and cannot be used as column names"
         ) from None
 
@@ -129,17 +128,17 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     source_keys, target_keys = _null_safe_join_keys(
         source_table.cast(target_table.schema).select(join_cols_set), target_table.select(join_cols_set), list(join_cols_set)
     )
-    source_index = source_keys.append_column(SOURCE_INDEX_COLUMN_NAME, pa.array(range(len(source_table))))
+    source_index = source_keys.append_column(source_index_column_name, pa.array(range(len(source_table))))
 
     # Step 2: Prepare target index with join keys and a marker
-    target_index = target_keys.append_column(TARGET_INDEX_COLUMN_NAME, pa.array(range(len(target_table))))
+    target_index = target_keys.append_column(target_index_column_name, pa.array(range(len(target_table))))
 
     # Step 3: Perform an inner join to find which rows from source exist in target
     matching_indices = source_index.join(target_index, keys=list(join_cols_set), join_type="inner")
 
     # Step 4: Compare the matched rows column by column
-    source_indices = matching_indices[SOURCE_INDEX_COLUMN_NAME]
-    target_indices = matching_indices[TARGET_INDEX_COLUMN_NAME]
+    source_indices = matching_indices[source_index_column_name]
+    target_indices = matching_indices[target_index_column_name]
 
     changed: pa.Array | pa.ChunkedArray | None = None
     for key in non_key_cols:

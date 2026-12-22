@@ -19,6 +19,7 @@
 Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -40,11 +41,13 @@ from pyiceberg.exceptions import (
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
+    ViewAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
-from pyiceberg.io import FileIO, InputFile, OutputFile
+from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -67,6 +70,7 @@ from pyiceberg.types import (
     TimestampType,
     UnknownType,
 )
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 
 # Name parsing tests
@@ -164,15 +168,11 @@ def test_create_table_without_namespace(catalog: Catalog, table_schema_nested: S
 @pytest.mark.parametrize("format_version", [1, 2])
 def test_create_table_transaction(catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_create_table_transaction_{catalog.name}_{format_version}"
-    try:
+    with contextlib.suppress(NamespaceAlreadyExistsError):
         catalog.create_namespace("default")
-    except NamespaceAlreadyExistsError:
-        pass
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -815,10 +815,12 @@ def test_concurrent_commit_table(catalog: Catalog, table_schema_nested: Schema, 
     with table_a.update_schema() as update:
         update.add_column(path="b", field_type=IntegerType())
 
-    with pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 0, found 1"):
-        # This one should fail since it already has been updated
-        with table_b.update_schema() as update:
-            update.add_column(path="c", field_type=IntegerType())
+    # This one should fail since it already has been updated
+    with (
+        pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 0, found 1"),
+        table_b.update_schema() as update,
+    ):
+        update.add_column(path="c", field_type=IntegerType())
 
 
 def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema, random_table_identifier: Identifier) -> None:
@@ -829,9 +831,8 @@ def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema,
     original_metadata_location = table.metadata_location
 
     for i in range(5):
-        with table.transaction() as transaction:
-            with transaction.update_schema() as update:
-                update.add_column(path=f"new_column_{i}", field_type=IntegerType())
+        with table.transaction() as transaction, transaction.update_schema() as update:
+            update.add_column(path=f"new_column_{i}", field_type=IntegerType())
 
     assert len(table.metadata.metadata_log) == 5
     assert os.path.exists(original_metadata_location[len("file://") :])
@@ -850,9 +851,8 @@ def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema,
     updated_metadata_1, updated_metadata_2 = table.metadata.metadata_log
 
     # new metadata log was added, so earlier metadata logs are removed.
-    with table.transaction() as transaction:
-        with transaction.update_schema() as update:
-            update.add_column(path="new_column_x", field_type=IntegerType())
+    with table.transaction() as transaction, transaction.update_schema() as update:
+        update.add_column(path="new_column_x", field_type=IntegerType())
 
     assert len(table.metadata.metadata_log) == 2
     assert not os.path.exists(original_metadata_location[len("file://") :])
@@ -1254,9 +1254,11 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
     # A case-insensitive union fails on the table's ID and id, and the table is left unchanged
     # An id-only schema adds nothing, so only the struct lookup can raise here
     id_only = Schema(NestedField(1, "id", LongType(), required=False))
-    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
-        with table.update_schema(case_sensitive=False) as update:
-            update.union_by_name(id_only)
+    with (
+        pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"),
+        table.update_schema(case_sensitive=False) as update,
+    ):
+        update.union_by_name(id_only)
     assert catalog.load_table("default.case_variants").schema() == schema
 
     # The case-sensitive union matches id exactly and adds name
@@ -1280,9 +1282,11 @@ def test_union_by_name_case_insensitive_duplicates(catalog: Catalog) -> None:
     nested_schema = Schema(NestedField(1, "profile", profile, required=False))
     nested = catalog.create_table("default.nested_variants", schema=nested_schema)
     incoming_profile = Schema(NestedField(4, "id", LongType(), required=False)).as_struct()
-    with pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"):
-        with nested.update_schema(case_sensitive=False) as update:
-            update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
+    with (
+        pytest.raises(ValueError, match="Cannot build lower case index: ID and id collide"),
+        nested.update_schema(case_sensitive=False) as update,
+    ):
+        update.union_by_name(Schema(NestedField(1, "profile", incoming_profile, required=False)))
     assert catalog.load_table("default.nested_variants").schema() == nested_schema
 
 
@@ -1316,15 +1320,11 @@ def test_transaction_writes_manifests_to_staged_metadata_path(
 def test_write_and_evolve(catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_write_data_and_evolve_schema_v{format_version}"
 
-    try:
+    with contextlib.suppress(NamespaceAlreadyExistsError):
         catalog.create_namespace("default")
-    except NamespaceAlreadyExistsError:
-        pass
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -1363,10 +1363,8 @@ def test_merge_manifests_local_file_system(catalog: Catalog, arrow_table_with_nu
     # To catch manifest file name collision bug during merge:
     # https://github.com/apache/iceberg-python/pull/363#discussion_r1660691918
     catalog.create_namespace_if_not_exists("default")
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table("default.test_merge_manifest")
-    except NoSuchTableError:
-        pass
     tbl = catalog.create_table(
         "default.test_merge_manifest",
         arrow_table_with_null.schema,
@@ -1458,10 +1456,9 @@ def test_update_schema_with_statement_does_not_commit_on_exception(
     catalog.create_namespace(namespace)
     table = catalog.create_table(random_table_identifier, table_schema_simple)
 
-    with pytest.raises(ValueError):
-        with table.update_schema() as tx:
-            tx.add_column(path="should_not_commit", field_type=IntegerType())
-            int("boom")
+    with pytest.raises(ValueError), table.update_schema() as tx:
+        tx.add_column(path="should_not_commit", field_type=IntegerType())
+        int("boom")
 
     assert table.schema() == table_schema_simple
     assert table.schema().schema_id == 0
@@ -1497,7 +1494,7 @@ def test_create_namespace_if_not_exists(catalog: Catalog, database_name: str) ->
 
 
 def test_create_namespaces_sharing_same_prefix(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     # Parent first
     catalog.create_namespace(test_namespace)
     # Then child
@@ -1659,7 +1656,7 @@ def test_update_namespace_properties(catalog: Catalog, test_namespace: Identifie
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     catalog.create_namespace(test_namespace, test_properties)
     update_report = catalog.update_namespace_properties(test_namespace, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
@@ -1764,7 +1761,7 @@ def test_drop_namespace_raises_error_when_namespace_not_empty(
 
 
 def test_drop_namespace_raises_error_when_namespace_has_child_namespaces(catalog: Catalog, test_namespace: Identifier) -> None:
-    child_namespace = test_namespace + ("child",)
+    child_namespace = (*test_namespace, "child")
     catalog.create_namespace(test_namespace)
     catalog.create_namespace(child_namespace)
     with pytest.raises(NamespaceNotEmptyError, match=f"Namespace {'.'.join(test_namespace)} is not empty. 1 namespaces exist."):
@@ -1934,7 +1931,7 @@ def test_append_invalid_input_type_raises(catalog: Catalog) -> None:
     identifier = f"default.append_invalid_input_{catalog.name}"
     pa_table = _simple_arrow_table()
     tbl = catalog.create_table(identifier=identifier, schema=pa_table.schema)
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not an arrow object")
 
 
@@ -2347,7 +2344,7 @@ def test_scan_integer_column_with_decimal_literal(catalog: Catalog) -> None:
     assert sorted(tbl.scan(row_filter="x > 2.0").to_arrow()["x"].to_pylist()) == [3, 4]
     assert tbl.scan(row_filter="x = 2.0").to_arrow()["x"].to_pylist() == [2]
     # Rounding 2.6 to 3 would turn x > 2.6 into x > 3 and silently drop x = 3
-    with pytest.raises(ValueError, match="Could not convert 2.6 into a int"):
+    with pytest.raises(ValueError, match=r"Could not convert 2.6 into a int"):
         tbl.scan(row_filter="x > 2.6").to_arrow()
 
 
@@ -2481,3 +2478,194 @@ def test_delete_float_column_by_value(catalog: Catalog, partitioned: bool, delet
     tbl.delete(delete_filter)
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining
+
+
+# View tests
+def _view_version(*dialects: str) -> ViewVersion:
+    return ViewVersion(
+        schema_id=7,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect=dialect)) for dialect in dialects],
+        default_namespace=("default",),
+    )
+
+
+def test_create_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"), properties={"key": "value"})
+
+    assert view.name() == ("default", "my_view")
+    assert view.metadata_location is not None
+    assert view.metadata_location.endswith(".gz.metadata.json")
+    assert view.location().endswith("/default/my_view")
+    assert view.properties == {"key": "value"}
+    assert view.current_version().version_id == 1
+    assert view.current_version().schema_id == view.schema().schema_id == 0
+    assert view.sql_for("spark") == SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    assert [(entry.version_id, entry.timestamp_ms) for entry in view.history()] == [(1, view.current_version().timestamp_ms)]
+    assert catalog.load_view("default.my_view") == view
+    assert catalog.view_exists("default.my_view")
+    assert catalog.list_views("default") == [("default", "my_view")]
+    assert catalog.list_tables("default") == []
+    assert not catalog.table_exists("default.my_view")
+
+
+def test_create_view_with_uncompressed_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view",
+        table_schema_simple,
+        _view_version("spark"),
+        properties={TableProperties.METADATA_COMPRESSION: "none"},
+    )
+
+    assert view.metadata_location is not None
+    assert not view.metadata_location.endswith(".gz.metadata.json")
+    assert catalog.load_view("default.my_view") == view
+
+
+def test_create_view_conflicts(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_view("default.my_table", table_schema_simple, _view_version("spark"))
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table("default.my_view", table_schema_simple)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.create_view("missing.my_view", table_schema_simple, _view_version("spark"))
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version("spark", "Spark"))
+    with pytest.raises(ValueError, match="Cannot create view without specifying a query"):
+        catalog.create_view("default.other_view", table_schema_simple, _view_version())
+
+
+def test_load_view_does_not_exist(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    for identifier in ["default.missing", "default.my_table"]:
+        assert not catalog.view_exists(identifier)
+        with pytest.raises(NoSuchViewError):
+            catalog.load_view(identifier)
+
+
+def test_list_views_namespace_does_not_exist(catalog: Catalog) -> None:
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.list_views("missing")
+
+
+def test_drop_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    io = load_file_io(location=view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert not io.new_input(view.metadata_location).exists()
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_view")
+
+
+def test_drop_view_with_missing_metadata(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+    load_file_io(location=view.metadata_location).delete(view.metadata_location)
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+
+
+def test_drop_view_keeps_metadata_when_gc_disabled(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    view = catalog.create_view(
+        "default.my_view", table_schema_simple, _view_version("spark"), properties={TableProperties.GC_ENABLED: "false"}
+    )
+    assert view.metadata_location is not None
+
+    catalog.drop_view("default.my_view")
+
+    assert not catalog.view_exists("default.my_view")
+    assert load_file_io(location=view.metadata_location).new_input(view.metadata_location).exists()
+
+
+def test_drop_view_does_not_drop_table(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+
+    with pytest.raises(NoSuchViewError):
+        catalog.drop_view("default.my_table")
+    assert catalog.table_exists("default.my_table")
+
+
+def test_rename_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_namespace("other")
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    catalog.rename_view("default.my_view", "other.renamed_view")
+
+    assert not catalog.view_exists("default.my_view")
+    renamed = catalog.load_view("other.renamed_view")
+    assert renamed.name() == ("other", "renamed_view")
+    assert renamed.metadata == view.metadata
+
+
+def test_rename_view_errors(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    catalog.create_view("default.other_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.missing", "default.new_view")
+    with pytest.raises(NoSuchViewError):
+        catalog.rename_view("default.my_table", "default.new_view")
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.rename_view("default.my_view", "missing.new_view")
+    with pytest.raises(ViewAlreadyExistsError, match="Table already exists"):
+        catalog.rename_view("default.my_view", "default.my_table")
+    with pytest.raises(ViewAlreadyExistsError, match="View already exists"):
+        catalog.rename_view("default.my_view", "default.other_view")
+
+    catalog.rename_view("default.my_view", "default.my_view")
+    assert catalog.view_exists("default.my_view")
+
+
+def test_register_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_table("default.my_table", table_schema_simple)
+    view = catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+    assert view.metadata_location is not None
+
+    registered = catalog.register_view("default.registered_view", view.metadata_location)
+
+    assert registered.name() == ("default", "registered_view")
+    assert registered.metadata == view.metadata
+    assert catalog.load_view("default.registered_view") == registered
+    with pytest.raises(ViewAlreadyExistsError):
+        catalog.register_view("default.my_view", view.metadata_location)
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.register_view("default.my_table", view.metadata_location)
+    with pytest.raises(NoSuchNamespaceError):
+        catalog.register_view("missing.my_view", view.metadata_location)
+    with pytest.raises(ValueError, match="Cannot register an empty metadata file location as a view"):
+        catalog.register_view("default.other_view", "")
+
+
+def test_drop_namespace_with_view(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("default")
+    catalog.create_view("default.my_view", table_schema_simple, _view_version("spark"))
+
+    with pytest.raises(NamespaceNotEmptyError, match="1 views exist"):
+        catalog.drop_namespace("default")
+
+    catalog.drop_view("default.my_view")
+    catalog.drop_namespace("default")
+    assert not catalog.namespace_exists("default")
