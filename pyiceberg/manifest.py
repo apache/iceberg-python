@@ -1396,36 +1396,9 @@ class ManifestWriterV2(ManifestWriter):
 
 
 class ManifestWriterV3(ManifestWriterV2):
-    """Writes V3 manifest files.
-
-    An optional `first_row_id` can be provided when rewriting a manifest whose
-    `first_row_id` is already known; it is carried into the produced manifest file
-    so the manifest list writer preserves it instead of assigning a new one. For
-    new manifests it is None and assigned when writing the manifest list.
-    """
-
-    _first_row_id: int | None
-
-    def __init__(
-        self,
-        spec: PartitionSpec,
-        schema: Schema,
-        output_file: OutputFile,
-        snapshot_id: int,
-        avro_compression: AvroCompressionCodec,
-        first_row_id: int | None = None,
-    ):
-        super().__init__(spec, schema, output_file, snapshot_id, avro_compression)
-        self._first_row_id = first_row_id
-
     @property
     def version(self) -> TableVersion:
         return 3
-
-    def to_manifest_file(self) -> ManifestFile:
-        manifest_file = super().to_manifest_file()
-        manifest_file.first_row_id = self._first_row_id
-        return manifest_file
 
 
 def write_manifest(
@@ -1435,16 +1408,13 @@ def write_manifest(
     output_file: OutputFile,
     snapshot_id: int,
     avro_compression: AvroCompressionCodec,
-    first_row_id: int | None = None,
 ) -> ManifestWriter:
-    if first_row_id is not None and format_version < 3:
-        raise ValueError(f"First-row-id is only supported for V3 tables: {format_version}")
     if format_version == 1:
         return ManifestWriterV1(spec, schema, output_file, snapshot_id, avro_compression)
     if format_version == 2:
         return ManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
     if format_version == 3:
-        return ManifestWriterV3(spec, schema, output_file, snapshot_id, avro_compression, first_row_id)
+        return ManifestWriterV3(spec, schema, output_file, snapshot_id, avro_compression)
     raise ValueError(f"Cannot write manifest for table version: {format_version}")
 
 

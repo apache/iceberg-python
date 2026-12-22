@@ -1702,7 +1702,15 @@ def test_write_manifest_v3(compression: AvroCompressionCodec) -> None:
             snapshot_id=25,
             avro_compression=compression,
         ) as writer:
-            writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=v3_data_file))
+            writer.existing(
+                ManifestEntry.from_args(
+                    status=ManifestEntryStatus.EXISTING,
+                    snapshot_id=19,
+                    sequence_number=1,
+                    file_sequence_number=1,
+                    data_file=v3_data_file,
+                )
+            )
             writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=v2_data_file))
 
         _verify_metadata_with_fastavro(path, {"format-version": "3", "content": "data"})
@@ -1722,7 +1730,7 @@ def test_write_manifest_v3(compression: AvroCompressionCodec) -> None:
         # the V3 manifest must remain readable by the current reader
         read_entries = writer.to_manifest_file().fetch_manifest_entry(io, discard_deleted=False)
         assert len(read_entries) == 2
-        assert read_entries[0].status == ManifestEntryStatus.ADDED
+        assert read_entries[0].status == ManifestEntryStatus.EXISTING
         assert read_entries[0].data_file.file_path == "/data/file-v3.parquet"
         assert read_entries[0].data_file.record_count == 100
         assert read_entries[0].data_file.column_sizes == {1: 10}
@@ -1756,6 +1764,7 @@ def test_write_manifest_v3_round_trips_deletion_vector_fields() -> None:
 
     with TemporaryDirectory() as tmp_dir:
         path = tmp_dir + "/manifest-v3-dv.avro"
+        # A DV in a data manifest is not valid metadata; this only round-trips the fields until a V3 delete manifest writer exists
         with write_manifest(
             format_version=3,
             spec=UNPARTITIONED_PARTITION_SPEC,
@@ -1928,69 +1937,6 @@ def test_write_manifest_list_v3_requires_first_row_id() -> None:
             avro_compression="null",
             first_row_id=None,
         )
-
-
-@pytest.mark.parametrize("compression", ["null", "deflate"])
-def test_write_manifest_v3_carries_first_row_id(compression: AvroCompressionCodec) -> None:
-    io = load_file_io()
-    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
-    data_file = DataFile.from_args(
-        content=DataFileContent.DATA,
-        file_path="/data/file.parquet",
-        file_format=FileFormat.PARQUET,
-        partition=Record(),
-        record_count=100,
-        file_size_in_bytes=1024,
-    )
-
-    with TemporaryDirectory() as tmp_dir:
-        with write_manifest(
-            format_version=3,
-            spec=UNPARTITIONED_PARTITION_SPEC,
-            schema=test_schema,
-            output_file=io.new_output(tmp_dir + "/manifest-rewrite.avro"),
-            snapshot_id=25,
-            avro_compression=compression,
-            first_row_id=100,
-        ) as writer:
-            writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=data_file))
-
-        manifest_file = writer.to_manifest_file()
-        assert manifest_file.first_row_id == 100
-
-        # a manifest list writer must preserve the carried first_row_id and not advance next_row_id for it
-        path = tmp_dir + "/manifest-list.avro"
-        with write_manifest_list(
-            format_version=3,
-            output_file=io.new_output(path),
-            snapshot_id=25,
-            parent_snapshot_id=19,
-            sequence_number=2,
-            avro_compression=compression,
-            first_row_id=1000,
-        ) as list_writer:
-            list_writer.add_manifests([manifest_file])
-        assert list_writer.next_row_id == 1000  # type: ignore[attr-defined]
-
-        with open(path, "rb") as f:
-            records = list(fastavro.reader(f))
-        assert [r["first_row_id"] for r in records] == [100]
-
-
-def test_write_manifest_first_row_id_requires_v3() -> None:
-    io = load_file_io()
-    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
-    with TemporaryDirectory() as tmp_dir:
-        with pytest.raises(ValueError, match="First-row-id is only supported for V3 tables"):
-            write_manifest(
-                format_version=2,
-                spec=UNPARTITIONED_PARTITION_SPEC,
-                schema=test_schema,
-                output_file=io.new_output(tmp_dir + "/manifest.avro"),
-                snapshot_id=25,
-                avro_compression="null",
-                first_row_id=100,
-            )
 
 
 def test_write_manifest_list_v3_rejects_unknown_row_counts() -> None:
