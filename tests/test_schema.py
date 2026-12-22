@@ -1034,15 +1034,25 @@ def test_make_a_column_added_without_a_default_required(table_v2: Table) -> None
         update.update_column("data", required=True)
 
 
-def test_update_the_type_of_a_column_twice_in_the_same_update(table_v2: Table) -> None:
-    schema = Schema(NestedField(1, "num", IntegerType(), required=False))
+def test_make_an_existing_column_with_a_default_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False, initial_default=7))
     update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
-    update.update_column("num", field_type=LongType())
 
-    # The second change is checked against the pending long, not against the int in the schema, so
-    # going back to int is a narrowing and is rejected, as in Java's SchemaUpdate.updateColumn
-    with pytest.raises(ValidationError, match=r"Cannot change column type: num: long -> int"):
-        update.update_column("num", field_type=IntegerType())
+    # Only a column added in this update can rely on its initial default, an existing one is still
+    # optional -> required, as in Java's SchemaUpdate.requireColumn
+    with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
+        update.update_column("x", required=True)
+
+
+def test_update_the_type_of_a_column_twice_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "amount", DecimalType(9, 2), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.update_column("amount", field_type=DecimalType(12, 2))
+
+    # The second change is checked against the pending decimal(12, 2), not against the decimal(9, 2) in
+    # the schema, so decimal(10, 2) is a narrowing and is rejected, as in Java's SchemaUpdate.updateColumn
+    with pytest.raises(ValidationError, match=r"Cannot change column type: amount: decimal\(12, 2\) -> decimal\(10, 2\)"):
+        update.update_column("amount", field_type=DecimalType(10, 2))
 
 
 def test_update_a_column_added_over_a_deleted_one(table_v2: Table) -> None:
