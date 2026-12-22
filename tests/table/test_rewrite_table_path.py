@@ -23,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from pyiceberg.avro.file import AvroFile
 from pyiceberg.expressions import EqualTo
 from pyiceberg.io.pyarrow import PYARROW_PARQUET_FIELD_ID_KEY
 from pyiceberg.manifest import (
@@ -34,12 +35,16 @@ from pyiceberg.manifest import (
     _write_delete_manifest,
     write_manifest_list,
 )
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
 from pyiceberg.table import StaticTable, Table
 from pyiceberg.table.rewrite_table_path import _new_path, _replace_path_bounds, _staging_path
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.table.statistics import StatisticsFile
 from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
+from pyiceberg.types import LongType, NestedField, StringType
 from tests.catalog.test_base import InMemoryCatalog
 
 ARROW_SCHEMA = pa.schema([pa.field("id", pa.int64()), pa.field("name", pa.string())])
@@ -369,3 +374,101 @@ def test_rewrite_table_path_unsupported_position_delete_format(
     with pytest.raises(NotImplementedError, match="Rewriting ORC position delete files is not supported"):
         tbl.maintenance.rewrite_table_path(source_prefix, "/target", staging_location=staging.as_posix())
     assert not staging.exists()
+
+
+def test_rewrite_table_path_keeps_partition_of_dropped_column(
+    catalog: InMemoryCatalog, source_prefix: str, target_prefix: str
+) -> None:
+    schema = Schema(NestedField(1, "id", LongType()), NestedField(2, "p", StringType()))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="p"))
+    for format_version in (1, 2):
+        tbl = catalog.create_table(
+            f"default.dropped_{format_version}",
+            schema=schema,
+            partition_spec=spec,
+            properties={"format-version": str(format_version)},
+        )
+        tbl.append(pa.Table.from_pylist([{"id": 1, "p": "a"}], schema=schema.as_arrow()))
+        version = tbl.metadata_location
+        with tbl.update_spec() as update_spec:
+            update_spec.remove_field("p")
+        with tbl.update_schema() as update_schema:
+            update_schema.delete_column("p")
+        expected = StaticTable.from_metadata(version).scan(row_filter=EqualTo("p", "a")).to_arrow()
+        assert expected.num_rows == 1
+
+        result = tbl.maintenance.rewrite_table_path(source_prefix, target_prefix)
+
+        assert result.file_list_location is not None
+        _copy_files(result.file_list_location)
+        target = StaticTable.from_metadata(_new_path(version, source_prefix, target_prefix))
+        assert target.scan(row_filter=EqualTo("p", "a")).to_arrow() == expected
+
+
+def test_rewrite_table_path_snapshot_expired_in_range(catalog: InMemoryCatalog, source_prefix: str, target_prefix: str) -> None:
+    for format_version in (1, 2):
+        for deleted_manifest_list in (False, True):
+            tbl = catalog.create_table(
+                f"default.expired_{format_version}_{deleted_manifest_list}",
+                schema=ARROW_SCHEMA,
+                properties={"format-version": str(format_version)},
+            )
+            tbl.append(pa.Table.from_pylist([{"id": 1, "name": "a"}], schema=ARROW_SCHEMA))
+            first = tbl.maintenance.rewrite_table_path(source_prefix, target_prefix)
+            assert first.file_list_location is not None
+            _copy_files(first.file_list_location)
+
+            tbl.append(pa.Table.from_pylist([{"id": 2, "name": "b"}], schema=ARROW_SCHEMA))
+            expired = tbl.current_snapshot()
+            assert expired is not None
+            version = tbl.metadata_location
+            tbl.append(pa.Table.from_pylist([{"id": 3, "name": "c"}], schema=ARROW_SCHEMA))
+            tbl.maintenance.expire_snapshots().by_id(expired.snapshot_id).commit()
+            if deleted_manifest_list:
+                os.remove(expired.manifest_list)
+
+            result = tbl.maintenance.rewrite_table_path(source_prefix, target_prefix, start_version=first.latest_version)
+
+            assert result.file_list_location is not None
+            targets = {target for _, target in _copy_files(result.file_list_location)}
+            expired_target = _new_path(expired.manifest_list, source_prefix, target_prefix)
+            if deleted_manifest_list:
+                assert expired_target not in targets
+            else:
+                assert expired_target in targets
+                target = StaticTable.from_metadata(_new_path(version, source_prefix, target_prefix))
+                assert target.scan().to_arrow() == StaticTable.from_metadata(version).scan().to_arrow()
+
+
+def test_rewrite_table_path_keeps_format_version_of_files(
+    catalog: InMemoryCatalog, source_prefix: str, target_prefix: str
+) -> None:
+    def format_version(tbl: Table, path: str) -> str:
+        with AvroFile[Record](tbl.io.new_input(path)) as avro_file:
+            return avro_file.header.meta["format-version"]
+
+    tbl = _create_table(catalog, format_version=1)
+    tbl.append(pa.Table.from_pylist([{"id": 1, "name": "a"}], schema=ARROW_SCHEMA))
+    v1_snapshot = tbl.current_snapshot()
+    assert v1_snapshot is not None
+    v1_version = tbl.metadata_location
+    tbl.transaction().upgrade_table_version(format_version=2).commit_transaction()
+    tbl.append(pa.Table.from_pylist([{"id": 2, "name": "b"}], schema=ARROW_SCHEMA))
+    v2_snapshot = tbl.current_snapshot()
+    assert v2_snapshot is not None
+
+    result = tbl.maintenance.rewrite_table_path(source_prefix, target_prefix)
+
+    assert result.file_list_location is not None
+    _copy_files(result.file_list_location)
+    target = StaticTable.from_metadata(_new_path(tbl.metadata_location, source_prefix, target_prefix))
+    for snapshot in (v1_snapshot, v2_snapshot):
+        target_snapshot = target.snapshot_by_id(snapshot.snapshot_id)
+        assert target_snapshot is not None
+        assert format_version(target, target_snapshot.manifest_list) == format_version(tbl, snapshot.manifest_list)
+        for source_manifest, target_manifest in zip(
+            snapshot.manifests(tbl.io), target_snapshot.manifests(target.io), strict=True
+        ):
+            assert format_version(target, target_manifest.manifest_path) == format_version(tbl, source_manifest.manifest_path)
+    v1_target = StaticTable.from_metadata(_new_path(v1_version, source_prefix, target_prefix))
+    assert v1_target.scan().to_arrow() == StaticTable.from_metadata(v1_version).scan().to_arrow()

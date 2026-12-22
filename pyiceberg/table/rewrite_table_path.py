@@ -39,9 +39,12 @@ from pyiceberg.manifest import (
     write_manifest,
     write_manifest_list,
 )
+from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromInputFile, ToOutputFile
 from pyiceberg.table.metadata import TableMetadata, TableMetadataV2, TableMetadataV3
 from pyiceberg.table.snapshots import Snapshot
+from pyiceberg.typedef import TableVersion
 from pyiceberg.utils.concurrent import ExecutorFactory
 
 _FILE_SEPARATOR = "/"
@@ -238,7 +241,9 @@ class _RewriteTablePath:
         copy_plan: set[tuple[str, str]] = set()
         executor = ExecutorFactory.get_or_create()
 
-        valid_snapshots = [snapshot for snapshot in end_metadata.snapshots if snapshot.snapshot_id not in start_snapshot_ids]
+        version_files = self._version_files(end_metadata)
+        version_metadata = list(executor.map(self._read_version_file, version_files))
+        valid_snapshots = self._valid_snapshots(end_metadata, version_metadata, start_snapshot_ids)
         manifests_to_rewrite: dict[str, ManifestFile] = {}
         for manifests in executor.map(lambda snapshot: snapshot.manifests(self._io), valid_snapshots):
             for manifest in manifests:
@@ -252,7 +257,7 @@ class _RewriteTablePath:
             [manifest for manifest in manifests_to_rewrite.values() if manifest.content == ManifestContent.DELETES]
         )
 
-        copy_plan.update(executor.map(self._rewrite_version_file, self._version_files(end_metadata)))
+        copy_plan.update(executor.map(self._rewrite_version_file, version_files, version_metadata))
 
         rewritten_delete_file_sizes = self._rewrite_position_deletes(delete_files)
 
@@ -296,10 +301,28 @@ class _RewriteTablePath:
             version_files.append(entry.metadata_file)
         return version_files
 
-    def _rewrite_version_file(self, location: str) -> tuple[str, str]:
-        metadata = (
-            self._end_metadata if location == self._end_location else FromInputFile.table_metadata(self._io.new_input(location))
-        )
+    def _read_version_file(self, location: str) -> TableMetadata:
+        if location == self._end_location:
+            return self._end_metadata
+        return FromInputFile.table_metadata(self._io.new_input(location))
+
+    def _valid_snapshots(
+        self, end_metadata: TableMetadata, version_metadata: list[TableMetadata], start_snapshot_ids: set[int]
+    ) -> list[Snapshot]:
+        snapshots = {snapshot.snapshot_id: snapshot for snapshot in end_metadata.snapshots}
+        checked = set(snapshots)
+        # Rewritten version files still reference snapshots expired before the end version
+        for metadata in version_metadata:
+            for snapshot in metadata.snapshots:
+                if snapshot.snapshot_id in checked:
+                    continue
+                checked.add(snapshot.snapshot_id)
+                # Skipped when expiration deleted the manifest list, since the source can't read it either
+                if self._io.new_input(snapshot.manifest_list).exists():
+                    snapshots[snapshot.snapshot_id] = snapshot
+        return [snapshot for snapshot_id, snapshot in snapshots.items() if snapshot_id not in start_snapshot_ids]
+
+    def _rewrite_version_file(self, location: str, metadata: TableMetadata) -> tuple[str, str]:
         output_location = self._stage(location)
         ToOutputFile.table_metadata(
             _replace_paths(metadata, self._source_prefix, self._target_prefix),
@@ -364,12 +387,13 @@ class _RewriteTablePath:
             raise ValueError(f"Missing added snapshot ID in manifest {manifest.manifest_path}")
 
         metadata = self._end_metadata
+        spec = metadata.specs()[manifest.partition_spec_id]
         output_file = self._io.new_output(self._stage(manifest.manifest_path))
         writer_factory = write_manifest if manifest.content == ManifestContent.DATA else _write_delete_manifest
         writer = writer_factory(
-            format_version=metadata.format_version,
-            spec=metadata.specs()[manifest.partition_spec_id],
-            schema=metadata.schema(),
+            format_version=self._file_format_version(manifest.sequence_number),
+            spec=spec,
+            schema=self._partition_schema(spec, manifest.added_snapshot_id),
             output_file=output_file,
             snapshot_id=manifest.added_snapshot_id,
             avro_compression=self._avro_compression,
@@ -410,6 +434,24 @@ class _RewriteTablePath:
 
         return manifest.manifest_path, len(output_file), file_pairs
 
+    def _file_format_version(self, sequence_number: int | None) -> TableVersion:
+        # Files written before an upgrade from v1 have sequence number 0
+        return 1 if not sequence_number else self._end_metadata.format_version
+
+    def _partition_schema(self, spec: PartitionSpec, snapshot_id: int) -> Schema:
+        """Return a schema with the source columns of the spec, so partition values of dropped columns keep their type."""
+        metadata = self._end_metadata
+        source_ids = {field.source_id for field in spec.fields}
+        candidates = [metadata.schema()]
+        snapshot = metadata.snapshot_by_id(snapshot_id)
+        if snapshot is not None and snapshot.schema_id is not None and (schema := metadata.schema_by_id(snapshot.schema_id)):
+            candidates.append(schema)
+        candidates.extend(reversed(metadata.schemas))
+        for schema in candidates:
+            if source_ids <= schema._lazy_id_to_field.keys():
+                return schema
+        return metadata.schema()
+
     def _rewrite_manifest_list(self, snapshot: Snapshot, rewritten_manifest_lengths: dict[str, int]) -> list[tuple[str, str]]:
         output_location = self._stage(snapshot.manifest_list)
         file_pairs = [(output_location, self._rewrite_path(snapshot.manifest_list))]
@@ -427,7 +469,7 @@ class _RewriteTablePath:
                 file_pairs.append((self._stage(manifest.manifest_path), rewritten_manifest.manifest_path))
 
         with write_manifest_list(
-            format_version=self._end_metadata.format_version,
+            format_version=self._file_format_version(snapshot.sequence_number),
             output_file=self._io.new_output(output_location),
             snapshot_id=snapshot.snapshot_id,
             parent_snapshot_id=snapshot.parent_snapshot_id,
