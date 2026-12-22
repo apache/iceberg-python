@@ -1168,9 +1168,8 @@ class RestCatalog(Catalog):
             with self._create_session() as session:
                 response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
         finally:
-            if self._auth_manager is not None:
-                self._auth_manager.close()
-                self._auth_manager = None
+            self._close_auth_manager()
+            self._auth_manager = None
         try:
             response.raise_for_status()
         except HTTPError as exc:
@@ -2131,11 +2130,14 @@ class RestCatalog(Catalog):
         except HTTPError as exc:
             _handle_non_200_response(exc, {404: NoSuchViewError, 409: ViewAlreadyExistsError})
 
+    def _close_auth_manager(self) -> None:
+        if callable(close := getattr(self._auth_manager, "close", None)):
+            close()
+
     def close(self) -> None:
         """Close the catalog and release Session connection adapters.
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
         self._session.close()
-        if self._auth_manager is not None:
-            self._auth_manager.close()
+        self._close_auth_manager()

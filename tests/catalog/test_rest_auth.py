@@ -555,3 +555,26 @@ def test_rest_catalog_passes_client_settings_to_oauth2_auth_manager() -> None:
         assert server["token_calls"] >= 2
         assert all(ua == _user_agent() for ua in server["user_agents"])
         assert provider._session is None
+
+
+class _AuthHeaderOnlyManager:
+    """Custom auth manager implementing only auth_header() without subclassing AuthManager."""
+
+    def auth_header(self) -> str:
+        return "Bearer custom-token"
+
+
+def test_rest_catalog_with_custom_auth_manager_without_close(rest_mock: Mocker) -> None:
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={
+            "type": "custom",
+            "impl": f"{__name__}._AuthHeaderOnlyManager",
+            "custom": {},
+        },  # type: ignore[arg-type]
+    )
+
+    assert rest_mock.last_request.headers["Authorization"] == "Bearer custom-token"
+    catalog.close()
