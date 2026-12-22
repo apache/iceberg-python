@@ -97,8 +97,7 @@ def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) 
         start_work_event.wait()
 
         # Call twice to ensure caching within the same thread
-        for _ in range(2):
-            fs_instances.append(fsspec_fileio.get_fs("file"))
+        fs_instances.extend(fsspec_fileio.get_fs("file") for _ in range(2))
 
     threads = [threading.Thread(target=get_fs, args=[start_work_event]) for start_work_event in start_work_events]
 

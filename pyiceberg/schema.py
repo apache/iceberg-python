@@ -1468,7 +1468,7 @@ def _sanitize_name(name: str) -> str:
 def _sanitize_char(character: str) -> str:
     if character.isdigit():
         return "_" + character
-    return "_x" + hex(ord(character))[2:].upper()
+    return f"_x{ord(character):X}"
 
 
 def sanitize_column_names(schema: Schema) -> Schema:

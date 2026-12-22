@@ -400,8 +400,7 @@ class ListReader(Reader):
             if self._is_int_list:
                 read_items.extend(decoder.read_ints(block_count))
             else:
-                for _ in range(block_count):
-                    read_items.append(self.element.read(decoder))
+                read_items.extend(self.element.read(decoder) for _ in range(block_count))
             block_count = decoder.read_int()
         return read_items
 

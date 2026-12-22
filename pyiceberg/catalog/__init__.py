@@ -154,7 +154,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     \.metadata\.json   # file extension
     (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
-    re.X,
+    re.VERBOSE,
 )
 
 

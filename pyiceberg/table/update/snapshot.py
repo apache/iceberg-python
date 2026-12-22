@@ -763,7 +763,7 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
         A fast append will add another ManifestFile to the ManifestList.
         All the existing manifest files are considered existing.
         """
-        existing_manifests = []
+        existing_manifests: list[ManifestFile] = []
 
         if self._parent_snapshot_id is not None:
             previous_snapshot = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
@@ -771,9 +771,11 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
             if previous_snapshot is None:
                 raise ValueError(f"Snapshot could not be found: {self._parent_snapshot_id}")
 
-            for manifest in previous_snapshot.manifests(io=self._io):
-                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id:
-                    existing_manifests.append(manifest)
+            existing_manifests.extend(
+                manifest
+                for manifest in previous_snapshot.manifests(io=self._io)
+                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id
+            )
 
         return existing_manifests
 

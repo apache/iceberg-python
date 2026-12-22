@@ -465,7 +465,7 @@ class PyArrowFileIO(FileIO):
 
     def _initialize_fs(self, scheme: str, netloc: str | None = None) -> FileSystem:
         """Initialize FileSystem for different scheme."""
-        if scheme in {"oss"}:
+        if scheme == "oss":
             return self._initialize_oss_fs()
 
         elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
@@ -480,7 +480,7 @@ class PyArrowFileIO(FileIO):
         elif scheme in ADLS_SCHEMES:
             return self._initialize_azure_fs(netloc)
 
-        elif scheme in {"file"}:
+        elif scheme == "file":
             return self._initialize_local_fs()
 
         else:
