@@ -779,3 +779,29 @@ def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:
     finally:
         catalog_1.close()
         catalog_2.close()
+
+
+def test_unregister_table(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        table = catalog.create_table("ns.my_table", table_schema_simple)
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        metadata_location, metadata = catalog.unregister_table("ns.my_table")
+        assert metadata_location == table.metadata_location
+        assert metadata == table.metadata
+        assert not catalog.table_exists("ns.my_table")
+        assert Path(metadata_location.removeprefix("file://")).exists()
+
+        assert catalog.register_table("ns.my_table", metadata_location).metadata == table.metadata
+
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.missing")
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.my_view")
+        assert catalog.view_exists("ns.my_view")
