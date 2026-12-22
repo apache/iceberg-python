@@ -592,7 +592,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
