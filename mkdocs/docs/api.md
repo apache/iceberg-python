@@ -283,6 +283,8 @@ To drop a table and purge all data and metadata files:
 catalog.purge_table("docs_example.bids")
 ```
 
+When the table property `gc.enabled` is `false`, the data files are kept, because they may be shared with another table. The metadata files are still removed.
+
 ## Write to a table
 
 Reading and writing is being done using [Apache Arrow](https://arrow.apache.org/). Arrow is an in-memory columnar format for fast data interchange and in-memory analytics. Let's consider the following Arrow Table:
@@ -374,7 +376,7 @@ Every write operation is available through two APIs.
 
 The **`Table` API** exposes each operation directly on the table object: `tbl.append(...)`, `tbl.overwrite(...)`, `tbl.delete(...)`, `tbl.dynamic_partition_overwrite(...)` and `tbl.upsert(...)`. Each call opens a transaction, applies the operation, and commits atomically. This is the simplest mode and the right default when you only need a single write.
 
-The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together. On failure, none of the operations occur and readers never observe an intermediate state.
+The **`Transaction` API** exposes the same operations on a transaction object obtained from `tbl.transaction()`. It batches multiple operations into a single atomic commit. On success, every operation becomes visible together to readers of the current table state. On failure, none of the operations become visible.
 
 ```python
 with tbl.transaction() as txn:
@@ -395,6 +397,29 @@ with tbl.transaction() as txn:
 ```
 
 If any statement inside the block raises, the whole transaction is discarded and the table is left untouched. The examples in the rest of this section use the `Table` API for brevity; each one has an equivalent method on the transaction object.
+
+#### Multiple snapshots in one commit
+
+A single atomic commit can publish multiple snapshots. A delete that drops an entire data file and rewrites another can publish a `delete` snapshot followed by an `overwrite` snapshot. An upsert that updates and inserts rows can also publish multiple snapshots. The commit advances the table's current snapshot directly to the final one. After the commit, readers can still query an intermediate snapshot by ID while it remains in table metadata.
+
+This example creates a new table in an existing `default` namespace and appends two batches separately. The delete drops the file with `[1, 2]` and rewrites the file with `[2, 3]` to keep `[3]`.
+
+```python
+import pyarrow as pa
+
+first = pa.table({"id": [1, 2]})
+example = catalog.create_table("default.delete_example", schema=first.schema)
+example.append(first)
+example.append(pa.table({"id": [2, 3]}))
+
+snapshot_count = len(example.snapshots())
+example.delete("id < 3")
+delete_snapshot, overwrite_snapshot = example.snapshots()[snapshot_count:]
+
+assert example.current_snapshot() == overwrite_snapshot
+assert example.scan().to_arrow()["id"].to_pylist() == [3]
+assert example.scan(snapshot_id=delete_snapshot.snapshot_id).to_arrow()["id"].to_pylist() == [2, 3]
+```
 
 ### Streaming writes from a `RecordBatchReader`
 
@@ -949,6 +974,12 @@ partition_summaries: [[    -- is_valid: all not null
 ["test"]]]
 ```
 
+To inspect the manifests of a specific snapshot, pass `snapshot_id`:
+
+```python
+table.inspect.manifests(snapshot_id=3815834705531553721)
+```
+
 ### Metadata Log Entries
 
 To show table metadata log entries:
@@ -1143,7 +1174,7 @@ Expert Iceberg users may choose to commit existing parquet files to the Iceberg 
     - **Files without field IDs**: When field IDs are absent, the table must have a [Name Mapping](https://iceberg.apache.org/spec/?h=name+mapping#name-mapping-serialization) to map field names to Iceberg field IDs. `add_files` will automatically create a Name Mapping based on the table's current schema if one doesn't already exist.
 
 !!! note "Partitions"
-    `add_files` only requires the client to read the existing parquet files' metadata footer to infer the partition value of each file. This implementation also supports adding files to Iceberg tables with partition transforms like `MonthTransform`, and `TruncateTransform` which preserve the order of the values after the transformation (Any Transform that has the `preserves_order` property set to True is supported). Please note that if the column statistics of the `PartitionField`'s source column are not present in the parquet metadata, the partition value is inferred as `None`.
+    `add_files` only requires the client to read the existing parquet files' metadata footer to infer the partition value of each file. This implementation also supports adding files to Iceberg tables with partition transforms like `MonthTransform`, and `TruncateTransform` which preserve the order of the values after the transformation (Any Transform that has the `preserves_order` property set to True is supported). Please note that if the column statistics of the `PartitionField`'s source column are not present in the parquet metadata, the partition value is inferred as `None`. For identity partitions whose source column is not present in the file, the partition value is inferred from a Hive-style `key=value` directory in the file path instead.
 
 !!! warning "Maintenance Operations"
     Because `add_files` commits the existing parquet files to the Iceberg Table as any other data file, destructive maintenance operations like expiring snapshots will remove them.
@@ -1605,6 +1636,12 @@ Set the minimum number of snapshots to keep for a branch, preserving its other r
 table.manage_snapshots().set_min_snapshots_to_keep("dev", 5).commit()
 ```
 
+Set the maximum age of a branch or tag, preserving its other settings:
+
+```python
+table.manage_snapshots().set_max_ref_age_ms("dev", 259200000).commit()
+```
+
 #### Scanning a branch or tag
 
 Use `use_ref` to scan a named branch or tag instead of the current snapshot of `main`:
@@ -1743,7 +1780,7 @@ Format version 3 tables, UUID partition fields and tables whose `write.format.de
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs:
+Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -1876,6 +1913,14 @@ This returns a `View` that represents an Iceberg view. You can access the SQL re
 sql_representation = view.sql_for("spark")
 print(sql_representation.sql)
 ```
+
+With the REST catalog, pass `referenced_by` when loading a table or view through a view, so the server can authorize access through the view. List the views outermost first:
+
+```python
+table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
+```
+
+Refreshing the returned table does not resend `referenced_by`; load it again instead.
 
 ## Check if a view exists
 
@@ -2452,6 +2497,9 @@ import pyarrow as pa
 | `pa.bool_()`                       | `BooleanType`               |
 | `pa.int8()` / `pa.int16()` / `pa.int32()` | `IntegerType`        |
 | `pa.int64()`                       | `LongType`                  |
+| `pa.uint8()` / `pa.uint16()`       | `IntegerType`               |
+| `pa.uint32()`                      | `LongType` [[5]](#notes)    |
+| `pa.uint64()`                      | `LongType` [[5]](#notes)    |
 | `pa.float32()`                     | `FloatType`                 |
 | `pa.float64()`                     | `DoubleType`                |
 | `pa.decimal128(p, s)`              | `DecimalType(p, s)`         |
@@ -2483,3 +2531,5 @@ import pyarrow as pa
 [3] For nanosecond Iceberg timestamp types (`TimestampNanoType` and `TimestamptzNanoType`), writing in format version 3 is not yet implemented (see [GitHub issue #1551](https://github.com/apache/iceberg-python/issues/1551)).
 
 [4] The mappings are not fully symmetric. On read, PyArrow normalizes some families of types into a single Iceberg type, and on write PyIceberg emits a canonical PyArrow type: for example, `pa.int8()` and `pa.int16()` read as `IntegerType` and write back as `pa.int32()`, `pa.string()` reads as `StringType` and writes back as `pa.large_string()`, `pa.binary()` reads as `BinaryType` and writes back as `pa.large_binary()`, `pa.list_(...)` writes back as `pa.large_list(...)`, and `pa.timestamp("s")` / `pa.timestamp("ms")` read as `TimestampType` and write back as `pa.timestamp("us")`.
+
+[5] `pa.uint32()` maps to `LongType`, and `pa.uint64()` maps to `LongType` with a checked cast that raises on values above `2**63 - 1`.

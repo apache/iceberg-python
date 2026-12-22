@@ -137,15 +137,15 @@ class Block(Generic[D]):
 
 class AvroFile(Generic[D]):
     __slots__ = (
+        "block",
+        "decoder",
+        "header",
         "input_file",
+        "read_enums",
         "read_schema",
         "read_types",
-        "read_enums",
-        "header",
-        "schema",
         "reader",
-        "decoder",
-        "block",
+        "schema",
     )
     input_file: InputFile
     read_schema: Schema | None

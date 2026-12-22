@@ -27,6 +27,7 @@ from types import TracebackType
 from typing import (
     Any,
     Literal,
+    Self,
 )
 
 from cachetools import LRUCache
@@ -41,10 +42,12 @@ from pyiceberg.exceptions import ValidationError
 from pyiceberg.io import FileIO, InputFile, InputStream, OutputFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
+    IcebergType,
     IntegerType,
     ListType,
     LongType,
@@ -82,10 +85,10 @@ class _MemoryInputFile(InputFile):
 
 def _open_metadata_file(io: FileIO, location: str) -> InputFile:
     """Open a metadata file, reading its bytes through the content cache when the FileIO has one."""
-    if io._read_cached is None:
+    if (read_cached := io.read_cached) is None:
         return io.new_input(location)
 
-    return _MemoryInputFile(location, io._read_cached(location))
+    return _MemoryInputFile(location, read_cached(location))
 
 
 class DataFileContent(int, Enum):
@@ -146,7 +149,7 @@ class FileFormat(StrEnum):
     PUFFIN = "PUFFIN"
 
     @classmethod
-    def _missing_(cls, value: object) -> None | str:
+    def _missing_(cls, value: object) -> str | None:
         for member in cls:
             if member.value == str(value).upper():
                 return member
@@ -502,8 +505,7 @@ class DataFile(Record):
     def from_args(
         cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, *, spec_id: int | None = None, **arguments: Any
     ) -> DataFile:
-        struct = DATA_FILE_TYPE[_table_format_version]
-        data_file = super()._bind(struct, **arguments)
+        data_file = super()._bind(DATA_FILE_TYPE[DEFAULT_READ_VERSION], **arguments)
         if spec_id is not None:
             data_file.spec_id = spec_id
         return data_file
@@ -614,7 +616,7 @@ class DataFile(Record):
         """Return the hash of the file path."""
         return hash(self.file_path)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the datafile with another object.
 
         If it is a datafile, it will compare based on the file_path.
@@ -659,7 +661,7 @@ def manifest_entry_schema_with_data_file(format_version: TableVersion, data_file
 class ManifestEntry(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestEntry:
-        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[DEFAULT_READ_VERSION])
 
     @property
     def status(self) -> ManifestEntryStatus:
@@ -737,13 +739,13 @@ class PartitionFieldSummary(Record):
 
 
 class PartitionFieldStats:
-    _type: PrimitiveType
+    _type: IcebergType
     _contains_null: bool
     _contains_nan: bool
-    _min: Any | None
-    _max: Any | None
+    _min: Any
+    _max: Any
 
-    def __init__(self, iceberg_type: PrimitiveType) -> None:
+    def __init__(self, iceberg_type: IcebergType) -> None:
         self._type = iceberg_type
         self._contains_null = False
         self._contains_nan = False
@@ -751,12 +753,13 @@ class PartitionFieldStats:
         self._max = None
 
     def to_summary(self) -> PartitionFieldSummary:
-        return PartitionFieldSummary(
-            self._contains_null,
-            self._contains_nan,
-            to_bytes(self._type, self._min) if self._min is not None else None,
-            to_bytes(self._type, self._max) if self._max is not None else None,
-        )
+        if isinstance(self._type, PrimitiveType):
+            lower_bound = to_bytes(self._type, self._min) if self._min is not None else None
+            upper_bound = to_bytes(self._type, self._max) if self._max is not None else None
+        else:
+            lower_bound = None
+            upper_bound = None
+        return PartitionFieldSummary(self._contains_null, self._contains_nan, lower_bound, upper_bound)
 
     def update(self, value: Any) -> None:
         if value is None:
@@ -784,9 +787,11 @@ def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partition
     for partition_keys in partitions:
         for i, field_type in enumerate(types):
             if not isinstance(field_type, PrimitiveType):
+                if isinstance(spec.fields[i].transform, VoidTransform):
+                    field_stats[i].update(None)
+                    continue
                 raise ValueError(f"Expected a primitive type for the partition field, got {field_type}")
-            partition_key = partition_keys[i]
-            field_stats[i].update(partition_key)
+            field_stats[i].update(partition_keys[i])
     return [field.to_summary() for field in field_stats]
 
 
@@ -853,7 +858,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_SCHEMAS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION])
 
     @property
     def manifest_path(self) -> str:
@@ -980,7 +985,7 @@ class ManifestFile(Record):
 
             return result
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the ManifestFile class."""
         return self.manifest_path == other.manifest_path if isinstance(other, ManifestFile) else False
 
@@ -1183,7 +1188,7 @@ class ManifestWriter(ABC):
         self._partitions = []
         self._compression = avro_compression
 
-    def __enter__(self) -> ManifestWriter:
+    def __enter__(self) -> Self:
         """Open the writer."""
         self._writer = self.new_writer()
         self._writer.__enter__()
@@ -1416,7 +1421,7 @@ class ManifestListWriter(ABC):
         self._meta = meta
         self._manifest_files = []
 
-    def __enter__(self) -> ManifestListWriter:
+    def __enter__(self) -> Self:
         """Open the writer for writing."""
         self._writer = AvroOutputFile[ManifestFile](
             output_file=self._output_file,

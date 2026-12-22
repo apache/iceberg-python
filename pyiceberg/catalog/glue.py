@@ -16,6 +16,7 @@
 #  under the License.
 
 
+import builtins
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -205,7 +206,7 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
     def schema(self, schema: Schema, struct_result: str) -> str:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[str]) -> str:
+    def struct(self, struct: StructType, field_results: builtins.list[str]) -> str:
         return f"struct<{','.join(field_results)}>"
 
     def field(self, field: NestedField, field_result: str) -> str:
@@ -308,9 +309,10 @@ def _description_from_properties(properties: Properties) -> str | None:
 def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
     # "Description" is the legacy key for the Glue description, map it to "comment"
     updates = dict(updates)
-    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
-        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
-            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
     removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
     return updates, removals
 
@@ -590,7 +592,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
@@ -1038,6 +1042,17 @@ class GlueCatalog(MetastoreCatalog):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Union[Schema, "pa.Schema"],

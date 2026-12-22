@@ -82,10 +82,11 @@ from pyiceberg.table.update import (
     UpdatesAndRequirements,
     UpdateTableMetadata,
 )
-from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Record
+from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.datetime import datetime_to_millis
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -131,6 +132,22 @@ class CommitWindow:
         return self.head is None or (self.base_id is not None and self.base_id == self.head.snapshot_id)
 
 
+def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
+    from pyiceberg.table import TableProperties
+
+    if TableProperties.MANIFEST_COMPRESSION not in properties and TableProperties.WRITE_AVRO_COMPRESSION in properties:
+        deprecation_message(
+            deprecated_in="0.13.0",
+            removed_in="0.14.0",
+            help_message=f"Using {TableProperties.WRITE_AVRO_COMPRESSION} for manifests is deprecated. "
+            f"Set {TableProperties.MANIFEST_COMPRESSION} instead.",
+        )
+    return properties.get(  # type: ignore
+        TableProperties.MANIFEST_COMPRESSION,
+        properties.get(TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.MANIFEST_COMPRESSION_DEFAULT),
+    )
+
+
 class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     commit_uuid: uuid.UUID
     _io: FileIO
@@ -173,11 +190,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._written_manifests = []
         self._uncommitted_manifests = []
         self._written_manifest_lists = []
-        from pyiceberg.table import TableProperties
-
-        self._compression = self._transaction.table_metadata.properties.get(  # type: ignore
-            TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT
-        )
+        self._compression = _manifest_compression(self._transaction.table_metadata.properties)
         self._target_branch = self._validate_target_branch(branch=branch)
         self._parent_snapshot_id = self._current_branch_head_id()
         self._starting_snapshot_id = self._parent_snapshot_id
@@ -198,11 +211,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     def _validate_target_branch(self, branch: str | None) -> str | None:
         # if branch is none, write will be written into a staging snapshot
-        if branch is not None:
-            if branch in self._transaction.table_metadata.refs:
-                ref = self._transaction.table_metadata.refs[branch]
-                if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
-                    raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
+        if branch is not None and branch in self._transaction.table_metadata.refs:
+            ref = self._transaction.table_metadata.refs[branch]
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+                raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
         return branch
 
     def _current_branch_head_id(self) -> int | None:
@@ -384,7 +396,6 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     add_snapshot_update,
                     SetSnapshotRefUpdate(
                         snapshot_id=self._snapshot_id,
-                        parent_snapshot_id=self._parent_snapshot_id,
                         ref_name=self._target_branch,
                         type=SnapshotRefType.BRANCH,
                         max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
@@ -751,7 +762,7 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
         A fast append will add another ManifestFile to the ManifestList.
         All the existing manifest files are considered existing.
         """
-        existing_manifests = []
+        existing_manifests: list[ManifestFile] = []
 
         if self._parent_snapshot_id is not None:
             previous_snapshot = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
@@ -759,9 +770,11 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
             if previous_snapshot is None:
                 raise ValueError(f"Snapshot could not be found: {self._parent_snapshot_id}")
 
-            for manifest in previous_snapshot.manifests(io=self._io):
-                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id:
-                    existing_manifests.append(manifest)
+            existing_manifests.extend(
+                manifest
+                for manifest in previous_snapshot.manifests(io=self._io)
+                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id
+            )
 
         return existing_manifests
 
@@ -1449,6 +1462,39 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         self._requirements += requirement
         return self
 
+    def set_max_ref_age_ms(self, name: str, max_ref_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of a branch or tag before it is expired.
+
+        Other ref settings are preserved.
+
+        Args:
+            name: Branch or tag to update.
+            max_ref_age_ms: Maximum ref age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_ref_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the ref does not exist.
+        """
+        if max_ref_age_ms <= 0:
+            raise ValueError(f"Max reference age must be greater than 0 ms: {max_ref_age_ms}")
+        if (ref := self._effective_refs().get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Ref does not exist: {name}")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=name,
+            type=ref.snapshot_ref_type,
+            max_ref_age_ms=max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
     def set_current_snapshot(self, snapshot_id: int | None = None, ref_name: str | None = None) -> ManageSnapshots:
         """Set the current snapshot to a specific snapshot ID or ref.
 
@@ -1613,7 +1659,13 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _snapshot_ids_to_expire: set[int]
 
     def __init__(self, transaction: Transaction) -> None:
+        from pyiceberg.table import TableProperties
+
         super().__init__(transaction)
+        if not property_as_bool(
+            transaction.table_metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT
+        ):
+            raise ValidationException("Cannot expire snapshots: GC is disabled (deleting files may corrupt other tables)")
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()

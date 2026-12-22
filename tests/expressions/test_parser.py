@@ -241,9 +241,21 @@ def test_quoted_column_escapes() -> None:
     assert parser.parse('"C:\\dir" = 1') == EqualTo(Reference("C:\\dir"), literal(1))
 
 
+def test_string_literal_escapes() -> None:
+    assert parser.parse("path = 'C:\\dir'") == EqualTo("path", "C:\\dir")
+    assert parser.parse("path = 'C:\\dir\\'") == EqualTo("path", "C:\\dir\\")
+    assert parser.parse(r"path = 'C:\temp'") == EqualTo("path", r"C:\temp")
+    assert parser.parse(r"path = 'C:\new\file'") == EqualTo("path", r"C:\new\file")
+    assert parser.parse("path = 'it''s'") == EqualTo("path", "it's")
+    assert parser.parse("path = 'a\\\\b'") == EqualTo("path", "a\\\\b")
+
+    with pytest.raises(ParseException):
+        parser.parse("path = 'a\\'b'")
+
+
 def test_nested_fields() -> None:
     assert EqualTo("foo.bar", "data") == parser.parse("foo.bar = 'data'")
-    assert LessThan("location.x", DecimalLiteral(Decimal(52.00))) == parser.parse("location.x < 52.00")
+    assert LessThan("location.x", DecimalLiteral(Decimal("52.00"))) == parser.parse("location.x < 52.00")
     # Test issue #953 scenario - nested struct field filtering
     assert EqualTo("employment.status", "Employed") == parser.parse("employment.status = 'Employed'")
     assert EqualTo("contact.email", "test@example.com") == parser.parse("contact.email = 'test@example.com'")
@@ -274,8 +286,8 @@ def test_valid_between_with_numerics() -> None:
         right=LessThanOrEqual(Reference(name="foo"), LongLiteral(1)),
     ) == parser.parse("foo between 1 and 1")
     assert And(
-        left=GreaterThanOrEqual(Reference(name="foo"), DecimalLiteral(Decimal(1.0))),
-        right=LessThanOrEqual(Reference(name="foo"), DecimalLiteral(Decimal(4.0))),
+        left=GreaterThanOrEqual(Reference(name="foo"), DecimalLiteral(Decimal("1.0"))),
+        right=LessThanOrEqual(Reference(name="foo"), DecimalLiteral(Decimal("4.0"))),
     ) == parser.parse("foo between 1.0 and 4.0")
 
     # dates

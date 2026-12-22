@@ -30,7 +30,7 @@ from pyiceberg.types import transform_dict_value_to_str
 class SQLViewRepresentation(IcebergBaseModel):
     """Represents the SQL query that defines the view."""
 
-    type: Literal["sql"] = Field()
+    type: Literal["sql"] = Field(default="sql")
     """A string that indicates the type of representation. Must be `sql`"""
     sql: str = Field()
     """A string that contains the SQL text of the view definition."""
@@ -59,6 +59,17 @@ class ViewVersion(IcebergBaseModel):
     """Catalog name to use when a reference in the SELECT does not contain a catalog"""
     default_namespace: Identifier = Field(alias="default-namespace")
     """Namespace to use when a reference in the SELECT is a single identifier"""
+
+    def validate_representations(self) -> None:
+        """Validate that there is at least one query and at most one per dialect."""
+        if not self.representations:
+            raise ValueError("Cannot create view without specifying a query")
+        dialects: set[str] = set()
+        for representation in self.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
 
 
 class ViewHistoryEntry(IcebergBaseModel):

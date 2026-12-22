@@ -83,10 +83,7 @@ def time_to_micros(t: time) -> int:
 
 def datetime_to_micros(dt: datetime) -> int:
     """Convert a datetime to microseconds from 1970-01-01T00:00:00.000000."""
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
@@ -117,10 +114,7 @@ def datetime_to_nanos(dt: datetime) -> int:
     """Convert a datetime to nanoseconds from 1970-01-01T00:00:00.000000000."""
     # python datetime and time doesn't have nanoseconds support yet
     # https://github.com/python/cpython/issues/59648
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
 
 
@@ -173,10 +167,7 @@ def timestamptz_to_nanos(timestamptz_str: str) -> int:
 
 def datetime_to_millis(dt: datetime) -> int:
     """Convert a datetime to milliseconds from 1970-01-01T00:00:00.000000."""
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return (delta.days * 86400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
 
 
@@ -334,3 +325,8 @@ def nanos_to_hours(nanos: int) -> int:
 def nanos_to_micros(nanos: int) -> int:
     """Convert a nanoseconds timestamp to microsecond timestamp by dropping precision."""
     return nanos // 1000
+
+
+def micros_to_nanos(micros: int) -> int:
+    """Convert a microseconds timestamp to nanosecond timestamp."""
+    return micros * 1000

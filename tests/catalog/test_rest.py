@@ -23,9 +23,11 @@ import json
 import os
 import pickle
 import platform
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Any, cast
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
@@ -60,6 +62,7 @@ from pyiceberg.catalog.rest import (
     ScanPlanningMode,
     TableResponse,
     ViewResponse,
+    _parse_idempotency_key_lifetime,
     _RetryTimeoutHTTPAdapter,
 )
 from pyiceberg.exceptions import (
@@ -131,6 +134,7 @@ TEST_SUPPORTED_ENDPOINTS = [
     Capability.V1_LOAD_VIEW,
     Capability.V1_VIEW_EXISTS,
     Capability.V1_CREATE_VIEW,
+    Capability.V1_UPDATE_VIEW,
     Capability.V1_REGISTER_VIEW,
     Capability.V1_DELETE_VIEW,
     Capability.V1_RENAME_VIEW,
@@ -672,10 +676,7 @@ def test_list_page_size_paginated(
     )
 
     catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{PAGE_SIZE: "1"})
-    if list_method == "list_namespaces":
-        result = catalog.list_namespaces()
-    else:
-        result = getattr(catalog, list_method)("examples")
+    result = catalog.list_namespaces() if list_method == "list_namespaces" else getattr(catalog, list_method)("examples")
     assert result == expected
 
 
@@ -1726,6 +1727,36 @@ def test_load_table_200_loading_mode(
     assert actual == expected
 
 
+def test_load_table_referenced_by(rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        json=example_table_metadata_with_snapshot_v1_rest_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    chain = [("outer_ns", "outer_view"), ("prod", "analytics", "inner_view")]
+    for separator, encoded_separator in [("%1F", "%1F"), ("\x1f", "%1F"), (".", "."), ("#", "%23")]:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_table(("fokko", "table"), referenced_by=chain)
+        expected = f"outer_ns{encoded_separator}outer_view,prod{encoded_separator}analytics{encoded_separator}inner_view"
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
+    for referenced_by, expected in [
+        (["ns with spaces.view/name"], "ns%20with%20spaces%1Fview%2Fname"),
+        ([("ns", "view,name")], "ns%1Fview%2Cname"),
+        ([("a+b", "c*d")], "a%2Bb%1Fc%2Ad"),
+    ]:
+        catalog.load_table(("fokko", "table"), referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"snapshots=refs&referenced-by={expected}"
+
+    catalog.load_table(("fokko", "table"), referenced_by=[])
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+
+    with pytest.raises(NoSuchIdentifierError):
+        catalog.load_table(("fokko", "table"), referenced_by=["view"])
+
+
 def test_load_table_honor_access_delegation(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:
@@ -2021,7 +2052,7 @@ def test_load_table_passes_the_remote_signing_properties_to_file_io(
     )
     endpoints = [str(endpoint) for endpoint in TEST_SUPPORTED_ENDPOINTS]
     cases = [
-        (endpoints + [str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
+        ([*endpoints, str(Capability.V1_TABLE_REMOTE_SIGN)], "v1/prefix/namespaces/fokko/tables/table/sign"),
         # A server that does not list the signing endpoint of the table gets no endpoint property,
         # so the signer keeps the deprecated default endpoint.
         (endpoints, None),
@@ -2190,6 +2221,24 @@ def test_load_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[
     )
     assert actual == expected
     assert actual.config == example_view_metadata_rest_json["config"]
+
+
+def test_load_view_referenced_by(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/views/view",
+        json=example_view_metadata_rest_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("prod", "analytics", "quarterly_view")], "prod%1Fanalytics%1Fquarterly_view"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_view(("fokko", "view"), referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_view_missing_metadata_location(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -2753,7 +2802,7 @@ def test_session_with_connection_timeout_and_retries(rest_mock: Mocker) -> None:
     http_adapter = catalog._session.adapters["http://"]
     assert isinstance(https_adapter, _RetryTimeoutHTTPAdapter)
     assert https_adapter is http_adapter
-    assert https_adapter._timeout == 65  # (5000 + 60000) ms floored to whole seconds
+    assert https_adapter._timeout == 65  # (5000 + 60000) ms in seconds
     assert https_adapter.max_retries.total == 5
     assert https_adapter.max_retries.backoff_factor == 1.0
     # Internal retry policy: transient codes and idempotent methods only.
@@ -2771,7 +2820,7 @@ def test_session_with_connection_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 5  # 5000 ms floored to whole seconds
+    assert adapter._timeout == 5  # 5000 ms in seconds
     # Default retry policy (total=0) is a no-op when only a timeout is configured.
     assert adapter.max_retries.total == 0
 
@@ -2785,12 +2834,14 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 60  # 60000 ms floored to whole seconds
+    assert adapter._timeout == 60  # 60000 ms in seconds
     assert adapter.max_retries.total == 0
 
 
 @contextmanager
-def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime: str | None = None) -> Iterator[dict[str, Any]]:
+def _local_rest_server_503_then_200(
+    num_failures: int, idempotency_key_lifetime: str | None = None, retry_after: str | None = None
+) -> Iterator[dict[str, Any]]:
     """Stand up a loopback HTTP server that returns `num_failures` 503s for `/v1/namespaces` then a 200.
 
     Used in place of `requests_mock`, which replaces the HTTPAdapter and would bypass the retry logic.
@@ -2824,16 +2875,18 @@ def _local_rest_server_503_then_200(num_failures: int, idempotency_key_lifetime:
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
-                    self._respond(503, b"")
+                    self._respond(503, b"", {"Retry-After": retry_after} if retry_after is not None else {})
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
             else:
                 self._respond(404, b"")
 
-        def _respond(self, status: int, body: bytes) -> None:
+        def _respond(self, status: int, body: bytes, headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             if body:
                 self.wfile.write(body)
@@ -2889,6 +2942,45 @@ def test_session_exhausted_retries_surfaces_typed_exception() -> None:
         assert server["namespace_calls"] == 3
 
 
+def test_session_timeout_keeps_fractional_seconds() -> None:
+    with _local_rest_server_503_then_200(num_failures=0) as server:
+        for timeouts, expected_timeout in (
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "500"}, 0.5),
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "1500", REST_CLIENT_SOCKET_TIMEOUT_MS: "250"}, 1.75),
+        ):
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    **timeouts,
+                },
+            )
+            adapter = catalog._session.adapters["http://"]
+            assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+            assert adapter._timeout == expected_timeout
+            assert catalog.list_namespaces() == [("foo",)]
+
+
+def test_session_timeout_survives_pickle_round_trip() -> None:
+    with _local_rest_server_503_then_200(num_failures=0, idempotency_key_lifetime="PT30M") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
+            },
+        )
+        unpickled = pickle.loads(pickle.dumps(catalog))
+
+        assert unpickled.list_namespaces() == [("foo",)]
+        adapter = unpickled._session.adapters["http://"]
+        assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+        assert adapter._timeout == 5
+        assert adapter._idempotency_key_lifetime == timedelta(minutes=30)
+
+
 def test_session_retries_keyed_post_with_the_same_key() -> None:
     with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M") as server:
         catalog = RestCatalog(
@@ -2905,6 +2997,150 @@ def test_session_retries_keyed_post_with_the_same_key() -> None:
         key = server["idempotency_keys"][0]
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_does_not_retry_keyed_post_past_the_key_lifetime() -> None:
+    # Retry-After (60s) is longer than the advertised lifetime (PT30S), so the retry would reuse an expired key.
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30S", retry_after="60") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ServiceUnavailableError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 1
+
+
+def test_session_does_not_retry_keyed_post_past_the_key_lifetime_due_to_backoff() -> None:
+    # urllib3 retries the first failure immediately; the backoff before the second retry (20s) alone
+    # exceeds the advertised lifetime (PT5S).
+    with _local_rest_server_503_then_200(num_failures=2, idempotency_key_lifetime="PT5S") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "10",
+            },
+        )
+        with pytest.raises(ServiceUnavailableError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 2
+
+
+def test_session_counts_time_already_spent_toward_the_key_lifetime() -> None:
+    # Each Retry-After (4s) alone fits in the lifetime (PT10S), but after two of them (8s) the third would not.
+    # A fake clock stands in for the real one so the test does not wait out the sleeps.
+    clock = {"now": 1000.0}
+
+    def fake_sleep(seconds: float) -> None:
+        clock["now"] += seconds
+
+    fake_time = mock.Mock(wraps=time)
+    fake_time.monotonic.side_effect = lambda: clock["now"]
+    fake_time.sleep.side_effect = fake_sleep
+
+    with (
+        _local_rest_server_503_then_200(num_failures=3, idempotency_key_lifetime="PT10S", retry_after="4") as server,
+        mock.patch("pyiceberg.catalog.rest.time", fake_time),
+        mock.patch("urllib3.util.retry.time", fake_time),
+    ):
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ServiceUnavailableError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 3
+
+
+def test_session_retries_keyed_post_within_the_key_lifetime_with_retry_after() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", retry_after="0") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 2
+
+
+def test_session_never_retries_keyed_post_with_non_positive_key_lifetime() -> None:
+    for lifetime in ("PT0S", "-PT5M"):
+        with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime=lifetime) as server:
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    REST_CLIENT_MAX_RETRIES: "3",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            with pytest.raises(ServiceUnavailableError):
+                catalog.create_namespace("foo")
+            assert server["namespace_calls"] == 1, lifetime
+            # The key is still sent, only the retry is skipped.
+            assert server["idempotency_keys"][0] is not None
+
+
+def test_session_key_lifetime_does_not_bound_unkeyed_requests() -> None:
+    # GETs carry no Idempotency-Key, so they are retried as before even though the lifetime is zero.
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT0S") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        assert catalog.list_namespaces() == [("foo",)]
+        assert server["namespace_calls"] == 2
+
+
+def test_session_retries_keyed_post_with_malformed_key_lifetime(caplog: pytest.LogCaptureFixture) -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="not-a-duration") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+
+        key = server["idempotency_keys"][0]
+        assert key is not None
+        assert server["idempotency_keys"] == [key, key]
+    assert "Ignoring malformed idempotency-key lifetime: not-a-duration" in caplog.text
+
+
+def test_parse_idempotency_key_lifetime() -> None:
+    assert _parse_idempotency_key_lifetime(None) is None
+    assert _parse_idempotency_key_lifetime("PT30M") == timedelta(minutes=30)
+    assert _parse_idempotency_key_lifetime("P1DT2H") == timedelta(days=1, hours=2)
+    assert _parse_idempotency_key_lifetime("PT0S") == timedelta(0)
+    assert _parse_idempotency_key_lifetime("-PT5M") == timedelta(0)
+    assert _parse_idempotency_key_lifetime("garbage") is None
 
 
 def test_mutations_send_idempotency_key_when_advertised(requests_mock: Mocker) -> None:
@@ -2937,7 +3173,7 @@ def test_session_with_invalid_connection_timeout_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_CONNECTION_TIMEOUT_MS: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.connection-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.connection-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -2947,7 +3183,7 @@ def test_session_with_invalid_socket_timeout_raises(rest_mock: Mocker) -> None:
         "token": TEST_TOKEN,
         REST_CLIENT_SOCKET_TIMEOUT_MS: "0",
     }
-    with pytest.raises(ValueError, match="`rest.client.socket-timeout-ms` must be a positive number"):
+    with pytest.raises(ValueError, match=r"`rest.client.socket-timeout-ms` must be a positive number"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -2957,7 +3193,7 @@ def test_session_with_invalid_connection_retries_raises(rest_mock: Mocker) -> No
         "token": TEST_TOKEN,
         REST_CLIENT_MAX_RETRIES: "-1",
     }
-    with pytest.raises(ValueError, match="`rest.client.max-retries` must be non-negative"):
+    with pytest.raises(ValueError, match=r"`rest.client.max-retries` must be non-negative"):
         RestCatalog("rest", **catalog_properties)
 
 
@@ -3157,7 +3393,7 @@ def test_catalog_from_environment_variables(catalog_config_mock: mock.Mock, rest
 
 
 @mock.patch.dict(os.environ, EXAMPLE_ENV)
-@mock.patch("pyiceberg.catalog._ENV_CONFIG.get_catalog_config")
+@mock.patch("pyiceberg.catalog.Config.get_catalog_config")
 def test_catalog_from_environment_variables_override(catalog_config_mock: mock.Mock, rest_mock: Mocker) -> None:
     rest_mock.get(
         "https://other-service.io/api/v1/config",
@@ -3174,7 +3410,9 @@ def test_catalog_from_environment_variables_override(catalog_config_mock: mock.M
 def test_catalog_from_environment_variables_with_underscore_in_name(rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYICEBERG_CATALOG__MY_CATALOG__URI", TEST_URI)
     with mock.patch.object(Config, "_from_configuration_files", return_value=None):
-        monkeypatch.setattr("pyiceberg.catalog._ENV_CONFIG", Config())
+        config = Config()
+        _ = config.config
+        monkeypatch.setattr("pyiceberg.catalog.get_env_config", lambda: config)
     catalog = cast(RestCatalog, load_catalog("my_catalog"))
     assert catalog.name == "my_catalog"
     assert catalog.uri == TEST_URI
@@ -4164,6 +4402,24 @@ def test_load_credentials_with_longest_prefix(rest_mock: Mocker) -> None:
 
     assert credentials == {"s3.access-key-id": "long-prefix-key", "s3.secret-access-key": "long-prefix-secret"}
     assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/fokko/tables/table/credentials"
+
+
+def test_load_credentials_referenced_by(rest_mock: Mocker) -> None:
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table/credentials",
+        json={"storage-credentials": []},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    cases: list[tuple[str, list[Identifier], str]] = [
+        ("%1F", [("ns", "view")], "ns%1Fview"),
+        (".", [("prod", "analytics", "quarterly_view"), ("ns", "inner_view")], "prod.analytics.quarterly_view,ns.inner_view"),
+        ("%1F", [("ns", "view,name")], "ns%1Fview%2Cname"),
+    ]
+    for separator, referenced_by, expected in cases:
+        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+        catalog.load_credentials(("fokko", "table"), "s3://warehouse/table", referenced_by=referenced_by)
+        assert urlsplit(rest_mock.last_request.url).query == f"referenced-by={expected}"
 
 
 def test_load_table_without_storage_credentials(
