@@ -1222,8 +1222,7 @@ class RestCatalog(Catalog):
 
         if url := self.properties.get(OAUTH2_SERVER_URI):
             return url
-        else:
-            return self.url(Endpoints.get_token, prefixed=False)
+        return self.url(Endpoints.get_token, prefixed=False)
 
     def _warn_oauth_tokens_deprecation(self) -> None:
         has_oauth_server_uri = OAUTH2_SERVER_URI in self.properties
@@ -2091,7 +2090,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -2126,7 +2125,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -2160,7 +2159,7 @@ class RestCatalog(Catalog):
         )
         if response.status_code == 404:
             return False
-        elif response.status_code in [200, 204]:
+        if response.status_code in [200, 204]:
             return True
 
         try:

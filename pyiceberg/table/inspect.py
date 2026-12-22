@@ -120,13 +120,11 @@ class InspectTable:
         if snapshot_id is not None:
             if snapshot := self.tbl.metadata.snapshot_by_id(snapshot_id):
                 return snapshot
-            else:
-                raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
+            raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
 
         if snapshot := self.tbl.metadata.current_snapshot():
             return snapshot
-        else:
-            raise ValueError("Cannot get a snapshot as the table does not have any.")
+        raise ValueError("Cannot get a snapshot as the table does not have any.")
 
     def _get_snapshots_by_id(self) -> dict[int, Snapshot]:
         """Index the snapshots by ID."""
@@ -545,7 +543,7 @@ class InspectTable:
             ]
         )
 
-        manifest_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("path", pa.string(), nullable=False),
@@ -561,7 +559,6 @@ class InspectTable:
                 pa.field("partition_summaries", pa.list_(partition_summary_schema), nullable=False),
             ]
         )
-        return manifest_schema
 
     def _get_all_manifests_schema(self) -> pa.Schema:
         """Return the PyArrow schema for the all_manifests metadata table.
@@ -578,8 +575,7 @@ class InspectTable:
 
         all_manifests_schema = self._get_manifests_schema()
         all_manifests_schema = all_manifests_schema.append(pa.field("reference_snapshot_id", pa.int64(), nullable=False))
-        all_manifests_schema = all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
-        return all_manifests_schema
+        return all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
 
     def _generate_manifests_table(self, snapshot: Snapshot | None, is_all_manifests_table: bool = False) -> pa.Table:
         """Build a manifests PyArrow Table for the given snapshot.
@@ -894,7 +890,7 @@ class InspectTable:
             for field in self.tbl.metadata.schema().fields
         )
 
-        files_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("file_path", pa.string(), nullable=False),
@@ -917,7 +913,6 @@ class InspectTable:
                 pa.field("readable_metrics", pa.struct(readable_metrics_struct), nullable=True),
             ]
         )
-        return files_schema
 
     def _files(self, snapshot_id: int | None = None, data_file_filter: set[DataFileContent] | None = None) -> pa.Table:
         """Return file metadata for a snapshot, optionally filtered by content type.

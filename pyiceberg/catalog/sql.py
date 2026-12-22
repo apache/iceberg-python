@@ -832,7 +832,7 @@ class SqlCatalog(MetastoreCatalog):
             namespace_tuple = Catalog.identifier_to_tuple(namespace)
             sub_namespaces_level_length = len(namespace_tuple) + 1
 
-            namespaces = list(
+            return list(
                 {  # only get distinct namespaces
                     ns[:sub_namespaces_level_length]  # truncate to the required level
                     for ns in {Catalog.identifier_to_tuple(ns) for ns in session.execute(stmt).scalars()}
@@ -841,8 +841,6 @@ class SqlCatalog(MetastoreCatalog):
                     # exclude fuzzy matches when `namespace` contains `%` or `_`
                 }
             )
-
-            return namespaces
 
     @override
     def load_namespace_properties(self, namespace: str | Identifier) -> Properties:

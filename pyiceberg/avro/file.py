@@ -106,8 +106,7 @@ class AvroFileHeader(Record):
     def get_schema(self) -> Schema:
         if _SCHEMA_KEY in self.meta:
             return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
-        else:
-            raise ValueError("No schema found in Avro file headers")
+        raise ValueError("No schema found in Avro file headers")
 
 
 D = TypeVar("D", bound=StructProtocol)

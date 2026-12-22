@@ -2306,15 +2306,14 @@ def test_create_table_if_not_exists_200(
             if call_count == 1:
                 context.status_code = 200
                 return example_table_metadata_no_snapshot_v1_rest_json
-            else:
-                context.status_code = 409
-                return {
-                    "error": {
-                        "message": "Table already exists: fokko.already_exists in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
-                        "type": "AlreadyExistsException",
-                        "code": 409,
-                    }
+            context.status_code = 409
+            return {
+                "error": {
+                    "message": "Table already exists: fokko.already_exists in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                    "type": "AlreadyExistsException",
+                    "code": 409,
                 }
+            }
 
         return callback
 

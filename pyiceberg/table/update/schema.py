@@ -1045,8 +1045,7 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
     def _find_field_type(self, field_id: int) -> IcebergType:
         if field_id == -1:
             return self.existing_schema.as_struct()
-        else:
-            return self.existing_schema.find_field(field_id).field_type
+        return self.existing_schema.find_field(field_id).field_type
 
     def field(self, field: NestedField, partner_id: int | None, field_result: bool) -> bool:
         return partner_id is None
@@ -1119,24 +1118,21 @@ class PartnerIdByNameAccessor(PartnerAccessor[int]):
             if not isinstance(field.field_type, ListType):
                 raise ValueError(f"Expected ListType: {field}")
             return field.field_type.element_field.field_id
-        else:
-            return None
+        return None
 
     def map_key_partner(self, partner_map_id: int | None) -> int | None:
         if partner_map_id is not None and (field := self.partner_schema.find_field(partner_map_id)):
             if not isinstance(field.field_type, MapType):
                 raise ValueError(f"Expected MapType: {field}")
             return field.field_type.key_field.field_id
-        else:
-            return None
+        return None
 
     def map_value_partner(self, partner_map_id: int | None) -> int | None:
         if partner_map_id is not None and (field := self.partner_schema.find_field(partner_map_id)):
             if not isinstance(field.field_type, MapType):
                 raise ValueError(f"Expected MapType: {field}")
             return field.field_type.value_field.field_id
-        else:
-            return None
+        return None
 
 
 def _add_fields(fields: tuple[NestedField, ...], adds: list[NestedField] | None) -> tuple[NestedField, ...]:
@@ -1175,8 +1171,7 @@ def _add_and_move_fields(
         added = _add_fields(fields, adds)
         if len(moves) > 0:
             return _move_fields(added, moves)
-        else:
-            return added
-    elif len(moves) > 0:
+        return added
+    if len(moves) > 0:
         return _move_fields(fields, moves)
     return None if len(adds) == 0 else tuple(*fields, *adds)

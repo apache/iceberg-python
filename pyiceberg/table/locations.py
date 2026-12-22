@@ -208,10 +208,8 @@ def load_location_provider(table_location: str, table_properties: Properties) ->
         if location_provider := _import_location_provider(location_provider_impl, table_location, table_properties):
             logger.info("Loaded LocationProvider: %s", location_provider_impl)
             return location_provider
-        else:
-            raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
+        raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
 
     if property_as_bool(table_properties, TableProperties.OBJECT_STORE_ENABLED, TableProperties.OBJECT_STORE_ENABLED_DEFAULT):
         return ObjectStoreLocationProvider(table_location, table_properties)
-    else:
-        return SimpleLocationProvider(table_location, table_properties)
+    return SimpleLocationProvider(table_location, table_properties)

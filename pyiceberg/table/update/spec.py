@@ -283,7 +283,7 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
             if new_spec.compatible_with(spec):
                 new_spec_id = spec.spec_id
                 break
-            elif new_spec_id <= spec.spec_id:
+            if new_spec_id <= spec.spec_id:
                 new_spec_id = spec.spec_id + 1
         return PartitionSpec(*partition_fields, spec_id=new_spec_id)
 
