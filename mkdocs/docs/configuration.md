@@ -487,7 +487,7 @@ catalog:
 | rest.client.retry-backoff-factor        | 1.0      | Backoff factor between retry attempts. Must be non-negative. See [`urllib3` Retry docs](https://urllib3.readthedocs.io/en/latest/reference/urllib3.util.html#urllib3.util.Retry) for the formula. |
 
 `requests` cannot split the connection and socket timeouts, so the two values are summed and applied
-as a single request timeout (floored to whole seconds). Retries are applied to idempotent methods
+as a single request timeout. Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
 `502`, `503`, `504`. Other failures are not retried.
 

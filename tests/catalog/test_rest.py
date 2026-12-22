@@ -2799,7 +2799,7 @@ def test_session_with_connection_timeout_and_retries(rest_mock: Mocker) -> None:
     http_adapter = catalog._session.adapters["http://"]
     assert isinstance(https_adapter, _RetryTimeoutHTTPAdapter)
     assert https_adapter is http_adapter
-    assert https_adapter._timeout == 65  # (5000 + 60000) ms floored to whole seconds
+    assert https_adapter._timeout == 65  # (5000 + 60000) ms in seconds
     assert https_adapter.max_retries.total == 5
     assert https_adapter.max_retries.backoff_factor == 1.0
     # Internal retry policy: transient codes and idempotent methods only.
@@ -2817,7 +2817,7 @@ def test_session_with_connection_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 5  # 5000 ms floored to whole seconds
+    assert adapter._timeout == 5  # 5000 ms in seconds
     # Default retry policy (total=0) is a no-op when only a timeout is configured.
     assert adapter.max_retries.total == 0
 
@@ -2831,7 +2831,7 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
     catalog = RestCatalog("rest", **catalog_properties)
     adapter = catalog._session.adapters["https://"]
     assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
-    assert adapter._timeout == 60  # 60000 ms floored to whole seconds
+    assert adapter._timeout == 60  # 60000 ms in seconds
     assert adapter.max_retries.total == 0
 
 
@@ -2933,6 +2933,44 @@ def test_session_exhausted_retries_surfaces_typed_exception() -> None:
             catalog.list_namespaces()
         # retries=2 means 1 initial attempt + 2 retries = 3 calls
         assert server["namespace_calls"] == 3
+
+
+def test_session_timeout_keeps_fractional_seconds() -> None:
+    with _local_rest_server_503_then_200(num_failures=0) as server:
+        for timeouts, expected_timeout in (
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "500"}, 0.5),
+            ({REST_CLIENT_CONNECTION_TIMEOUT_MS: "1500", REST_CLIENT_SOCKET_TIMEOUT_MS: "250"}, 1.75),
+        ):
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    **timeouts,
+                },
+            )
+            adapter = catalog._session.adapters["http://"]
+            assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+            assert adapter._timeout == expected_timeout
+            assert catalog.list_namespaces() == [("foo",)]
+
+
+def test_session_timeout_survives_pickle_round_trip() -> None:
+    with _local_rest_server_503_then_200(num_failures=0) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
+            },
+        )
+        unpickled = pickle.loads(pickle.dumps(catalog))
+
+        assert unpickled.list_namespaces() == [("foo",)]
+        adapter = unpickled._session.adapters["http://"]
+        assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+        assert adapter._timeout == 5
 
 
 def test_session_retries_keyed_post_with_the_same_key() -> None:
