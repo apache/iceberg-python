@@ -437,41 +437,72 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             current = self._schema._lazy_id_to_parent.get(current)
         return False
 
+    def _added_field(self, field_id: int) -> NestedField | None:
+        return next((field for fields in self._adds.values() for field in fields if field.field_id == field_id), None)
+
+    def _find_for_update(self, name: str) -> NestedField:
+        """Return the field that a change applies to, in its pending form.
+
+        A column that this update already changes, or adds, is returned as it stands now, so that changes
+        to the same column add up, as Java's SchemaUpdate.findForUpdate does.
+        """
+        if (existing := self._schema._find_field_or_none(name, self._case_sensitive)) is not None:
+            return self._updates.get(existing.field_id, existing)
+
+        added_id = self._added_name_to_id.get(name if self._case_sensitive else name.lower())
+        if added_id is not None and (added := self._added_field(added_id)) is not None:
+            return added
+
+        # Neither in the schema, nor added in this update, so raise the regular "cannot find" error
+        return self._schema.find_field(name, self._case_sensitive)
+
+    def _store_update(self, field: NestedField) -> None:
+        """Record a changed field: in place for a column that this update adds, and in the updates otherwise."""
+        for fields in self._adds.values():
+            for pos, added in enumerate(fields):
+                if added.field_id == field.field_id:
+                    fields[pos] = field
+                    return
+
+        self._updates[field.field_id] = field
+
     def _set_column_requirement(self, path: str | tuple[str, ...], required: bool) -> None:
         path = (path,) if isinstance(path, str) else path
         name = ".".join(path)
 
-        field = self._schema.find_field(name, self._case_sensitive)
-        # Compare against a pending update of the same column, if any
-        field = self._updates.get(field.field_id, field)
+        field = self._find_for_update(name)
 
         if (field.required and required) or (field.optional and not required):
             # if the change is a noop, allow it even if allowIncompatibleChanges is false
             return
 
-        if not self._allow_incompatible_changes and required:
+        # A column added in this update that has an initial default can be made required, because the
+        # default fills in the rows that are already there
+        is_defaulted_add = field.initial_default is not None and self._added_field(field.field_id) is not None
+
+        if not self._allow_incompatible_changes and required and not is_defaulted_add:
             raise ValueError(f"Cannot change column nullability: {name}: optional -> required")
 
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
-        self._updates[field.field_id] = NestedField(
-            field_id=field.field_id,
-            name=field.name,
-            field_type=field.field_type,
-            doc=field.doc,
-            required=required,
-            initial_default=field.initial_default,
-            write_default=field.write_default,
+        self._store_update(
+            NestedField(
+                field_id=field.field_id,
+                name=field.name,
+                field_type=field.field_type,
+                doc=field.doc,
+                required=required,
+                initial_default=field.initial_default,
+                write_default=field.write_default,
+            )
         )
 
     def _set_column_default_value(self, path: str | tuple[str, ...], default_value: Any) -> None:
         path = (path,) if isinstance(path, str) else path
         name = ".".join(path)
 
-        field = self._schema.find_field(name, self._case_sensitive)
-        # Compare against a pending update of the same column, if any
-        field = self._updates.get(field.field_id, field)
+        field = self._find_for_update(name)
 
         if default_value is not None:
             default_value = _to_default_value(default_value, field.field_type)
@@ -486,14 +517,16 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
-        self._updates[field.field_id] = NestedField(
-            field_id=field.field_id,
-            name=field.name,
-            field_type=field.field_type,
-            doc=field.doc,
-            required=field.required,
-            initial_default=field.initial_default,
-            write_default=default_value,
+        self._store_update(
+            NestedField(
+                field_id=field.field_id,
+                name=field.name,
+                field_type=field.field_type,
+                doc=field.doc,
+                required=field.required,
+                initial_default=field.initial_default,
+                write_default=default_value,
+            )
         )
 
     def update_column(
@@ -520,7 +553,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if field_type is None and required is None and doc is None:
             return self
 
-        field = self._schema.find_field(full_name, self._case_sensitive)
+        field = self._find_for_update(full_name)
 
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {full_name}")
@@ -537,21 +570,10 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 except ResolveError as e:
                     raise ValidationError(f"Cannot change column type: {full_name}: {field.field_type} -> {field_type}") from e
 
-        # if other updates for the same field exist in one transaction:
-        if updated := self._updates.get(field.field_id):
-            new_type = field_type or updated.field_type
-            self._updates[field.field_id] = NestedField(
-                field_id=updated.field_id,
-                name=updated.name,
-                field_type=new_type,
-                doc=doc if doc is not None else updated.doc,
-                required=updated.required,
-                initial_default=_promote_default_value(updated.initial_default, updated.field_type, new_type),
-                write_default=_promote_default_value(updated.write_default, updated.field_type, new_type),
-            )
-        else:
-            new_type = field_type or field.field_type
-            self._updates[field.field_id] = NestedField(
+        # field is the pending form of the column, so updates to the same column in one transaction add up
+        new_type = field_type or field.field_type
+        self._store_update(
+            NestedField(
                 field_id=field.field_id,
                 name=field.name,
                 field_type=new_type,
@@ -560,6 +582,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 initial_default=_promote_default_value(field.initial_default, field.field_type, new_type),
                 write_default=_promote_default_value(field.write_default, field.field_type, new_type),
             )
+        )
 
         if required is not None:
             self._set_column_requirement(path, required=required)
