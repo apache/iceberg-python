@@ -107,7 +107,7 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
 
     if len(target_table) == 0:
         # When the target table is empty, there is nothing to update :)
-        return source_table.schema.empty_table()
+        return source_table.slice(length=0)
 
     # We need to compare non_key_cols without a join as PyArrow
     # 1. Cannot do a join when non-join columns have complex types
@@ -152,4 +152,4 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     if changed is not None and pc.any(changed).as_py():
         return source_table.take(pc.filter(source_indices, changed))
     else:
-        return source_table.schema.empty_table()
+        return source_table.slice(length=0)

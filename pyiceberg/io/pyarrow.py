@@ -2159,8 +2159,8 @@ class ArrowScan:
         try:
             first_batch = next(batches)
         except StopIteration:
-            # Empty
-            return self._arrow_schema.empty_table()
+            # Schema.empty_table() fails on an extension type nested in a struct, list or map, such as arrow.uuid
+            return pa.Table.from_batches([], schema=self._arrow_schema)
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
