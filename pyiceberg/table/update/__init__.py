@@ -58,9 +58,10 @@ from pyiceberg.types import (
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
+from pyiceberg.view.metadata import ViewVersion
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
     from pyiceberg.table import Transaction
 
@@ -239,6 +240,16 @@ class RemoveEncryptionKeyUpdate(IcebergBaseModel):
     key_id: str = Field(alias="key-id")
 
 
+class AddViewVersionUpdate(IcebergBaseModel):
+    action: Literal["add-view-version"] = Field(default="add-view-version")
+    view_version: ViewVersion = Field(alias="view-version")
+
+
+class SetCurrentViewVersionUpdate(IcebergBaseModel):
+    action: Literal["set-current-view-version"] = Field(default="set-current-view-version")
+    view_version_id: int = Field(alias="view-version-id")
+
+
 TableUpdate = Annotated[
     AssignUUIDUpdate
     | UpgradeFormatVersionUpdate
@@ -414,7 +425,7 @@ def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMeta
 
     metadata_updates: dict[str, Any] = {
         "last_column_id": max(base_metadata.last_column_id, update.schema_.highest_field_id),
-        "schemas": base_metadata.schemas + [update.schema_],
+        "schemas": [*base_metadata.schemas, update.schema_],
     }
 
     context.add_update(update)
@@ -457,7 +468,7 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
     update.spec.check_compatible(base_metadata.schema())
 
     metadata_updates: dict[str, Any] = {
-        "partition_specs": base_metadata.partition_specs + [update.spec],
+        "partition_specs": [*base_metadata.partition_specs, update.spec],
         "last_partition_id": max(
             max([field.field_id for field in update.spec.fields], default=0),
             base_metadata.last_partition_id or PARTITION_FIELD_ID_START - 1,
@@ -539,7 +550,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
     metadata_updates: dict[str, Any] = {
         "last_updated_ms": update.snapshot.timestamp_ms,
         "last_sequence_number": update.snapshot.sequence_number,
-        "snapshots": base_metadata.snapshots + [update.snapshot],
+        "snapshots": [*base_metadata.snapshots, update.snapshot],
     }
 
     if base_metadata.format_version >= 3:
@@ -580,11 +591,9 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
         if "last_updated_ms" not in metadata_updates:
             metadata_updates["last_updated_ms"] = datetime_to_millis(datetime.now().astimezone())
 
-        metadata_updates["snapshot_log"] = base_metadata.snapshot_log + [
-            SnapshotLogEntry(
-                snapshot_id=snapshot_ref.snapshot_id,
-                timestamp_ms=metadata_updates["last_updated_ms"],
-            )
+        metadata_updates["snapshot_log"] = [
+            *base_metadata.snapshot_log,
+            SnapshotLogEntry(snapshot_id=snapshot_ref.snapshot_id, timestamp_ms=metadata_updates["last_updated_ms"]),
         ]
 
     metadata_updates["refs"] = {**base_metadata.refs, update.ref_name: snapshot_ref}
@@ -677,7 +686,7 @@ def _(update: AddSortOrderUpdate, base_metadata: TableMetadata, context: _TableM
     context.add_update(update)
     return base_metadata.model_copy(
         update={
-            "sort_orders": base_metadata.sort_orders + [update.sort_order],
+            "sort_orders": [*base_metadata.sort_orders, update.sort_order],
         }
     )
 
@@ -711,7 +720,7 @@ def _(update: SetStatisticsUpdate, base_metadata: TableMetadata, context: _Table
     statistics = filter_statistics_by_snapshot_id(base_metadata.statistics, update.statistics.snapshot_id)
     context.add_update(update)
 
-    return base_metadata.model_copy(update={"statistics": statistics + [update.statistics]})
+    return base_metadata.model_copy(update={"statistics": [*statistics, update.statistics]})
 
 
 @_apply_table_update.register(RemoveStatisticsUpdate)
@@ -765,7 +774,7 @@ def _(update: SetPartitionStatisticsUpdate, base_metadata: TableMetadata, contex
     )
     context.add_update(update)
 
-    return base_metadata.model_copy(update={"partition_statistics": partition_statistics + [update.partition_statistics]})
+    return base_metadata.model_copy(update={"partition_statistics": [*partition_statistics, update.partition_statistics]})
 
 
 @_apply_table_update.register(RemovePartitionStatisticsUpdate)
@@ -791,7 +800,7 @@ def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _Ta
         return base_metadata
 
     context.add_update(update)
-    return base_metadata.model_copy(update={"encryption_keys": base_metadata.encryption_keys + [update.encryption_key]})
+    return base_metadata.model_copy(update={"encryption_keys": [*base_metadata.encryption_keys, update.encryption_key]})
 
 
 @_apply_table_update.register(RemoveEncryptionKeyUpdate)
@@ -874,14 +883,14 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
             base_metadata.properties,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT,
-        ),  # type: ignore
+        ),
     )
     previous_metadata_log = base_metadata.metadata_log
-    if len(base_metadata.metadata_log) >= max_metadata_log_entries:  # type: ignore
-        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1  # type: ignore
+    if len(base_metadata.metadata_log) >= max_metadata_log_entries:
+        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1
         previous_metadata_log = base_metadata.metadata_log[remove_index:]
     metadata_updates: dict[str, Any] = {
-        "metadata_log": previous_metadata_log + [MetadataLogEntry(metadata_file=metadata_location, timestamp_ms=last_updated_ms)]
+        "metadata_log": [*previous_metadata_log, MetadataLogEntry(metadata_file=metadata_location, timestamp_ms=last_updated_ms)]
     }
     return base_metadata.model_copy(update=metadata_updates)
 
@@ -889,8 +898,9 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
 class ValidatableTableRequirement(IcebergBaseModel):
     type: str
 
+    # Replaces the deprecated Pydantic classmethod
     @abstractmethod
-    def validate(self, base_metadata: TableMetadata | None) -> None:
+    def validate(self, base_metadata: TableMetadata | None) -> None:  # ty: ignore[incompatible-method-override]
         """Validate the requirement against the base metadata.
 
         Args:
@@ -925,6 +935,13 @@ class AssertTableUUID(ValidatableTableRequirement):
             raise CommitFailedException(f"Table UUID does not match: {self.uuid} != {base_metadata.table_uuid}")
 
 
+class AssertViewUUID(IcebergBaseModel):
+    """The view UUID must match the requirement's `uuid`."""
+
+    type: Literal["assert-view-uuid"] = Field(default="assert-view-uuid")
+    uuid: uuid.UUID
+
+
 class AssertRefSnapshotId(ValidatableTableRequirement):
     """The table branch or tag identified by the requirement's `ref` must reference the requirement's `snapshot-id`.
 
@@ -936,7 +953,7 @@ class AssertRefSnapshotId(ValidatableTableRequirement):
     snapshot_id: int | None = Field(default=None, alias="snapshot-id")
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         partial_result = handler(self)
         # Ensure "snapshot-id" is always present, even if value is None
         return {**partial_result, "snapshot-id": self.snapshot_id}
@@ -1050,6 +1067,23 @@ TableRequirement = Annotated[
     | AssertLastAssignedPartitionId
     | AssertDefaultSpecId
     | AssertDefaultSortOrderId,
+    Field(discriminator="type"),
+]
+
+ViewUpdate = Annotated[
+    AssignUUIDUpdate
+    | UpgradeFormatVersionUpdate
+    | AddSchemaUpdate
+    | SetLocationUpdate
+    | SetPropertiesUpdate
+    | RemovePropertiesUpdate
+    | AddViewVersionUpdate
+    | SetCurrentViewVersionUpdate,
+    Field(discriminator="action"),
+]
+
+ViewRequirement = Annotated[
+    AssertViewUUID,
     Field(discriminator="type"),
 ]
 

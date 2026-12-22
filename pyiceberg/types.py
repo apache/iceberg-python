@@ -174,6 +174,52 @@ def strtobool(val: str) -> bool:
         raise ValueError(f"Invalid truth value: {val!r}")
 
 
+def _parse_primitive_type(v: str) -> PrimitiveType:
+    if v == "boolean":
+        return BooleanType()
+    elif v == "string":
+        return StringType()
+    elif v == "int":
+        return IntegerType()
+    elif v == "long":
+        return LongType()
+    if v == "float":
+        return FloatType()
+    if v == "double":
+        return DoubleType()
+    if v == "timestamp":
+        return TimestampType()
+    if v == "timestamptz":
+        return TimestamptzType()
+    if v == "timestamp_ns":
+        return TimestampNanoType()
+    if v == "timestamptz_ns":
+        return TimestamptzNanoType()
+    if v == "date":
+        return DateType()
+    if v == "time":
+        return TimeType()
+    if v == "uuid":
+        return UUIDType()
+    if v == "binary":
+        return BinaryType()
+    if v == "unknown":
+        return UnknownType()
+    if v.startswith("fixed"):
+        return FixedType(_parse_fixed_type(v))
+    if v.startswith("decimal"):
+        precision, scale = _parse_decimal_type(v)
+        return DecimalType(precision, scale)
+    if v.lstrip().lower().startswith("geometry"):
+        crs = _parse_geometry_type(v)
+        return GeometryType(crs)
+    if v.lstrip().lower().startswith("geography"):
+        crs, algorithm = _parse_geography_type(v)
+        return GeographyType(crs, algorithm)
+    else:
+        raise ValueError(f"Type not recognized: {v}")
+
+
 class IcebergType(IcebergBaseModel):
     """Base type for all Iceberg Types.
 
@@ -199,49 +245,7 @@ class IcebergType(IcebergBaseModel):
             if cls.__name__ == "GeographyType" and not v.lstrip().lower().startswith("geography"):
                 return handler(v)
 
-            if v == "boolean":
-                return BooleanType()
-            elif v == "string":
-                return StringType()
-            elif v == "int":
-                return IntegerType()
-            elif v == "long":
-                return LongType()
-            if v == "float":
-                return FloatType()
-            if v == "double":
-                return DoubleType()
-            if v == "timestamp":
-                return TimestampType()
-            if v == "timestamptz":
-                return TimestamptzType()
-            if v == "timestamp_ns":
-                return TimestampNanoType()
-            if v == "timestamptz_ns":
-                return TimestamptzNanoType()
-            if v == "date":
-                return DateType()
-            if v == "time":
-                return TimeType()
-            if v == "uuid":
-                return UUIDType()
-            if v == "binary":
-                return BinaryType()
-            if v == "unknown":
-                return UnknownType()
-            if v.startswith("fixed"):
-                return FixedType(_parse_fixed_type(v))
-            if v.startswith("decimal"):
-                precision, scale = _parse_decimal_type(v)
-                return DecimalType(precision, scale)
-            if v.lstrip().lower().startswith("geometry"):
-                crs = _parse_geometry_type(v)
-                return GeometryType(crs)
-            if v.lstrip().lower().startswith("geography"):
-                crs, algorithm = _parse_geography_type(v)
-                return GeographyType(crs, algorithm)
-            else:
-                raise ValueError(f"Type not recognized: {v}")
+            return _parse_primitive_type(v)
         if isinstance(v, dict) and cls == IcebergType:
             complex_type = v.get("type")
             if complex_type == "list":
@@ -267,7 +271,8 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[str], IcebergType):
+# The keyword-only arguments of RootModel.model_dump are positional in IcebergBaseModel
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):  # ty: ignore[incompatible-method-override]
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()
@@ -382,7 +387,7 @@ class DecimalType(PrimitiveType):
         """Pickle the DecimalType class."""
         return self.precision, self.scale
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to root to another object."""
         return self.root == other.root if isinstance(other, DecimalType) else False
 
@@ -391,7 +396,11 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
     if v is not None:
         from pyiceberg.conversions import from_json
 
-        return from_json(context.data.get("field_type"), v)
+        field_type = context.data.get("field_type")
+        # The spec does not allow non-null defaults for these types
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+            raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
+        return from_json(field_type, v)
     else:
         return None
 
@@ -445,10 +454,16 @@ class NestedField(IcebergType):
         """Convert string values into IcebergType instances."""
         if isinstance(v, str):
             try:
-                return IcebergType.handle_primitive_type(v, None)
+                return _parse_primitive_type(v)
             except ValueError as e:
                 raise ValueError(f"Unsupported field type: '{v}'") from e
         return v
+
+    @model_validator(mode="after")
+    def check_unknown_optional(self) -> NestedField:
+        if self.required and isinstance(self.field_type, UnknownType):
+            raise ValueError(f"Cannot create required field with unknown type: {self.name}")
+        return self
 
     def __init__(
         self,
@@ -463,13 +478,13 @@ class NestedField(IcebergType):
     ):
         # We need an init when we want to use positional arguments, but
         # need also to support the aliases.
-        data["id"] = data["id"] if "id" in data else field_id
+        data["id"] = data.get("id", field_id)
         data["name"] = name
-        data["type"] = data["type"] if "type" in data else field_type
+        data["type"] = data.get("type", field_type)
         data["required"] = required
         data["doc"] = doc
-        data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
-        data["write-default"] = data["write-default"] if "write-default" in data else write_default
+        data["initial-default"] = data.get("initial-default", initial_default)
+        data["write-default"] = data.get("write-default", write_default)
         super().__init__(**data)
         self._initial_default_value = None
         if self.initial_default is not None:
@@ -606,7 +621,7 @@ class StructType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the object if it is equal to another object."""
         return self.fields == other.fields if isinstance(other, StructType) else False
 
@@ -629,9 +644,9 @@ class ListType(IcebergType):
     def __init__(
         self, element_id: int | None = None, element: IcebergType | None = None, element_required: bool = True, **data: Any
     ):
-        data["element-id"] = data["element-id"] if "element-id" in data else element_id
+        data["element-id"] = data.get("element-id", element_id)
         data["element"] = element or data["element_type"]
-        data["element-required"] = data["element-required"] if "element-required" in data else element_required
+        data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
         self._hash = hash(data.values())
 
@@ -656,7 +671,7 @@ class ListType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the list type to another list type."""
         return self.element_field == other.element_field if isinstance(other, ListType) else False
 
@@ -686,11 +701,11 @@ class MapType(IcebergType):
         value_required: bool = True,
         **data: Any,
     ):
-        data["key-id"] = data["key-id"] if "key-id" in data else key_id
-        data["key"] = data["key"] if "key" in data else key_type
-        data["value-id"] = data["value-id"] if "value-id" in data else value_id
-        data["value"] = data["value"] if "value" in data else value_type
-        data["value-required"] = data["value-required"] if "value-required" in data else value_required
+        data["key-id"] = data.get("key-id", key_id)
+        data["key"] = data.get("key", key_type)
+        data["value-id"] = data.get("value-id", value_id)
+        data["value"] = data.get("value", value_type)
+        data["value-required"] = data.get("value-required", value_required)
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 
@@ -724,7 +739,7 @@ class MapType(IcebergType):
         """Return the hash of the MapType."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the MapType to another object."""
         return (
             self.key_field == other.key_field and self.value_field == other.value_field if isinstance(other, MapType) else False
@@ -1058,7 +1073,7 @@ class GeometryType(PrimitiveType):
         """Pickle the GeometryType class."""
         return (self.crs,)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeometryType) else False
 
@@ -1130,7 +1145,7 @@ class GeographyType(PrimitiveType):
         """Pickle the GeographyType class."""
         return self.crs, self.algorithm
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeographyType) else False
 

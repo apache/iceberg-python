@@ -79,7 +79,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             raise ValueError("legacy-current-snapshot-id must be enabled to work with BigQuery.")
 
         if credentials_file and credentials_info_str:
-            raise ValueError("Cannot specify both `gcp.bigquery.credentials-file` and `gcp.bigquery.credentials-info`")
+            raise ValueError(f"Cannot specify both `{GCP_CREDENTIALS_FILE}` and `{GCP_CREDENTIALS_INFO}`")
 
         gcp_credentials = None
         if credentials_file:
@@ -260,8 +260,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             # The list_tables method returns an iterator of TableListItem
             bq_tables_iterator = self.client.list_tables(dataset=dataset_ref)
 
-            for bq_table_list_item in bq_tables_iterator:
-                iceberg_tables.append((database_name, bq_table_list_item.table_id))
+            iceberg_tables.extend((database_name, bq_table_list_item.table_id) for bq_table_list_item in bq_tables_iterator)
         except NotFound:
             raise NoSuchNamespaceError(f"Namespace (dataset) '{database_name}' not found.") from None
         return iceberg_tables
@@ -388,11 +387,11 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
         )
 
     def _create_external_catalog_dataset_options(
-        self, metadataParameters: dict[str, Any], dataset_ref: DatasetReference
+        self, metadata_parameters: dict[str, Any], dataset_ref: DatasetReference
     ) -> ExternalCatalogDatasetOptions:
         return ExternalCatalogDatasetOptions(
             default_storage_location_uri=self._get_default_warehouse_location_for_dataset(dataset_ref.dataset_id),
-            parameters=metadataParameters,
+            parameters=metadata_parameters,
         )
 
     def _convert_bigquery_table_to_iceberg_table(self, identifier: str | Identifier, table: BQTable) -> Table:

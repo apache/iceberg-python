@@ -122,7 +122,7 @@ from pyiceberg.types import (
         (Decimal("1234.5"), 12345),
         (Decimal("9999999.9999"), 99999999999),
         (Decimal("1.0"), 10),
-        (Decimal("1"), 1),
+        (Decimal(1), 1),
         (Decimal("0.1"), 1),
         (Decimal("0.12345"), 12345),
         (Decimal("0.0000001"), 1),
@@ -141,7 +141,7 @@ def test_decimal_to_unscaled(value: Decimal, expected_result: int) -> None:
         (12345, 1, Decimal("1234.5")),
         (99999999999, 4, Decimal("9999999.9999")),
         (1, 1, Decimal("0.1")),
-        (1, 0, Decimal("1")),
+        (1, 0, Decimal(1)),
         (12345, 5, Decimal("0.12345")),
         (1, 7, Decimal("0.0000001")),
     ],
@@ -489,6 +489,7 @@ def test_round_trip_conversion_large_decimals(primitive_type: PrimitiveType, b: 
 def test_max_value_round_trip_conversion(primitive_type: DecimalType, expected_max_value: Decimal) -> None:
     """Test round trip conversions of maximum DecimalType values"""
     b = conversions.to_bytes(primitive_type, expected_max_value)
+    assert b is not None
     value_from_bytes = conversions.from_bytes(primitive_type, b)
 
     assert value_from_bytes == expected_max_value
@@ -507,6 +508,7 @@ def test_max_value_round_trip_conversion(primitive_type: DecimalType, expected_m
 def test_min_value_round_trip_conversion(primitive_type: DecimalType, expected_min_value: Decimal) -> None:
     """Test round trip conversions of minimum DecimalType values"""
     b = conversions.to_bytes(primitive_type, expected_min_value)
+    assert b is not None
     value_from_bytes = conversions.from_bytes(primitive_type, b)
 
     assert value_from_bytes == expected_min_value
@@ -540,7 +542,7 @@ def test_raise_on_unregistered_type() -> None:
         (DecimalType(10, 2), Decimal("1E+2"), "Cannot serialize value, scale of value does not match type decimal(10, 2): -2"),
         (
             DecimalType(10, 2),
-            Decimal("100").normalize(),
+            Decimal(100).normalize(),
             "Cannot serialize value, scale of value does not match type decimal(10, 2): -2",
         ),
         (
@@ -601,7 +603,7 @@ def test_datetime_obj_to_bytes(primitive_type: PrimitiveType, value: datetime | 
         (FloatType(), 1.0, 1.0),
         (DoubleType(), 1.0, 1.0),
         (DecimalType(9, 4), Decimal("123.4500"), "123.4500"),
-        (DecimalType(9, 0), Decimal("2"), "2"),
+        (DecimalType(9, 0), Decimal(2), "2"),
         (DecimalType(9, 9), Decimal("0.123456789"), "0.123456789"),
         (DecimalType(20, 8), Decimal("0.00000000"), "0.00000000"),
         (DecimalType(20, 8), Decimal("-0.00000012"), "-0.00000012"),
@@ -639,7 +641,7 @@ def test_json_single_serialization(primitive_type: PrimitiveType, value: Any, ex
         (FloatType(), 1.0),
         (DoubleType(), 1.0),
         (DecimalType(9, 4), Decimal("123.4500")),
-        (DecimalType(9, 0), Decimal("2")),
+        (DecimalType(9, 0), Decimal(2)),
         (DecimalType(9, 9), Decimal("0.123456789")),
         (DateType(), date(2017, 11, 16)),
         (TimeType(), time(22, 31, 8, 123456)),
@@ -687,6 +689,34 @@ def test_json_single_deserialization_with_nano_precision(
 def test_json_float_is_read_as_float32() -> None:
     assert conversions.from_json(FloatType(), 22.27) == 22.270000457763672
     assert conversions.from_json(DoubleType(), 22.27) == 22.27
+
+
+@pytest.mark.parametrize(
+    "json_val",
+    [
+        "2007-12-03T10:15:30+01:00",
+        "2007-12-03T10:15:30-05:00",
+        "2007-12-03T10:15:30.123456+00:30",
+    ],
+)
+def test_json_deserialization_rejects_non_utc_timestamptz_offset(json_val: str) -> None:
+    with pytest.raises(ValueError, match=r"Cannot parse default as a timestamptz value: .*, offset must be \+00:00"):
+        conversions.from_json(TimestamptzType(), json_val)
+
+
+@pytest.mark.parametrize(
+    "json_val, expected",
+    [
+        ("2007-12-03T10:15:30+00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30-00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30Z", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30z", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15:30+00:00:00", datetime(2007, 12, 3, 10, 15, 30, tzinfo=UTC)),
+        ("2007-12-03T10:15+00:00", datetime(2007, 12, 3, 10, 15, 0, tzinfo=UTC)),
+    ],
+)
+def test_json_deserialization_accepts_utc_timestamptz_offsets(json_val: str, expected: datetime) -> None:
+    assert conversions.from_json(TimestamptzType(), json_val) == expected
 
 
 def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:

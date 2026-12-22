@@ -219,6 +219,26 @@ def test_map_deserialization_does_not_reserialize(monkeypatch: pytest.MonkeyPatc
     assert DeletionVector._deserialize_bitmap(_bitmap_payload()) == [BitMap([1, 3, 5])]
 
 
+def test_map_deserialization_passes_memoryview(monkeypatch: pytest.MonkeyPatch) -> None:
+    buffers: list[object] = []
+
+    class RecordingBitMap(BitMap):
+        @classmethod
+        def deserialize(cls, buff: bytes) -> BitMap:
+            buffers.append(buff)
+            return super().deserialize(buff)
+
+    monkeypatch.setattr("pyiceberg.table.deletion_vector.BitMap", RecordingBitMap)
+    bitmaps = [BitMap([1]), BitMap([2]), BitMap([3])]
+    payload = len(bitmaps).to_bytes(8, byteorder="little") + b"".join(
+        key.to_bytes(4, byteorder="little") + bitmap.serialize() for key, bitmap in enumerate(bitmaps)
+    )
+
+    assert DeletionVector._deserialize_bitmap(payload) == bitmaps
+    assert buffers
+    assert all(isinstance(buff, memoryview) for buff in buffers)
+
+
 def test_map_declared_count_exceeds_payload() -> None:
     # A truncated payload that claims a large number of bitmaps must be rejected,
     # rather than driving the deserialization loop on data that is not there.

@@ -16,6 +16,7 @@
 #  under the License.
 
 
+import builtins
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -61,11 +62,10 @@ from pyiceberg.io import (
     AWS_ROLE_SESSION_NAME,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
-    FileIO,
 )
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema, SchemaVisitor, visit
-from pyiceberg.serializers import FromInputFile, ToOutputFile
+from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
     Table,
@@ -206,7 +206,7 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
     def schema(self, schema: Schema, struct_result: str) -> str:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[str]) -> str:
+    def struct(self, struct: StructType, field_results: builtins.list[str]) -> str:
         return f"struct<{','.join(field_results)}>"
 
     def field(self, field: NestedField, field_result: str) -> str:
@@ -309,9 +309,10 @@ def _description_from_properties(properties: Properties) -> str | None:
 def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
     # "Description" is the legacy key for the Glue description, map it to "comment"
     updates = dict(updates)
-    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
-        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
-            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
     removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
     return updates, removals
 
@@ -512,10 +513,6 @@ class GlueCatalog(MetastoreCatalog):
         federated = database.get("FederatedDatabase", {})
         return federated.get("ConnectionType", "") == GLUE_CONNECTION_S3_TABLES
 
-    @staticmethod
-    def _write_metadata_no_exist_check(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
-
     def _create_table_s3tables(
         self,
         identifier: str | Identifier,
@@ -574,8 +571,7 @@ class GlueCatalog(MetastoreCatalog):
             )
 
             # Write metadata and update the Glue table with the metadata pointer.
-            # Skip the exist check before writing; S3 Tables doesn't support ListObjectsV2.
-            self._write_metadata_no_exist_check(staged_table.metadata, staged_table.io, staged_table.metadata_location)
+            self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
             table_input = _construct_table_input(
                 table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
             )
@@ -596,7 +592,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
@@ -739,11 +737,7 @@ class GlueCatalog(MetastoreCatalog):
         if current_table and updated_staged_table.metadata == current_table.metadata:
             # no changes, do nothing
             return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
-        # S3 Tables managed storage doesn't support ListObjectsV2, so skip the exist check.
-        write_metadata = (
-            self._write_metadata_no_exist_check if self._is_s3tables_database(database_name) else self._write_metadata
-        )
-        write_metadata(
+        self._write_metadata(
             metadata=updated_staged_table.metadata,
             io=updated_staged_table.io,
             metadata_path=updated_staged_table.metadata_location,
@@ -1048,6 +1042,17 @@ class GlueCatalog(MetastoreCatalog):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Union[Schema, "pa.Schema"],

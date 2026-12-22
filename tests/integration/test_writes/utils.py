@@ -15,9 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from typing import Union
 
 import pyarrow as pa
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import col, count, lit
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
@@ -67,10 +70,8 @@ def _create_table(
     partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
     schema: Union[Schema, "pa.Schema"] = TABLE_SCHEMA,
 ) -> Table:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(identifier=identifier, schema=schema, properties=properties, partition_spec=partition_spec)
 
@@ -79,3 +80,11 @@ def _create_table(
             tbl.append(d)
 
     return tbl
+
+
+def _null_counts(df: DataFrame, columns: list[str]) -> dict[str, tuple[int, int]]:
+    """Return (null, non-null) row counts per column in a single Spark query."""
+    row = df.agg(count(lit(1)), *[count(col(c)) for c in columns]).first()
+    assert row is not None
+    total, *non_nulls = row
+    return {c: (total - non_null, non_null) for c, non_null in zip(columns, non_nulls, strict=True)}
