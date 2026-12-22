@@ -798,6 +798,8 @@ def test_metrics_primitive_types() -> None:
             pa.array([datetime_to_micros(datetime.min) // 1_000 - 1, 7], pa.int64()).cast(pa.timestamp("ms")),
             (datetime_to_micros(datetime.min) - 1_000, 7_000),
         ),
+        # TIME(MILLIS) gets the same scaling
+        ("time", pa.array([1_000, 2_000], pa.time32("ms")), (1_000_000, 2_000_000)),
         # Nanoseconds, which datetime cannot hold either
         ("timestamp_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns")), (1, 1_500)),
         ("timestamptz_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns", tz="UTC")), (1, 1_500)),
