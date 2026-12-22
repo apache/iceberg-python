@@ -48,10 +48,9 @@ def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression
 
     if len(filters) == 0:
         return AlwaysFalse()
-    elif len(filters) == 1:
+    if len(filters) == 1:
         return filters[0]
-    else:
-        return Or(*filters)
+    return Or(*filters)
 
 
 def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str]) -> tuple[pa.Table, pa.Table]:
@@ -151,5 +150,4 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     # Step 5: Take rows from source table using the indices and cast to target schema
     if changed is not None and pc.any(changed).as_py():
         return source_table.take(pc.filter(source_indices, changed))
-    else:
-        return source_table.schema.empty_table()
+    return source_table.schema.empty_table()

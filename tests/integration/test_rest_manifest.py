@@ -44,18 +44,17 @@ def todict(obj: Any, spec_keys: list[str]) -> Any:
         for k, v in obj.items():
             data.append({"key": k, "value": v})
         return data
-    elif isinstance(obj, Enum):
+    if isinstance(obj, Enum):
         return obj.value
-    elif hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
+    if hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
         return [todict(v, spec_keys) for v in obj]
-    elif hasattr(obj, "__dict__"):
+    if hasattr(obj, "__dict__"):
         return {
             key: todict(value, spec_keys)
             for key, value in inspect.getmembers(obj)
             if not callable(value) and not key.startswith("_")
         }
-    else:
-        return obj
+    return obj
 
 
 @pytest.fixture()

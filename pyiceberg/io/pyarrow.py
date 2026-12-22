@@ -367,7 +367,7 @@ class PyArrowFile(InputFile, OutputFile):
         except OSError as e:
             if e.errno == 2 or "Path does not exist" in str(e):
                 raise FileNotFoundError(f"Cannot open file, does not exist: {self.location}") from e
-            elif e.errno == 13 or "AWS Error [code 15]" in str(e):
+            if e.errno == 13 or "AWS Error [code 15]" in str(e):
                 raise PermissionError(f"Cannot open file, access denied: {self.location}") from e
             raise  # pragma: no cover - If some other kind of OSError, raise the raw error
         return input_file
@@ -450,41 +450,39 @@ class PyArrowFileIO(FileIO):
             default_scheme = properties.get("DEFAULT_SCHEME", "file")
             default_netloc = properties.get("DEFAULT_NETLOC", "")
             return default_scheme, default_netloc, os.path.abspath(location)
-        elif uri.scheme in ("hdfs", "viewfs"):
+        if uri.scheme in ("hdfs", "viewfs"):
             return uri.scheme, uri.netloc, uri.path
-        elif uri.scheme in ADLS_SCHEMES and uri.username:
+        if uri.scheme in ADLS_SCHEMES and uri.username:
             # Azure locations are <container>@<account>.<host>/<path>. The account is
             # configured on the AzureFileSystem itself, which expects paths of the form
             # <container>/<path>, so only the container belongs in the path here.
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
-        elif uri.scheme == "file" and _is_local_path(uri.path[1:]):
+        if uri.scheme == "file" and _is_local_path(uri.path[1:]):
             # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
             return uri.scheme, uri.netloc, uri.path[1:]
-        else:
-            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
+        return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
     def _initialize_fs(self, scheme: str, netloc: str | None = None) -> FileSystem:
         """Initialize FileSystem for different scheme."""
         if scheme == "oss":
             return self._initialize_oss_fs()
 
-        elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
+        if scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
             return self._initialize_s3_fs(netloc)
 
-        elif scheme in {"hdfs", "viewfs"}:
+        if scheme in {"hdfs", "viewfs"}:
             return self._initialize_hdfs_fs(scheme, netloc)
 
-        elif scheme in {"gs", "gcs"}:
+        if scheme in {"gs", "gcs"}:
             return self._initialize_gcs_fs()
 
-        elif scheme in ADLS_SCHEMES:
+        if scheme in ADLS_SCHEMES:
             return self._initialize_azure_fs(netloc)
 
-        elif scheme == "file":
+        if scheme == "file":
             return self._initialize_local_fs()
 
-        else:
-            raise ValueError(f"Unrecognized filesystem type in URI: {scheme}")
+        raise ValueError(f"Unrecognized filesystem type in URI: {scheme}")
 
     def _set_tls_ca_file_path(self, client_kwargs: dict[str, Any]) -> None:
         if tls_ca_file_path := self.properties.get(S3_SSL_CA_CERT):
@@ -765,7 +763,7 @@ class PyArrowFileIO(FileIO):
         except OSError as e:
             if e.errno == 2 or "Path does not exist" in str(e):
                 raise FileNotFoundError(f"Cannot delete file, does not exist: {location}") from e
-            elif e.errno == 13 or "AWS Error [code 15]" in str(e):
+            if e.errno == 13 or "AWS Error [code 15]" in str(e):
                 raise PermissionError(f"Cannot delete file, access denied: {location}") from e
             raise  # pragma: no cover - If some other kind of OSError, raise the raw error
 
@@ -1231,12 +1229,11 @@ def _create_arrow_read_format(file_format: FileFormat, key_metadata: bytes | Non
         if key_metadata is not None:
             kwargs["decryption_properties"] = _parquet_decryption_properties(key_metadata)
         return ds.ParquetFileFormat(**kwargs)
-    elif file_format == FileFormat.ORC:
+    if file_format == FileFormat.ORC:
         # ORC doesn't support pre_buffer and buffer_size parameters
         orc_kwargs = {k: v for k, v in kwargs.items() if k not in ["pre_buffer", "buffer_size"]}
         return ds.OrcFileFormat(**orc_kwargs)
-    else:
-        raise ValueError(f"Unsupported file format: {file_format}")
+    raise ValueError(f"Unsupported file format: {file_format}")
 
 
 def _check_encryption_supported(data_file: DataFile) -> None:
@@ -1288,7 +1285,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
             file.as_py(): table.filter(pc.field("file_path") == file).column("pos")
             for file in cast(pa.DictionaryArray, table.column("file_path").chunks[0]).dictionary
         }
-    elif data_file.file_format == FileFormat.ORC:
+    if data_file.file_format == FileFormat.ORC:
         with io.new_input(data_file.file_path).open() as fi:
             delete_fragment = _create_arrow_read_format(data_file.file_format, data_file.key_metadata).make_fragment(
                 cast(IO[Any], fi)
@@ -1334,15 +1331,14 @@ def pyarrow_to_schema(
         return visit_pyarrow(
             schema, _ConvertToIceberg(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version)
         )
-    elif name_mapping is not None:
+    if name_mapping is not None:
         schema_without_ids = _pyarrow_to_schema_without_ids(
             schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
         return apply_name_mapping(schema_without_ids, name_mapping)
-    else:
-        raise ValueError(
-            "Parquet file does not have field-ids and the Iceberg table does not have 'schema.name-mapping.default' defined"
-        )
+    raise ValueError(
+        "Parquet file does not have field-ids and the Iceberg table does not have 'schema.name-mapping.default' defined"
+    )
 
 
 def _pyarrow_to_schema_without_ids(
@@ -1596,8 +1592,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     def _field_id(self, field: pa.Field) -> int:
         if (field_id := _get_field_id(field)) is not None:
             return field_id
-        else:
-            raise ValueError(f"Cannot convert {field} to Iceberg Field as field_id is empty.")
+        raise ValueError(f"Cannot convert {field} to Iceberg Field as field_id is empty.")
 
     def schema(self, schema: pa.Schema, struct_result: StructType) -> Schema:
         return Schema(*struct_result.fields)
@@ -1626,43 +1621,41 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     def primitive(self, primitive: pa.DataType) -> PrimitiveType:
         if pa.types.is_boolean(primitive):
             return BooleanType()
-        elif pa.types.is_integer(primitive):
+        if pa.types.is_integer(primitive):
             width = primitive.bit_width
             # Unsigned 32-bit integers need a long to hold every value, like Java's MessageTypeToType
             if width < 32 or (width == 32 and pa.types.is_signed_integer(primitive)):
                 return IntegerType()
-            elif width <= 64:
+            if width <= 64:
                 return LongType()
-            else:
-                # Does not exist (yet)
-                raise TypeError(f"Unsupported integer type: {primitive}")
-        elif pa.types.is_float16(primitive):
+            # Does not exist (yet)
+            raise TypeError(f"Unsupported integer type: {primitive}")
+        if pa.types.is_float16(primitive):
             # Iceberg has no half-precision float; widen to single precision (lossless)
             return FloatType()
-        elif pa.types.is_float32(primitive):
+        if pa.types.is_float32(primitive):
             return FloatType()
-        elif pa.types.is_float64(primitive):
+        if pa.types.is_float64(primitive):
             return DoubleType()
-        elif isinstance(primitive, pa.Decimal128Type):
+        if isinstance(primitive, pa.Decimal128Type):
             primitive = cast(pa.Decimal128Type, primitive)
             return DecimalType(primitive.precision, primitive.scale)
-        elif pa.types.is_string(primitive) or pa.types.is_large_string(primitive) or pa.types.is_string_view(primitive):
+        if pa.types.is_string(primitive) or pa.types.is_large_string(primitive) or pa.types.is_string_view(primitive):
             return StringType()
-        elif pa.types.is_date32(primitive):
+        if pa.types.is_date32(primitive):
             return DateType()
-        elif isinstance(primitive, pa.Time64Type):
+        if isinstance(primitive, pa.Time64Type):
             if primitive.unit == "us":
                 return TimeType()
-            elif primitive.unit == "ns":
+            if primitive.unit == "ns":
                 if self._downcast_ns_timestamp_to_us:
                     logger.warning("Iceberg does not yet support 'ns' time precision. Downcasting to 'us'.")
                     return TimeType()
-                else:
-                    raise TypeError(
-                        "Iceberg does not yet support 'ns' time precision. "
-                        "Use 'downcast-ns-timestamp-to-us-on-write' configuration property to automatically "
-                        "downcast 'ns' to 'us' on write.",
-                    )
+                raise TypeError(
+                    "Iceberg does not yet support 'ns' time precision. "
+                    "Use 'downcast-ns-timestamp-to-us-on-write' configuration property to automatically "
+                    "downcast 'ns' to 'us' on write.",
+                )
         elif pa.types.is_timestamp(primitive):
             primitive = cast(pa.TimestampType, primitive)
             if primitive.unit in ("s", "ms", "us"):
@@ -1674,7 +1667,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
                 elif self._format_version >= 3:
                     if primitive.tz in UTC_ALIASES:
                         return TimestamptzNanoType()
-                    elif primitive.tz is None:
+                    if primitive.tz is None:
                         return TimestampNanoType()
                 else:
                     raise TypeError(
@@ -1687,7 +1680,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
 
             if primitive.tz in UTC_ALIASES:
                 return TimestamptzType()
-            elif primitive.tz is None:
+            if primitive.tz is None:
                 return TimestampType()
 
         elif pa.types.is_binary(primitive) or pa.types.is_large_binary(primitive) or pa.types.is_binary_view(primitive):
@@ -1714,8 +1707,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
             edges = metadata.get("edges", "planar")
             if edges == "planar":
                 return GeometryType(crs)
-            else:
-                return GeographyType(crs, edges)
+            return GeographyType(crs, edges)
 
         raise TypeError(f"Unsupported type: {primitive}")
 
@@ -1764,7 +1756,7 @@ class _ConvertToLargeTypes(PyArrowSchemaVisitor[Any]):
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if primitive == pa.string():
             return pa.large_string()
-        elif primitive == pa.binary():
+        if primitive == pa.binary():
             return pa.large_binary()
         return primitive
 
@@ -1789,7 +1781,7 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if primitive == pa.large_string():
             return pa.string()
-        elif primitive == pa.large_binary():
+        if primitive == pa.large_binary():
             return pa.binary()
         return primitive
 
@@ -1814,7 +1806,7 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
         value_field = list_type.value_field.with_type(_keep_dictionary(list_type.value_type, element_result))
         if isinstance(list_type, pa.FixedSizeListType):
             return pa.list_(value_field, list_type.list_size)
-        elif isinstance(list_type, pa.LargeListType):
+        if isinstance(list_type, pa.LargeListType):
             return pa.large_list(value_field)
         return pa.list_(value_field)
 
@@ -1829,7 +1821,7 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if pa.types.is_string_view(primitive):
             return pa.large_string()
-        elif pa.types.is_binary_view(primitive):
+        if pa.types.is_binary_view(primitive):
             return pa.large_binary()
         return primitive
 
@@ -2165,11 +2157,9 @@ class ArrowScan:
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
-        result = pa.concat_tables(
+        return pa.concat_tables(
             (pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)), promote_options="permissive"
         )
-
-        return result
 
     def to_record_batches(self, tasks: Iterable[FileScanTask]) -> Iterator[pa.RecordBatch]:
         """Scan the Iceberg table and return an Iterator[pa.RecordBatch].
@@ -2326,10 +2316,10 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
                             return values.cast(target_type, safe=False)
-                        elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
+                        if target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
-                elif field.field_type == TimestamptzType():
+                if field.field_type == TimestamptzType():
                     if (
                         pa.types.is_timestamp(target_type)
                         and target_type.tz == "UTC"
@@ -2339,10 +2329,10 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
                             return values.cast(target_type, safe=False)
-                        elif target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
+                        if target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
-                elif field.field_type == TimestamptzNanoType():
+                if field.field_type == TimestamptzNanoType():
                     # Writers label UTC differently (e.g. "+00:00"); relabel so files can be concatenated
                     if (
                         pa.types.is_timestamp(target_type)
@@ -2353,7 +2343,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
-                elif field.field_type == TimeType():
+                if field.field_type == TimeType():
                     # Downcasting of nanoseconds to microseconds
                     if (
                         pa.types.is_time(target_type)
@@ -2364,7 +2354,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         return values.cast(target_type, safe=False)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
-                elif isinstance(field.field_type, (IntegerType, LongType)):
+                if isinstance(field.field_type, (IntegerType, LongType)):
                     # Cast smaller integer types to target type for cross-platform compatibility
                     # Only allow widening conversions (smaller bit width to larger)
                     # Narrowing conversions fall through to promote() handling below
@@ -2476,8 +2466,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
             value_array = self._cast_if_needed(list_type.element_field, value_array)
             arrow_field = list_initializer(self._construct_field(list_type.element_field, value_array.type))
             return list_array.cast(arrow_field)
-        else:
-            return None
+        return None
 
     def map(
         self, map_type: MapType, map_array: pa.Array | None, key_result: pa.Array | None, value_result: pa.Array | None
@@ -2503,10 +2492,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     map_array.offset,
                     [entries],
                 )
-            else:
-                return map_array.cast(arrow_field)
-        else:
-            return None
+            return map_array.cast(arrow_field)
+        return None
 
     def primitive(self, _: PrimitiveType, array: pa.Array | None) -> pa.Array | None:
         return array
@@ -2531,12 +2518,11 @@ class ArrowAccessor(PartnerAccessor[pa.Array]):
 
             if isinstance(partner_struct, pa.StructArray):
                 return partner_struct.field(name)
-            elif isinstance(partner_struct, pa.Table):
+            if isinstance(partner_struct, pa.Table):
                 return partner_struct.column(name).combine_chunks()
-            elif isinstance(partner_struct, pa.RecordBatch):
+            if isinstance(partner_struct, pa.RecordBatch):
                 return partner_struct.column(name)
-            else:
-                raise ValueError(f"Cannot find {name} in expected partner_struct type {type(partner_struct)}")
+            raise ValueError(f"Cannot find {name} in expected partner_struct type {type(partner_struct)}")
 
         return None
 
@@ -2701,15 +2687,14 @@ class StatsAggregator:
                 raise ValueError("Expected the current_max to be a string")
             s_result = truncate_upper_bound_text_string(self.current_max, self.trunc_length)
             return self.serialize(s_result) if s_result is not None else None
-        elif self.primitive_type == BinaryType():
+        if self.primitive_type == BinaryType():
             if not isinstance(self.current_max, bytes):
                 raise ValueError("Expected the current_max to be bytes")
             b_result = truncate_upper_bound_binary_string(self.current_max, self.trunc_length)
             return self.serialize(b_result) if b_result is not None else None
-        else:
-            if self.trunc_length is not None:
-                raise ValueError(f"{self.primitive_type} cannot be truncated")
-            return self.serialize(self.current_max)
+        if self.trunc_length is not None:
+            raise ValueError(f"{self.primitive_type} cannot be truncated")
+        return self.serialize(self.current_max)
 
 
 DEFAULT_TRUNCATION_LENGTH = 16
@@ -2738,16 +2723,14 @@ def match_metrics_mode(mode: str) -> MetricsMode:
             if length < 1:
                 raise ValueError("Truncation length must be larger than 0")
             return MetricsMode(MetricModeTypes.TRUNCATE, int(m[1]))
-        else:
-            raise ValueError(f"Malformed truncate: {mode}")
-    elif sanitized_mode == "none":
+        raise ValueError(f"Malformed truncate: {mode}")
+    if sanitized_mode == "none":
         return MetricsMode(MetricModeTypes.NONE)
-    elif sanitized_mode == "counts":
+    if sanitized_mode == "counts":
         return MetricsMode(MetricModeTypes.COUNTS)
-    elif sanitized_mode == "full":
+    if sanitized_mode == "full":
         return MetricsMode(MetricModeTypes.FULL)
-    else:
-        raise ValueError(f"Unsupported metrics mode: {mode}")
+    raise ValueError(f"Unsupported metrics mode: {mode}")
 
 
 class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
@@ -2770,7 +2753,7 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
 
     def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
         struct_result()
-        return None
+        return
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], None]]) -> None:
         for field in struct.fields:
@@ -2782,17 +2765,17 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             if not self._should_continue():
                 break
             field_result()
-        return None
+        return
 
     def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
         field_result()
-        return None
+        return
 
     def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
             self.field_ids.add(list_type.element_id)
         element_result()
-        return None
+        return
 
     def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
@@ -2801,7 +2784,7 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             self.field_ids.add(map_type.value_id)
         key_result()
         value_result()
-        return None
+        return
 
     def primitive(self, primitive: PrimitiveType) -> None:
         return None
@@ -3483,14 +3466,13 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
     avg_row_size_bytes = tbl.nbytes / tbl.num_rows
     target_rows_per_file = max(1, int(target_file_size / avg_row_size_bytes))
     batches = tbl.to_batches(max_chunksize=target_rows_per_file)
-    bin_packed_record_batches = PackingIterator(
+    return PackingIterator(
         items=batches,
         target_weight=target_file_size,
         lookback=len(batches),  # ignore lookback
         weight_func=lambda x: x.nbytes,
         largest_bin_first=False,
     )
-    return bin_packed_record_batches
 
 
 def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size: int) -> Iterator[list[pa.RecordBatch]]:
@@ -3654,7 +3636,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
                 for pos, field in enumerate(partition_spec.fields)
             ]
         )
-    data_file = DataFile.from_args(
+    return DataFile.from_args(
         content=DataFileContent.DATA,
         file_path=file_path,
         file_format=FileFormat.PARQUET,
@@ -3666,8 +3648,6 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         key_metadata=None,
         **statistics.to_serialized_dict(),
     )
-
-    return data_file
 
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
@@ -3895,9 +3875,9 @@ def _partition_value_filter(partition_field_name: str, value: Any) -> pc.Express
     """Build a filter that selects the rows of one partition value, where null and NaN never compare equal."""
     if value is None:
         return pc.field(partition_field_name).is_null()
-    elif isinstance(value, float) and math.isnan(value):
+    if isinstance(value, float) and math.isnan(value):
         return cast(pc.Expression, pc.is_nan(pc.field(partition_field_name)))
-    elif isinstance(value, float) and value == 0.0:
+    if isinstance(value, float) and value == 0.0:
         # -0.0 and 0.0 are separate partitions but compare equal, so also match the sign (1 / -0.0 is -inf)
         field = pc.field(partition_field_name)
         return (field == value) & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))

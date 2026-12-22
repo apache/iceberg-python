@@ -158,14 +158,13 @@ def todict(obj: Any) -> Any:
         for k, v in obj.items():
             data.append({"key": k, "value": v})
         return data
-    elif isinstance(obj, Enum):
+    if isinstance(obj, Enum):
         return obj.value
-    elif hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
+    if hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
         return [todict(v) for v in obj]
-    elif isinstance(obj, Record):
+    if isinstance(obj, Record):
         return {key: todict(value) for key, value in inspect.getmembers(obj) if not callable(value) and not key.startswith("_")}
-    else:
-        return obj
+    return obj
 
 
 def test_write_manifest_entry_with_iceberg_read_with_fastavro_v1() -> None:

@@ -203,6 +203,7 @@ select = [
     "PERF", # Perflint
     "FURB", # refurb
     "SIM", # flake8-simplify
+    "RET", # flake8-return
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger

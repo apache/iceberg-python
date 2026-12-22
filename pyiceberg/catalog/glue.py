@@ -350,7 +350,7 @@ def _construct_database_input(database_name: str, properties: Properties) -> "Da
     for k, v in properties.items():
         if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
             continue
-        elif k == LOCATION:
+        if k == LOCATION:
             database_input["LocationUri"] = v
         else:
             parameters[k] = v
@@ -920,10 +920,7 @@ class GlueCatalog(MetastoreCatalog):
             first_table = table_list[0]
             if self.__is_iceberg_table(first_table):
                 raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains Iceberg tables")
-            else:
-                raise NamespaceNotEmptyError(
-                    f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables"
-                )
+            raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables")
         self.glue.delete_database(Name=database_name)
 
     @override

@@ -504,8 +504,7 @@ def load_file_io(properties: Properties = EMPTY_DICT, location: str | None = Non
         if file_io := _import_file_io(io_impl, properties):
             logger.info("Loaded FileIO: %s", io_impl)
             return file_io
-        else:
-            raise ValueError(f"Could not initialize FileIO: {io_impl}")
+        raise ValueError(f"Could not initialize FileIO: {io_impl}")
 
     # Check the table location
     if location and (file_io := _infer_file_io_from_scheme(location, properties)):

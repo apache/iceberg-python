@@ -1401,10 +1401,9 @@ def write_manifest(
 ) -> ManifestWriter:
     if format_version == 1:
         return ManifestWriterV1(spec, schema, output_file, snapshot_id, avro_compression)
-    elif format_version == 2:
+    if format_version == 2:
         return ManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
-    else:
-        raise ValueError(f"Cannot write manifest for table version: {format_version}")
+    raise ValueError(f"Cannot write manifest for table version: {format_version}")
 
 
 class ManifestListWriter(ABC):
@@ -1536,9 +1535,8 @@ def write_manifest_list(
 ) -> ManifestListWriter:
     if format_version == 1:
         return ManifestListWriterV1(output_file, snapshot_id, parent_snapshot_id, avro_compression)
-    elif format_version == 2:
+    if format_version == 2:
         if sequence_number is None:
             raise ValueError(f"Sequence-number is required for V2 tables: {sequence_number}")
         return ManifestListWriterV2(output_file, snapshot_id, parent_snapshot_id, sequence_number, avro_compression)
-    else:
-        raise ValueError(f"Cannot write manifest list for table version: {format_version}")
+    raise ValueError(f"Cannot write manifest list for table version: {format_version}")

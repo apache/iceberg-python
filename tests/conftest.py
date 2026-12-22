@@ -2378,8 +2378,7 @@ def moto_server() -> Generator["ThreadedMotoServer", None, None]:
 @pytest.fixture(scope="session")
 def moto_endpoint_url(moto_server: "ThreadedMotoServer") -> str:
     host, port = moto_server.get_host_and_port()
-    _url = f"http://{host}:{port}"
-    return _url
+    return f"http://{host}:{port}"
 
 
 @pytest.fixture(name="_s3", scope="function")
@@ -2405,8 +2404,7 @@ def fixture_dynamodb(_aws_credentials: None) -> Generator[boto3.client, None, No
 
 @pytest.fixture(scope="session")
 def empty_home_dir_path(tmp_path_factory: pytest.TempPathFactory) -> str:
-    home_path = str(tmp_path_factory.mktemp("home"))
-    return home_path
+    return str(tmp_path_factory.mktemp("home"))
 
 
 RANDOM_LENGTH = 8  # Keep short to stay within Windows MAX_PATH (260 chars)
@@ -2839,9 +2837,7 @@ def spark() -> "SparkSession":
     from pyspark.sql import SparkSession
 
     # Create SparkSession against the remote Spark Connect server
-    spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
-
-    return spark
+    return SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 
 
 TEST_DATA_WITH_NULL = {

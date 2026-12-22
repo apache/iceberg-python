@@ -456,7 +456,7 @@ class FsspecInputFile(InputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
@@ -503,7 +503,7 @@ class FsspecOutputFile(OutputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
