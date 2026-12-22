@@ -443,9 +443,8 @@ def test_compute_partition_statistics_without_entries(catalog: Catalog) -> None:
     table = _create_category_table(catalog, "default.test_compute_partition_statistics_empty")
     # Neither a table without snapshots nor a snapshot without manifest entries has statistics to write
     assert table.maintenance.compute_partition_statistics() is None
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().fast_append():
-            pass
+    with table.transaction() as transaction, transaction.update_snapshot().fast_append():
+        pass
     assert table.current_snapshot() is not None
     assert table.maintenance.compute_partition_statistics() is None
     assert table.metadata.partition_statistics == []
