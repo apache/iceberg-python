@@ -3222,6 +3222,7 @@ def _create_sql_catalog(name: str, warehouse: Path) -> Catalog:
         name,
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
+        **{"jdbc.strict-mode": "true"},
     )
     catalog.create_tables()
     return catalog
@@ -3233,6 +3234,7 @@ def _create_sql_without_rowcount_catalog(name: str, warehouse: Path) -> Catalog:
     props = {
         "uri": "sqlite:///:memory:",
         "warehouse": f"file://{warehouse}",
+        "jdbc.strict-mode": "true",
     }
     catalog = SqlCatalog(name, **props)
     catalog.engine.dialect.supports_sane_rowcount = False
