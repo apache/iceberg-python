@@ -1372,17 +1372,10 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], IcebergType]]) -> StructType:
         new_ids = [self._get_and_increment(field.field_id) for field in struct.fields]
-        new_fields = []
-        for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True):
-            new_fields.append(
-                NestedField(
-                    field_id=field_id,
-                    name=field.name,
-                    field_type=field_type(),
-                    required=field.required,
-                    doc=field.doc,
-                )
-            )
+        new_fields = [
+            field.model_copy(update={"field_id": field_id, "field_type": field_type()})
+            for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True)
+        ]
         return StructType(*new_fields)
 
     def field(self, field: NestedField, field_result: Callable[[], IcebergType]) -> IcebergType:

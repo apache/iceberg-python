@@ -28,6 +28,7 @@ from pyiceberg.schema import (
     Accessor,
     Schema,
     _check_schema_compatible,
+    assign_fresh_schema_ids,
     build_position_accessors,
     index_by_id,
     index_by_name,
@@ -83,6 +84,16 @@ TEST_PRIMITIVE_TYPES = [
     FixedType(20),
     UUIDType(),
 ]
+
+
+def test_assign_fresh_schema_ids_preserves_defaults() -> None:
+    schema = Schema(NestedField(42, "retries", IntegerType(), initial_default=1, write_default=0))
+
+    field = assign_fresh_schema_ids(schema).find_field(1)
+
+    assert field.initial_default == 1
+    assert field.initial_default_value == 1
+    assert field.write_default == 0
 
 
 def test_schema_str(table_schema_simple: Schema) -> None:
