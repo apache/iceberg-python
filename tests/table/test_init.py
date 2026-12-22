@@ -477,6 +477,42 @@ def test_case_sensitive_and_unambiguous_operations_are_unchanged(catalog: Catalo
     assert unambiguous.scan().to_arrow()["ID"].to_pylist() == [6]
 
 
+def test_append_arrow_table_with_duplicate_field_ids_raises(catalog: Catalog) -> None:
+    """Two Arrow columns sharing one PARQUET:field_id must not append as one column."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "full_name", StringType(), required=False),
+        NestedField(2, "other", StringType(), required=False),
+    )
+    table = catalog.create_table("default.duplicate_field_ids", schema=schema)
+    arrow_schema = pa.schema(
+        [
+            pa.field("full_name", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("other", pa.string(), metadata={"PARQUET:field_id": "1"}),
+        ]
+    )
+    df = pa.Table.from_arrays([pa.array(["a"]), pa.array(["z"])], schema=arrow_schema)
+
+    with pytest.raises(ValueError, match="multiple fields for id 1: full_name and other"):
+        table.append(df)
+
+    # An extra column must not turn this into a more-columns error either
+    arrow_schema_with_extra = pa.schema(
+        [
+            pa.field("full_name", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("other", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("extra", pa.string(), metadata={"PARQUET:field_id": "3"}),
+        ]
+    )
+    df_with_extra = pa.Table.from_arrays([pa.array(["a"]), pa.array(["z"]), pa.array(["e"])], schema=arrow_schema_with_extra)
+    with pytest.raises(ValueError, match="multiple fields for id 1: full_name and other"):
+        table.append(df_with_extra)
+
+    assert table.scan().to_arrow().num_rows == 0
+
+
 def test_table_scan_projection_unknown_column(table_v2: Table) -> None:
     scan = table_v2.scan()
 
