@@ -1896,6 +1896,7 @@ def test_delete_and_overwrite_filter_with_nan(catalog: Catalog) -> None:
         "x == 1.0": [1, 3, 4],
         "x > 1.0": [1, 2, 3],
         "NOT (x > 1.0)": [1, 3, 4],  # rewritten to x <= 1.0
+        "NOT (x > 1.0) OR y == 2.0": [3, 4],
         "x IS NAN AND y == 2.0": [2, 3, 4],
     }
     for i, (row_filter, expected) in enumerate(filters.items()):
