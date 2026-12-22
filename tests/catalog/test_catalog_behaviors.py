@@ -1348,9 +1348,8 @@ def test_union_by_name_promotes_int_column_to_long_for_uint32(catalog: Catalog) 
     assert table.scan().to_arrow().to_pylist() == [{"n": 2**32 - 1, "ns": [2**32 - 1], "m": None}]
 
     # A map key cannot be promoted, so uint32 keys have to be cast to int32 before a write
-    with pytest.raises(ValueError, match="Cannot update map keys"):
-        with table.update_schema() as update:
-            update.union_by_name(pa.schema([("m", pa.map_(pa.uint32(), pa.string()))]))
+    with pytest.raises(ValueError, match="Cannot update map keys"), table.update_schema() as update:
+        update.union_by_name(pa.schema([("m", pa.map_(pa.uint32(), pa.string()))]))
 
 
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
