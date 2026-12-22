@@ -18,16 +18,19 @@
 import base64
 import importlib
 import logging
+import platform
 import threading
 import time
 from abc import ABC, abstractmethod
 from functools import cached_property
 from typing import Any, ClassVar
 
-import requests
 from requests import HTTPError, PreparedRequest, Session
+from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
 from requests.auth import AuthBase
+from urllib3.util.retry import Retry
 
+from pyiceberg import __version__
 from pyiceberg.catalog.rest.response import TokenResponse, _handle_non_200_response
 from pyiceberg.exceptions import OAuthError
 from pyiceberg.utils.transient import _TransientStateMixin
@@ -35,7 +38,13 @@ from pyiceberg.utils.transient import _TransientStateMixin
 AUTH_MANAGER = "auth.manager"
 
 COLON = ":"
+_OAUTH_RETRY_STATUS_FORCELIST = (429, 500, 502, 503, 504)
 logger = logging.getLogger(__name__)
+
+
+def _user_agent() -> str:
+    """Return the User-Agent recommended by the REST catalog spec."""
+    return f"pyiceberg/{__version__} ({platform.python_implementation().lower()} {platform.python_version()})"
 
 
 class AuthManager(ABC):
@@ -48,6 +57,9 @@ class AuthManager(ABC):
     @abstractmethod
     def auth_header(self) -> str | None:
         """Return the Authorization header value, or None if not applicable."""
+
+    def close(self) -> None:  # noqa: B027
+        """Release any resources held by the auth manager."""
 
 
 class NoopAuthManager(AuthManager):
@@ -141,13 +153,17 @@ class OAuth2TokenProvider(_TransientStateMixin):
     expires_in: int | None
     verify: str | bool | None
     cert: str | tuple[str, str] | None
+    timeout: float | tuple[float, float] | None
+    max_retries: int | None
+    backoff_factor: float | None
 
     _token: str | None
     _expires_at: float
     _lock: threading.Lock
+    _session: Session | None
 
     # The token expiry is based on time.monotonic(), which is only meaningful within one process.
-    _transient_attrs = ("_token", "_expires_at", "_lock")
+    _transient_attrs = ("_token", "_expires_at", "_lock", "_session")
 
     def __init__(
         self,
@@ -159,7 +175,21 @@ class OAuth2TokenProvider(_TransientStateMixin):
         expires_in: int | None = None,
         verify: str | bool | None = True,
         cert: str | tuple[str, str] | None = None,
+        timeout: float | tuple[float, float] | None = None,
+        max_retries: int | None = None,
+        backoff_factor: float | None = None,
     ):
+        if timeout is not None:
+            if isinstance(timeout, tuple):
+                if any(t <= 0 for t in timeout):
+                    raise ValueError(f"`timeout` values must be positive, got: {timeout}")
+            elif timeout <= 0:
+                raise ValueError(f"`timeout` must be a positive number, got: {timeout}")
+        if max_retries is not None and max_retries < 0:
+            raise ValueError(f"`max_retries` must be non-negative, got: {max_retries}")
+        if backoff_factor is not None and backoff_factor < 0:
+            raise ValueError(f"`backoff_factor` must be non-negative, got: {backoff_factor}")
+
         self.client_id = client_id
         self.client_secret = client_secret
         self.token_url = token_url
@@ -168,12 +198,45 @@ class OAuth2TokenProvider(_TransientStateMixin):
         self.expires_in = expires_in
         self.verify = verify
         self.cert = cert
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.backoff_factor = backoff_factor
         self._init_transient()
 
     def _init_transient(self) -> None:
         self._token = None
         self._expires_at = 0
         self._lock = threading.Lock()
+        self._session = None
+
+    def _get_session(self) -> Session:
+        if self._session is None:
+            session = Session()
+            if self.verify is not None:
+                session.verify = self.verify
+            if self.cert is not None:
+                session.cert = self.cert
+            session.headers["User-Agent"] = _user_agent()
+            if self.max_retries is not None or self.backoff_factor is not None:
+                retry = Retry(
+                    total=self.max_retries if self.max_retries is not None else DEFAULT_RETRIES,
+                    backoff_factor=self.backoff_factor if self.backoff_factor is not None else 0.0,
+                    status_forcelist=list(_OAUTH_RETRY_STATUS_FORCELIST),
+                    allowed_methods=frozenset({"POST"}),
+                    raise_on_status=False,
+                )
+                adapter = HTTPAdapter(max_retries=retry)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+            self._session = session
+        return self._session
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if one has been created."""
+        with self._lock:
+            if self._session is not None:
+                self._session.close()
+                self._session = None
 
     @cached_property
     def _client_secret_header(self) -> str:
@@ -187,12 +250,13 @@ class OAuth2TokenProvider(_TransientStateMixin):
         if self.scope:
             data["scope"] = self.scope
 
-        response = requests.post(
+        response = self._get_session().post(
             self.token_url,
             data=data,
             headers={"Authorization": self._client_secret_header},
             verify=self.verify,
             cert=self.cert,
+            timeout=self.timeout,
         )
         response.raise_for_status()
         result = response.json()
@@ -226,18 +290,32 @@ class OAuth2AuthManager(AuthManager):
         scope: str | None = None,
         refresh_margin: int = 60,
         expires_in: int | None = None,
+        verify: str | bool | None = True,
+        cert: str | tuple[str, str] | None = None,
+        timeout: float | tuple[float, float] | None = None,
+        max_retries: int | None = None,
+        backoff_factor: float | None = None,
     ):
         self.token_provider = OAuth2TokenProvider(
-            client_id,
-            client_secret,
-            token_url,
-            scope,
-            refresh_margin,
-            expires_in,
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=token_url,
+            scope=scope,
+            refresh_margin=refresh_margin,
+            expires_in=expires_in,
+            verify=verify,
+            cert=cert,
+            timeout=timeout,
+            max_retries=max_retries,
+            backoff_factor=backoff_factor,
         )
 
     def auth_header(self) -> str:
         return f"Bearer {self.token_provider.get_token()}"
+
+    def close(self) -> None:
+        """Close the token provider's HTTP session."""
+        self.token_provider.close()
 
 
 class GoogleAuthManager(AuthManager):

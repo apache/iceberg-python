@@ -48,7 +48,6 @@ from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     AuthManagerFactory,
     LegacyOAuth2AuthManager,
-    OAuth2AuthManager,
 )
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
@@ -706,11 +705,21 @@ class RestCatalog(Catalog):
             if auth_type != CUSTOM and auth_impl:
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
+            if auth_type == "oauth2":
+                auth_type_config = dict(auth_type_config)
+                auth_type_config.setdefault("verify", session.verify)
+                auth_type_config.setdefault("cert", session.cert)
+                if connection_adapter is not None:
+                    if connection_adapter._timeout:
+                        auth_type_config.setdefault("timeout", connection_adapter._timeout)
+                    if REST_CLIENT_MAX_RETRIES in self.properties:
+                        auth_type_config.setdefault("max_retries", property_as_int(self.properties, REST_CLIENT_MAX_RETRIES))
+                    if REST_CLIENT_RETRY_BACKOFF_FACTOR in self.properties:
+                        auth_type_config.setdefault(
+                            "backoff_factor", property_as_float(self.properties, REST_CLIENT_RETRY_BACKOFF_FACTOR)
+                        )
+
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
-            if isinstance(self._auth_manager, OAuth2AuthManager):
-                # The token request is not sent through the session, so it needs the SSL settings explicitly
-                self._auth_manager.token_provider.verify = session.verify
-                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -1155,8 +1164,13 @@ class RestCatalog(Catalog):
         if warehouse_location := self.properties.get(WAREHOUSE_LOCATION):
             params[WAREHOUSE_LOCATION] = warehouse_location
 
-        with self._create_session() as session:
-            response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        try:
+            with self._create_session() as session:
+                response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        finally:
+            if self._auth_manager is not None:
+                self._auth_manager.close()
+                self._auth_manager = None
         try:
             response.raise_for_status()
         except HTTPError as exc:
@@ -2123,3 +2137,5 @@ class RestCatalog(Catalog):
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
         self._session.close()
+        if self._auth_manager is not None:
+            self._auth_manager.close()
