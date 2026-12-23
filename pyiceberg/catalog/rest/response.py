@@ -18,7 +18,7 @@ from http import HTTPStatus
 from json import JSONDecodeError
 from typing import Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 from requests import HTTPError
 
 from pyiceberg.exceptions import (
@@ -42,6 +42,14 @@ class TokenResponse(IcebergBaseModel):
     issued_token_type: str | None = Field(default=None)
     refresh_token: str | None = Field(default=None)
     scope: str | None = Field(default=None)
+
+    @field_validator("token_type")
+    @classmethod
+    def validate_token_type(cls, value: str) -> str:
+        # Mirror Java's OAuthTokenResponse.validate() and RFC 6749 section 7.1 (case-insensitive token_type).
+        if value.lower() not in {"bearer", "n_a"}:
+            raise ValueError(f'Unsupported token type: {value} (must be "bearer" or "N_A")')
+        return value
 
 
 class ErrorResponseMessage(IcebergBaseModel):
@@ -103,7 +111,13 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
         exception = RESTError
 
     try:
-        if exception == OAuthError:
+        if not exc.response.text:
+            try:
+                phrase = HTTPStatus(code).phrase
+            except ValueError:
+                phrase = exc.response.reason or f"HTTP {code}"
+            response = f"{exception.__name__}: RestError: {phrase}"
+        elif exception == OAuthError:
             # The OAuthErrorResponse has a different format
             error = OAuthErrorResponse.model_validate_json(exc.response.text)
             response = str(error.error)
@@ -111,12 +125,6 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
                 response += f": {description}"
             if uri := error.error_uri:
                 response += f" ({uri})"
-        elif not exc.response.text:
-            try:
-                phrase = HTTPStatus(code).phrase
-            except ValueError:
-                phrase = exc.response.reason or f"HTTP {code}"
-            response = f"{exception.__name__}: RestError: {phrase}"
         else:
             error = ErrorResponse.model_validate_json(exc.response.text).error
             response = f"{error.type}: {error.message}"

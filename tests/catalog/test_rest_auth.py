@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
+from pydantic import ValidationError
 from requests_mock import Mocker
 
 from pyiceberg.catalog.rest import (
@@ -44,6 +45,7 @@ from pyiceberg.catalog.rest.auth import (
     OAuth2AuthManager,
     OAuth2TokenProvider,
 )
+from pyiceberg.exceptions import ForbiddenError, OAuthError, ServerError, ServiceUnavailableError
 from tests.catalog.test_rest import _local_rest_server_503_then_200
 
 TEST_URI = "https://iceberg-test-catalog/"
@@ -335,7 +337,7 @@ def test_entra_auth_manager_token_failure(mock_default_cred: MagicMock, rest_moc
 
 def test_oauth2_token_provider_uses_ssl_settings(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
-    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    requests_mock.post(token_url, json={"access_token": "token", "token_type": "Bearer", "expires_in": 3600})
     provider = OAuth2TokenProvider(
         client_id="client", client_secret="secret", token_url=token_url, verify="/ca.pem", cert=("/cert.pem", "/key.pem")
     )
@@ -349,7 +351,7 @@ def test_oauth2_token_provider_uses_ssl_settings(requests_mock: Mocker) -> None:
 def test_rest_catalog_passes_ssl_settings_to_oauth2_token_request(rest_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
     rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
-    rest_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    rest_mock.post(token_url, json={"access_token": "token", "token_type": "Bearer", "expires_in": 3600})
     catalog = RestCatalog(
         "rest",
         uri=TEST_URI,
@@ -367,7 +369,10 @@ def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
     requests_mock.post(
         token_url,
-        [{"json": {"access_token": "first", "expires_in": 3600}}, {"json": {"access_token": "second", "expires_in": 3600}}],
+        [
+            {"json": {"access_token": "first", "token_type": "Bearer", "expires_in": 3600}},
+            {"json": {"access_token": "second", "token_type": "Bearer", "expires_in": 3600}},
+        ],
     )
     session = requests.Session()
     session.verify = "/ca.pem"
@@ -395,7 +400,7 @@ def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:
 
 def test_oauth2_auth_manager_uses_provided_session_and_closes(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
-    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    requests_mock.post(token_url, json={"access_token": "token", "token_type": "Bearer", "expires_in": 3600})
     session = requests.Session()
     session.verify = "/ca.pem"
     session.cert = ("/cert.pem", "/key.pem")
@@ -455,11 +460,11 @@ def test_rest_catalog_oauth2_session_retries_matching_java() -> None:
 
 def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> None:
     # Unkeyed POST must not retry on bare 503 (without Retry-After) or 500, matching Java.
-    for status_code in (500, 503):
+    for status_code, expected_error in ((500, ServerError), (503, ServiceUnavailableError)):
         with _local_rest_server_503_then_200(token_failures=1, token_failure_status=status_code) as server:
             uri = f"http://127.0.0.1:{server['port']}/"
             oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
-            with pytest.raises(requests.HTTPError):
+            with pytest.raises(expected_error):
                 RestCatalog(
                     "rest",
                     **{
@@ -470,6 +475,79 @@ def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> Non
                     },
                 )
             assert server["token_calls"] == 1
+
+
+def test_oauth2_token_provider_validates_token_response(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+
+    for token_type in ("Bearer", "bearer", "N_A"):
+        requests_mock.post(token_url, json={"access_token": "tok", "token_type": token_type, "expires_in": 3600})
+        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+        assert provider.get_token() == "tok"
+
+    # Client-configured expires_in is used when omitted or null, while expires_in=0 is honored as-is.
+    for body in (
+        {"access_token": "tok", "token_type": "Bearer"},
+        {"access_token": "tok", "token_type": "Bearer", "expires_in": None},
+    ):
+        requests_mock.post(token_url, json=body)
+        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url, expires_in=120)
+        assert provider.get_token() == "tok"
+
+    requests_mock.post(
+        token_url,
+        [
+            {"json": {"access_token": "first", "token_type": "Bearer", "expires_in": 0}},
+            {"json": {"access_token": "second", "token_type": "Bearer", "expires_in": 3600}},
+        ],
+    )
+    provider = OAuth2TokenProvider(
+        client_id="client", client_secret="secret", token_url=token_url, expires_in=3600, refresh_margin=0
+    )
+    assert provider.get_token() == "first"
+    assert provider.get_token() == "second"
+
+    for bad_body in (
+        {"token_type": "Bearer", "expires_in": 3600},
+        {"access_token": "tok", "expires_in": 3600},
+        {"access_token": "tok", "token_type": "mac", "expires_in": 3600},
+    ):
+        requests_mock.post(token_url, json=bad_body)
+        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+        with pytest.raises(ValidationError):
+            provider.get_token()
+
+    requests_mock.post(token_url, text="not-json")
+    provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+    with pytest.raises(ValidationError):
+        provider.get_token()
+
+
+def test_oauth2_token_provider_maps_error_responses(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+
+    for status_code, body, expected_error, expected_match in (
+        (
+            400,
+            json.dumps({"error": "invalid_scope", "error_description": "Unknown scope", "error_uri": "https://example.com/help"}),
+            OAuthError,
+            r"invalid_scope: Unknown scope \(https://example.com/help\)",
+        ),
+        (
+            401,
+            json.dumps({"error": "invalid_client", "error_description": "Bad credentials"}),
+            OAuthError,
+            "invalid_client: Bad credentials",
+        ),
+        (401, "", OAuthError, "OAuthError: RestError: Unauthorized"),
+        (403, "", ForbiddenError, "ForbiddenError: RestError: Forbidden"),
+        (500, "", ServerError, "ServerError: RestError: Internal Server Error"),
+        (503, "", ServiceUnavailableError, "ServiceUnavailableError: RestError: Service Unavailable"),
+    ):
+        requests_mock.post(token_url, text=body, status_code=status_code)
+        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+        with pytest.raises(expected_error, match=expected_match):
+            provider.get_token()
 
 
 class _AuthHeaderOnlyManager:

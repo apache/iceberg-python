@@ -18,9 +18,10 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 from requests import HTTPError, Response
 
-from pyiceberg.catalog.rest.response import _handle_non_200_response
+from pyiceberg.catalog.rest.response import TokenResponse, _handle_non_200_response
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     BadRequestError,
@@ -154,3 +155,21 @@ def test_none_response_raises_value_error() -> None:
 
     with pytest.raises(ValueError, match="Did not receive a response"):
         _handle_non_200_response(exc, {})
+
+
+def test_oauth_error_empty_body() -> None:
+    exc = _make_http_error(401, body="", reason="Unauthorized")
+
+    with pytest.raises(OAuthError, match="OAuthError: RestError: Unauthorized"):
+        _handle_non_200_response(exc, {401: OAuthError})
+
+
+def test_token_response_validates_token_type() -> None:
+    for token_type in ("Bearer", "bearer", "BEARER", "N_A", "n_a"):
+        parsed = TokenResponse.model_validate_json(json.dumps({"access_token": "tok", "token_type": token_type}))
+        assert parsed.access_token == "tok"
+        assert parsed.token_type == token_type
+
+    for bad_token_type in ("mac", "Basic", ""):
+        with pytest.raises(ValidationError, match="Unsupported token type"):
+            TokenResponse.model_validate_json(json.dumps({"access_token": "tok", "token_type": bad_token_type}))

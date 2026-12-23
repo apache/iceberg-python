@@ -217,16 +217,19 @@ class OAuth2TokenProvider(_TransientStateMixin):
             # Pass verify explicitly so REQUESTS_CA_BUNDLE cannot override a configured session.verify (psf/requests#3829).
             verify=session.verify,
         )
-        response.raise_for_status()
-        result = response.json()
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            _handle_non_200_response(exc, {400: OAuthError, 401: OAuthError})
 
-        self._token = result["access_token"]
-        expires_in = result.get("expires_in", self.expires_in)
+        token_response = TokenResponse.model_validate_json(response.text)
+        expires_in = token_response.expires_in if token_response.expires_in is not None else self.expires_in
         if expires_in is None:
             raise ValueError(
                 "The expiration time of the Token must be provided by the Server in the Access Token Response "
                 "in `expires_in` field, or by the PyIceberg Client."
             )
+        self._token = token_response.access_token
         self._expires_at = time.monotonic() + expires_in - self.refresh_margin
 
     def get_token(self) -> str:

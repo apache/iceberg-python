@@ -35,7 +35,7 @@ import pytest
 from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
-from requests.exceptions import ConnectionError, HTTPError
+from requests.exceptions import ConnectionError
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from requests_mock import Mocker
 
@@ -3124,7 +3124,7 @@ def _local_rest_server_503_then_200(
     if idempotency_key_lifetime is not None:
         config["idempotency-key-lifetime"] = idempotency_key_lifetime
     config_body = json.dumps(config).encode()
-    token_body = json.dumps({"access_token": "retried_token", "expires_in": 3600}).encode()
+    token_body = json.dumps({"access_token": "retried_token", "token_type": "Bearer", "expires_in": 3600}).encode()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -3750,7 +3750,7 @@ def test_rest_catalog_oauth2_non_200_token_response(requests_mock: Mocker) -> No
         },
     }
 
-    with pytest.raises(HTTPError):
+    with pytest.raises(OAuthError, match="invalid_client"):
         RestCatalog("rest", **catalog_properties)  # type: ignore
 
 
