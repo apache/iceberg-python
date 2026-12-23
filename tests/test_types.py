@@ -1082,6 +1082,10 @@ def test_geography_type_deserialization() -> None:
         assert GeographyType.model_validate_json(json.dumps(f"geography(EPSG:4326, {algorithm})")) == GeographyType(
             "EPSG:4326", algorithm
         )
+    for raw in (["EPSG:4326", "KARNEY"], {"crs": "EPSG:4326", "algorithm": "Karney"}):
+        geography = GeographyType.model_validate(raw)
+        assert geography == GeographyType("EPSG:4326", "karney")
+        assert str(geography) == "geography(EPSG:4326, karney)"
 
 
 def test_geography_type_deserialization_failure() -> None:
@@ -1098,6 +1102,17 @@ def test_geography_type_deserialization_failure() -> None:
     ):
         with pytest.raises(ValidationError, match="Could not parse"):
             GeographyType.model_validate_json(json.dumps(value))
+
+
+def test_geography_type_deserialization_invalid_algorithm() -> None:
+    for value in ("geography(OGC:CRS84, bogus)", "geography(OGC:CRS84, planar)"):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate_json(json.dumps(value))
+    for raw in (["OGC:CRS84", "bogus"], {"crs": "OGC:CRS84", "algorithm": "planar"}):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate(raw)
+    with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+        GeographyType("OGC:CRS84", "bogus")
 
 
 def test_geography_type_singleton() -> None:

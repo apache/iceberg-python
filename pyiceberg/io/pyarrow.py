@@ -931,12 +931,7 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
 
         When geoarrow-types is available, returns a GeoArrow WKB extension type
         with CRS and edge type metadata. Otherwise, falls back to large_binary which stores WKB bytes.
-        Planar geography is rejected in all cases.
         """
-        # GeoArrow accepts planar edges, but they describe geometry, not Iceberg geography.
-        if geography_type.algorithm.lower() == "planar":
-            raise ValueError("The planar algorithm is not supported for geography types")
-
         try:
             import geoarrow.types as ga
             from geoarrow.types.type_pyarrow import register_extension_types
@@ -947,8 +942,6 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
             return ga.wkb(crs=crs, edge_type=geography_type.algorithm).to_pyarrow()
         except ImportError:
             return pa.large_binary()
-        except KeyError as e:
-            raise ValueError(f"Unsupported geography edge interpolation algorithm: {geography_type.algorithm!r}") from e
 
 
 # PyArrow has no comparison kernels for arrow.uuid, so compare the 16 bytes
