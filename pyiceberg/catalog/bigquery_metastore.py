@@ -227,7 +227,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
                 table_id=table_name,
             )
             self.client.delete_table(table_ref)
-        except NoSuchTableError as e:
+        except NotFound as e:
             raise NoSuchTableError(f"Table does not exist: {dataset_name}.{table_name}") from e
 
     @override

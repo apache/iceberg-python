@@ -109,6 +109,17 @@ def test_drop_table_with_database_location(
         assert True
 
 
+def test_drop_table_that_does_not_exist(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_table.side_effect = NotFound("Not found: Table")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchTableError, match=f"^Table does not exist: {gcp_dataset_name}.{table_name}$"):
+        catalog.drop_table((gcp_dataset_name, table_name))
+
+
 def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
     client_mock = MagicMock()
     mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
