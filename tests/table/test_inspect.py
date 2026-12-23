@@ -324,6 +324,28 @@ def test_inspect_partitions_and_files_after_rename_field(catalog: InMemoryCatalo
     assert sorted(df["partition"]["p_renamed"] for df in entries["data_file"]) == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize("column", ["country", "population"])  # with the same type as region, and with another one
+def test_inspect_after_reusing_partition_field_name(catalog: InMemoryCatalog, column: str) -> None:
+    data = pa.table({"region": ["south"], "country": ["br"], "population": pa.array([203], pa.int32())})
+    tbl = catalog.create_table("default.reused_partition_field_name", data.schema)
+    with tbl.update_spec() as update:
+        update.add_field("region", IdentityTransform(), "place")
+    tbl.append(data)
+    with tbl.update_spec() as update:
+        update.remove_field("place")
+        update.add_field(column, IdentityTransform(), "place")
+    tbl.append(data)
+
+    expected = [{"place_1000": "south", "place": None}, {"place_1000": None, "place": data[column][0].as_py()}]
+    for partitions in (
+        tbl.inspect.files()["partition"].to_pylist(),
+        tbl.inspect.all_files()["partition"].to_pylist(),
+        tbl.inspect.partitions()["partition"].to_pylist(),
+        [data_file["partition"] for data_file in tbl.inspect.entries()["data_file"].to_pylist()],
+    ):
+        assert sorted(partitions, key=lambda partition: partition["place"] is not None) == expected
+
+
 @pytest.mark.parametrize("field_type, arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
 def test_inspect_partitions_groups_float_partition_values(
     catalog: InMemoryCatalog, field_type: PrimitiveType, arrow_type: pa.DataType
