@@ -8110,6 +8110,33 @@ def test_dictionary_columns_produces_dict_encoded_output(tmpdir: str) -> None:
     assert result_plain.column("label").to_pylist() == result_dict.column("label").to_pylist()
 
 
+def test_dictionary_columns_added_or_renamed_after_first_file(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.dictionary_columns_schema_evolution", schema=pa.schema([("id", pa.int64()), ("label", pa.string())])
+    )
+    table.append(pa.table({"id": [1, 2], "label": ["a", "a"]}))
+    with table.update_schema() as update:
+        update.rename_column("label", "kind")
+        update.add_column("city", StringType())
+    table.append(pa.table({"id": [3], "kind": ["b"], "city": ["x"]}))
+
+    # The first file has no column with either name
+    dictionary_columns = ("kind", "city")
+    for result in (
+        table.scan().to_arrow(dictionary_columns=dictionary_columns),
+        table.scan().to_arrow_batch_reader(dictionary_columns=dictionary_columns).read_all(),
+    ):
+        for name in dictionary_columns:
+            assert pa.types.is_dictionary(result.schema.field(name).type), name
+        assert result.schema.field("id").type == pa.int64()
+        assert sorted(result.to_pylist(), key=lambda row: row["id"]) == [
+            {"id": 1, "kind": "a", "city": None},
+            {"id": 2, "kind": "a", "city": None},
+            {"id": 3, "kind": "b", "city": "x"},
+        ]
+
+
 @pytest.mark.parametrize(
     "codec, expected",
     [
