@@ -42,6 +42,8 @@ from pyiceberg.io.pyarrow import (
     _ConvertToArrowSchema,
     _ConvertToIceberg,
     _ConvertToIcebergWithoutIDs,
+    _ConvertToStorageTypes,
+    _ConvertViewTypes,
     _expression_to_complementary_pyarrow,
     _geoarrow_crs_to_iceberg,
     _HasIds,
@@ -1104,6 +1106,29 @@ def test_pyarrow_schema_unsupported_type() -> None:
 def test_pyarrow_schema_round_trip_ensure_large_types_and_then_small_types(pyarrow_schema_nested_without_ids: pa.Schema) -> None:
     schema_with_large_types = _pyarrow_schema_ensure_large_types(pyarrow_schema_nested_without_ids)
     assert _pyarrow_schema_ensure_small_types(schema_with_large_types) == pyarrow_schema_nested_without_ids
+
+
+def test_convert_view_and_storage_types_keep_structure() -> None:
+    def schema_with(string_type: pa.DataType, uuid_type: pa.DataType) -> pa.Schema:
+        element = pa.field("element", uuid_type, nullable=False, metadata={"PARQUET:field_id": "2"})
+        key = pa.field("key", pa.dictionary(pa.int32(), string_type), nullable=False)
+        return pa.schema(
+            [
+                pa.field("s", pa.dictionary(pa.int32(), string_type, ordered=True), nullable=False),
+                pa.field("l", pa.list_(element)),
+                pa.field("ll", pa.large_list(element)),
+                pa.field("fl", pa.list_(element, 2)),
+                pa.field("m", pa.map_(key, pa.field("value", uuid_type, nullable=False), keys_sorted=True)),
+                pa.field("st", pa.struct([pa.field("u", uuid_type, metadata={"PARQUET:field_id": "1"})])),
+            ],
+            metadata={"key": "value"},
+        )
+
+    arrow_schema = schema_with(pa.string_view(), pa.uuid())
+    views_replaced = visit_pyarrow(arrow_schema, _ConvertViewTypes())
+    assert views_replaced.equals(schema_with(pa.large_string(), pa.uuid()), check_metadata=True)
+    storage_types = visit_pyarrow(arrow_schema, _ConvertToStorageTypes())
+    assert storage_types.equals(schema_with(pa.string_view(), pa.binary(16)), check_metadata=True)
 
 
 @pytest.fixture

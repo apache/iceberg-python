@@ -1851,8 +1851,8 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
 
 
 # The result type depends on the kind of node that is visited
-class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
-    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
+class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
+    """Rebuild an Arrow schema or type, replacing each primitive type with what ``primitive`` returns.
 
     Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
     """
@@ -1882,6 +1882,10 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
             keys_sorted=map_type.keys_sorted,
         )
 
+
+class _ConvertViewTypes(_ConvertPrimitiveTypes):
+    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary."""
+
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if pa.types.is_string_view(primitive):
             return pa.large_string()
@@ -1897,11 +1901,8 @@ def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     return result
 
 
-class _ConvertToStorageTypes(_ConvertViewTypes):
-    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
-
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
-    """
+class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types."""
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if isinstance(primitive, pa.BaseExtensionType):
