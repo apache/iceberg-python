@@ -204,6 +204,9 @@ select = [
     "FURB", # refurb
     "SIM", # flake8-simplify
     "RET", # flake8-return
+    "PT001", # flake8-pytest-style (fixture parentheses)
+    "PT003", # flake8-pytest-style (extraneous function scope)
+    "PT022", # flake8-pytest-style (useless yield fixture)
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger

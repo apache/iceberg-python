@@ -60,7 +60,7 @@ from tests.conftest import (
 )
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def memory_catalog(tmp_path: PosixPath, database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = InMemoryCatalog(
         "test.in_memory.catalog", **{WAREHOUSE: tmp_path.absolute().as_posix(), "test.key": "test.value"}
@@ -71,7 +71,7 @@ def memory_catalog(tmp_path: PosixPath, database_name: str) -> Generator[Catalog
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def sqlite_catalog_memory(warehouse: Path, database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = SqlCatalog(
         "sqlitememory", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{"jdbc.strict-mode": "true"}
@@ -83,7 +83,7 @@ def sqlite_catalog_memory(warehouse: Path, database_name: str) -> Generator[Cata
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def sqlite_catalog_file(warehouse: Path, database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = SqlCatalog(
         "sqlitefile",
@@ -98,7 +98,7 @@ def sqlite_catalog_file(warehouse: Path, database_name: str) -> Generator[Catalo
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def rest_catalog(database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = RestCatalog("rest", uri="http://localhost:8181")
 
@@ -107,7 +107,7 @@ def rest_catalog(database_name: str) -> Generator[Catalog, None, None]:
     clean_up(test_catalog, database_name)
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def rest_test_catalog(database_name: str) -> Generator[Catalog, None, None]:
     if test_catalog_name := os.environ.get("PYICEBERG_TEST_CATALOG"):
         test_catalog = load_catalog(test_catalog_name)
@@ -117,7 +117,7 @@ def rest_test_catalog(database_name: str) -> Generator[Catalog, None, None]:
         pytest.skip("PYICEBERG_TEST_CATALOG environment variables not set")
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture
 def hive_catalog(database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = HiveCatalog(
         "test_hive_catalog",
