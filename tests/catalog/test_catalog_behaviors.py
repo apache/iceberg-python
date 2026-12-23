@@ -864,9 +864,11 @@ def test_stale_update_spec_rejects_name_of_concurrently_added_column(
     with catalog.load_table(test_table_identifier).update_schema() as update:
         update.add_column(path="bar_bucket", field_type=LongType())
 
-    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"):
-        with stale_table.update_spec() as update:
-            update.add_field("bar", BucketTransform(4), "bar_bucket")
+    with (
+        pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"),
+        stale_table.update_spec() as update,
+    ):
+        update.add_field("bar", BucketTransform(4), "bar_bucket")
 
     assert catalog.load_table(test_table_identifier).spec() == UNPARTITIONED_PARTITION_SPEC
 
@@ -880,9 +882,11 @@ def test_stale_update_schema_rejects_name_of_concurrently_added_partition_field(
     with catalog.load_table(test_table_identifier).update_spec() as update:
         update.add_field("bar", BucketTransform(4), "bar_bucket")
 
-    with pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"):
-        with stale_table.update_schema() as update:
-            update.add_column(path="bar_bucket", field_type=LongType())
+    with (
+        pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"),
+        stale_table.update_schema() as update,
+    ):
+        update.add_column(path="bar_bucket", field_type=LongType())
 
     assert catalog.load_table(test_table_identifier).schema() == table_schema_simple
 
