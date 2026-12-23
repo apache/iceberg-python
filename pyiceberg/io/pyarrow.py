@@ -169,7 +169,7 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
-from pyiceberg.transforms import IdentityTransform, TruncateTransform
+from pyiceberg.transforms import IdentityTransform, TruncateTransform, VoidTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
 from pyiceberg.types import (
     DEFAULT_GEOMETRY_CRS,
@@ -1892,8 +1892,8 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
 
 
 # The result type depends on the kind of node that is visited
-class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
-    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
+class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
+    """Rebuild an Arrow schema or type, replacing each primitive type with what ``primitive`` returns.
 
     Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding, except that
     dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
@@ -1924,6 +1924,10 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
             keys_sorted=map_type.keys_sorted,
         )
 
+
+class _ConvertViewTypes(_ConvertPrimitiveTypes):
+    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary."""
+
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if pa.types.is_string_view(primitive):
             return pa.large_string()
@@ -1945,11 +1949,8 @@ def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     return result
 
 
-class _ConvertToStorageTypes(_ConvertViewTypes):
-    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
-
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
-    """
+class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types."""
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if isinstance(primitive, pa.BaseExtensionType):
@@ -4012,6 +4013,10 @@ def _determine_partitions(
         partition_fields.append(name)
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
+        if isinstance(partition.transform, VoidTransform):
+            # Always null, and the source column may have been dropped from the schema
+            arrow_table = arrow_table.append_column(name, pa.nulls(len(arrow_table)))
+            continue
         source_field = schema.find_field(partition.source_id)
         # Raises for a transform that cannot be applied, also when the column is not in the data
         transform = partition.transform.pyarrow_transform(source_field.field_type)

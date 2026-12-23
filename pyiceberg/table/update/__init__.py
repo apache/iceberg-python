@@ -22,9 +22,9 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from functools import singledispatch
 from types import TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import Field, field_validator, model_serializer, model_validator
+from pydantic import Field, computed_field, model_serializer
 
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec
@@ -50,10 +50,7 @@ from pyiceberg.table.statistics import (
 )
 from pyiceberg.typedef import (
     IcebergBaseModel,
-    Properties,
-)
-from pyiceberg.types import (
-    transform_dict_value_to_str,
+    StringProperties,
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
@@ -167,11 +164,7 @@ class SetLocationUpdate(IcebergBaseModel):
 
 class SetPropertiesUpdate(IcebergBaseModel):
     action: Literal["set-properties"] = Field(default="set-properties")
-    updates: dict[str, str]
-
-    @field_validator("updates", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    updates: StringProperties
 
 
 class RemovePropertiesUpdate(IcebergBaseModel):
@@ -182,26 +175,15 @@ class RemovePropertiesUpdate(IcebergBaseModel):
 class SetStatisticsUpdate(IcebergBaseModel):
     action: Literal["set-statistics"] = Field(default="set-statistics")
     statistics: StatisticsFile
-    snapshot_id: int | None = Field(
-        None,
+
+    @computed_field(  # type: ignore[prop-decorator]
         alias="snapshot-id",
         description="snapshot-id is **DEPRECATED for REMOVAL** since it contains redundant information. "
         "Use `statistics.snapshot-id` field instead.",
     )
-
-    @model_validator(mode="before")
-    def validate_snapshot_id(cls, data: dict[str, Any]) -> dict[str, Any]:
-        stats = data["statistics"]
-        if isinstance(stats, StatisticsFile):
-            snapshot_id = stats.snapshot_id
-        elif isinstance(stats, dict):
-            snapshot_id = cast(int, stats.get("snapshot-id"))
-        else:
-            snapshot_id = None
-
-        data["snapshot_id"] = snapshot_id
-
-        return data
+    @property
+    def snapshot_id(self) -> int:
+        return self.statistics.snapshot_id
 
 
 class RemoveStatisticsUpdate(IcebergBaseModel):
