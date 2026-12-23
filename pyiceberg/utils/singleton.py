@@ -34,7 +34,7 @@ from typing import Any, ClassVar, Self
 def _convert_to_hashable_type(element: Any) -> Any:
     if isinstance(element, dict):
         return tuple((_convert_to_hashable_type(k), _convert_to_hashable_type(v)) for k, v in element.items())
-    elif isinstance(element, list):
+    if isinstance(element, list):
         return tuple(map(_convert_to_hashable_type, element))
     return element
 

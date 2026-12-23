@@ -81,7 +81,12 @@ class _SigV4Adapter(HTTPAdapter):
         if not request.body:
             request.headers["x-amz-content-sha256"] = EMPTY_BODY_SHA256
         else:
-            body = request.body.encode("utf-8") if isinstance(request.body, str) else request.body
+            if isinstance(request.body, str):
+                body = request.body.encode("utf-8")
+            elif isinstance(request.body, bytes):
+                body = request.body
+            else:
+                raise TypeError(f"Cannot sign a request with a body of type {type(request.body).__name__}")
             request.headers["x-amz-content-sha256"] = hashlib.sha256(body).hexdigest()
 
         aws_request = AWSRequest(method=request.method, url=url, params=params, data=request.body, headers=dict(request.headers))

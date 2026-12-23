@@ -163,9 +163,10 @@ class ObjectStoreLocationProvider(LocationProvider):
         """Divides hash into directories for optimized orphan removal operation using ENTROPY_DIR_DEPTH and ENTROPY_DIR_LENGTH."""
         total_entropy_length = ObjectStoreLocationProvider.ENTROPY_DIR_DEPTH * ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH
 
-        hash_with_dirs = []
-        for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH):
-            hash_with_dirs.append(file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH])
+        hash_with_dirs = [
+            file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH]
+            for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH)
+        ]
 
         if len(file_hash) > total_entropy_length:
             hash_with_dirs.append(file_hash[total_entropy_length:])
@@ -191,7 +192,8 @@ def _import_location_provider(
         return class_(table_location, table_properties)
     except ModuleNotFoundError:
         logger.warning(
-            f"Could not initialize LocationProvider: {location_provider_impl}",
+            "Could not initialize LocationProvider: %s",
+            location_provider_impl,
             exc_info=logger.isEnabledFor(logging.DEBUG),
         )
         return None
@@ -206,10 +208,8 @@ def load_location_provider(table_location: str, table_properties: Properties) ->
         if location_provider := _import_location_provider(location_provider_impl, table_location, table_properties):
             logger.info("Loaded LocationProvider: %s", location_provider_impl)
             return location_provider
-        else:
-            raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
+        raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
 
     if property_as_bool(table_properties, TableProperties.OBJECT_STORE_ENABLED, TableProperties.OBJECT_STORE_ENABLED_DEFAULT):
         return ObjectStoreLocationProvider(table_location, table_properties)
-    else:
-        return SimpleLocationProvider(table_location, table_properties)
+    return SimpleLocationProvider(table_location, table_properties)

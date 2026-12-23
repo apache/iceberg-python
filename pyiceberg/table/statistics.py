@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from typing import Literal
+from typing import TypeVar
 
 from pydantic import Field
 
@@ -22,7 +22,7 @@ from pyiceberg.typedef import IcebergBaseModel
 
 
 class BlobMetadata(IcebergBaseModel):
-    type: Literal["apache-datasketches-theta-v1", "deletion-vector-v1"]
+    type: str
     snapshot_id: int = Field(alias="snapshot-id")
     sequence_number: int = Field(alias="sequence-number")
     fields: list[int]
@@ -47,8 +47,11 @@ class PartitionStatisticsFile(StatisticsCommonFields):
     pass
 
 
+_StatisticsFileT = TypeVar("_StatisticsFileT", bound=StatisticsCommonFields)
+
+
 def filter_statistics_by_snapshot_id(
-    statistics: list[StatisticsFile | PartitionStatisticsFile],
+    statistics: list[_StatisticsFileT],
     reject_snapshot_id: int,
-) -> list[StatisticsFile | PartitionStatisticsFile]:
+) -> list[_StatisticsFileT]:
     return [stat for stat in statistics if stat.snapshot_id != reject_snapshot_id]

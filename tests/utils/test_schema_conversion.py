@@ -237,6 +237,8 @@ def test_avro_list_required_record() -> None:
 
 
 def test_resolve_union() -> None:
+    assert AvroSchemaConversion()._resolve_union([{"type": "null"}, "long"]) == ("long", False)
+
     with pytest.raises(TypeError) as exc_info:
         AvroSchemaConversion()._resolve_union(["null", "string", "long"])
 

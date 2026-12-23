@@ -49,6 +49,14 @@ def property_as_int(
         return default
 
 
+@overload
+def property_as_float(properties: Mapping[str, Any], property_name: str, default: float) -> float: ...
+
+
+@overload
+def property_as_float(properties: Mapping[str, Any], property_name: str, default: float | None = None) -> float | None: ...
+
+
 def property_as_float(
     properties: Mapping[str, Any],
     property_name: str,

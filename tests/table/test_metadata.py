@@ -1176,6 +1176,39 @@ def test_snapshot_sequence_number_equal_to_last_sequence_number(example_fixture:
     assert TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots[-1].sequence_number == 34
 
 
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_matches_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    current_snapshot_id = metadata["current-snapshot-id"]
+    metadata["refs"]["main"] = {"snapshot-id": current_snapshot_id, "type": "branch"}
+
+    assert TableMetadataUtil.parse_raw(json.dumps(metadata)).refs["main"].snapshot_id == current_snapshot_id
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_does_not_match_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    other_snapshot_id = metadata["snapshots"][0]["snapshot-id"]
+    assert other_snapshot_id != metadata["current-snapshot-id"]
+    metadata["refs"]["main"] = {"snapshot-id": other_snapshot_id, "type": "branch"}
+
+    with pytest.raises(
+        ValidationError,
+        match=f"Current snapshot ID does not match main branch \\({metadata['current-snapshot-id']} != {other_snapshot_id}\\)",
+    ):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_without_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["refs"]["main"] = {"snapshot-id": metadata["current-snapshot-id"], "type": "branch"}
+    metadata["current-snapshot-id"] = -1
+
+    with pytest.raises(ValidationError, match="Current snapshot is not set, but main branch exists"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
 def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[str, Any]) -> None:
     metadata = deepcopy(example_table_metadata_v1)
     for snapshot in metadata["snapshots"]:

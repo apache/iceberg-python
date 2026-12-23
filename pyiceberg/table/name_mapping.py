@@ -44,7 +44,7 @@ class MappedField(IcebergBaseModel):
 
     @field_validator("fields", mode="before")
     @classmethod
-    def convert_null_to_empty_List(cls, v: Any) -> Any:
+    def convert_null_to_empty_list(cls, v: Any) -> Any:
         return v or []
 
     @model_serializer
@@ -90,15 +90,14 @@ class NameMapping(IcebergRootModel[list[MappedField]]):
         """Convert the name-mapping into a nicely formatted string."""
         if len(self.root) == 0:
             return "[]"
-        else:
-            return "[\n  " + "\n  ".join([str(e) for e in self.root]) + "\n]"
+        return "[\n  " + "\n  ".join([str(e) for e in self.root]) + "\n]"
 
 
 S = TypeVar("S")
 T = TypeVar("T")
 
 
-class NameMappingVisitor(Generic[S, T], ABC):
+class NameMappingVisitor(ABC, Generic[S, T]):
     @abstractmethod
     def mapping(self, nm: NameMapping, field_results: S) -> S:
         """Visit a NameMapping."""
@@ -197,28 +196,22 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
         remaining_names = [f for f in field.names if f not in removed_names]
         if remaining_names:
             return MappedField(field_id=field.field_id, names=remaining_names, fields=field.fields)
-        else:
-            return None
+        return None
 
     def _add_new_fields(self, mapped_fields: list[MappedField], parent_id: int) -> list[MappedField]:
         if fields_to_add := self._adds.get(parent_id):
-            fields: list[MappedField] = []
-            new_fields: list[MappedField] = []
-
-            for add in fields_to_add:
-                new_fields.append(
-                    MappedField(field_id=add.field_id, names=[add.name], fields=visit(add.field_type, _CreateMapping()))
-                )
+            new_fields = [
+                MappedField(field_id=add.field_id, names=[add.name], fields=visit(add.field_type, _CreateMapping()))
+                for add in fields_to_add
+            ]
 
             reassignments = {f.name: f.field_id for f in fields_to_add}
-            fields = [
+            return [
                 updated_field
                 for field in mapped_fields
                 if (updated_field := self._remove_reassigned_names(field, reassignments)) is not None
             ] + new_fields
-            return fields
-        else:
-            return mapped_fields
+        return mapped_fields
 
     def mapping(self, nm: NameMapping, field_results: list[MappedField]) -> list[MappedField]:
         return self._add_new_fields(field_results, -1)

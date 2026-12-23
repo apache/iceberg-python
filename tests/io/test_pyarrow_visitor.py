@@ -500,7 +500,7 @@ def test_every_supported_pyarrow_primitive_type_maps_to_iceberg() -> None:
         (pa.int64(), LongType()),
         (pa.uint8(), IntegerType()),
         (pa.uint16(), IntegerType()),
-        (pa.uint32(), IntegerType()),
+        (pa.uint32(), LongType()),
         (pa.uint64(), LongType()),
         (pa.float16(), FloatType()),
         (pa.float32(), FloatType()),
@@ -594,6 +594,29 @@ def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
         assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
 
 
+def test_unsigned_32_bit_integers_map_to_long_in_nested_types_and_dictionaries() -> None:
+    # The values of a dictionary are the data, its indices are not
+    assert visit_pyarrow(pa.dictionary(pa.int8(), pa.uint32()), _ConvertToIceberg()) == LongType()
+    assert visit_pyarrow(pa.dictionary(pa.uint32(), pa.string()), _ConvertToIceberg()) == StringType()
+
+    nested = pa.schema(
+        [
+            pa.field("list", pa.list_(pa.uint32())),
+            pa.field("large_list", pa.large_list(pa.uint32())),
+            pa.field("fixed_size_list", pa.list_(pa.uint32(), 2)),
+            pa.field("map", pa.map_(pa.uint32(), pa.uint16())),
+            pa.field("struct", pa.struct([pa.field("u", pa.uint32())])),
+        ]
+    )
+    assert visit_pyarrow(nested, _ConvertToIcebergWithoutIDs()) == Schema(
+        NestedField(-1, "list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "large_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "fixed_size_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "map", MapType(-1, LongType(), -1, IntegerType(), value_required=False), required=False),
+        NestedField(-1, "struct", StructType(NestedField(-1, "u", LongType(), required=False)), required=False),
+    )
+
+
 def test_round_schema_conversion_simple(table_schema_simple: Schema) -> None:
     actual = str(pyarrow_to_schema(schema_to_pyarrow(table_schema_simple)))
     expected = """table {
@@ -648,6 +671,92 @@ def test_simple_schema_has_missing_ids_partial() -> None:
     visitor = _HasIds()
     has_ids = visit_pyarrow(schema, visitor)
     assert not has_ids
+
+
+def test_pyarrow_to_schema_rejects_duplicate_explicit_ids_with_missing_ids() -> None:
+    schema = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    name_mapping = NameMapping(
+        [
+            MappedField(field_id=1, names=["a"]),
+            MappedField(field_id=2, names=["b"]),
+            MappedField(field_id=3, names=["c"]),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for id 1: a and b"):
+        pyarrow_to_schema(schema, name_mapping=name_mapping)
+
+    duplicate_schemas = [
+        # Nested fields sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "s",
+                        pa.struct(
+                            [
+                                pa.field("x", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                                pa.field("y", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                            ]
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: s.x and s.y",
+        ),
+        # List element sharing the list field's ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "l",
+                        pa.list_(pa.field("element", pa.int64(), metadata={"PARQUET:field_id": "1"})),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 1: l.element and l",
+        ),
+        # Map key and value sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "m",
+                        pa.map_(
+                            pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+                            pa.field("value", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: m.key and m.value",
+        ),
+    ]
+    for duplicate_schema, message in duplicate_schemas:
+        with pytest.raises(ValueError, match=re.escape(message)):
+            pyarrow_to_schema(duplicate_schema, name_mapping=name_mapping)
+
+    # Repeated -1 is the unassigned marker, not a duplicate
+    unassigned = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    assert [field.field_id for field in pyarrow_to_schema(unassigned, name_mapping=name_mapping).fields] == [1, 2, 3]
 
 
 def test_nested_schema_has_missing_ids() -> None:

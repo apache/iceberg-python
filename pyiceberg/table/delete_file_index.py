@@ -29,7 +29,7 @@ PATH_FIELD_ID = 2147483546
 class PositionDeletes:
     """Collects position delete files and indexes them by sequence number."""
 
-    __slots__ = ("_buffer", "_seqs", "_files")
+    __slots__ = ("_buffer", "_files", "_seqs")
 
     def __init__(self) -> None:
         self._buffer: list[tuple[DataFile, int]] | None = []

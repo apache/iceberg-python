@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -764,10 +765,8 @@ def test_partition_key(
 
     # Justify expected values are not made up but conforming to spark behaviors
     if spark_create_table_sql_for_justification is not None and spark_data_insert_sql_for_justification is not None:
-        try:
+        with contextlib.suppress(AnalysisException):
             spark.sql(f"drop table {identifier}")
-        except AnalysisException:
-            pass
 
         spark.sql(spark_create_table_sql_for_justification)
         spark.sql(spark_data_insert_sql_for_justification)

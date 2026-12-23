@@ -21,7 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from pyiceberg.exceptions import ValidationException
-from pyiceberg.expressions import EqualTo
+from pyiceberg.expressions import AlwaysTrue, EqualTo
 from pyiceberg.io import FileIO
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestFile
 from pyiceberg.table import Table
@@ -88,7 +88,7 @@ def test_validation_history(table_v2_with_extensive_snapshots_and_manifests: tup
         return []
 
     with patch("pyiceberg.table.snapshots.Snapshot.manifests", new=mock_read_manifest_side_effect):
-        manifests, snapshots = _validation_history(
+        manifests, _ = _validation_history(
             table,
             oldest_snapshot.snapshot_id,
             newest_snapshot,
@@ -116,15 +116,17 @@ def test_validation_history_fails_on_snapshot_with_no_summary(
         summary=None,
         manifest_list="foo/bar",
     )
-    with patch("pyiceberg.table.update.validate.ancestors_between_ids", return_value=[snapshot_with_no_summary]):
-        with pytest.raises(ValidationException):
-            _validation_history(
-                table,
-                oldest_snapshot.snapshot_id,
-                newest_snapshot,
-                {Operation.APPEND},
-                ManifestContent.DATA,
-            )
+    with (
+        patch("pyiceberg.table.update.validate.ancestors_between_ids", return_value=[snapshot_with_no_summary]),
+        pytest.raises(ValidationException),
+    ):
+        _validation_history(
+            table,
+            oldest_snapshot.snapshot_id,
+            newest_snapshot,
+            {Operation.APPEND},
+            ManifestContent.DATA,
+        )
 
 
 def test_validation_history_fails_when_history_does_not_reach_starting_snapshot(
@@ -145,16 +147,18 @@ def test_validation_history_fails_when_history_does_not_reach_starting_snapshot(
 
     missing_oldest_snapshot = table.snapshots()[1:]
 
-    with patch("pyiceberg.table.snapshots.Snapshot.manifests", new=mock_read_manifest_side_effect):
-        with patch("pyiceberg.table.update.validate.ancestors_between_ids", return_value=missing_oldest_snapshot):
-            with pytest.raises(ValidationException):
-                _validation_history(
-                    table,
-                    oldest_snapshot.snapshot_id,
-                    newest_snapshot,
-                    {Operation.APPEND},
-                    ManifestContent.DATA,
-                )
+    with (
+        patch("pyiceberg.table.snapshots.Snapshot.manifests", new=mock_read_manifest_side_effect),
+        patch("pyiceberg.table.update.validate.ancestors_between_ids", return_value=missing_oldest_snapshot),
+        pytest.raises(ValidationException),
+    ):
+        _validation_history(
+            table,
+            oldest_snapshot.snapshot_id,
+            newest_snapshot,
+            {Operation.APPEND},
+            ManifestContent.DATA,
+        )
 
 
 def test_deleted_data_files(
@@ -225,17 +229,31 @@ def test_validate_deleted_data_files_raises_on_conflict(
     oldest_snapshot = table.snapshots()[0]
     newest_snapshot = cast(Snapshot, table.current_snapshot())
 
-    class DummyEntry:
-        snapshot_id = 123
+    entries = [
+        ManifestEntry.from_args(
+            status=ManifestEntryStatus.DELETED,
+            snapshot_id=123,
+            data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
+        )
+        for name in ("b", "a", "b")
+    ]
 
-    with patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter([DummyEntry()])):
-        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
-            _validate_deleted_data_files(
-                table=table,
-                starting_snapshot=newest_snapshot,
-                data_filter=None,
-                parent_snapshot_id=oldest_snapshot.snapshot_id,
-            )
+    with (
+        patch("pyiceberg.table.update.validate._deleted_data_files", return_value=iter(entries)),
+        pytest.raises(ValidationException) as exc_info,
+    ):
+        _validate_deleted_data_files(
+            table=table,
+            starting_snapshot=newest_snapshot,
+            data_filter=None,
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
+        )
+
+    # Without a filter every record matches, as in Java; each file is named once, in order
+    assert str(exc_info.value) == (
+        f"Found conflicting deleted files that can contain records matching {AlwaysTrue()}: "
+        "['s3://bucket/a.parquet', 's3://bucket/b.parquet']"
+    )
 
 
 def test_validate_data_files_exist_raises_on_conflict_in_nan_partition(
@@ -259,14 +277,14 @@ def test_validate_data_files_exist_raises_on_conflict_in_nan_partition(
     with (
         patch("pyiceberg.table.snapshots.Snapshot.manifests", new=lambda self, io: mock_manifests.get(self.snapshot_id, [])),
         patch("pyiceberg.manifest.ManifestFile.fetch_manifest_entry", return_value=[deleted_entry]),
+        pytest.raises(ValidationException, match="Data files were concurrently deleted"),
     ):
-        with pytest.raises(ValidationException, match="Data files were concurrently deleted"):
-            _validate_data_files_exist(
-                table=table,
-                starting_snapshot=newest_snapshot,
-                data_files={data_file()},
-                parent_snapshot_id=oldest_snapshot.snapshot_id,
-            )
+        _validate_data_files_exist(
+            table=table,
+            starting_snapshot=newest_snapshot,
+            data_files={data_file()},
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
+        )
 
 
 @pytest.mark.parametrize("operation", [Operation.APPEND, Operation.OVERWRITE])
@@ -384,17 +402,30 @@ def test_validate_added_data_files_raises_on_conflict(
     oldest_snapshot = table.snapshots()[0]
     newest_snapshot = cast(Snapshot, table.current_snapshot())
 
-    class DummyEntry:
-        snapshot_id = 123
+    entries = [
+        ManifestEntry.from_args(
+            status=ManifestEntryStatus.ADDED,
+            snapshot_id=123,
+            data_file=DataFile.from_args(file_path=f"s3://bucket/{name}.parquet"),
+        )
+        for name in ("b", "a", "b")
+    ]
 
-    with patch("pyiceberg.table.update.validate._added_data_files", return_value=iter([DummyEntry()])):
-        with pytest.raises(ValidationException, match=r"snapshots \{123\}!"):
-            _validate_added_data_files(
-                table=table,
-                starting_snapshot=newest_snapshot,
-                data_filter=None,
-                parent_snapshot_id=oldest_snapshot.snapshot_id,
-            )
+    with (
+        patch("pyiceberg.table.update.validate._added_data_files", return_value=iter(entries)),
+        pytest.raises(ValidationException) as exc_info,
+    ):
+        _validate_added_data_files(
+            table=table,
+            starting_snapshot=newest_snapshot,
+            data_filter=EqualTo("x", 1),
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
+        )
+
+    assert str(exc_info.value) == (
+        f"Found conflicting files that can contain records matching {EqualTo('x', 1)}: "
+        "['s3://bucket/a.parquet', 's3://bucket/b.parquet']"
+    )
 
 
 @pytest.mark.parametrize("operation", [Operation.APPEND, Operation.REPLACE])
@@ -588,15 +619,17 @@ def test_validate_no_new_delete_files_raises_on_conflict(
     oldest_snapshot = table.snapshots()[0]
     newest_snapshot = cast(Snapshot, table.current_snapshot())
 
-    with patch("pyiceberg.table.update.validate.DeleteFileIndex.is_empty", return_value=False):
-        with pytest.raises(ValidationException):
-            _validate_no_new_delete_files(
-                table=table,
-                starting_snapshot=newest_snapshot,
-                data_filter=None,
-                partition_set=None,
-                parent_snapshot_id=oldest_snapshot.snapshot_id,
-            )
+    with (
+        patch("pyiceberg.table.update.validate.DeleteFileIndex.is_empty", return_value=False),
+        pytest.raises(ValidationException),
+    ):
+        _validate_no_new_delete_files(
+            table=table,
+            starting_snapshot=newest_snapshot,
+            data_filter=None,
+            partition_set=None,
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
+        )
 
 
 def test_validate_no_new_delete_files_for_data_files_raises_on_conflict(
@@ -608,11 +641,13 @@ def test_validate_no_new_delete_files_for_data_files_raises_on_conflict(
 
     mocked_data_file = DataFile.from_args()
 
-    with patch("pyiceberg.table.update.validate.DeleteFileIndex.for_data_file", return_value=[mocked_data_file]):
-        with pytest.raises(ValidationException):
-            _validate_no_new_deletes_for_data_files(
-                table=table,
-                starting_snapshot=newest_snapshot,
-                data_files={mocked_data_file},
-                parent_snapshot_id=oldest_snapshot.snapshot_id,
-            )
+    with (
+        patch("pyiceberg.table.update.validate.DeleteFileIndex.for_data_file", return_value=[mocked_data_file]),
+        pytest.raises(ValidationException),
+    ):
+        _validate_no_new_deletes_for_data_files(
+            table=table,
+            starting_snapshot=newest_snapshot,
+            data_files={mocked_data_file},
+            parent_snapshot_id=oldest_snapshot.snapshot_id,
+        )
