@@ -204,6 +204,8 @@ select = [
     "FURB", # refurb
     "SIM", # flake8-simplify
     "RET", # flake8-return
+    "RSE", # flake8-raise
+    "FLY", # flynt
     "PT001", # flake8-pytest-style (fixture parentheses)
     "PT003", # flake8-pytest-style (extraneous function scope)
     "PT022", # flake8-pytest-style (useless yield fixture)

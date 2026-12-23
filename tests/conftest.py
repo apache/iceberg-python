@@ -3287,7 +3287,7 @@ def fixture_another_random_table_identifier(warehouse: Path, database_name: str,
 @pytest.fixture(name="random_hierarchical_identifier")
 def fixture_random_hierarchical_identifier(warehouse: Path, hierarchical_namespace_name: str, table_name: str) -> Identifier:
     os.makedirs(f"{warehouse}/{hierarchical_namespace_name}/{table_name}/metadata/", exist_ok=True)
-    return Catalog.identifier_to_tuple(".".join((hierarchical_namespace_name, table_name)))
+    return Catalog.identifier_to_tuple(f"{hierarchical_namespace_name}.{table_name}")
 
 
 @pytest.fixture(name="another_random_hierarchical_identifier")
@@ -3297,7 +3297,7 @@ def fixture_another_random_hierarchical_identifier(
     hierarchical_namespace_name = hierarchical_namespace_name + "_new"
     table_name = table_name + "_new"
     os.makedirs(f"{warehouse}/{hierarchical_namespace_name}/{table_name}/metadata/", exist_ok=True)
-    return Catalog.identifier_to_tuple(".".join((hierarchical_namespace_name, table_name)))
+    return Catalog.identifier_to_tuple(f"{hierarchical_namespace_name}.{table_name}")
 
 
 @pytest.fixture(scope="session")
