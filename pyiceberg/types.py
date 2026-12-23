@@ -65,6 +65,7 @@ FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
+_GEOGRAPHY_ALGORITHMS = ("spherical", "vincenty", "thomas", "andoyer", "karney")
 
 # Accept Java's unquoted parameters and the existing quoted forms.
 _GEOSPATIAL_PARAMETER = r"""('[^']+'|"[^"]+"|[^'",()\s][^'",()]*?)"""
@@ -142,6 +143,8 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
         if match:
             crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
             algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM).lower()
+            if algorithm not in _GEOGRAPHY_ALGORITHMS:
+                raise ValidationError(f"Invalid edge interpolation algorithm: {algorithm}")
             return crs, algorithm
         raise ValidationError(f"Could not parse {geography} into a GeographyType")
     if isinstance(geography, dict):

@@ -1091,6 +1091,12 @@ def test_geography_type_deserialization_failure() -> None:
             GeographyType.model_validate_json(json.dumps(value))
 
 
+def test_geography_type_deserialization_invalid_algorithm() -> None:
+    for value in ("geography(OGC:CRS84, bogus)", "geography(OGC:CRS84, planar)"):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate_json(json.dumps(value))
+
+
 def test_geography_type_singleton() -> None:
     """Test that GeographyType uses singleton pattern for same parameters."""
     assert id(GeographyType()) == id(GeographyType())
