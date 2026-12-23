@@ -540,6 +540,29 @@ def test_rename_non_iceberg_table(
 
 
 @mock_aws
+def test_create_table_transaction_non_iceberg_table(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"table_type": "noniceberg"},
+        },
+    )
+    with pytest.raises(TableAlreadyExistsError):
+        test_catalog.create_table_transaction((database_name, table_name), table_schema_nested)
+
+
+@mock_aws
 def test_list_tables(
     _bucket_initialize: None,
     moto_endpoint_url: str,
@@ -874,14 +897,14 @@ def test_update_namespace_properties(
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
     assert _glue.get_database(Name=database_name)["Database"]["Description"] == "updated test description"
     test_catalog.drop_namespace(database_name)
 
@@ -1537,6 +1560,30 @@ def test_register_table_with_given_location(
     table = test_catalog.register_table(identifier, location)
     assert table.name() == identifier
     assert test_catalog.table_exists(identifier) is True
+
+
+@mock_aws
+def test_register_table_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(
+        identifier=identifier, schema=table_schema_nested, properties={"comment": "test_description", "test_a": "test_a"}
+    )
+    test_catalog.drop_table(identifier)
+
+    test_catalog.register_table(identifier, table.metadata_location)
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
+    assert table_info["Table"]["Description"] == "test_description"
+    assert "test_a" not in table_info["Table"]["Parameters"]
 
 
 @mock_aws

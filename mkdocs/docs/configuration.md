@@ -88,8 +88,8 @@ Iceberg tables support table properties to configure table behavior.
 | `write.parquet.dict-size-bytes`          | Size in bytes                      | 2MB                        | Set the dictionary page size limit per row group                                                                                                     |
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
-| `write.manifest.compression-codec`       | `{gzip,zstd,snappy}`               | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
-| `write.avro.compression-codec`           | `{gzip,zstd,snappy}`               |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
+| `write.manifest.compression-codec`       | `{uncompressed,gzip,zstd,snappy}`  | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
+| `write.avro.compression-codec`           | `{uncompressed,gzip,zstd,snappy}`  |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
 | `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
 | `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
 | `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
@@ -398,7 +398,7 @@ s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd
 ### Loading a Custom Location Provider
 
 Similar to FileIO, a custom `LocationProvider` may be provided for a table by concretely subclassing the abstract base
-class [`LocationProvider`](../reference/pyiceberg/table/locations/#pyiceberg.table.locations.LocationProvider).
+class [`LocationProvider`](reference/pyiceberg/table/locations.md#pyiceberg.table.locations.LocationProvider).
 
 The table property `write.py-location-provider.impl` should be set to the fully-qualified name of the custom
 `LocationProvider` (i.e. `mymodule.MyLocationProvider`). Recall that a `LocationProvider` is configured per-table,
@@ -487,12 +487,14 @@ catalog:
 | rest.client.retry-backoff-factor        | 1.0      | Backoff factor between retry attempts. Must be non-negative. See [`urllib3` Retry docs](https://urllib3.readthedocs.io/en/latest/reference/urllib3.util.html#urllib3.util.Retry) for the formula. |
 
 `requests` cannot split the connection and socket timeouts, so the two values are summed and applied
-as a single request timeout (floored to whole seconds). Retries are applied to idempotent methods
+as a single request timeout. Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
 `502`, `503`, `504`. Other failures are not retried.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
-`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry.
+`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry. Retries of a
+keyed request stop once the next attempt would land after the advertised lifetime, since the server may no
+longer recognize the key.
 
 #### Headers in REST Catalog
 
@@ -762,7 +764,7 @@ catalog:
 
 ### SQL Catalog
 
-The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
+The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. The `strict_mode` (or `jdbc.strict-mode`) property is optional and defaults to False, matching Java's `JdbcCatalog`. If it is set to True, creating or registering a table or view fails when its namespace does not exist. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
 
 For PostgreSQL:
 

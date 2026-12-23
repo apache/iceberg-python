@@ -21,6 +21,7 @@ import struct
 from collections.abc import Callable
 from io import SEEK_SET
 from types import TracebackType
+from typing import Self
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -162,7 +163,7 @@ class OneByteAtATimeInputStream(InputStream):
     def close(self) -> None:
         pass
 
-    def __enter__(self) -> OneByteAtATimeInputStream:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:

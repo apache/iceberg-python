@@ -59,6 +59,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.metadata import INITIAL_ROW_ID
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -211,11 +212,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     def _validate_target_branch(self, branch: str | None) -> str | None:
         # if branch is none, write will be written into a staging snapshot
-        if branch is not None:
-            if branch in self._transaction.table_metadata.refs:
-                ref = self._transaction.table_metadata.refs[branch]
-                if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
-                    raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
+        if branch is not None and branch in self._transaction.table_metadata.refs:
+            ref = self._transaction.table_metadata.refs[branch]
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+                raise ValueError(f"{branch} is a tag, not a branch. Tags cannot be targets for producing snapshots")
         return branch
 
     def _current_branch_head_id(self) -> int | None:
@@ -275,8 +275,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                             )
                     added_manifests.append(writer.to_manifest_file())
                 return added_manifests
-            else:
-                return []
+            return []
 
         def _write_delete_manifest() -> list[ManifestFile]:
             if len(deleted_entries) > 0:
@@ -290,8 +289,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                             writer.add_entry(entry)
                     deleted_manifests.append(writer.to_manifest_file())
                 return deleted_manifests
-            else:
-                return []
+            return []
 
         # Updates self._predicate with computed partition predicate for manifest pruning
         self._build_delete_files_partition_predicate()
@@ -358,6 +356,11 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         manifest_list_file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifest_lists.append(manifest_list_file_path)
 
+        first_row_id: int | None = None
+
+        if self._transaction.table_metadata.format_version >= 3:
+            first_row_id = self._transaction.table_metadata.next_row_id or INITIAL_ROW_ID
+
         with write_manifest_list(
             format_version=self._transaction.table_metadata.format_version,
             output_file=self._io.new_output(manifest_list_file_path),
@@ -365,13 +368,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             parent_snapshot_id=self._parent_snapshot_id,
             sequence_number=next_sequence_number,
             avro_compression=self._compression,
+            first_row_id=first_row_id,
         ) as writer:
             writer.add_manifests(new_manifests)
-
-        first_row_id: int | None = None
-
-        if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = self._transaction.table_metadata.next_row_id
 
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,
@@ -390,30 +389,28 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                 (add_snapshot_update,),
                 (),
             )
-        else:
-            existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
-            return (
-                (
-                    add_snapshot_update,
-                    SetSnapshotRefUpdate(
-                        snapshot_id=self._snapshot_id,
-                        parent_snapshot_id=self._parent_snapshot_id,
-                        ref_name=self._target_branch,
-                        type=SnapshotRefType.BRANCH,
-                        max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
-                        max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
-                        min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
-                    ),
+        existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
+        return (
+            (
+                add_snapshot_update,
+                SetSnapshotRefUpdate(
+                    snapshot_id=self._snapshot_id,
+                    ref_name=self._target_branch,
+                    type=SnapshotRefType.BRANCH,
+                    max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+                    max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+                    min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                 ),
-                (
-                    AssertRefSnapshotId(
-                        snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
-                        if self._target_branch in self._transaction.table_metadata.refs
-                        else None,
-                        ref=self._target_branch,
-                    ),
+            ),
+            (
+                AssertRefSnapshotId(
+                    snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
+                    if self._target_branch in self._transaction.table_metadata.refs
+                    else None,
+                    ref=self._target_branch,
                 ),
-            )
+            ),
+        )
 
     @property
     def snapshot_id(self) -> int:
@@ -624,8 +621,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         # Only produce a commit when there is something to delete
         if self.files_affected:
             return super()._commit()
-        else:
-            return (), ()
+        return (), ()
 
     @cached_property
     def _compute_deletes(self) -> tuple[list[ManifestFile], list[ManifestEntry], bool]:
@@ -764,7 +760,7 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
         A fast append will add another ManifestFile to the ManifestList.
         All the existing manifest files are considered existing.
         """
-        existing_manifests = []
+        existing_manifests: list[ManifestFile] = []
 
         if self._parent_snapshot_id is not None:
             previous_snapshot = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
@@ -772,9 +768,11 @@ class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
             if previous_snapshot is None:
                 raise ValueError(f"Snapshot could not be found: {self._parent_snapshot_id}")
 
-            for manifest in previous_snapshot.manifests(io=self._io):
-                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id:
-                    existing_manifests.append(manifest)
+            existing_manifests.extend(
+                manifest
+                for manifest in previous_snapshot.manifests(io=self._io)
+                if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id
+            )
 
         return existing_manifests
 
@@ -1457,6 +1455,39 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
             max_ref_age_ms=ref.max_ref_age_ms,
             max_snapshot_age_ms=ref.max_snapshot_age_ms,
             min_snapshots_to_keep=min_snapshots_to_keep,
+        )
+        self._updates += update
+        self._requirements += requirement
+        return self
+
+    def set_max_ref_age_ms(self, name: str, max_ref_age_ms: int) -> ManageSnapshots:
+        """Set the maximum age of a branch or tag before it is expired.
+
+        Other ref settings are preserved.
+
+        Args:
+            name: Branch or tag to update.
+            max_ref_age_ms: Maximum ref age in milliseconds, must be greater than 0.
+
+        Returns:
+            This for method chaining.
+
+        Raises:
+            ValueError: If max_ref_age_ms is not greater than 0.
+            NoSuchSnapshotRefError: If the ref does not exist.
+        """
+        if max_ref_age_ms <= 0:
+            raise ValueError(f"Max reference age must be greater than 0 ms: {max_ref_age_ms}")
+        if (ref := self._effective_refs().get(name)) is None:
+            raise NoSuchSnapshotRefError(f"Ref does not exist: {name}")
+
+        update, requirement = self._transaction._set_ref_snapshot(
+            snapshot_id=ref.snapshot_id,
+            ref_name=name,
+            type=ref.snapshot_ref_type,
+            max_ref_age_ms=max_ref_age_ms,
+            max_snapshot_age_ms=ref.max_snapshot_age_ms,
+            min_snapshots_to_keep=ref.min_snapshots_to_keep,
         )
         self._updates += update
         self._requirements += requirement

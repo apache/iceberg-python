@@ -171,11 +171,11 @@ def construct_test_table(
     )
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(
-            f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics
-        ) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -274,9 +274,11 @@ def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None
     table = pa.table({"value": ["present", None]}, schema=arrow_schema)
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as output:
-        with pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=1)
+    with (
+        pa.BufferOutputStream() as output,
+        pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer,
+    ):
+        writer.write_table(table, row_group_size=1)
 
     metadata = metadata_collector[0]
     assert metadata.num_row_groups == 2
@@ -521,9 +523,8 @@ def test_metrics_max_inferred_column_defaults_keeps_columns_without_metrics() ->
     table = pa.table({f"c{i}": pa.array([i], pa.int32()) for i in range(3)})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(
         NestedField(1, "c0", IntegerType(), required=False),
@@ -582,9 +583,8 @@ def test_top_level_column_with_dot_collects_bounds() -> None:
     table = pa.table({"a.b": pa.array(["apple", "banana"])})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(NestedField(1, "a.b", StringType(), required=False))
     stats_columns = compute_statistics_plan(schema, {})
@@ -687,9 +687,11 @@ def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetada
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -734,7 +736,7 @@ def test_metrics_primitive_types() -> None:
     assert datafile.lower_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(12345)
     assert datafile.lower_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(12345679123456)
     assert str(int.from_bytes(datafile.lower_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"1234567890123123456"
-    assert not any(key in datafile.lower_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.lower_bounds for key in [16, 17, 18])
 
     assert len(datafile.upper_bounds) == 15
     assert datafile.upper_bounds[1] == STRUCT_BOOL.pack(True)
@@ -752,7 +754,81 @@ def test_metrics_primitive_types() -> None:
     assert datafile.upper_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(67891)
     assert datafile.upper_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(67891234678912)
     assert str(int.from_bytes(datafile.upper_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"9876543210703654321"
-    assert not any(key in datafile.upper_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.upper_bounds for key in [16, 17, 18])
+
+
+@pytest.mark.parametrize(
+    "type_name, values, expected",
+    [
+        # The limits of Python's date and datetime, 0001-01-01 and 9999-12-31
+        ("date", pa.array([date.min, date.max]), (date_to_days(date.min), date_to_days(date.max))),
+        (
+            "timestamp",
+            pa.array([datetime.min, datetime.max], pa.timestamp("us")),
+            (datetime_to_micros(datetime.min), datetime_to_micros(datetime.max)),
+        ),
+        # One day or microsecond past those limits
+        (
+            "date",
+            pa.array([date_to_days(date.min) - 1, 0, date_to_days(date.max) + 1], pa.int32()).cast(pa.date32()),
+            (date_to_days(date.min) - 1, date_to_days(date.max) + 1),
+        ),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        (
+            "timestamptz",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us", tz="UTC")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        # 0001-01-01T00:00:00+01:00 is in year 0 in UTC
+        (
+            "timestamptz",
+            pa.array(["2024-01-01T00:00:00+00:00", "0001-01-01T00:00:00+01:00"]).cast(pa.timestamp("us", tz="UTC")),
+            (datetime_to_micros(datetime.min) - 3_600_000_000, 1_704_067_200_000_000),
+        ),
+        # TIMESTAMP(MILLIS) files, which add_files accepts, get bounds in micros
+        ("timestamp", pa.array([-1, 7], pa.int64()).cast(pa.timestamp("ms")), (-1_000, 7_000)),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) // 1_000 - 1, 7], pa.int64()).cast(pa.timestamp("ms")),
+            (datetime_to_micros(datetime.min) - 1_000, 7_000),
+        ),
+        # TIME(MILLIS) gets the same scaling
+        ("time", pa.array([1_000, 2_000], pa.time32("ms")), (1_000_000, 2_000_000)),
+        # Nanoseconds, which datetime cannot hold either
+        ("timestamp_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns")), (1, 1_500)),
+        ("timestamptz_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns", tz="UTC")), (1, 1_500)),
+    ],
+)
+def test_temporal_bounds_outside_python_range(type_name: str, values: pa.Array, expected: tuple[int, int]) -> None:
+    schema = Schema(NestedField(1, "value", type_name, required=False), NestedField(2, "no_stats", type_name, required=False))
+    table = pa.table({"value": values, "no_stats": values})
+    metadata_collector: list[Any] = []
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=["value"]) as writer,
+    ):
+        # One row group per value, so the min and max come from different row groups
+        writer.write_table(table, row_group_size=1)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, {}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    # Dates are stored as 4-byte ints and timestamps as 8-byte longs
+    pack = STRUCT_INT32.pack if type_name == "date" else STRUCT_INT64.pack
+    assert datafile.lower_bounds == {1: pack(expected[0])}
+    assert datafile.upper_bounds == {1: pack(expected[1])}
 
 
 def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadata]:
@@ -799,9 +875,8 @@ def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMe
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -860,9 +935,8 @@ def test_bounds_absent_when_a_row_group_with_values_has_no_min_max() -> None:
         schema=schema_to_pyarrow(table_metadata.schemas[0]),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=2)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table, row_group_size=2)
     metadata = metadata_collector[0]
 
     # Parquet writes no min/max for a row group holding a value over 4 KB
@@ -985,9 +1059,8 @@ def test_truncated_binary_upper_bound_drops_trailing_max_bytes() -> None:
         schema=schema_to_pyarrow(schema),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     properties = {TableProperties.DEFAULT_WRITE_METRICS_MODE: "truncate(2)"}
     statistics = data_file_statistics_from_parquet_metadata(
