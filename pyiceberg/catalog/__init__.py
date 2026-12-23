@@ -37,6 +37,7 @@ from typing_extensions import override
 
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
     NotInstalledError,
@@ -1026,7 +1027,15 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
-        if self.table_exists(identifier):
+        try:
+            self.load_table(identifier)
+        except NoSuchIcebergTableError:
+            # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
+            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
+        except NoSuchTableError:
+            pass
+        else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)

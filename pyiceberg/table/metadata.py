@@ -97,13 +97,21 @@ LegacySnapshotId = Annotated[
 
 
 def _ensure_main_ref(refs: dict[str, SnapshotRef], info: ValidationInfo) -> dict[str, SnapshotRef]:
-    """Set the main branch if missing when a current snapshot is set."""
+    """Set the main branch if missing and verify it matches the current snapshot."""
     current_snapshot_id = info.data.get("current_snapshot_id")
-    if current_snapshot_id is not None and MAIN_BRANCH not in refs:
-        return {
-            **refs,
-            MAIN_BRANCH: SnapshotRef(snapshot_id=current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH),
-        }
+    main_branch = refs.get(MAIN_BRANCH)
+    if current_snapshot_id is not None:
+        if main_branch is None:
+            return {
+                **refs,
+                MAIN_BRANCH: SnapshotRef(snapshot_id=current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH),
+            }
+        if main_branch.snapshot_id != current_snapshot_id:
+            raise ValidationError(
+                f"Current snapshot ID does not match main branch ({current_snapshot_id} != {main_branch.snapshot_id})"
+            )
+    elif main_branch is not None:
+        raise ValidationError(f"Current snapshot is not set, but main branch exists: {main_branch}")
     return refs
 
 
@@ -578,16 +586,11 @@ class TableMetadataV3(TableMetadataV2Base):
     """The table’s highest assigned sequence number, a monotonically
     increasing long that tracks the order of snapshots in a table."""
 
-    next_row_id: int | None = Field(alias="next-row-id", default=None)
+    next_row_id: int = Field(alias="next-row-id", default=INITIAL_ROW_ID)
     """A long higher than all assigned row IDs; the next snapshot's `first-row-id`."""
 
     encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list, exclude_if=lambda v: len(v) == 0)
     """An optional list of encryption keys used for table encryption."""
-
-    def model_dump_json(
-        self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool | None = None, **kwargs: Any
-    ) -> str:
-        raise NotImplementedError("Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551")
 
 
 TableMetadata = Annotated[TableMetadataV1 | TableMetadataV2 | TableMetadataV3, Field(discriminator="format_version")]
