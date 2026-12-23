@@ -34,6 +34,8 @@ from pyiceberg.table.metadata import (
     EncryptedKey,
     TableMetadata,
     TableMetadataUtil,
+    TableMetadataV2,
+    TableMetadataV3,
     _check_properties_format_version_compatibility,
 )
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -507,6 +509,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         raise ValueError(f"Snapshot with id {update.snapshot.snapshot_id} already exists")
     if (
         base_metadata.format_version >= 2
+        and isinstance(base_metadata, (TableMetadataV2, TableMetadataV3))
         and update.snapshot.sequence_number is not None
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
         and update.snapshot.parent_snapshot_id is not None
@@ -531,6 +534,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         raise ValueError("Cannot add snapshot without first row id")
     elif (
         base_metadata.format_version >= 3
+        and isinstance(base_metadata, TableMetadataV3)
         and update.snapshot.first_row_id is not None
         and update.snapshot.first_row_id < base_metadata.next_row_id
     ):
@@ -546,7 +550,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         "snapshots": [*base_metadata.snapshots, update.snapshot],
     }
 
-    if base_metadata.format_version >= 3:
+    if base_metadata.format_version >= 3 and isinstance(base_metadata, TableMetadataV3):
         if update.snapshot.added_rows is None:
             raise ValueError("Cannot add snapshot without added rows")
         metadata_updates["next_row_id"] = base_metadata.next_row_id + update.snapshot.added_rows
@@ -788,6 +792,8 @@ def _(
 def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     if base_metadata.format_version < 3:
         raise ValueError(f"Encryption keys are not supported in format version {base_metadata.format_version}")
+    if not isinstance(base_metadata, TableMetadataV3):
+        raise ValueError("Encryption keys are only supported in format version 3")
 
     if any(key.key_id == update.encryption_key.key_id for key in base_metadata.encryption_keys):
         return base_metadata
@@ -800,6 +806,8 @@ def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _Ta
 def _(update: RemoveEncryptionKeyUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     if base_metadata.format_version < 3:
         raise ValueError(f"Encryption keys are not supported in format version {base_metadata.format_version}")
+    if not isinstance(base_metadata, TableMetadataV3):
+        raise ValueError("Encryption keys are only supported in format version 3")
 
     encryption_keys = [key for key in base_metadata.encryption_keys if key.key_id != update.key_id]
     if len(encryption_keys) == len(base_metadata.encryption_keys):

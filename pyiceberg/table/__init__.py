@@ -63,7 +63,12 @@ from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.maintenance import MaintenanceTable
-from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
+from pyiceberg.table.metadata import (
+    INITIAL_SEQUENCE_NUMBER,
+    TableMetadata,
+    TableMetadataV2,
+    TableMetadataV3,
+)
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
@@ -578,7 +583,9 @@ class Transaction:
             format_version=self.table_metadata.format_version,
         )
 
-        return arrow_data.read_all() if read_into_memory else arrow_data
+        if read_into_memory and isinstance(arrow_data, pa.RecordBatchReader):
+            return arrow_data.read_all()
+        return arrow_data
 
     def append(
         self,
@@ -1761,7 +1768,9 @@ class Table:
 
     @property
     def last_sequence_number(self) -> int:
-        return self.metadata.last_sequence_number
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+            return self.metadata.last_sequence_number
+        return INITIAL_SEQUENCE_NUMBER
 
     def current_snapshot(self) -> Snapshot | None:
         """Get the current snapshot for this table, or None if there is no current snapshot."""
