@@ -282,10 +282,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
 
-    if s3_anonymous := properties.get(S3_ANONYMOUS):
-        anon = strtobool(s3_anonymous)
-    else:
-        anon = False
+    anon = strtobool(s3_anonymous) if (s3_anonymous := properties.get(S3_ANONYMOUS)) else False
 
     if server_side_encryption := properties.get(S3_SERVER_SIDE_ENCRYPTION):
         s3_additional_kwargs["ServerSideEncryption"] = server_side_encryption
@@ -391,10 +388,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         ) -> None:
             pass
 
-    if token := properties.get(ADLS_TOKEN):
-        credential = StaticTokenCredential(token)
-    else:
-        credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
+    credential = StaticTokenCredential(token) if (token := properties.get(ADLS_TOKEN)) else properties.get(ADLS_CREDENTIAL)
 
     # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
     # non-None value as truthy, so a string from the config has to be parsed first.
@@ -462,7 +456,7 @@ class FsspecInputFile(InputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
@@ -509,7 +503,7 @@ class FsspecOutputFile(OutputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
@@ -597,10 +591,7 @@ class FsspecFileIO(FileIO):
                 OutputFile instance is provided, the location attribute for that instance is used as the location
                 to delete.
         """
-        if isinstance(location, (InputFile, OutputFile)):
-            str_location = location.location  # Use InputFile or OutputFile location
-        else:
-            str_location = location
+        str_location = location.location if isinstance(location, (InputFile, OutputFile)) else location
 
         uri = urlparse(str_location)
         fs = self._get_fs_from_uri(uri, str_location)

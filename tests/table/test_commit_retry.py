@@ -616,9 +616,8 @@ def test_file_overwrite_validates_concurrent_file_delete(
         overwrite.delete_data_file(file_to_replace)
         overwrite.append_data_file(replacement_file)
 
-    with deleting_table.transaction() as deleting_transaction:
-        with deleting_transaction.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(file_to_delete)
+    with deleting_table.transaction() as deleting_transaction, deleting_transaction.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_to_delete)
 
     if expect_conflict:
         with pytest.raises(ValidationException, match="Data files were concurrently deleted"):
@@ -679,9 +678,12 @@ def commit_partition_position_delete(
         spec_id=table.spec().spec_id,
     )
 
-    with patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer):
-        with table.transaction() as transaction, transaction.update_snapshot().overwrite() as overwrite:
-            overwrite.append_data_file(delete_file)
+    with (
+        patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer),
+        table.transaction() as transaction,
+        transaction.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.append_data_file(delete_file)
 
 
 def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(catalog: Catalog) -> None:
@@ -746,11 +748,14 @@ def test_file_overwrite_validates_position_delete_followed_by_another_commit(cat
     catalog.load_table(identifier).delete("x >= 3")
 
     replacement = pa.table({"x": [1, 20]})
-    with pytest.raises(ValidationException, match="found new delete for replace data file"):
-        with replacing_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(file_to_replace)
-            for data_file in _dataframe_to_data_files(tx.table_metadata, replacement, replacing_table.io):
-                overwrite.append_data_file(data_file)
+    with (
+        pytest.raises(ValidationException, match="found new delete for replace data file"),
+        replacing_table.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(file_to_replace)
+        for data_file in _dataframe_to_data_files(tx.table_metadata, replacement, replacing_table.io):
+            overwrite.append_data_file(data_file)
 
     assert catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist() == [2]
 
@@ -1042,9 +1047,8 @@ def test_clean_all_uncommitted_on_validation_exception(catalog: Catalog) -> None
         captured_producers.append(self_producer)
         original_clean_all(self_producer)
 
-    with patch.object(_SnapshotProducer, "_clean_all_uncommitted", capturing_clean_all):
-        with pytest.raises(ValidationException):
-            tbl2.delete("x == 1")
+    with patch.object(_SnapshotProducer, "_clean_all_uncommitted", capturing_clean_all), pytest.raises(ValidationException):
+        tbl2.delete("x == 1")
 
     # _clean_all_uncommitted was called on abort
     assert len(captured_producers) > 0
@@ -1251,9 +1255,11 @@ def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog:
     runtime_transaction = _table_module.Transaction
     original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
-        with pytest.raises(ValidationException, match="Found conflicting deleted files that can contain records matching"):
-            tbl2.delete("x == 1")
+    with (
+        patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)),
+        pytest.raises(ValidationException, match="Found conflicting deleted files that can contain records matching"),
+    ):
+        tbl2.delete("x == 1")
 
 
 def test_delete_retry_without_history_raises_validation_exception(catalog: Catalog) -> None:
@@ -1280,9 +1286,11 @@ def test_delete_retry_without_history_raises_validation_exception(catalog: Catal
     runtime_transaction = _table_module.Transaction
     original_rebuild = runtime_transaction._rebuild_snapshot_updates
 
-    with patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
-        with pytest.raises(ValidationException, match="Cannot determine history between starting snapshot"):
-            tbl3.delete("x == 1")
+    with (
+        patch.object(runtime_transaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)),
+        pytest.raises(ValidationException, match="Cannot determine history between starting snapshot"),
+    ):
+        tbl3.delete("x == 1")
 
 
 def test_mixed_delete_overwrite_retries_successfully(catalog: Catalog) -> None:
@@ -1393,9 +1401,8 @@ def test_manifest_list_cleanup_on_abort(catalog: Catalog) -> None:
         deleted_paths.append(path)
         original_delete(path)
 
-    with patch.object(tbl2.io, "delete", side_effect=tracking_delete):
-        with pytest.raises(ValidationException):
-            tbl2.delete("x == 1")
+    with patch.object(tbl2.io, "delete", side_effect=tracking_delete), pytest.raises(ValidationException):
+        tbl2.delete("x == 1")
 
     # Manifest list files should be cleaned up on abort
     manifest_list_deletes = [p for p in deleted_paths if "snap-" in p and p.endswith(".avro")]
@@ -1565,9 +1572,8 @@ def test_unknown_commit_outcome_keeps_the_committed_files(catalog: Catalog) -> N
         real_commit(*args, **kwargs)
         raise CommitStateUnknownException("response lost after the commit landed")
 
-    with patch.object(catalog, "commit_table", side_effect=commit_then_lose_response):
-        with pytest.raises(CommitStateUnknownException):
-            table.append(pa.table({"x": [1]}))
+    with patch.object(catalog, "commit_table", side_effect=commit_then_lose_response), pytest.raises(CommitStateUnknownException):
+        table.append(pa.table({"x": [1]}))
 
     # The commit landed, so the table must still be readable.
     assert catalog.load_table("default.unknown_outcome").scan().to_arrow().to_pylist() == [{"x": 1}]
@@ -1589,9 +1595,11 @@ def test_reusing_a_failed_transaction_cannot_publish_deleted_files(catalog: Cata
     tx = table.transaction()
     tx.append(pa.table({"x": [2]}))
 
-    with patch.object(catalog, "commit_table", side_effect=CommitFailedException("transient")):
-        with pytest.raises(CommitFailedException):
-            tx.commit_transaction()
+    with (
+        patch.object(catalog, "commit_table", side_effect=CommitFailedException("transient")),
+        pytest.raises(CommitFailedException),
+    ):
+        tx.commit_transaction()
 
     # Reusing the failed transaction must not corrupt the table.
     with pytest.raises(RuntimeError):
@@ -2009,10 +2017,12 @@ def test_unreadable_commit_outcome_raises_commit_state_unknown(catalog: Catalog)
 
     import pyarrow as pa
 
-    with _commit_outcomes(catalog, "lost"):
-        with patch.object(Table, "refresh", side_effect=RuntimeError("catalog unavailable")):
-            with pytest.raises(CommitStateUnknownException):
-                table.append(pa.table({"x": [1, 2, 3]}))
+    with (
+        _commit_outcomes(catalog, "lost"),
+        patch.object(Table, "refresh", side_effect=RuntimeError("catalog unavailable")),
+        pytest.raises(CommitStateUnknownException),
+    ):
+        table.append(pa.table({"x": [1, 2, 3]}))
 
 
 def test_transaction_writing_two_branches_detects_concurrent_change_to_either(catalog: Catalog) -> None:

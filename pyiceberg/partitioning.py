@@ -238,11 +238,8 @@ class PartitionSpec(IcebergBaseModel):
         nested_fields = []
         schema_ids = schema._lazy_id_to_field
         for field in self.fields:
-            if source_field := schema_ids.get(field.source_id):
-                source_type = source_field.field_type
-            else:
-                # Source field dropped: transforms with a fixed result type still work
-                source_type = UnknownType()
+            # Source field dropped: transforms with a fixed result type still work
+            source_type = source_field.field_type if (source_field := schema_ids.get(field.source_id)) else UnknownType()
             nested_fields.append(
                 NestedField(field.field_id, field.name, field.transform.result_type(source_type), required=False)
             )
@@ -261,8 +258,7 @@ class PartitionSpec(IcebergBaseModel):
             value_strs.append(_url_encode(value_str))
             field_strs.append(_url_encode(partition_field.name))
 
-        path = "/".join([field_str + "=" + value_str for field_str, value_str in zip(field_strs, value_strs, strict=True)])
-        return path
+        return "/".join([field_str + "=" + value_str for field_str, value_str in zip(field_strs, value_strs, strict=True)])
 
     def _partition_from_path(self, location: str, schema: Schema) -> Record | None:
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
@@ -499,24 +495,23 @@ def _visit_partition_field(schema: Schema, field: PartitionField, visitor: Parti
     transform = field.transform
     if isinstance(transform, IdentityTransform):
         return visitor.identity(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, BucketTransform):
+    if isinstance(transform, BucketTransform):
         return visitor.bucket(field.field_id, source_name, field.source_id, transform.num_buckets)
-    elif isinstance(transform, TruncateTransform):
+    if isinstance(transform, TruncateTransform):
         return visitor.truncate(field.field_id, source_name, field.source_id, transform.width)
-    elif isinstance(transform, DayTransform):
+    if isinstance(transform, DayTransform):
         return visitor.day(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, HourTransform):
+    if isinstance(transform, HourTransform):
         return visitor.hour(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, MonthTransform):
+    if isinstance(transform, MonthTransform):
         return visitor.month(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, YearTransform):
+    if isinstance(transform, YearTransform):
         return visitor.year(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, VoidTransform):
+    if isinstance(transform, VoidTransform):
         return visitor.always_null(field.field_id, source_name, field.source_id)
-    elif isinstance(transform, UnknownTransform):
+    if isinstance(transform, UnknownTransform):
         return visitor.unknown(field.field_id, source_name, field.source_id, repr(transform))
-    else:
-        raise ValueError(f"Unknown transform {transform}")
+    raise ValueError(f"Unknown transform {transform}")
 
 
 @dataclass(frozen=True)
@@ -533,15 +528,14 @@ class PartitionKey:
 
     @cached_property
     def partition(self) -> Record:  # partition key transformed with iceberg internal representation as input
-        iceberg_typed_key_values = []
-        for raw_partition_field_value in self.field_values:
-            iceberg_typed_key_values.append(
-                partition_record_value(
-                    partition_field=raw_partition_field_value.field,
-                    value=raw_partition_field_value.value,
-                    schema=self.schema,
-                )
+        iceberg_typed_key_values = [
+            partition_record_value(
+                partition_field=raw_partition_field_value.field,
+                value=raw_partition_field_value.value,
+                schema=self.schema,
             )
+            for raw_partition_field_value in self.field_values
+        ]
         return Record(*iceberg_typed_key_values)
 
     def to_path(self) -> str:
@@ -580,12 +574,11 @@ def _to_partition_representation(type: IcebergType, value: Any) -> Any:
 def _(type: IcebergType, value: int | datetime | None) -> int | None:
     if value is None:
         return None
-    elif isinstance(value, int):
+    if isinstance(value, int):
         return value
-    elif isinstance(value, datetime):
+    if isinstance(value, datetime):
         return datetime_to_micros(value)
-    else:
-        raise ValueError(f"Type not recognized: {value}")
+    raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(TimestampNanoType)
@@ -593,50 +586,46 @@ def _(type: IcebergType, value: int | datetime | None) -> int | None:
 def _(type: IcebergType, value: int | datetime | None) -> int | None:
     if value is None:
         return None
-    elif isinstance(value, int):
+    if isinstance(value, int):
         return value
-    elif isinstance(value, datetime):
+    if isinstance(value, datetime):
         return datetime_to_nanos(value)
-    else:
-        raise ValueError(f"Type not recognized: {value}")
+    raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(DateType)
 def _(type: IcebergType, value: int | date | None) -> int | None:
     if value is None:
         return None
-    elif isinstance(value, int):
+    if isinstance(value, int):
         return value
-    elif isinstance(value, date):
+    if isinstance(value, date):
         return date_to_days(value)
-    else:
-        raise ValueError(f"Type not recognized: {value}")
+    raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(TimeType)
 def _(type: IcebergType, value: int | time | None) -> int | None:
     if value is None:
         return None
-    elif isinstance(value, int):
+    if isinstance(value, int):
         return value
-    elif isinstance(value, time):
+    if isinstance(value, time):
         return time_to_micros(value)
-    else:
-        raise ValueError(f"Type not recognized: {value}")
+    raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(UUIDType)
 def _(type: IcebergType, value: uuid.UUID | int | bytes | None) -> uuid.UUID | int | None:
     if value is None:
         return None
-    elif isinstance(value, bytes):
+    if isinstance(value, bytes):
         return uuid.UUID(bytes=value)  # IdentityTransform
-    elif isinstance(value, uuid.UUID):
+    if isinstance(value, uuid.UUID):
         return value  # IdentityTransform
-    elif isinstance(value, int):
+    if isinstance(value, int):
         return value  # BucketTransform
-    else:
-        raise ValueError(f"Type not recognized: {value}")
+    raise ValueError(f"Type not recognized: {value}")
 
 
 @_to_partition_representation.register(PrimitiveType)

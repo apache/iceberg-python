@@ -16,6 +16,7 @@
 #  under the License.
 # pylint: disable=protected-access,redefined-outer-name
 import base64
+import contextlib
 import copy
 import getpass
 import re
@@ -253,16 +254,12 @@ class SaslServer(threading.Thread):
         return self._port
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._socket.close()
-        except Exception:
-            pass
         self.join(timeout=5)
         for client in self._clients:
-            try:
+            with contextlib.suppress(Exception):
                 client.close()
-            except Exception:
-                pass
 
 
 @pytest.fixture(scope="session")

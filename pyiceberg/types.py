@@ -89,21 +89,18 @@ def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
         matches = DECIMAL_REGEX.search(decimal)
         if matches:
             return int(matches.group(1)), int(matches.group(2))
-        else:
-            raise ValidationError(f"Could not parse {decimal} into a DecimalType")
-    elif isinstance(decimal, dict):
+        raise ValidationError(f"Could not parse {decimal} into a DecimalType")
+    if isinstance(decimal, dict):
         return decimal["precision"], decimal["scale"]
-    else:
-        return decimal
+    return decimal
 
 
 def _parse_fixed_type(fixed: Any) -> int:
     if isinstance(fixed, str):
         return FIXED_PARSER.match(fixed)
-    elif isinstance(fixed, dict):
+    if isinstance(fixed, dict):
         return fixed["length"]
-    else:
-        return fixed
+    return fixed
 
 
 def _parse_geospatial_parameter(value: str | None, default: str) -> str:
@@ -125,12 +122,10 @@ def _parse_geometry_type(geometry: Any) -> str:
         match = GEOMETRY_REGEX.fullmatch(geometry.strip())
         if match:
             return _parse_geospatial_parameter(match.group(1), DEFAULT_GEOMETRY_CRS)
-        else:
-            raise ValidationError(f"Could not parse {geometry} into a GeometryType")
-    elif isinstance(geometry, dict):
+        raise ValidationError(f"Could not parse {geometry} into a GeometryType")
+    if isinstance(geometry, dict):
         return geometry.get("crs", DEFAULT_GEOMETRY_CRS)
-    else:
-        return geometry
+    return geometry
 
 
 def _parse_geography_type(geography: Any) -> tuple[str, str]:
@@ -148,14 +143,12 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
             crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
             algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM).lower()
             return crs, algorithm
-        else:
-            raise ValidationError(f"Could not parse {geography} into a GeographyType")
-    elif isinstance(geography, dict):
+        raise ValidationError(f"Could not parse {geography} into a GeographyType")
+    if isinstance(geography, dict):
         crs = geography.get("crs", DEFAULT_GEOGRAPHY_CRS)
         algorithm = geography.get("algorithm", DEFAULT_GEOGRAPHY_ALGORITHM)
         return crs, algorithm
-    else:
-        return geography
+    return geography
 
 
 def strtobool(val: str) -> bool:
@@ -168,20 +161,19 @@ def strtobool(val: str) -> bool:
     val = val.lower()
     if val in ("y", "yes", "t", "true", "on", "1"):
         return True
-    elif val in ("n", "no", "f", "false", "off", "0"):
+    if val in ("n", "no", "f", "false", "off", "0"):
         return False
-    else:
-        raise ValueError(f"Invalid truth value: {val!r}")
+    raise ValueError(f"Invalid truth value: {val!r}")
 
 
 def _parse_primitive_type(v: str) -> PrimitiveType:
     if v == "boolean":
         return BooleanType()
-    elif v == "string":
+    if v == "string":
         return StringType()
-    elif v == "int":
+    if v == "int":
         return IntegerType()
-    elif v == "long":
+    if v == "long":
         return LongType()
     if v == "float":
         return FloatType()
@@ -216,8 +208,7 @@ def _parse_primitive_type(v: str) -> PrimitiveType:
     if v.lstrip().lower().startswith("geography"):
         crs, algorithm = _parse_geography_type(v)
         return GeographyType(crs, algorithm)
-    else:
-        raise ValueError(f"Type not recognized: {v}")
+    raise ValueError(f"Type not recognized: {v}")
 
 
 class IcebergType(IcebergBaseModel):
@@ -250,12 +241,11 @@ class IcebergType(IcebergBaseModel):
             complex_type = v.get("type")
             if complex_type == "list":
                 return ListType(**v)
-            elif complex_type == "map":
+            if complex_type == "map":
                 return MapType(**v)
-            elif complex_type == "struct":
+            if complex_type == "struct":
                 return StructType(**v)
-            else:
-                return NestedField(**v)
+            return NestedField(**v)
         return handler(v)
 
     @property
@@ -401,8 +391,7 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
         if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
             raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
         return from_json(field_type, v)
-    else:
-        return None
+    return None
 
 
 DefaultValue = Annotated[L, BeforeValidator(_deserialize_default_value)]
@@ -478,13 +467,13 @@ class NestedField(IcebergType):
     ):
         # We need an init when we want to use positional arguments, but
         # need also to support the aliases.
-        data["id"] = data["id"] if "id" in data else field_id
+        data["id"] = data.get("id", field_id)
         data["name"] = name
-        data["type"] = data["type"] if "type" in data else field_type
+        data["type"] = data.get("type", field_type)
         data["required"] = required
         data["doc"] = doc
-        data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
-        data["write-default"] = data["write-default"] if "write-default" in data else write_default
+        data["initial-default"] = data.get("initial-default", initial_default)
+        data["write-default"] = data.get("write-default", write_default)
         super().__init__(**data)
         self._initial_default_value = None
         if self.initial_default is not None:
@@ -644,9 +633,9 @@ class ListType(IcebergType):
     def __init__(
         self, element_id: int | None = None, element: IcebergType | None = None, element_required: bool = True, **data: Any
     ):
-        data["element-id"] = data["element-id"] if "element-id" in data else element_id
+        data["element-id"] = data.get("element-id", element_id)
         data["element"] = element or data["element_type"]
-        data["element-required"] = data["element-required"] if "element-required" in data else element_required
+        data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
         self._hash = hash(data.values())
 
@@ -701,11 +690,11 @@ class MapType(IcebergType):
         value_required: bool = True,
         **data: Any,
     ):
-        data["key-id"] = data["key-id"] if "key-id" in data else key_id
-        data["key"] = data["key"] if "key" in data else key_type
-        data["value-id"] = data["value-id"] if "value-id" in data else value_id
-        data["value"] = data["value"] if "value" in data else value_type
-        data["value-required"] = data["value-required"] if "value-required" in data else value_required
+        data["key-id"] = data.get("key-id", key_id)
+        data["key"] = data.get("key", key_type)
+        data["value-id"] = data.get("value-id", value_id)
+        data["value"] = data.get("value", value_type)
+        data["value-required"] = data.get("value-required", value_required)
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 

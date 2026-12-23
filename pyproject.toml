@@ -131,9 +131,9 @@ dev = [
     "pytest-xdist==3.9.0",
 ]
 coverage = ["coverage[toml]>=7.10.0"]
-# for mkdocs
+# for properdocs
 docs = [
-    "mkdocs==1.6.1",
+    "properdocs==1.6.7",
     "griffe==2.4.1",
     "jinja2==3.1.6",
     "mkdocstrings==1.0.8",
@@ -200,6 +200,10 @@ select = [
     "PIE", # flake8-pie
     "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
+    "SIM", # flake8-simplify
+    "RET", # flake8-return
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
@@ -208,6 +212,7 @@ select = [
     "ANN2", # flake8-annotations (return types)
     "N", # pep8-naming
     "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",

@@ -130,18 +130,14 @@ def _pyiceberg_transform_wrapper(
         def _cast_if_needed(arr: "ArrayLike") -> "ArrayLike":
             if expected_type is not None:
                 return cast("ArrayLike", arr.cast(expected_type))
-            else:
-                return arr
+            return arr
 
         if isinstance(array, pa.Array):
             return _cast_if_needed(transform_func(array, *args))
-        elif isinstance(array, pa.ChunkedArray):
-            result_chunks = []
-            for arr in array.iterchunks():
-                result_chunks.append(_cast_if_needed(transform_func(arr, *args)))
+        if isinstance(array, pa.ChunkedArray):
+            result_chunks = [_cast_if_needed(transform_func(arr, *args)) for arr in array.iterchunks()]
             return cast("ArrayLike", pa.chunked_array(result_chunks))
-        else:
-            raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
+        raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
 
     return _transform
 
@@ -221,22 +217,21 @@ def parse_transform(v: Any) -> Transform[Any, Any]:
     if isinstance(v, str):
         if v == IDENTITY:
             return IdentityTransform()
-        elif v == VOID:
+        if v == VOID:
             return VoidTransform()
-        elif v.startswith(BUCKET):
+        if v.startswith(BUCKET):
             return BucketTransform(num_buckets=BUCKET_PARSER.match(v))
-        elif v.startswith(TRUNCATE):
+        if v.startswith(TRUNCATE):
             return TruncateTransform(width=TRUNCATE_PARSER.match(v))
-        elif v == YEAR:
+        if v == YEAR:
             return YearTransform()
-        elif v == MONTH:
+        if v == MONTH:
             return MonthTransform()
-        elif v == DAY:
+        if v == DAY:
             return DayTransform()
-        elif v == HOUR:
+        if v == HOUR:
             return HourTransform()
-        else:
-            return UnknownTransform(transform=v)
+        return UnknownTransform(transform=v)
     return v
 
 
@@ -275,32 +270,30 @@ class BucketTransform(Transform[S, int]):
 
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundEqualTo):
+        if isinstance(pred, BoundEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
-        elif isinstance(pred, BoundIn):  # NotIn can't be projected
+        if isinstance(pred, BoundIn):  # NotIn can't be projected
             return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
-        else:
-            # - Comparison predicates can't be projected, notEq can't be projected
-            # - Small ranges can be projected:
-            #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
-            return None  # type: ignore
+        # - Comparison predicates can't be projected, notEq can't be projected
+        # - Small ranges can be projected:
+        #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
+        return None  # type: ignore
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
 
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundNotEqualTo):
+        if isinstance(pred, BoundNotEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
-        elif isinstance(pred, BoundNotIn):
+        if isinstance(pred, BoundNotIn):
             return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
-        else:
-            # no strict projection for comparison or equality
-            return None  # type: ignore
+        # no strict projection for comparison or equality
+        return None  # type: ignore
 
     def can_transform(self, source: IcebergType) -> bool:
         return isinstance(
@@ -352,10 +345,7 @@ class BucketTransform(Transform[S, int]):
             def hash_func(v: Any) -> int:
                 # In order to bucket TimestampNano the same as Timestamp
                 # convert to micros before hashing.
-                if isinstance(v, py_datetime.datetime):
-                    v = datetime.datetime_to_micros(v)
-                else:
-                    v = datetime.nanos_to_micros(v)
+                v = datetime.datetime_to_micros(v) if isinstance(v, py_datetime.datetime) else datetime.nanos_to_micros(v)
 
                 return mmh3.hash(struct.pack("<q", v))
 
@@ -426,23 +416,25 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
         transformer = self.transform(pred.term.ref().field.field_type)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return _truncate_number(name, pred, transformer)
-        elif isinstance(pred, BoundIn):  # NotIn can't be projected
+        if isinstance(pred, BoundIn):  # NotIn can't be projected
             return _set_apply_transform(name, pred, transformer)
+        return None  # type: ignore
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return _truncate_number_strict(name, pred, transformer)
-        elif isinstance(pred, BoundNotIn):
+        if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, transformer)
+        return None  # type: ignore
 
     @property
     def dedup_name(self) -> str:
@@ -730,24 +722,22 @@ class IdentityTransform(Transform[S, S]):
     def project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return pred.as_unbound(Reference(name), pred.literal)
-        elif isinstance(pred, BoundSetPredicate):
+        if isinstance(pred, BoundSetPredicate):
             return pred.as_unbound(Reference(name), pred.literals)
-        else:
-            return None
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return pred.as_unbound(Reference(name), pred.literal)
-        elif isinstance(pred, BoundSetPredicate):
+        if isinstance(pred, BoundSetPredicate):
             return pred.as_unbound(Reference(name), pred.literals)
-        else:
-            return None
+        return None
 
     @property
     def preserves_order(self) -> bool:
@@ -826,23 +816,21 @@ class TruncateTransform(Transform[S, S]):
 
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundIn):
+        if isinstance(pred, BoundIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
+        if isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (BinaryType, StringType)):
-            if isinstance(pred, BoundLiteralPredicate):
-                if isinstance(pred, BoundNotStartsWith):
-                    literal_width = len(pred.literal.value)
-                    if literal_width < self.width:
-                        return pred.as_unbound(name, pred.literal.value)
-                    elif literal_width == self.width:
-                        return NotEqualTo(name, pred.literal.value)
-                    else:
-                        return None
-                else:
-                    return _truncate_array(name, pred, self.transform(field_type))
+        elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
+            if isinstance(pred, BoundNotStartsWith):
+                literal_width = len(pred.literal.value)
+                if literal_width < self.width:
+                    return pred.as_unbound(name, pred.literal.value)
+                if literal_width == self.width:
+                    return NotEqualTo(name, pred.literal.value)
+                return None
+            return _truncate_array(name, pred, self.transform(field_type))
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         field_type = pred.term.ref().field.field_type
@@ -856,35 +844,30 @@ class TruncateTransform(Transform[S, S]):
         if isinstance(field_type, (IntegerType, LongType, DecimalType)):
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number_strict(name, pred, self.transform(field_type))
-            elif isinstance(pred, BoundNotIn):
+            if isinstance(pred, BoundNotIn):
                 return _set_apply_transform(name, pred, self.transform(field_type))
-            else:
-                return None  # type: ignore
+            return None  # type: ignore
 
         if isinstance(pred, BoundLiteralPredicate):
             if isinstance(pred, BoundStartsWith):
                 literal_width = len(pred.literal.value)
                 if literal_width < self.width:
                     return pred.as_unbound(name, pred.literal.value)
-                elif literal_width == self.width:
+                if literal_width == self.width:
                     return EqualTo(name, pred.literal.value)
-                else:
-                    return None
-            elif isinstance(pred, BoundNotStartsWith):
+                return None
+            if isinstance(pred, BoundNotStartsWith):
                 literal_width = len(pred.literal.value)
                 if literal_width < self.width:
                     return pred.as_unbound(name, pred.literal.value)
-                elif literal_width == self.width:
+                if literal_width == self.width:
                     return NotEqualTo(name, pred.literal.value)
-                else:
-                    return pred.as_unbound(name, self.transform(field_type)(pred.literal.value))
-            else:
-                # ProjectionUtil.truncateArrayStrict(name, pred, this);
-                return _truncate_array_strict(name, pred, self.transform(field_type))
-        elif isinstance(pred, BoundNotIn):
+                return pred.as_unbound(name, self.transform(field_type)(pred.literal.value))
+            # ProjectionUtil.truncateArrayStrict(name, pred, this);
+            return _truncate_array_strict(name, pred, self.transform(field_type))
+        if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        else:
-            return None  # type: ignore
+        return None  # type: ignore
 
     @property
     def width(self) -> int:
@@ -915,7 +898,7 @@ class TruncateTransform(Transform[S, S]):
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
         if self == other:
             return True
-        elif isinstance(other, TruncateTransform):
+        if isinstance(other, TruncateTransform):
             # Matches the Java implementation: a truncation satisfies the order of any truncation with a
             # width less than or equal to its own.
             return self.width >= other.width
@@ -925,10 +908,9 @@ class TruncateTransform(Transform[S, S]):
     def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         if value is None:
             return "null"
-        elif isinstance(value, bytes):
+        if isinstance(value, bytes):
             return _base64encode(value)
-        else:
-            return str(value)
+        return str(value)
 
     def __repr__(self) -> str:
         """Return the string representation of the TruncateTransform class."""
@@ -1082,16 +1064,15 @@ def _truncate_number(
 
     if isinstance(pred, BoundLessThan):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary.decrement()))
-    elif isinstance(pred, BoundLessThanOrEqual):
+    if isinstance(pred, BoundLessThanOrEqual):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundGreaterThan):
+    if isinstance(pred, BoundGreaterThan):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary.increment()))
-    elif isinstance(pred, BoundGreaterThanOrEqual):
+    if isinstance(pred, BoundGreaterThanOrEqual):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundEqualTo):
+    if isinstance(pred, BoundEqualTo):
         return EqualTo(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _truncate_number_strict(
@@ -1104,20 +1085,19 @@ def _truncate_number_strict(
 
     if isinstance(pred, BoundLessThan):
         return LessThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundLessThanOrEqual):
+    if isinstance(pred, BoundLessThanOrEqual):
         return LessThan(Reference(name), _transform_literal(transform, boundary.increment()))
-    elif isinstance(pred, BoundGreaterThan):
+    if isinstance(pred, BoundGreaterThan):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundGreaterThanOrEqual):
+    if isinstance(pred, BoundGreaterThanOrEqual):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary.decrement()))
-    elif isinstance(pred, BoundNotEqualTo):
+    if isinstance(pred, BoundNotEqualTo):
         return NotEqualTo(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundEqualTo):
+    if isinstance(pred, BoundEqualTo):
         # there is no predicate that guarantees equality because adjacent longs transform to the
         # same value
         return None
-    else:
-        return None
+    return None
 
 
 def _truncate_array_strict(
@@ -1127,12 +1107,11 @@ def _truncate_array_strict(
 
     if isinstance(pred, (BoundLessThan, BoundLessThanOrEqual)):
         return LessThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
+    if isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary))
     if isinstance(pred, BoundNotEqualTo):
         return NotEqualTo(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _truncate_array(
@@ -1142,16 +1121,15 @@ def _truncate_array(
 
     if isinstance(pred, (BoundLessThan, BoundLessThanOrEqual)):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
+    if isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary))
     if isinstance(pred, BoundEqualTo):
         return EqualTo(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundStartsWith):
+    if isinstance(pred, BoundStartsWith):
         return StartsWith(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundNotStartsWith):
+    if isinstance(pred, BoundNotStartsWith):
         return NotStartsWith(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _project_transform_predicate(
@@ -1166,12 +1144,11 @@ def _project_transform_predicate(
 def _remove_transform(partition_name: str, pred: BoundPredicate) -> UnboundPredicate:
     if isinstance(pred, BoundUnaryPredicate):
         return pred.as_unbound(Reference(partition_name))
-    elif isinstance(pred, BoundLiteralPredicate):
+    if isinstance(pred, BoundLiteralPredicate):
         return pred.as_unbound(Reference(partition_name), pred.literal)
-    elif isinstance(pred, (BoundIn, BoundNotIn)):
+    if isinstance(pred, (BoundIn, BoundNotIn)):
         return pred.as_unbound(Reference(partition_name), pred.literals)  # type: ignore
-    else:
-        raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
+    raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
 
 
 def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable[[Any], Any]) -> UnboundPredicate:
@@ -1179,8 +1156,7 @@ def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable
     if isinstance(pred, BoundSetPredicate):
         transformed_literals = {_transform_literal(transform, literal) for literal in literals}
         return pred.as_unbound(Reference(name=name), literals=transformed_literals)
-    else:
-        raise ValueError(f"Unknown BoundSetPredicate: {pred}")
+    raise ValueError(f"Unknown BoundSetPredicate: {pred}")
 
 
 class BoundTransform(BoundTerm):

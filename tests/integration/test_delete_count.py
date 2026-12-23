@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 import random
 from collections.abc import Generator
 from datetime import datetime, timedelta
@@ -117,12 +118,10 @@ def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) ->
     }
     data = pa.Table.from_pydict(d)
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(
             identifier="default.test_delete_count_error_table",
         )
-    except NoSuchTableError:
-        pass
 
     table = session_catalog.create_table(
         "default.test_delete_count_error_table",

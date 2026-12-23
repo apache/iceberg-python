@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,6 @@ from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.snapshots import Snapshot, ancestors_of
 from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
-from pyiceberg.utils.singleton import _convert_to_hashable_type
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -38,8 +38,37 @@ if TYPE_CHECKING:
 ALWAYS_TRUE = AlwaysTrue()
 
 
+def _partition_value_key(value: Any) -> Any:
+    """Return a key that groups partition values like Java: NaN equals NaN, and -0.0 differs from 0.0."""
+    if isinstance(value, float):
+        return (float, "NaN" if math.isnan(value) else value.hex())
+    return value
+
+
 def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
-    return from_bytes(field_type, bound) if bound is not None and isinstance(field_type, PrimitiveType) else None
+    from pyiceberg.io.pyarrow import _to_arrow_value
+
+    return _to_arrow_value(from_bytes(field_type, bound)) if bound is not None and isinstance(field_type, PrimitiveType) else None
+
+
+def _from_pylist(rows: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+    """Build a table from Python rows, typed by the given schema.
+
+    PyArrow cannot convert Python values into an extension type nested in a struct, list or map, such as the
+    ``arrow.uuid`` bounds in ``readable_metrics``: https://github.com/apache/arrow/issues/34985. The nested fields
+    are built with their storage types, and the table is cast to the schema.
+    """
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import _ConvertToStorageTypes, visit_pyarrow
+
+    storage_schema = pa.schema(
+        [
+            field.with_type(visit_pyarrow(field.type, _ConvertToStorageTypes())) if pa.types.is_nested(field.type) else field
+            for field in schema
+        ]
+    )
+    return pa.Table.from_pylist(rows, schema=storage_schema).cast(schema)
 
 
 class InspectTable:
@@ -91,13 +120,11 @@ class InspectTable:
         if snapshot_id is not None:
             if snapshot := self.tbl.metadata.snapshot_by_id(snapshot_id):
                 return snapshot
-            else:
-                raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
+            raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
 
         if snapshot := self.tbl.metadata.current_snapshot():
             return snapshot
-        else:
-            raise ValueError("Cannot get a snapshot as the table does not have any.")
+        raise ValueError("Cannot get a snapshot as the table does not have any.")
 
     def _get_snapshots_by_id(self) -> dict[int, Snapshot]:
         """Index the snapshots by ID."""
@@ -161,19 +188,19 @@ class InspectTable:
         Returns:
             pa.Table: A table with columns: ``status``, ``snapshot_id``,
                 ``sequence_number``, ``file_sequence_number``, ``data_file``
-                (struct), and ``readable_metrics`` (struct).
+                (struct), and ``readable_metrics`` (struct). Empty if the
+                table has no snapshots and snapshot_id is None.
 
         Raises:
-            ValueError: If the specified snapshot does not exist, or if the
-                table has no snapshots and snapshot_id is None.
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
-        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.io.pyarrow import _to_arrow_value, schema_to_pyarrow
 
         schema = self.tbl.metadata.schema()
 
-        readable_metrics_struct = []
+        readable_metrics_struct: list[pa.Field] = []
 
         def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
@@ -188,8 +215,10 @@ class InspectTable:
                 ]
             )
 
-        for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
+        readable_metrics_struct.extend(
+            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
+            for field in self.tbl.metadata.schema().fields
+        )
 
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
@@ -229,6 +258,9 @@ class InspectTable:
             ]
         )
 
+        if snapshot_id is None and self.tbl.metadata.current_snapshot() is None:
+            return entries_schema.empty_table()
+
         entries = []
         snapshot = self._get_snapshot(snapshot_id)
         for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager):
@@ -255,7 +287,7 @@ class InspectTable:
                 partition = entry.data_file.partition
                 # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
                 partition_record_dict = {
-                    id_to_name[field.field_id]: partition[pos]
+                    id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                     for pos, field in enumerate(self.tbl.metadata.specs()[manifest.partition_spec_id].fields)
                 }
 
@@ -288,10 +320,7 @@ class InspectTable:
                     }
                 )
 
-        return pa.Table.from_pylist(
-            entries,
-            schema=entries_schema,
-        )
+        return _from_pylist(entries, entries_schema)
 
     def refs(self) -> pa.Table:
         """Return all snapshot references (branches and tags) as a PyArrow Table.
@@ -316,19 +345,18 @@ class InspectTable:
             ]
         )
 
-        ref_results = []
-        for ref in self.tbl.metadata.refs:
-            if snapshot_ref := self.tbl.metadata.refs.get(ref):
-                ref_results.append(
-                    {
-                        "name": ref,
-                        "type": snapshot_ref.snapshot_ref_type.upper(),
-                        "snapshot_id": snapshot_ref.snapshot_id,
-                        "max_reference_age_in_ms": snapshot_ref.max_ref_age_ms,
-                        "min_snapshots_to_keep": snapshot_ref.min_snapshots_to_keep,
-                        "max_snapshot_age_in_ms": snapshot_ref.max_snapshot_age_ms,
-                    }
-                )
+        ref_results = [
+            {
+                "name": ref,
+                "type": snapshot_ref.snapshot_ref_type.upper(),
+                "snapshot_id": snapshot_ref.snapshot_id,
+                "max_reference_age_in_ms": snapshot_ref.max_ref_age_ms,
+                "min_snapshots_to_keep": snapshot_ref.min_snapshots_to_keep,
+                "max_snapshot_age_in_ms": snapshot_ref.max_snapshot_age_ms,
+            }
+            for ref in self.tbl.metadata.refs
+            if (snapshot_ref := self.tbl.metadata.refs.get(ref))
+        ]
 
         return pa.Table.from_pylist(ref_results, schema=ref_schema)
 
@@ -357,15 +385,15 @@ class InspectTable:
                 ``file_count``, ``total_data_file_size_in_bytes``,
                 ``position_delete_record_count``, ``position_delete_file_count``,
                 ``equality_delete_record_count``, ``equality_delete_file_count``,
-                ``last_updated_at``, and ``last_updated_snapshot_id``.
+                ``last_updated_at``, and ``last_updated_snapshot_id``. Empty if
+                the table has no snapshots and snapshot_id is None.
 
         Raises:
-            ValueError: If the specified snapshot does not exist, or if the
-                table has no snapshots and snapshot_id is None.
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
-        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from pyiceberg.io.pyarrow import _to_arrow_value, schema_to_pyarrow
         from pyiceberg.table import DataScan
 
         table_schema = pa.schema(
@@ -382,8 +410,14 @@ class InspectTable:
             ]
         )
 
-        snapshot = self._get_snapshot(snapshot_id)
-        spec_ids = {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+        snapshot = (
+            None if snapshot_id is None and self.tbl.metadata.current_snapshot() is None else self._get_snapshot(snapshot_id)
+        )
+        spec_ids = (
+            {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+            if snapshot is not None
+            else None
+        )
         partition_record = self.tbl.metadata.specs_struct(spec_ids=spec_ids)
         has_partitions = len(partition_record.fields) > 0
         id_to_name = {field.field_id: field.name for field in partition_record.fields}
@@ -398,6 +432,9 @@ class InspectTable:
             )
 
             table_schema = pa.unify_schemas([partitions_schema, table_schema])
+
+        if snapshot is None:
+            return table_schema.empty_table()
 
         scan = DataScan(
             table_metadata=self.tbl.metadata,
@@ -415,7 +452,7 @@ class InspectTable:
             partition = entry.data_file.partition
             # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                id_to_name[field.field_id]: partition[pos]
+                id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                 for pos, field in enumerate(self.tbl.metadata.specs()[entry.data_file.spec_id].fields)
             }
             entry_snapshot = snapshots_by_id.get(entry.snapshot_id) if entry.snapshot_id is not None else None
@@ -423,10 +460,7 @@ class InspectTable:
                 partitions_map, entry.data_file, partition_record_dict, entry_snapshot
             )
 
-        return pa.Table.from_pylist(
-            list(partitions_map.values()),
-            schema=table_schema,
-        )
+        return _from_pylist(list(partitions_map.values()), table_schema)
 
     def _update_partitions_map_from_manifest_entry(
         self,
@@ -447,7 +481,10 @@ class InspectTable:
             partition_record_dict: Maps partition field names to their values.
             snapshot: The owning snapshot, used to track last-updated timestamps.
         """
-        partition_record_key = (file.spec_id, _convert_to_hashable_type(partition_record_dict))
+        partition_record_key = (
+            file.spec_id,
+            tuple((name, _partition_value_key(value)) for name, value in partition_record_dict.items()),
+        )
         if partition_record_key not in partitions_map:
             partitions_map[partition_record_key] = {
                 "partition": partition_record_dict,
@@ -465,10 +502,11 @@ class InspectTable:
 
         partition_row = partitions_map[partition_record_key]
 
-        if snapshot is not None:
-            if partition_row["last_updated_at"] is None or partition_row["last_updated_at"] < snapshot.timestamp_ms:
-                partition_row["last_updated_at"] = snapshot.timestamp_ms
-                partition_row["last_updated_snapshot_id"] = snapshot.snapshot_id
+        if snapshot is not None and (
+            partition_row["last_updated_at"] is None or partition_row["last_updated_at"] < snapshot.timestamp_ms
+        ):
+            partition_row["last_updated_at"] = snapshot.timestamp_ms
+            partition_row["last_updated_snapshot_id"] = snapshot.snapshot_id
 
         if file.content == DataFileContent.DATA:
             partition_row["record_count"] += file.record_count
@@ -505,7 +543,7 @@ class InspectTable:
             ]
         )
 
-        manifest_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("path", pa.string(), nullable=False),
@@ -521,7 +559,6 @@ class InspectTable:
                 pa.field("partition_summaries", pa.list_(partition_summary_schema), nullable=False),
             ]
         )
-        return manifest_schema
 
     def _get_all_manifests_schema(self) -> pa.Schema:
         """Return the PyArrow schema for the all_manifests metadata table.
@@ -538,8 +575,7 @@ class InspectTable:
 
         all_manifests_schema = self._get_manifests_schema()
         all_manifests_schema = all_manifests_schema.append(pa.field("reference_snapshot_id", pa.int64(), nullable=False))
-        all_manifests_schema = all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
-        return all_manifests_schema
+        return all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
 
     def _generate_manifests_table(self, snapshot: Snapshot | None, is_all_manifests_table: bool = False) -> pa.Table:
         """Build a manifests PyArrow Table for the given snapshot.
@@ -754,7 +790,7 @@ class InspectTable:
             pa.Table: File metadata rows conforming to the files schema.
                 See ``_get_files_schema`` for the full column list.
         """
-        import pyarrow as pa
+        from pyiceberg.io.pyarrow import _to_arrow_value
 
         files: list[dict[str, Any]] = []
         schema = self.tbl.metadata.schema()
@@ -785,7 +821,7 @@ class InspectTable:
             partition = data_file.partition
             # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
             partition_record_dict = {
-                id_to_name[field.field_id]: partition[pos]
+                id_to_name[field.field_id]: _to_arrow_value(partition[pos])
                 for pos, field in enumerate(self.tbl.metadata.specs()[manifest_list.partition_spec_id].fields)
             }
             files.append(
@@ -811,10 +847,7 @@ class InspectTable:
                     "readable_metrics": readable_metrics,
                 }
             )
-        return pa.Table.from_pylist(
-            files,
-            schema=self._get_files_schema(),
-        )
+        return _from_pylist(files, self._get_files_schema())
 
     def _get_files_schema(self) -> pa.Schema:
         """Return the PyArrow schema for file-level metadata tables.
@@ -834,7 +867,7 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
-        readable_metrics_struct = []
+        readable_metrics_struct: list[pa.Field] = []
 
         def _readable_metrics_struct(bound_type: IcebergType) -> pa.StructType:
             pa_bound_type = schema_to_pyarrow(bound_type)
@@ -852,10 +885,12 @@ class InspectTable:
         partition_record = self.tbl.metadata.specs_struct()
         pa_record_struct = schema_to_pyarrow(partition_record)
 
-        for field in self.tbl.metadata.schema().fields:
-            readable_metrics_struct.append(pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False))
+        readable_metrics_struct.extend(
+            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
+            for field in self.tbl.metadata.schema().fields
+        )
 
-        files_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("file_path", pa.string(), nullable=False),
@@ -878,7 +913,6 @@ class InspectTable:
                 pa.field("readable_metrics", pa.struct(readable_metrics_struct), nullable=True),
             ]
         )
-        return files_schema
 
     def _files(self, snapshot_id: int | None = None, data_file_filter: set[DataFileContent] | None = None) -> pa.Table:
         """Return file metadata for a snapshot, optionally filtered by content type.
@@ -900,7 +934,7 @@ class InspectTable:
         import pyarrow as pa
 
         if snapshot_id is None and not self.tbl.metadata.current_snapshot():
-            return self._get_files_schema().empty_table()
+            return _from_pylist([], self._get_files_schema())
 
         snapshot = self._get_snapshot(snapshot_id)
         io = self.tbl.io
@@ -913,7 +947,7 @@ class InspectTable:
             )
         )
         if not results:
-            return self._get_files_schema().empty_table()
+            return _from_pylist([], self._get_files_schema())
         return pa.concat_tables(results)
 
     def files(self, snapshot_id: int | None = None) -> pa.Table:
@@ -1000,7 +1034,7 @@ class InspectTable:
 
         unique_manifests = {(manifest.manifest_path, manifest) for manifest_list in manifest_lists for manifest in manifest_list}
         if not unique_manifests:
-            return self._get_files_schema().empty_table()
+            return _from_pylist([], self._get_files_schema())
 
         file_lists = executor.map(
             lambda args: self._get_files_from_manifest(*args), [(manifest, data_file_filter) for _, manifest in unique_manifests]

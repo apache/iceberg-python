@@ -82,7 +82,7 @@ class UpdateSortOrder(UpdateTableMetadata["UpdateSortOrder"]):
             new_sort_order_id = max(new_sort_order_id, sort_order.order_id)
             if sort_order.fields == self._fields:
                 return sort_order.order_id
-            elif new_sort_order_id <= sort_order.order_id:
+            if new_sort_order_id <= sort_order.order_id:
                 new_sort_order_id = sort_order.order_id + 1
         return new_sort_order_id
 
@@ -112,8 +112,7 @@ class UpdateSortOrder(UpdateTableMetadata["UpdateSortOrder"]):
         """Return the sort order."""
         if next(iter(self._fields), None) is None:
             return UNSORTED_SORT_ORDER
-        else:
-            return SortOrder(*self._fields, order_id=self._reuse_or_create_sort_order_id())
+        return SortOrder(*self._fields, order_id=self._reuse_or_create_sort_order_id())
 
     def _commit(self) -> UpdatesAndRequirements:
         """Apply the pending changes and commit."""
