@@ -336,6 +336,40 @@ def test_schema_field_with_rich_markup_is_rendered_literally(catalog: InMemoryCa
     assert result.output.count(markup) == 2
 
 
+def test_long_values_are_not_truncated(catalog: InMemoryCatalog) -> None:
+    long_name = "a" * 100 + "_end"
+    identifier = f"default.{long_name}"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": long_name})
+    table = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, long_name, LongType(), required=False, doc=long_name)),
+        properties={"key": long_name},
+    )
+
+    runner = CliRunner()
+    env = {"COLUMNS": "80"}
+
+    result = runner.invoke(run, ["list", "default"], env=env)
+    assert result.exit_code == 0
+    assert result.output == f"{identifier}\n"
+
+    for args in (
+        ["schema", identifier],
+        ["describe", identifier],
+        ["properties", "get", "table", identifier],
+        ["properties", "get", "namespace", "default"],
+    ):
+        result = runner.invoke(run, args, env=env)
+        assert result.exit_code == 0
+        assert "…" not in result.output, args
+
+    # A folded value is still complete
+    result = runner.invoke(run, ["properties", "get", "table", identifier], env=env)
+    assert "".join(result.output.split()) == f"key{long_name}"
+    result = runner.invoke(run, ["describe", identifier], env=env)
+    assert table.metadata_location in "".join(result.output.split())
+
+
 def test_spec(catalog: InMemoryCatalog) -> None:
     catalog.create_namespace(TEST_TABLE_NAMESPACE)
     catalog.create_table(
