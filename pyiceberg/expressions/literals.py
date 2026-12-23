@@ -834,7 +834,7 @@ class StringLiteral(Literal[str]):
         try:
             number = float(self.value)
             # An explicit infinity is a float value, unlike a number too large for a float such as 1e400
-            if isinf(number) and Decimal(self.value).is_infinite():
+            if isinf(number) and self.value.strip().lstrip("+-").lower() in ("inf", "infinity"):
                 return FloatLiteral(number)
             if FloatType.max < number:
                 return FloatAboveMax()
