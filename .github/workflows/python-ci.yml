@@ -66,6 +66,8 @@ jobs:
       run: make typecheck
     - name: Run unit tests with coverage
       run: COVERAGE=1 make test PYTEST_ARGS="-v -x -n auto --dist loadfile"
+    - name: Run iceberg-verification tests
+      run: make test-verification
     - name: Generate coverage report (85%) # Coverage threshold should only increase over time — never decrease it!
       run: COVERAGE_FAIL_UNDER=85 make coverage-report
 
