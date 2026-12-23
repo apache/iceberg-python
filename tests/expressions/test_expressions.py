@@ -297,7 +297,7 @@ def test_in_not_in_with_iterator() -> None:
     assert In("x", filter(None, [1, 2])) == In("x", [1, 2])
     assert In("x", values=(i for i in [1, 2])) == In("x", [1, 2])
     assert In("x", (i for i in [1, 1])) == EqualTo("x", 1)
-    assert NotIn("x", (i for i in [])) == AlwaysTrue()
+    assert NotIn("x", iter([])) == AlwaysTrue()
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
     assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
