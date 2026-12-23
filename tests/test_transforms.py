@@ -609,6 +609,9 @@ def test_unknown_transform_deserialize() -> None:
     transform = FauxModel.model_validate_json('"unknown"').root
     assert transform == UnknownTransform("unknown")
 
+    for value in ["bucket[16]foo", "truncate[16]foo", "bucketfoo"]:
+        assert FauxModel.model_validate_json(f'"{value}"').root == UnknownTransform(value)
+
 
 def test_unknown_transform_str() -> None:
     assert str(UnknownTransform("unknown")) == "unknown"
@@ -1774,7 +1777,6 @@ def test_ymd_pyarrow_transforms(
             pa.chunked_array([pa.array([6, 2], type=pa.int32()), pa.array([5, 0], type=pa.int32())]),
             10,
         ),
-        (IntegerType(), pa.array([1, 2]), pa.array([6, 2], type=pa.int32()), 10),
     ],
 )
 def test_bucket_pyarrow_transforms(

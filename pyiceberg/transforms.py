@@ -219,10 +219,10 @@ def parse_transform(v: Any) -> Transform[Any, Any]:
             return IdentityTransform()
         if v == VOID:
             return VoidTransform()
-        if v.startswith(BUCKET):
-            return BucketTransform(num_buckets=BUCKET_PARSER.match(v))
-        if v.startswith(TRUNCATE):
-            return TruncateTransform(width=TRUNCATE_PARSER.match(v))
+        if m := BUCKET_PARSER.regex.fullmatch(v):
+            return BucketTransform(num_buckets=int(m.group(1)))
+        if m := TRUNCATE_PARSER.regex.fullmatch(v):
+            return TruncateTransform(width=int(m.group(1)))
         if v == YEAR:
             return YearTransform()
         if v == MONTH:
@@ -289,7 +289,7 @@ class BucketTransform(Transform[S, int]):
         return self._num_buckets
 
     def hash(self, value: S) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def apply(self, value: S | None) -> int | None:
         return (self.hash(value) & IntegerType.max) % self._num_buckets if value else None
@@ -1047,7 +1047,7 @@ class UnknownTransform(Transform[S, T]):
         return f"UnknownTransform(transform={self._transform!r})"
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class VoidTransform(Transform[S, None], Singleton):

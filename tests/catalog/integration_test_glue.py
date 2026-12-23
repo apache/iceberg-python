@@ -46,7 +46,7 @@ CATALOG_NAME = "glue"
 
 @pytest.fixture(name="glue", scope="module")
 def fixture_glue_client() -> boto3.client:
-    yield boto3.client("glue")
+    return boto3.client("glue")
 
 
 @pytest.fixture(name="test_catalog", scope="module")

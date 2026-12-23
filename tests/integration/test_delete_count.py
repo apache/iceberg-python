@@ -40,7 +40,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
         spark.sql(sql)
 
 
-@pytest.fixture()
+@pytest.fixture
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
     identifier = "default.__test_delete_count_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])

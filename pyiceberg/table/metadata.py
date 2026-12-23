@@ -122,6 +122,24 @@ def _check_snapshot_sequence_numbers(last_sequence_number: int, info: Validation
 LastSequenceNumber = Annotated[int, AfterValidator(_check_snapshot_sequence_numbers)]
 
 
+def construct_refs(table_metadata: TableMetadata) -> TableMetadata:
+    """Set the main branch if missing, and check that it points to the current snapshot."""
+    main_branch = table_metadata.refs.get(MAIN_BRANCH)
+    if table_metadata.current_snapshot_id is not None:
+        if main_branch is None:
+            table_metadata.refs[MAIN_BRANCH] = SnapshotRef(
+                snapshot_id=table_metadata.current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH
+            )
+        elif main_branch.snapshot_id != table_metadata.current_snapshot_id:
+            raise ValidationError(
+                f"Current snapshot ID does not match main branch "
+                f"({table_metadata.current_snapshot_id} != {main_branch.snapshot_id})"
+            )
+    elif main_branch is not None:
+        raise ValidationError(f"Current snapshot is not set, but main branch exists: {main_branch}")
+    return table_metadata
+
+
 class EncryptedKey(IcebergBaseModel):
     """A key used for table encryption, tracked in v3 metadata under `encryption-keys`.
 

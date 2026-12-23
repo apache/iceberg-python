@@ -65,7 +65,7 @@ from pyiceberg.typedef import (
 from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
-DECIMAL_REGEX = re.compile(r"decimal\((\d+),\s*(\d+)\)")
+DECIMAL_REGEX = re.compile(r"decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 FIXED = "fixed"
 FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 
@@ -73,6 +73,7 @@ FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
+_GEOGRAPHY_ALGORITHMS = ("spherical", "vincenty", "thomas", "andoyer", "karney")
 
 # Accept Java's unquoted parameters and the existing quoted forms.
 _GEOSPATIAL_PARAMETER = r"""('[^']+'|"[^"]+"|[^'",()\s][^'",()]*?)"""
@@ -84,7 +85,7 @@ GEOGRAPHY_REGEX = re.compile(
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     if isinstance(decimal, str):
-        matches = DECIMAL_REGEX.search(decimal)
+        matches = DECIMAL_REGEX.fullmatch(decimal)
         if matches:
             return int(matches.group(1)), int(matches.group(2))
         raise ValidationError(f"Could not parse {decimal} into a DecimalType")
@@ -139,7 +140,7 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
         match = GEOGRAPHY_REGEX.fullmatch(geography.strip())
         if match:
             crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
-            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM).lower()
+            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM)
             return crs, algorithm
         raise ValidationError(f"Could not parse {geography} into a GeographyType")
     if isinstance(geography, dict):
@@ -1092,6 +1093,14 @@ class GeographyType(PrimitiveType):
 
     def __init__(self, crs: str = DEFAULT_GEOGRAPHY_CRS, algorithm: str = DEFAULT_GEOGRAPHY_ALGORITHM) -> None:
         super().__init__(root=(crs, algorithm))
+
+    @field_validator("root")
+    @classmethod
+    def check_algorithm(cls, root: tuple[str, str]) -> tuple[str, str]:
+        crs, algorithm = root
+        if algorithm.lower() not in _GEOGRAPHY_ALGORITHMS:
+            raise ValidationError(f"Invalid edge interpolation algorithm: {algorithm}")
+        return crs, algorithm.lower()
 
     @model_serializer
     def ser_model(self) -> str:
