@@ -56,7 +56,7 @@ from pyiceberg.types import (
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def catalog() -> Catalog:
     return load_catalog(
         "local",
@@ -70,7 +70,7 @@ def catalog() -> Catalog:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def simple_table(catalog: Catalog, table_schema_simple: Schema) -> Table:
     return _create_table_with_schema(catalog, table_schema_simple)
 
@@ -330,7 +330,7 @@ schema_nested = Schema(
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def nested_table(catalog: Catalog) -> Table:
     return _create_table_with_schema(catalog, schema_nested)
 
