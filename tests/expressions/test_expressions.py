@@ -76,6 +76,7 @@ from pyiceberg.types import (
     ListType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
     StructType,
     TimeType,
@@ -792,6 +793,23 @@ def test_and_serialization() -> None:
 
     assert expr.model_dump_json() == json_repr
     assert BooleanExpression.model_validate_json(json_repr) == expr
+
+
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        EqualTo("f", float("inf")),
+        NotEqualTo("f", float("-inf")),
+        LessThan("f", float("inf")),
+        GreaterThan("f", float("-inf")),
+        In("f", [float("inf"), float("-inf")]),
+    ],
+)
+def test_infinity_serialization(expr: BooleanExpression, field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "f", field_type))
+    deserialized = BooleanExpression.model_validate_json(expr.model_dump_json())
+    assert bind(schema, deserialized, case_sensitive=True) == bind(schema, expr, case_sensitive=True)
 
 
 def test_or() -> None:
