@@ -142,6 +142,7 @@ from pyiceberg.transforms import (
     IdentityTransform,
     Transform,
     TruncateTransform,
+    UnknownTransform,
     YearTransform,
 )
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
@@ -4728,6 +4729,28 @@ def test_append_finds_partition_source_column_by_field_id(catalog: InMemoryCatal
 
     assert [task.file.partition for task in table.scan().plan_files()] == [Record("x"), Record("x")]
     assert table.scan(row_filter="b == 'x'").to_arrow().to_pylist() == [{"b": "x", "a": "y"}] * 2
+
+
+@pytest.mark.parametrize("columns", [["id"], ["id", "part"]])
+def test_append_with_unknown_transform_writes_no_files(catalog: InMemoryCatalog, columns: list[str]) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+        NestedField(field_id=2, name="part", field_type=StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="part_field"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_append_with_unknown_transform", schema=schema, partition_spec=spec)
+    # A new table cannot have an unknown transform, only one that another engine wrote
+    unknown_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=UnknownTransform("unknown"), name="part_field")
+    )
+    table.metadata = table.metadata.model_copy(update={"partition_specs": [unknown_spec]})
+    arrow_table = pa.table({"id": pa.array([1], type=pa.int64()), "part": ["x"]}).select(columns)
+
+    with patch.object(table.io, "new_output", wraps=table.io.new_output) as new_output, pytest.raises(NotImplementedError):
+        table.append(arrow_table)
+
+    new_output.assert_not_called()
 
 
 def test_determine_partitions_without_source_column_with_default() -> None:

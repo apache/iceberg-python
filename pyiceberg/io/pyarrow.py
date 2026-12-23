@@ -4013,6 +4013,8 @@ def _determine_partitions(
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
+        # Raises for a transform that cannot be applied, also when the column is not in the data
+        transform = partition.transform.pyarrow_transform(source_field.field_type)
         if source_field.field_id not in arrow_table_schema.field_ids:
             if source_field.initial_default is not None:
                 raise NotImplementedError(
@@ -4023,7 +4025,7 @@ def _determine_partitions(
             continue
         # Find the column by field ID, like the writer does
         field_array = _get_field_from_arrow_table(arrow_table, _field_path(arrow_table_schema, source_field.field_id))
-        partition_array = partition.transform.pyarrow_transform(source_field.field_type)(cast(pa.Array, field_array))
+        partition_array = transform(cast(pa.Array, field_array))
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):
             partition_array = partition_array.cast(partition_array.type.storage_type)
