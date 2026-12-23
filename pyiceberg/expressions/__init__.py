@@ -25,7 +25,7 @@ from functools import cached_property
 from typing import Any, TypeAlias
 from typing import Literal as TypingLiteral
 
-from pydantic import ConfigDict, Field, SerializeAsAny, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, SerializeAsAny, model_validator
 from pydantic_core.core_schema import ValidatorFunctionWrapHandler
 
 from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, literal
@@ -695,6 +695,9 @@ class SetPredicate(UnboundPredicate, ABC):
 
     type: TypingLiteral["in", "not-in"] = Field(default="in")
     literals: set[LiteralValue] = Field(alias="values")
+    # Set by In/NotIn.__new__; read in __init__ before super().__init__()
+    # resets private attributes to their defaults.
+    _literal_set: set[LiteralValue] | None = PrivateAttr(default=None)
 
     def __init__(
         self, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
@@ -702,10 +705,16 @@ class SetPredicate(UnboundPredicate, ABC):
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
-        if literals is None:
-            literal_set: set[LiteralValue] = set()
+        # A one-shot iterable (generator, iterator) is already exhausted by
+        # __new__, so reuse the set it built instead of iterating again.
+        stashed = getattr(self, "_literal_set", None)
+        if stashed is not None and literals is not None and iter(literals) is literals:
+            literal_set = stashed
+        elif literals is None:
+            literal_set = set()
         else:
             literal_set = _to_literal_set(literals)
+        self._literal_set = None
         super().__init__(term=_to_unbound_term(term), values=literal_set)
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BoundSetPredicate:
@@ -845,7 +854,9 @@ class In(SetPredicate):
             return AlwaysFalse()
         if count == 1:
             return EqualTo(term, next(iter(literals_set)))
-        return super().__new__(cls)
+        instance = super().__new__(cls)
+        instance._literal_set = literals_set
+        return instance
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
@@ -879,7 +890,9 @@ class NotIn(SetPredicate, ABC):
             return AlwaysTrue()
         if count == 1:
             return NotEqualTo(term, next(iter(literals_set)))
-        return super().__new__(cls)
+        instance = super().__new__(cls)
+        instance._literal_set = literals_set
+        return instance
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""

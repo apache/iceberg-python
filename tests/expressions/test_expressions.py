@@ -288,6 +288,21 @@ def test_in_to_eq() -> None:
     assert In("x", (34.56,)) == EqualTo("x", 34.56)
 
 
+def test_in_not_in_with_iterator() -> None:
+    # One-shot iterables must not be consumed twice: __new__ materializes the
+    # literals to decide on collapsing, __init__ must reuse that set
+    assert In("x", (i for i in [1, 2])) == In("x", [1, 2])
+    assert NotIn("x", (i for i in [1, 2])) == NotIn("x", [1, 2])
+    assert In("x", iter([1, 2, 3])) == In("x", [1, 2, 3])
+    assert In("x", filter(None, [1, 2])) == In("x", [1, 2])
+    assert In("x", values=(i for i in [1, 2])) == In("x", [1, 2])
+    assert In("x", (i for i in [1, 1])) == EqualTo("x", 1)
+    assert NotIn("x", (i for i in [])) == AlwaysTrue()
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
+    assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
+
+
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
     bound = BoundIn(BoundReference(table_schema_simple.find_field(1), table_schema_simple.accessor_for_field(1)), set())
     assert bound == AlwaysFalse()
