@@ -1433,13 +1433,12 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
         upper_bound = self._upper_bound(field)
-        if upper_bound is not None:
-            if upper_bound <= literal.value:
-                if self._is_nan(upper_bound):
-                    # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                    return ROWS_MIGHT_MATCH
+        if upper_bound is not None and upper_bound <= literal.value:
+            if self._is_nan(upper_bound):
+                # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
+                return ROWS_MIGHT_MATCH
 
-                return ROWS_CANNOT_MATCH
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1454,13 +1453,12 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
         upper_bound = self._upper_bound(field)
-        if upper_bound is not None:
-            if upper_bound < literal.value:
-                if self._is_nan(upper_bound):
-                    # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                    return ROWS_MIGHT_MATCH
+        if upper_bound is not None and upper_bound < literal.value:
+            if self._is_nan(upper_bound):
+                # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
+                return ROWS_MIGHT_MATCH
 
-                return ROWS_CANNOT_MATCH
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1555,16 +1553,14 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         len_prefix = len(prefix)
 
         lower_bound = self._lower_bound(field)
-        if lower_bound is not None:
-            # truncate lower bound so that its length is not greater than the length of prefix
-            if lower_bound and lower_bound[:len_prefix] > prefix:
-                return ROWS_CANNOT_MATCH
+        # truncate lower bound so that its length is not greater than the length of prefix
+        if lower_bound and lower_bound[:len_prefix] > prefix:
+            return ROWS_CANNOT_MATCH
 
         upper_bound = self._upper_bound(field)
-        if upper_bound is not None:
-            # truncate upper bound so that its length is not greater than the length of prefix
-            if upper_bound is not None and upper_bound[:len_prefix] < prefix:
-                return ROWS_CANNOT_MATCH
+        # truncate upper bound so that its length is not greater than the length of prefix
+        if upper_bound is not None and upper_bound[:len_prefix] < prefix:
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1713,9 +1709,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             return ROWS_MIGHT_NOT_MATCH
 
         upper = self._upper_bound(term.ref().field)
-        if upper is not None:
-            if upper < literal.value:
-                return ROWS_MUST_MATCH
+        if upper is not None and upper < literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1728,9 +1723,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             return ROWS_MIGHT_NOT_MATCH
 
         upper = self._upper_bound(term.ref().field)
-        if upper is not None:
-            if upper <= literal.value:
-                return ROWS_MUST_MATCH
+        if upper is not None and upper <= literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1821,9 +1815,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
                 return ROWS_MUST_MATCH
 
         upper = self._upper_bound(field)
-        if upper is not None:
-            if upper < literal.value:
-                return ROWS_MUST_MATCH
+        if upper is not None and upper < literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
