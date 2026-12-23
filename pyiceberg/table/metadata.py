@@ -50,7 +50,7 @@ from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import datetime_to_millis
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
 CURRENT_SNAPSHOT_ID = "current-snapshot-id"
 CURRENT_SCHEMA_ID = "current-schema-id"
@@ -120,13 +120,24 @@ def check_sort_orders(table_metadata: TableMetadata) -> TableMetadata:
     return table_metadata
 
 
+def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetadataV3) -> TableMetadataV2 | TableMetadataV3:
+    """Check that no snapshot has a sequence number greater than last-sequence-number."""
+    for snapshot in table_metadata.snapshots:
+        sequence_number = snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER
+        if sequence_number > table_metadata.last_sequence_number:
+            raise ValidationError(
+                f"Invalid snapshot with sequence number {sequence_number} greater than last sequence number "
+                f"{table_metadata.last_sequence_number}"
+            )
+    return table_metadata
+
+
 def construct_refs(table_metadata: TableMetadata) -> TableMetadata:
     """Set the main branch if missing."""
-    if table_metadata.current_snapshot_id is not None:
-        if MAIN_BRANCH not in table_metadata.refs:
-            table_metadata.refs[MAIN_BRANCH] = SnapshotRef(
-                snapshot_id=table_metadata.current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH
-            )
+    if table_metadata.current_snapshot_id is not None and MAIN_BRANCH not in table_metadata.refs:
+        table_metadata.refs[MAIN_BRANCH] = SnapshotRef(
+            snapshot_id=table_metadata.current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH
+        )
     return table_metadata
 
 
@@ -279,7 +290,8 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Get the schema by schema_id."""
         return next((schema for schema in self.schemas if schema.schema_id == schema_id), None)
 
-    def schema(self) -> Schema:
+    # Replaces the deprecated Pydantic classmethod
+    def schema(self) -> Schema:  # ty: ignore[incompatible-method-override]
         """Return the schema for this table."""
         return next(schema for schema in self.schemas if schema.schema_id == self.current_schema_id)
 
@@ -287,8 +299,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Return the table's field-id NameMapping."""
         if name_mapping_json := self.properties.get("schema.name-mapping.default"):
             return parse_mapping_from_json(name_mapping_json)
-        else:
-            return None
+        return None
 
     def spec(self) -> PartitionSpec:
         """Return the partition spec of this table."""
@@ -369,7 +380,9 @@ class TableMetadataCommonFields(IcebergBaseModel):
         return None
 
     def next_sequence_number(self) -> int:
-        return self.last_sequence_number + 1 if self.format_version > 1 else INITIAL_SEQUENCE_NUMBER
+        if isinstance(self, (TableMetadataV2, TableMetadataV3)):
+            return self.last_sequence_number + 1
+        return INITIAL_SEQUENCE_NUMBER
 
     def sort_order(self) -> SortOrder:
         """Get the current sort order for this table, or UNSORTED_SORT_ORDER if there is no sort order."""
@@ -388,7 +401,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
         # Snapshot field `sequence-number` should not be written for v1 metadata
-        if self.format_version == 1:
+        if isinstance(self, TableMetadataV1):
             return [snapshot.model_copy(update={"sequence_number": None}) for snapshot in snapshots]
         return snapshots
 
@@ -404,9 +417,7 @@ def _generate_snapshot_id() -> int:
         byteorder="little",
         signed=True,
     )
-    snapshot_id = snapshot_id if snapshot_id >= 0 else snapshot_id * -1
-
-    return snapshot_id
+    return snapshot_id if snapshot_id >= 0 else snapshot_id * -1
 
 
 class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
@@ -428,7 +439,7 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
         return cleanup_snapshot_id(data)
 
     @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadataV1:
+    def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
     @model_validator(mode="before")
@@ -549,6 +560,15 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Older readers only know the deprecated fields, so write the current schema and partition spec to them, like Java
+    @field_serializer("schema_")
+    def serialize_schema(self, _: Schema) -> Schema:
+        return self.schema()
+
+    @field_serializer("partition_spec")
+    def serialize_partition_spec(self, _: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [field.model_dump() for field in self.spec().fields]
+
 
 class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     """Represents version 2 of the Table Metadata.
@@ -576,6 +596,10 @@ class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     @model_validator(mode="after")
     def check_sort_orders(self) -> TableMetadata:
         return check_sort_orders(self)
+
+    @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
 
     @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
@@ -622,6 +646,10 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
         return check_sort_orders(self)
 
     @model_validator(mode="after")
+    def check_snapshot_sequence_numbers(self) -> TableMetadata:
+        return check_snapshot_sequence_numbers(self)
+
+    @model_validator(mode="after")
     def construct_refs(self) -> TableMetadata:
         return construct_refs(self)
 
@@ -640,14 +668,16 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     """An optional list of encryption keys used for table encryption."""
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         """Set custom serializer to leave out `encryption-keys` when it is empty."""
         serialized: dict[str, Any] = handler(self)
         if not self.encryption_keys:
             serialized.pop("encryption-keys", None)
         return serialized
 
-    def model_dump_json(self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool = True, **kwargs: Any) -> str:
+    def model_dump_json(
+        self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool | None = True, **kwargs: Any
+    ) -> str:
         raise NotImplementedError("Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551")
 
 
@@ -717,7 +747,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    elif format_version == 2:
+    if format_version == 2:
         return TableMetadataV2(
             location=location,
             schemas=[fresh_schema],
@@ -731,7 +761,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    elif format_version == 3:
+    if format_version == 3:
         return TableMetadataV3(
             location=location,
             schemas=[fresh_schema],
@@ -745,8 +775,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    else:
-        raise ValidationError(f"Unknown format version: {format_version}")
+    raise ValidationError(f"Unknown format version: {format_version}")
 
 
 class TableMetadataWrapper(IcebergRootModel[TableMetadata]):
@@ -771,12 +800,11 @@ class TableMetadataUtil:
 
         if format_version == 1:
             return TableMetadataV1(**data)
-        elif format_version == 2:
+        if format_version == 2:
             return TableMetadataV2(**data)
-        elif format_version == 3:
+        if format_version == 3:
             return TableMetadataV3(**data)
-        else:
-            raise ValidationError(f"Unknown format version: {format_version}")
+        raise ValidationError(f"Unknown format version: {format_version}")
 
     @staticmethod
     def _construct_without_validation(table_metadata: TableMetadata) -> TableMetadata:
@@ -790,9 +818,8 @@ class TableMetadataUtil:
 
         if table_metadata.format_version == 1:
             return TableMetadataV1.model_construct(**dict(table_metadata))
-        elif table_metadata.format_version == 2:
+        if table_metadata.format_version == 2:
             return TableMetadataV2.model_construct(**dict(table_metadata))
-        elif table_metadata.format_version == 3:
+        if table_metadata.format_version == 3:
             return TableMetadataV3.model_construct(**dict(table_metadata))
-        else:
-            raise ValidationError(f"Unknown format version: {table_metadata.format_version}")
+        raise ValidationError(f"Unknown format version: {table_metadata.format_version}")

@@ -127,8 +127,7 @@ class SortField(IcebergBaseModel):
         if isinstance(self.transform, IdentityTransform):
             # In the case of an identity transform, we can omit the transform
             return f"{self.source_id} {self.direction} {self.null_order}"
-        else:
-            return f"{self.transform}({self.source_id}) {self.direction} {self.null_order}"
+        return f"{self.transform}({self.source_id}) {self.direction} {self.null_order}"
 
 
 INITIAL_SORT_ORDER_ID = 1

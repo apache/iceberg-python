@@ -44,7 +44,7 @@ from pyiceberg.avro import (
     STRUCT_INT32,
     STRUCT_INT64,
 )
-from pyiceberg.expressions import IsNull
+from pyiceberg.expressions import EqualTo, GreaterThan, IsNull
 from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
 from pyiceberg.io.pyarrow import (
     MetricModeTypes,
@@ -62,11 +62,10 @@ from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataUtil,
-    TableMetadataV1,
-    TableMetadataV2,
 )
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     BooleanType,
     FloatType,
     IntegerType,
@@ -85,7 +84,7 @@ class TestStruct:
 
 def construct_test_table(
     write_statistics: bool | list[str] = True,
-) -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+) -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",
@@ -172,11 +171,11 @@ def construct_test_table(
     )
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(
-            f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics
-        ) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -275,9 +274,11 @@ def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None
     table = pa.table({"value": ["present", None]}, schema=arrow_schema)
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as output:
-        with pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=1)
+    with (
+        pa.BufferOutputStream() as output,
+        pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer,
+    ):
+        writer.write_table(table, row_group_size=1)
 
     metadata = metadata_collector[0]
     assert metadata.num_row_groups == 2
@@ -522,9 +523,8 @@ def test_metrics_max_inferred_column_defaults_keeps_columns_without_metrics() ->
     table = pa.table({f"c{i}": pa.array([i], pa.int32()) for i in range(3)})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(
         NestedField(1, "c0", IntegerType(), required=False),
@@ -583,9 +583,8 @@ def test_top_level_column_with_dot_collects_bounds() -> None:
     table = pa.table({"a.b": pa.array(["apple", "banana"])})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(NestedField(1, "a.b", StringType(), required=False))
     stats_columns = compute_statistics_plan(schema, {})
@@ -602,7 +601,7 @@ def test_top_level_column_with_dot_collects_bounds() -> None:
     assert statistics.column_aggregates[1].current_max == "banana"
 
 
-def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",
@@ -688,9 +687,11 @@ def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetada
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -735,7 +736,7 @@ def test_metrics_primitive_types() -> None:
     assert datafile.lower_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(12345)
     assert datafile.lower_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(12345679123456)
     assert str(int.from_bytes(datafile.lower_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"1234567890123123456"
-    assert not any(key in datafile.lower_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.lower_bounds for key in [16, 17, 18])
 
     assert len(datafile.upper_bounds) == 15
     assert datafile.upper_bounds[1] == STRUCT_BOOL.pack(True)
@@ -753,10 +754,10 @@ def test_metrics_primitive_types() -> None:
     assert datafile.upper_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(67891)
     assert datafile.upper_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(67891234678912)
     assert str(int.from_bytes(datafile.upper_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"9876543210703654321"
-    assert not any(key in datafile.upper_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.upper_bounds for key in [16, 17, 18])
 
 
-def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadataV1 | TableMetadataV2]:
+def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadata]:
     table_metadata = {
         "format-version": 2,
         "location": "s3://bucket/test/location",
@@ -800,9 +801,8 @@ def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMe
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -861,9 +861,8 @@ def test_bounds_absent_when_a_row_group_with_values_has_no_min_max() -> None:
         schema=schema_to_pyarrow(table_metadata.schemas[0]),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=2)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table, row_group_size=2)
     metadata = metadata_collector[0]
 
     # Parquet writes no min/max for a row group holding a value over 4 KB
@@ -977,6 +976,31 @@ def test_read_missing_statistics() -> None:
     assert datafile.upper_bounds[string_col_idx].decode() == "zzzzzzzzzzzzzzz{"
     assert len(datafile.null_value_counts) == 1
     assert datafile.null_value_counts[string_col_idx] == 1
+
+
+def test_truncated_binary_upper_bound_drops_trailing_max_bytes() -> None:
+    schema = Schema(NestedField(1, "bin_col", BinaryType(), required=False))
+    table = pa.Table.from_pydict(
+        {"bin_col": [b"\x00\x01\x02", b"\x01\xff\x02"]},
+        schema=schema_to_pyarrow(schema),
+    )
+    metadata_collector: list[Any] = []
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
+
+    properties = {TableProperties.DEFAULT_WRITE_METRICS_MODE: "truncate(2)"}
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, properties),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    assert datafile.lower_bounds == {1: b"\x00\x01"}
+    assert datafile.upper_bounds == {1: b"\x02"}
+    assert _InclusiveMetricsEvaluator(schema, EqualTo("bin_col", b"\x01\xff\x02")).eval(datafile) is True
+    assert _InclusiveMetricsEvaluator(schema, EqualTo("bin_col", b"\x02\x00")).eval(datafile) is False
+    assert _InclusiveMetricsEvaluator(schema, GreaterThan("bin_col", b"\x02")).eval(datafile) is False
 
 
 # This is commented out for now because write_to_dataset drops the partition
