@@ -7927,7 +7927,7 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     file_path = tmp_path / "kind=a" / "data.parquet"
     file_path.parent.mkdir()
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
-    table.add_files([str(file_path)])
+    table.add_files([file_path.as_posix()])
 
     assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
     assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
