@@ -917,10 +917,9 @@ def test_overwrite_replaces_existing_file(overwrite_table: Table, arrow_table_si
     original_file = next(iter(overwrite_table.scan().plan_files())).file
     replacement = _write_data_file(overwrite_table, arrow_table_simple.slice(0, 1))
 
-    with overwrite_table.transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(original_file)
-            overwrite.append_data_file(replacement)
+    with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(original_file)
+        overwrite.append_data_file(replacement)
 
     assert overwrite_table.scan().to_arrow()["foo"].to_pylist() == ["a"]
     assert _total_data_file_count(overwrite_table) == 1
@@ -931,19 +930,20 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     stale_rows = overwrite_table.scan().to_arrow()
 
     # Delete the file before the replacement transaction begins
-    with catalog.load_table(overwrite_table.name()).transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(stale_file)
+    with catalog.load_table(overwrite_table.name()).transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(stale_file)
 
     current = catalog.load_table(overwrite_table.name())
     replacement = _write_data_file(current, stale_rows)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with current.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
-                overwrite.append_data_file(replacement)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        current.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)
+        overwrite.append_data_file(replacement)
 
     metadata_path = Path(urlparse(current.location()).path) / "metadata"
     assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
@@ -960,7 +960,9 @@ def test_overwrite_rejects_explicit_delete_without_parent_snapshot(
     empty = catalog.create_table("default.empty", arrow_table_simple.schema)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with empty.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        empty.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)

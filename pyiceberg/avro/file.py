@@ -106,8 +106,7 @@ class AvroFileHeader(Record):
     def get_schema(self) -> Schema:
         if _SCHEMA_KEY in self.meta:
             return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
-        else:
-            raise ValueError("No schema found in Avro file headers")
+        raise ValueError("No schema found in Avro file headers")
 
 
 D = TypeVar("D", bound=StructProtocol)
@@ -137,15 +136,15 @@ class Block(Generic[D]):
 
 class AvroFile(Generic[D]):
     __slots__ = (
+        "block",
+        "decoder",
+        "header",
         "input_file",
+        "read_enums",
         "read_schema",
         "read_types",
-        "read_enums",
-        "header",
-        "schema",
         "reader",
-        "decoder",
-        "block",
+        "schema",
     )
     input_file: InputFile
     read_schema: Schema | None
