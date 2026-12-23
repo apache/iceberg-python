@@ -230,7 +230,7 @@ def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCa
         readable_metrics_type = metadata_table.schema.field("readable_metrics").type
         assert readable_metrics_type.field("l.element").type.field("lower_bound").type == pa.uuid()
         assert readable_metrics_type.field("m.value").type.field("lower_bound").type == pa.uuid()
-        # Bounds are not kept for list elements and map values
+        # Bounds are not kept for fields in a list or map
         readable_metrics = metadata_table.to_pydict()["readable_metrics"][0]
         assert readable_metrics["l.element"]["lower_bound"] is None
         assert readable_metrics["m.value"]["upper_bound"] is None
