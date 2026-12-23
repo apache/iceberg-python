@@ -1686,7 +1686,7 @@ def test_create_namespace_with_null_properties(catalog: Catalog, test_namespace:
         catalog.create_namespace(namespace=test_namespace, properties={"key": None})
 
 
-@pytest.mark.parametrize("empty_namespace", ["", (), (""), ("", ""), " ", (" ")])
+@pytest.mark.parametrize("empty_namespace", ["", (), ("",), ("", ""), " ", (" ",)])
 def test_create_namespace_with_empty_identifier(catalog: Catalog, empty_namespace: Any) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.create_namespace(empty_namespace)
