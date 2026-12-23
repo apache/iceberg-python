@@ -1019,7 +1019,7 @@ def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
 
 
 def _is_string_binary_change(file_type: IcebergType, table_type: IcebergType) -> bool:
-    """Whether a column changed between string and binary, whose literals cannot convert into each other."""
+    """Whether a column changed between string and binary, whose literals must not be converted into each other."""
     return (isinstance(file_type, StringType) and isinstance(table_type, BinaryType)) or (
         isinstance(file_type, BinaryType) and isinstance(table_type, StringType)
     )

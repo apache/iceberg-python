@@ -68,9 +68,11 @@ from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
@@ -1519,3 +1521,16 @@ _assert_literal_predicate_type(NotIn("a", ("a", "b", "c")))
 assert_type(In("a", ("a", "b", "c")), In)
 assert_type(In("a", (1, 2, 3)), In)
 assert_type(NotIn("a", ("a", "b", "c")), NotIn)
+
+
+def test_bind_binary_and_fixed_predicates_after_json_round_trip() -> None:
+    schema = Schema(NestedField(1, "b", BinaryType()), NestedField(2, "x", FixedType(3)))
+    predicates: list[BooleanExpression] = [
+        EqualTo("b", b"\x00\xff"),
+        NotIn("b", [b"", b"abc"]),
+        LessThan("x", b"abc"),
+        In("x", [b"abc", b"def"]),
+    ]
+    for predicate in predicates:
+        restored = BooleanExpression.model_validate_json(predicate.model_dump_json())
+        assert bind(schema, restored, case_sensitive=True) == bind(schema, predicate, case_sensitive=True)
