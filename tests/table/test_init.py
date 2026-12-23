@@ -2382,6 +2382,53 @@ def test_update_metadata_re_adding_existing_partition_spec_is_not_checked_again(
     assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
 
 
+def test_update_metadata_checks_partition_names_against_current_schema(table_v2: Table) -> None:
+    # Each case adds a column and a partition field of the same name that is not sourced from that column
+    cases = [
+        (
+            PartitionField(source_id=1, field_id=1001, transform=BucketTransform(4), name="x_bucket"),
+            "Cannot create partition with a name that exists in schema: x_bucket",
+        ),
+        (
+            PartitionField(source_id=1, field_id=1001, transform=IdentityTransform(), name="x_copy"),
+            "Cannot create identity partition sourced from different field in schema: x_copy",
+        ),
+    ]
+    for field, error in cases:
+        schema = Schema(
+            *table_v2.metadata.schema().fields,
+            NestedField(field_id=4, name=field.name, field_type=LongType(), required=False),
+            schema_id=2,
+        )
+        spec = PartitionSpec(field, spec_id=1)
+        schema_updates = (AddSchemaUpdate(schema_=schema), SetCurrentSchemaUpdate(schema_id=-1))
+        spec_updates = (AddPartitionSpecUpdate(spec=spec), SetDefaultSpecUpdate(spec_id=-1))
+
+        # Either change is refused on top of the other, as when a stale handle commits it after another writer
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(update_table_metadata(table_v2.metadata, schema_updates), spec_updates)
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(update_table_metadata(table_v2.metadata, spec_updates), schema_updates)
+
+
+def test_update_metadata_set_current_schema_allows_partition_name_of_dropped_source(table_v2: Table) -> None:
+    # Spec 0 is identity(x); x is dropped and a new column takes its name, which leaves spec 0 as a historical spec
+    schema = Schema(
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="x", field_type=LongType(), required=False),
+        schema_id=2,
+    )
+    updates = (
+        AddPartitionSpecUpdate(spec=PartitionSpec(spec_id=1)),
+        SetDefaultSpecUpdate(spec_id=-1),
+        AddSchemaUpdate(schema_=schema),
+        SetCurrentSchemaUpdate(schema_id=-1),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
 def test_update_metadata_re_adding_existing_sort_order_is_not_checked_again(table_v2: Table) -> None:
     # The existing sort order sorts by y and bucket(z), and z is dropped from the current schema before it is re-added
     existing_sort_order = table_v2.metadata.sort_order_by_id(3)

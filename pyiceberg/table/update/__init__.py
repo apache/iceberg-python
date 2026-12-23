@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
 from pydantic import Field, computed_field, model_serializer
 
 from pyiceberg.exceptions import CommitFailedException
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec
+from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, validate_partition_name
 from pyiceberg.schema import Schema
 from pyiceberg.table.metadata import (
     SUPPORTED_TABLE_FORMAT_VERSION,
@@ -413,6 +413,13 @@ def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMeta
     return base_metadata.model_copy(update=metadata_updates)
 
 
+def _check_partition_names(spec: PartitionSpec, schema: Schema) -> None:
+    partition_names: set[str] = set()
+    for field in spec.fields:
+        validate_partition_name(field.name, field.transform, field.source_id, schema, partition_names)
+        partition_names.add(field.name)
+
+
 @_apply_table_update.register(SetCurrentSchemaUpdate)
 def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     new_schema_id = update.schema_id
@@ -428,6 +435,10 @@ def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _Ta
     schema = base_metadata.schema_by_id(new_schema_id)
     if schema is None:
         raise ValueError(f"Schema with id {new_schema_id} does not exist")
+
+    # As in Java, the partition specs are bound to the new schema, which checks their field names against it
+    for spec in base_metadata.partition_specs:
+        _check_partition_names(spec, schema)
 
     context.add_update(update)
     return base_metadata.model_copy(update={"current_schema_id": new_schema_id})
@@ -446,7 +457,9 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
         context.add_update(update)
         return base_metadata
 
-    update.spec.check_compatible(base_metadata.schema())
+    schema = base_metadata.schema()
+    update.spec.check_compatible(schema)
+    _check_partition_names(update.spec, schema)
 
     metadata_updates: dict[str, Any] = {
         "partition_specs": [*base_metadata.partition_specs, update.spec],
