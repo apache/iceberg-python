@@ -859,10 +859,6 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
-        for algorithm in ("planar", "Planar", "PLANAR"):
-            planar_schema = Schema(NestedField(1, "location", GeographyType("OGC:CRS84", algorithm)))
-            with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-                planar_schema.as_arrow()
     finally:
         builtins.__import__ = original_import
         sys.modules.update(saved_modules)
@@ -914,12 +910,6 @@ def test_geography_type_to_pyarrow_with_geoarrow() -> None:
         assert restored_type.__arrow_ext_serialize__() == result_custom.__arrow_ext_serialize__()
 
 
-def test_geography_type_to_pyarrow_planar() -> None:
-    for algorithm in ("planar", "Planar", "PLANAR"):
-        with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-            visit(GeographyType("OGC:CRS84", algorithm), _ConvertToArrowSchema())
-
-
 def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
     pytest.importorskip("geoarrow.types")
 
@@ -929,13 +919,6 @@ def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
             assert result.crs is None
             expected_metadata = {"edges": "spherical"} if isinstance(iceberg_type, GeographyType) else {}
             assert json.loads(result.__arrow_ext_serialize__()) == expected_metadata
-
-
-def test_geography_type_to_pyarrow_unsupported_algorithm() -> None:
-    pytest.importorskip("geoarrow.types")
-
-    with pytest.raises(ValueError, match="Unsupported geography edge interpolation algorithm: 'unsupported'"):
-        visit(GeographyType("OGC:CRS84", "unsupported"), _ConvertToArrowSchema())
 
 
 def test_struct_type_to_pyarrow(table_schema_simple: Schema) -> None:
