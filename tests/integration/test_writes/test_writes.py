@@ -52,6 +52,7 @@ from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import TableProperties
+from pyiceberg.table.metadata import TableMetadataV3
 from pyiceberg.table.refs import MAIN_BRANCH
 from pyiceberg.table.sorting import SortDirection, SortField, SortOrder
 from pyiceberg.transforms import DayTransform, HourTransform, IdentityTransform, Transform
@@ -2376,10 +2377,10 @@ def test_nanosecond_support_on_catalog(
 
     _create_table(session_catalog, identifier, {"format-version": "3"}, schema=arrow_table_schema_with_all_timestamp_precisions)
 
-    with pytest.raises(NotImplementedError, match="Writing V3 is not yet supported"):
-        catalog.create_table(
-            "ns.table1", schema=arrow_table_schema_with_all_timestamp_precisions, properties={"format-version": "3"}
-        )
+    table_v3 = catalog.create_table(
+        "ns.table1", schema=arrow_table_schema_with_all_timestamp_precisions, properties={"format-version": "3"}
+    )
+    assert table_v3.metadata.format_version == 3
     catalog.close()
 
     with pytest.raises(
@@ -2388,6 +2389,83 @@ def test_nanosecond_support_on_catalog(
         _create_table(
             session_catalog, identifier, {"format-version": "2"}, schema=arrow_table_schema_with_all_timestamp_precisions
         )
+
+
+@pytest.mark.integration
+def test_spark_reads_v3_table_metadata_written_by_pyiceberg(spark: SparkSession, session_catalog_hive: Catalog) -> None:
+    """Spark should be able to load a V3 table whose metadata file PyIceberg wrote.
+
+    The Hive catalog is used rather than REST because REST has the server build the metadata,
+    which would leave PyIceberg's serialization untested.
+    """
+    identifier = "default.test_spark_reads_v3_table_metadata_written_by_pyiceberg"
+    tbl = _create_table(session_catalog_hive, identifier, {"format-version": "3"})
+
+    assert isinstance(tbl.metadata, TableMetadataV3)
+    assert tbl.metadata.format_version == 3
+    assert tbl.metadata.next_row_id == 0
+
+    properties = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES hive.{identifier}").collect()}
+    assert properties["format-version"] == "3"
+
+    df = spark.table(f"hive.{identifier}")
+    assert df.count() == 0
+    assert df.columns == [field.name for field in tbl.schema().fields]
+
+
+@pytest.mark.integration
+def test_pyiceberg_metadata_commit_preserves_spark_v3_table(spark: SparkSession, session_catalog_hive: Catalog) -> None:
+    """A metadata-only commit in PyIceberg should preserve V3 metadata written by Spark.
+
+    Using the Hive catalog ensures PyIceberg itself rewrites the V3 metadata file rather than
+    delegating serialization to a REST catalog server.
+    """
+    identifier = "default.test_pyiceberg_metadata_commit_preserves_spark_v3_table"
+    spark.sql(f"DROP TABLE IF EXISTS hive.{identifier}")
+    spark.sql(
+        f"""
+        CREATE TABLE hive.{identifier} (id int, data string)
+        USING iceberg
+        TBLPROPERTIES ('format-version'='3')
+        """
+    )
+    spark.sql(f"INSERT INTO hive.{identifier} VALUES (1, 'a'), (2, 'b')")
+    spark.sql(f"INSERT INTO hive.{identifier} VALUES (3, 'c')")
+
+    rows_before = spark.sql(
+        f"SELECT id, data, _row_id, _last_updated_sequence_number FROM hive.{identifier} ORDER BY id"
+    ).collect()
+    assert len(rows_before) == 3
+
+    tbl = session_catalog_hive.load_table(identifier)
+    assert isinstance(tbl.metadata, TableMetadataV3)
+    assert tbl.metadata.format_version == 3
+    assert tbl.metadata.next_row_id == 3
+
+    original_metadata_location = tbl.metadata_location
+    snapshots_before = [(s.snapshot_id, s.first_row_id, s.added_rows) for s in tbl.snapshots()]
+    assert [(first_row_id, added_rows) for _, first_row_id, added_rows in snapshots_before] == [(0, 2), (2, 1)]
+
+    with tbl.transaction() as txn:
+        txn.set_properties({"pyiceberg.test": "true"})
+
+    reloaded = session_catalog_hive.load_table(identifier)
+    assert reloaded.metadata_location != original_metadata_location
+    assert isinstance(reloaded.metadata, TableMetadataV3)
+    assert reloaded.metadata.format_version == 3
+    assert reloaded.metadata.next_row_id == 3
+    assert reloaded.properties["pyiceberg.test"] == "true"
+    assert [(s.snapshot_id, s.first_row_id, s.added_rows) for s in reloaded.snapshots()] == snapshots_before
+
+    spark.sql(f"REFRESH TABLE hive.{identifier}")
+    properties = {row.key: row.value for row in spark.sql(f"SHOW TBLPROPERTIES hive.{identifier}").collect()}
+    assert properties["format-version"] == "3"
+    assert properties["pyiceberg.test"] == "true"
+
+    rows_after = spark.sql(
+        f"SELECT id, data, _row_id, _last_updated_sequence_number FROM hive.{identifier} ORDER BY id"
+    ).collect()
+    assert rows_after == rows_before
 
 
 @pytest.mark.integration
