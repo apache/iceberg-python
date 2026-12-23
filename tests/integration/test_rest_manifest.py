@@ -57,7 +57,7 @@ def todict(obj: Any, spec_keys: list[str]) -> Any:
     return obj
 
 
-@pytest.fixture()
+@pytest.fixture
 def catalog() -> Catalog:
     return load_catalog(
         "local",
@@ -71,7 +71,7 @@ def catalog() -> Catalog:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def table_test_all_types(catalog: Catalog) -> Table:
     return catalog.load_table("default.test_all_types")
 

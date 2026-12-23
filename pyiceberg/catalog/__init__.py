@@ -93,6 +93,8 @@ MANIFEST = "manifest"
 MANIFEST_LIST = "manifest list"
 PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
+STATISTICS = "statistics"
+PARTITION_STATISTICS = "partition statistics"
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -1076,6 +1078,8 @@ class MetastoreCatalog(Catalog, ABC):
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.statistics}, STATISTICS)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.partition_statistics}, PARTITION_STATISTICS)
         delete_files(io, {table.metadata_location}, METADATA)
 
     @override

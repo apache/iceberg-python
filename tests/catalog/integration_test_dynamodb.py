@@ -39,7 +39,7 @@ LIST_TEST_NUMBER = 2
 
 @pytest.fixture(name="dynamodb", scope="module")
 def fixture_dynamodb_client() -> boto3.client:
-    yield boto3.client("dynamodb")
+    return boto3.client("dynamodb")
 
 
 @pytest.fixture(name="test_catalog", scope="module")

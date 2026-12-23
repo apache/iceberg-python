@@ -56,7 +56,7 @@ from pyiceberg.types import (
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def catalog() -> Catalog:
     return load_catalog(
         "local",
@@ -70,7 +70,7 @@ def catalog() -> Catalog:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def simple_table(catalog: Catalog, table_schema_simple: Schema) -> Table:
     return _create_table_with_schema(catalog, table_schema_simple)
 
@@ -330,7 +330,7 @@ schema_nested = Schema(
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def nested_table(catalog: Catalog) -> Table:
     return _create_table_with_schema(catalog, schema_nested)
 
@@ -1096,7 +1096,6 @@ def test_add_required_column(catalog: Catalog) -> None:
         (LongType(), 123, 456),
         (FloatType(), 19.25, 22.25),  # exact in float32, so it reads back unchanged
         (DoubleType(), 19.25, 22.27),
-        (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
         (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
         (StringType(), "abc", "def"),
         (DateType(), date(1990, 3, 1), date(1991, 3, 1)),

@@ -1295,7 +1295,7 @@ def test_unknown_type_promotion_to_non_primitive_raises_resolve_error() -> None:
     assert "Cannot promote unknown to struct<1: field: optional string>" in str(exc_info.value)
 
 
-@pytest.fixture()
+@pytest.fixture
 def primitive_fields() -> list[NestedField]:
     return [
         NestedField(field_id=1, name=str(primitive_type), field_type=primitive_type, required=False)
