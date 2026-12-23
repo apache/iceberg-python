@@ -257,7 +257,7 @@ class BucketTransform(Transform[S, int]):
         return self._num_buckets
 
     def hash(self, value: S) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def apply(self, value: S | None) -> int | None:
         return (self.hash(value) & IntegerType.max) % self._num_buckets if value else None
@@ -1015,7 +1015,7 @@ class UnknownTransform(Transform[S, T]):
         return f"UnknownTransform(transform={self._transform!r})"
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class VoidTransform(Transform[S, None], Singleton):

@@ -204,6 +204,8 @@ select = [
     "FURB", # refurb
     "SIM", # flake8-simplify
     "RET", # flake8-return
+    "RSE", # flake8-raise
+    "FLY", # flynt
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger

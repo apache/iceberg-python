@@ -84,7 +84,7 @@ class PackingIterator(Generic[T]):
                 break
 
         if len(self.bins) == 0:
-            raise StopIteration()
+            raise StopIteration
 
         return self.remove_bin().items
 
