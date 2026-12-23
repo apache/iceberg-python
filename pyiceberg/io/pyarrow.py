@@ -2416,9 +2416,19 @@ def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampTy
     """
     # Divide the epoch nanoseconds rather than use floor_temporal, which cannot parse some UTC aliases such as "Z".
     nanos = values.cast(pa.int64())
-    quotient = pc.divide(nanos, 1000)  # truncates toward zero
-    remainder = pc.subtract(nanos, pc.multiply(quotient, 1000))
-    return pc.subtract(quotient, pc.less(remainder, 0).cast(pa.int64())).cast(target_type)
+    if isinstance(nanos, pc.Expression):
+        quotient = pc.divide(nanos, 1000)  # truncates toward zero
+        product = cast(pc.Expression, pc.multiply(quotient, 1000))
+        remainder = cast(pc.Expression, pc.subtract(nanos, product))
+        correction = cast(pc.Expression, pc.less(remainder, pa.scalar(0))).cast(pa.int64())
+        return cast(_NsTimestamps, pc.subtract(quotient, correction).cast(target_type))
+
+    nanos_array = cast(pa.Int64Array, nanos)
+    quotient_array = pc.divide(nanos_array, 1000)  # truncates toward zero
+    product_array = cast(pa.Int64Array, pc.multiply(quotient_array, 1000))
+    remainder_array = cast(pa.Int64Array, pc.subtract(nanos_array, product_array))
+    correction_array = cast(pa.Int64Array, pc.less(remainder_array, pa.scalar(0)).cast(pa.int64()))
+    return cast(_NsTimestamps, pc.subtract(quotient_array, correction_array).cast(target_type))
 
 
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):
