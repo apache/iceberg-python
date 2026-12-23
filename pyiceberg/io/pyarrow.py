@@ -3954,7 +3954,9 @@ def _dataframe_to_data_files(
             ),
         )
     else:
-        partitions = _determine_partitions(spec=table_metadata.spec(), schema=table_metadata.schema(), arrow_table=df)
+        partitions = _determine_partitions(
+            spec=table_metadata.spec(), schema=table_metadata.schema(), arrow_table=df, arrow_table_schema=task_schema
+        )
         yield from write_file(
             io=io,
             table_metadata=table_metadata,
@@ -3978,7 +3980,9 @@ class _TablePartition:
     arrow_table_partition: pa.Table
 
 
-def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.Table) -> Iterable[_TablePartition]:
+def _determine_partitions(
+    spec: PartitionSpec, schema: Schema, arrow_table: pa.Table, arrow_table_schema: Schema | None = None
+) -> Iterable[_TablePartition]:
     """Based on the iceberg table partition spec, filter the arrow table into partitions with their keys.
 
     Example:
@@ -3991,7 +3995,13 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
     - We determine the set of unique partition keys
     - Then we produce a set of partitions by filtering on each of the combinations
     - We combine the chunks to create a copy to avoid GIL congestion on the original table
+
+    The arrow_table_schema is the Iceberg schema of the arrow table, which can lack optional columns of the table
+    schema or name them differently. It defaults to the table schema.
     """
+    if arrow_table_schema is None:
+        arrow_table_schema = schema
+
     # Assign unique names to columns where the partition transform has been applied
     # to avoid conflicts with the data columns
     partition_fields: list[str] = []
@@ -4003,7 +4013,16 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
         source_field = schema.find_field(partition.source_id)
-        field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
+        if source_field.field_id not in arrow_table_schema.field_ids:
+            if source_field.initial_default is not None:
+                raise NotImplementedError(
+                    f"Cannot partition by a column with a default value that is not in the data: {source_field}"
+                )
+            # The writer fills an optional column that is not in the data with nulls, which every transform keeps
+            arrow_table = arrow_table.append_column(name, pa.nulls(len(arrow_table)))
+            continue
+        # Find the column by field ID, like the writer does
+        field_array = _get_field_from_arrow_table(arrow_table, _field_path(arrow_table_schema, source_field.field_id))
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(cast(pa.Array, field_array))
         # PyArrow has no group by or equality kernels for extension types such as arrow.uuid, so use their storage type
         if isinstance(partition_array.type, pa.BaseExtensionType):

@@ -135,7 +135,15 @@ from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
-from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
+from pyiceberg.transforms import (
+    BucketTransform,
+    DayTransform,
+    HourTransform,
+    IdentityTransform,
+    Transform,
+    TruncateTransform,
+    YearTransform,
+)
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
@@ -4636,6 +4644,102 @@ def test_determine_partitions_with_uuid_column() -> None:
     assert rows_by_partition == {uuid.UUID(int=1): [1, 3], uuid.UUID(int=2): [2], None: [4]}
     # The written data keeps the uuid type
     assert all(p.arrow_table_partition.schema.field("uuid").type == pa.uuid() for p in partitions)
+
+
+@pytest.mark.parametrize(
+    "field_type, transform",
+    [
+        (StringType(), IdentityTransform()),
+        (StringType(), BucketTransform(4)),
+        (StringType(), TruncateTransform(2)),
+        (LongType(), TruncateTransform(10)),
+        (TimestampType(), DayTransform()),
+        (UUIDType(), IdentityTransform()),
+        (UUIDType(), BucketTransform(4)),
+        (DecimalType(9, 2), BucketTransform(4)),
+        (BinaryType(), TruncateTransform(2)),
+    ],
+)
+def test_append_without_optional_partition_source_column(
+    catalog: InMemoryCatalog, field_type: PrimitiveType, transform: Transform[Any, Any]
+) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+        NestedField(field_id=2, name="part", field_type=field_type, required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=transform, name="part_field"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_append_without_partition_source", schema=schema, partition_spec=spec)
+
+    table.append(pa.table({"id": pa.array([1, 2], type=pa.int64())}))
+
+    assert [task.file.partition for task in table.scan().plan_files()] == [Record(None)]
+    assert table.scan(row_filter="part is null").to_arrow().to_pylist() == [{"id": 1, "part": None}, {"id": 2, "part": None}]
+
+
+@pytest.mark.parametrize("location", [[{"lat": 1}, {"lat": 2}], None])
+def test_append_without_optional_nested_partition_source_column(
+    catalog: InMemoryCatalog, location: list[dict[str, int]] | None
+) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+        NestedField(
+            field_id=2,
+            name="location",
+            field_type=StructType(
+                NestedField(field_id=3, name="lat", field_type=LongType(), required=False),
+                NestedField(field_id=4, name="city", field_type=StringType(), required=False),
+            ),
+            required=False,
+        ),
+    )
+    spec = PartitionSpec(PartitionField(source_id=4, field_id=1000, transform=IdentityTransform(), name="city"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_append_without_nested_partition_source", schema=schema, partition_spec=spec)
+    arrow_table = pa.table({"id": pa.array([1, 2], type=pa.int64())})
+    if location is not None:
+        arrow_table = arrow_table.append_column("location", pa.array(location, type=pa.struct([("lat", pa.int64())])))
+
+    table.append(arrow_table)
+
+    assert [task.file.partition for task in table.scan().plan_files()] == [Record(None)]
+    assert len(table.scan(row_filter="location.city is null").to_arrow()) == 2
+
+
+def test_append_finds_partition_source_column_by_field_id(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="a", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="b", field_type=StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="part_field"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_append_partition_source_by_id", schema=schema, partition_spec=spec)
+    table.append(pa.table({"a": ["x"], "b": ["y"]}))
+
+    # Read a data file as written, with its field IDs and the column names from before the renames
+    (task,) = table.scan().plan_files()
+    with table.io.new_input(task.file.file_path).open() as data_file:
+        arrow_table = pq.read_table(data_file)
+    with table.update_schema() as update:
+        update.rename_column("a", "c")
+        update.rename_column("b", "a")
+
+    table.append(arrow_table)
+
+    assert [task.file.partition for task in table.scan().plan_files()] == [Record("x"), Record("x")]
+    assert table.scan(row_filter="c == 'x'").to_arrow().to_pylist() == [{"c": "x", "a": "y"}] * 2
+
+
+def test_determine_partitions_without_source_column_with_default() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=False),
+        NestedField(field_id=2, name="part", field_type=StringType(), required=False, initial_default="x", write_default="x"),
+    )
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="part"))
+    arrow_table = pa.table({"id": pa.array([1], type=pa.int64())})
+
+    with pytest.raises(NotImplementedError, match="Cannot partition by a column with a default value that is not in the data"):
+        list(_determine_partitions(spec, schema, arrow_table, arrow_table_schema=Schema(schema.find_field("id"))))
 
 
 def test_append_uuid_to_table_partitioned_on_uuid(catalog: InMemoryCatalog) -> None:
