@@ -264,7 +264,8 @@ class PartitionSpec(IcebergBaseModel):
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
 
         Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
-        Void fields, which a V1 table keeps for removed partition fields, are null and not expected in the path.
+        Void fields, which a V1 table keeps for removed partition fields, are always null. Their segments
+        are optional, since partition_to_path writes them but other writers may leave them out.
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
         to another inference strategy.
         """
@@ -282,28 +283,22 @@ class PartitionSpec(IcebergBaseModel):
                 # base64-encoded in the path, not decodable back to bytes
                 return None
 
-        segments = [segment for segment in location.split("/") if segment]
-
-        partition_size = len(active_fields)
-        partition_end_index_exclusive = len(segments) - 1  # exclude the file name
-        partition_start_index = partition_end_index_exclusive - partition_size
-        if partition_start_index < 0:
-            return None
-
-        partition_segments = segments[partition_start_index:partition_end_index_exclusive]
-        if not all("=" in segment for segment in partition_segments):
-            return None
-
+        segments = [segment for segment in location.split("/") if segment][:-1]  # exclude the file name
         field_types = {field.field_id: field.field_type for field in self.partition_type(schema).fields}
 
+        # Match from the last field, as the path can have other directories before the partition
         values: dict[int, Any] = {}
-        for partition_field, segment in zip(active_fields, partition_segments, strict=True):
-            field_type = field_types[partition_field.field_id]
-            key, _, raw_value = segment.partition("=")
-            key = unquote(key)
-            if key.lower() != partition_field.name.lower():
+        for partition_field in reversed(self.fields):
+            key, separator, raw_value = segments[-1].partition("=") if segments else ("", "", "")
+            matches = bool(separator) and unquote(key).lower() == partition_field.name.lower()
+            if matches:
+                segments.pop()
+            if isinstance(partition_field.transform, VoidTransform):
+                continue
+            if not matches:
                 return None
 
+            field_type = field_types[partition_field.field_id]
             value_str = unquote(raw_value)
             try:
                 # An empty string is a real value for a string field, distinct from null

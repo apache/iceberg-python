@@ -7906,26 +7906,30 @@ def test_orc_stripe_based_batching(tmp_path: Path) -> None:
         assert total_rows == 10000, f"Expected 10000 total rows, got {total_rows}"
 
 
-@pytest.mark.parametrize("format_version", ["1", "2"])
+@pytest.mark.parametrize(
+    ("format_version", "partition_path"),
+    [("1", "kind=a"), ("1", "region=null/kind=a"), ("1", "kind=a/region=null"), ("2", "kind=a")],
+)
 def test_add_files_infers_partition_from_path_after_removing_partition_field(
-    catalog: InMemoryCatalog, tmp_path: Path, format_version: str
+    catalog: InMemoryCatalog, tmp_path: Path, format_version: str, partition_path: str
 ) -> None:
     catalog.create_namespace("default")
     schema = pa.schema([("id", pa.int64()), ("region", pa.string()), ("kind", pa.string())])
     table = catalog.create_table(
         "default.add_files_void_field", schema, properties={TableProperties.FORMAT_VERSION: format_version}
     )
+    names = ["region", "kind"] if partition_path.startswith("region") else ["kind", "region"]
     with table.update_spec() as update:
-        update.add_field("region", IdentityTransform())
-        update.add_field("kind", IdentityTransform())
+        for name in names:
+            update.add_field(name, IdentityTransform())
     # A V1 table keeps the removed field in the spec with a void transform
     with table.update_spec() as update:
         update.remove_field("region")
     with table.update_schema() as update_schema:
         update_schema.delete_column("region")
 
-    file_path = tmp_path / "kind=a" / "data.parquet"
-    file_path.parent.mkdir()
+    file_path = tmp_path / partition_path / "data.parquet"
+    file_path.parent.mkdir(parents=True)
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
     table.add_files([file_path.as_posix()])
 
