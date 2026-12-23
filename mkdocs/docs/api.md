@@ -1805,6 +1805,21 @@ def cleanup_old_snapshots(table_name: str, snapshot_ids: list[int]):
 cleanup_old_snapshots("analytics.user_events", [12345, 67890, 11111])
 ```
 
+### Rewrite Table Path
+
+Prepare a copy of a table under a new location prefix, for example to replicate or migrate it to another bucket. The metadata.json, manifest list, manifest and position delete files are rewritten with the new prefix into a staging location. Data files are not copied, and the table and the catalog are left unchanged:
+
+```python
+result = table.maintenance.rewrite_table_path(
+    source_prefix="s3://source-bucket/warehouse",
+    target_prefix="s3://target-bucket/warehouse",
+)
+```
+
+`result.file_list_location` points to a CSV file with a `source,target` pair per line, covering the rewritten metadata files in the staging location and the data, delete and statistics files of the table. Copy each source to its target, then register the latest metadata file, `result.latest_version`, under the target prefix with the catalog.
+
+To only copy what changed since an earlier run, pass the metadata file name that it returned as `start_version`. `end_version` limits the rewrite to an older metadata file, `staging_location` overrides the default staging directory next to the table metadata, and `create_file_list=False` skips writing the file list. Format version 3 tables are not supported yet.
+
 ## Views
 
 If PyIceberg is unable to automatically determine view support on your REST Catalog, you can manually specify, `"view-endpoints-supported": "true"`:

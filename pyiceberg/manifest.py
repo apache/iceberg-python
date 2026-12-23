@@ -994,6 +994,24 @@ class ManifestFile(Record):
         return hash(self.manifest_path)
 
 
+def _copy_data_file(data_file: DataFile, **updates: Any) -> DataFile:
+    """Return a copy of a DataFile with the given fields replaced by name."""
+    fields = DATA_FILE_TYPE[DEFAULT_READ_VERSION].fields
+    if unknown_fields := updates.keys() - {field.name for field in fields}:
+        raise TypeError(f"Unexpected DataFile fields: {', '.join(sorted(unknown_fields))}")
+    copied = DataFile(*[updates.get(field.name, data_file[pos]) for pos, field in enumerate(fields)])
+    copied.spec_id = data_file.spec_id
+    return copied
+
+
+def _copy_manifest_file(manifest_file: ManifestFile, **updates: Any) -> ManifestFile:
+    """Return a copy of a ManifestFile with the given fields replaced by name."""
+    fields = MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION].fields
+    if unknown_fields := updates.keys() - {field.name for field in fields}:
+        raise TypeError(f"Unexpected ManifestFile fields: {', '.join(sorted(unknown_fields))}")
+    return ManifestFile(*[updates.get(field.name, manifest_file[pos]) for pos, field in enumerate(fields)])
+
+
 class _ManifestCache:
     """Process-wide ManifestFile cache keyed by manifest_path.
 
@@ -1391,6 +1409,18 @@ class ManifestWriterV2(ManifestWriter):
         return entry
 
 
+class _DeleteManifestWriterV2(ManifestWriterV2):
+    def content(self) -> ManifestContent:
+        return ManifestContent.DELETES
+
+    @property
+    def _meta(self) -> dict[str, str]:
+        return {
+            **super()._meta,
+            "content": "deletes",
+        }
+
+
 def write_manifest(
     format_version: TableVersion,
     spec: PartitionSpec,
@@ -1404,6 +1434,19 @@ def write_manifest(
     if format_version == 2:
         return ManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
     raise ValueError(f"Cannot write manifest for table version: {format_version}")
+
+
+def _write_delete_manifest(
+    format_version: TableVersion,
+    spec: PartitionSpec,
+    schema: Schema,
+    output_file: OutputFile,
+    snapshot_id: int,
+    avro_compression: AvroCompressionCodec,
+) -> ManifestWriter:
+    if format_version == 2:
+        return _DeleteManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
+    raise ValueError(f"Cannot write delete manifest for table version: {format_version}")
 
 
 class ManifestListWriter(ABC):
