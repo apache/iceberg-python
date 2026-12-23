@@ -396,20 +396,17 @@ def test_uuid_identity_partition_record_value_and_path() -> None:
     assert spec.partition_to_path(Record(value), schema) == "u=00000000-0000-0000-0000-000000000001"
 
 
-@pytest.mark.parametrize(
-    "source_type, value, expected",
-    [
-        (FloatType(), 0.1, "f=0.1"),
+def test_float_identity_partition_paths() -> None:
+    for source_type, value, expected in (
+        (FloatType(), 0.10000000149011612, "f=0.1"),
         (DoubleType(), 1.0e7, "f=1.0E7"),
         (FloatType(), 1.0e39, "f=Infinity"),
         (FloatType(), -1.0e39, "f=-Infinity"),
-    ],
-)
-def test_float_identity_partition_path(source_type: PrimitiveType, value: float, expected: str) -> None:
-    schema = Schema(NestedField(field_id=1, name="f", field_type=source_type, required=False))
-    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="f"))
+    ):
+        schema = Schema(NestedField(field_id=1, name="f", field_type=source_type, required=False))
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="f"))
 
-    assert spec.partition_to_path(Record(value), schema) == expected
+        assert spec.partition_to_path(Record(value), schema) == expected
 
 
 def test_timestamp_ns_identity_partition_path() -> None:

@@ -949,6 +949,7 @@ def _(value: bool, _type: IcebergType) -> str:
 
 @_human_string.register(float)
 def _(value: float, _type: IcebergType) -> str:
+    # Match the shortest representations used by Float.toString/Double.toString since JDK 19.
     if not isinstance(_type, (FloatType, DoubleType)):
         return str(value)
     if math.isnan(value):
