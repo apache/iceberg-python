@@ -409,7 +409,7 @@ class HiveCatalog(MetastoreCatalog):
             raise last_exception
         raise ValueError(f"Unable to connect to hive using uri: {properties[URI]}")
 
-    def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
+    def _validate_iceberg_table(self, table: HiveTable) -> None:
         properties: dict[str, str] = dict(table.parameters or {})
         if TABLE_TYPE not in properties:
             raise NoSuchPropertyException(
@@ -421,6 +421,10 @@ class HiveCatalog(MetastoreCatalog):
             raise NoSuchIcebergTableError(
                 f"Property table_type is {table_type}, expected {ICEBERG}: {table.dbName}.{table.tableName}"
             )
+
+    def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
+        self._validate_iceberg_table(table)
+        properties: dict[str, str] = dict(table.parameters or {})
 
         if prop_metadata_location := properties.get(METADATA_LOCATION):
             metadata_location = prop_metadata_location
@@ -837,6 +841,8 @@ class HiveCatalog(MetastoreCatalog):
         Raises:
             ValueError: When from table identifier is invalid.
             NoSuchTableError: When a table with the name does not exist.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Hive table.
             NoSuchNamespaceError: When the destination namespace doesn't exist.
             TableAlreadyExistsError: When the destination table already exists.
         """
@@ -849,6 +855,7 @@ class HiveCatalog(MetastoreCatalog):
         try:
             with self._client as open_client:
                 tbl = self._fetch_hive_table(open_client, from_database_name, from_table_name)
+                self._validate_iceberg_table(tbl)
                 tbl.dbName = to_database_name
                 tbl.tableName = to_table_name
                 open_client.alter_table_with_environment_context(
