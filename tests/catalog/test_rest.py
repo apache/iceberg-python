@@ -2863,6 +2863,7 @@ def _local_rest_server_503_then_200(
     idempotency_key_lifetime: str | None = None,
     retry_after: str | None = None,
     *,
+    failure_status: int = 503,
     token_failures: int = 0,
     token_failure_status: int = 503,
     token_retry_after: str | None = None,
@@ -2911,7 +2912,7 @@ def _local_rest_server_503_then_200(
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
-                    self._respond(503, b"", {"Retry-After": retry_after} if retry_after is not None else {})
+                    self._respond(failure_status, b"", {"Retry-After": retry_after} if retry_after is not None else {})
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
             else:
@@ -3168,6 +3169,40 @@ def test_session_retries_keyed_post_with_malformed_key_lifetime(caplog: pytest.L
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
     assert "Ignoring malformed idempotency-key lifetime: not-a-duration" in caplog.text
+
+
+def test_session_retries_unkeyed_post_on_429_and_503_with_retry_after() -> None:
+    for failure_status, retry_after in ((429, None), (503, "0")):
+        with _local_rest_server_503_then_200(num_failures=1, failure_status=failure_status, retry_after=retry_after) as server:
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    REST_CLIENT_MAX_RETRIES: "1",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            catalog.create_namespace("foo")
+            assert server["namespace_calls"] == 2
+            assert server["idempotency_keys"] == [None, None]
+
+
+def test_session_does_not_retry_unkeyed_post_on_503_without_retry_after() -> None:
+    with _local_rest_server_503_then_200(num_failures=1) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ServiceUnavailableError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
 
 
 def test_parse_idempotency_key_lifetime() -> None:
