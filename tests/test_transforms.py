@@ -18,7 +18,7 @@
 # pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, getcontext
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -427,11 +427,42 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
         (FixedType(100), b"foo", "Zm9v"),
+        (FloatType(), 0.1, "0.1"),
+        (FloatType(), 0.10000000149011612, "0.1"),
+        (FloatType(), 1.100000023841858, "1.1"),
+        (FloatType(), 1.0e7, "1.0E7"),
+        (FloatType(), 1.0e6, "1000000.0"),
+        (FloatType(), 1.0e-4, "1.0E-4"),
+        (FloatType(), 1.401298464324817e-45, "1.4E-45"),
+        (FloatType(), 1.0e39, "Infinity"),
+        (FloatType(), -1.0e39, "-Infinity"),
+        (DoubleType(), 1.0e7, "1.0E7"),
+        (DoubleType(), 1.0e-3, "0.001"),
+        (DoubleType(), 1.0e-4, "1.0E-4"),
+        (DoubleType(), 1.0e16, "1.0E16"),
+        (DoubleType(), 1.0e23, "1.0E23"),
+        (DoubleType(), 5e-324, "4.9E-324"),
+        (DoubleType(), float("nan"), "NaN"),
+        (DoubleType(), float("inf"), "Infinity"),
+        (FloatType(), float("-inf"), "-Infinity"),
+        (FloatType(), -0.0, "-0.0"),
+        (DoubleType(), -0.0, "-0.0"),
     ],
 )
 def test_identity_human_string(type_var: PrimitiveType, value: Any, expected: str) -> None:
     identity = IdentityTransform()  # type: ignore
     assert identity.to_human_string(type_var, value) == expected
+
+
+def test_double_human_string_ignores_decimal_context() -> None:
+    identity = IdentityTransform()  # type: ignore
+    decimal_context = getcontext()
+    original_precision = decimal_context.prec
+    try:
+        decimal_context.prec = 10
+        assert identity.to_human_string(DoubleType(), 2.0**-24) == "5.960464477539063E-8"
+    finally:
+        decimal_context.prec = original_precision
 
 
 @pytest.mark.parametrize(

@@ -22,10 +22,10 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property
-from typing import Any, TypeAlias
+from typing import Any
 from typing import Literal as TypingLiteral
 
-from pydantic import ConfigDict, Field, PrivateAttr, SerializeAsAny, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 from pydantic_core.core_schema import ValidatorFunctionWrapHandler
 
 from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, literal
@@ -51,6 +51,8 @@ def _to_literal(value: L | Literal[L]) -> Literal[L]:
 
 class BooleanExpression(IcebergBaseModel, ABC):
     """An expression that evaluates to a boolean."""
+
+    model_config = ConfigDict(polymorphic_serialization=True)
 
     @abstractmethod
     def __invert__(self) -> BooleanExpression:
@@ -126,9 +128,6 @@ class BooleanExpression(IcebergBaseModel, ABC):
                 return Not(**v)
 
         return handler(v)
-
-
-SerializableBooleanExpression: TypeAlias = SerializeAsAny["BooleanExpression"]
 
 
 def _build_balanced_tree(
@@ -305,8 +304,8 @@ class And(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["and"] = Field(default="and", alias="type")
-    left: SerializableBooleanExpression = Field()
-    right: SerializableBooleanExpression = Field()
+    left: BooleanExpression = Field()
+    right: BooleanExpression = Field()
 
     def __init__(self, left: BooleanExpression, right: BooleanExpression, *rest: BooleanExpression, **_: Any) -> None:
         if isinstance(self, And) and not hasattr(self, "left") and not hasattr(self, "right"):
@@ -356,8 +355,8 @@ class Or(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["or"] = Field(default="or", alias="type")
-    left: SerializableBooleanExpression = Field()
-    right: SerializableBooleanExpression = Field()
+    left: BooleanExpression = Field()
+    right: BooleanExpression = Field()
 
     def __init__(self, left: BooleanExpression, right: BooleanExpression, *rest: BooleanExpression, **_: Any) -> None:
         if isinstance(self, Or) and not hasattr(self, "left") and not hasattr(self, "right"):
@@ -407,7 +406,7 @@ class Not(BooleanExpression):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     type: TypingLiteral["not"] = Field(default="not")
-    child: SerializableBooleanExpression = Field()
+    child: BooleanExpression = Field()
 
     def __init__(self, child: BooleanExpression, **_: Any) -> None:
         super().__init__(child=child)
@@ -907,7 +906,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
     type: TypingLiteral["lt", "lt-eq", "gt", "gt-eq", "eq", "not-eq", "starts-with", "not-starts-with"] = Field(alias="type")
     term: UnboundTerm
     value: LiteralValue = Field()
-    model_config = ConfigDict(populate_by_name=True, frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def __init__(self, term: str | UnboundTerm, literal: Any | None = None, **kwargs: Any) -> None:
         if literal is None and "value" in kwargs:
