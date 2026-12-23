@@ -540,6 +540,21 @@ def test_rename_non_iceberg_table(
 
 
 @mock_aws
+def test_create_or_replace_non_iceberg_table(
+    _glue: boto3.client, _bucket_initialize: None, moto_endpoint_url: str, database_name: str, table_name: str
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": "EXTERNAL_TABLE", "Parameters": {"table_type": "noniceberg"}},
+    )
+    # Fails before any data is written, instead of going down the create path and failing at commit
+    with pytest.raises(NoSuchIcebergTableError):
+        test_catalog.create_or_replace_table_transaction((database_name, table_name), pa.schema([("x", pa.int64())]))
+
+
+@mock_aws
 def test_create_table_transaction_non_iceberg_table(
     _glue: boto3.client,
     _bucket_initialize: None,

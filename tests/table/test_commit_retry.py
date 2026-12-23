@@ -127,6 +127,26 @@ def test_concurrent_add_files_retry_rechecks_duplicate_paths(catalog: Catalog, t
     assert refreshed.scan().to_arrow()["x"].to_pylist() == [1, 2]
 
 
+def test_branch_append_retries_when_another_branch_advances(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    df = pa.table({"x": pa.array([1], pa.int64())})
+    tbl = catalog.create_table("default.branch_retry", schema=df.schema)
+    tbl.append(df)
+    snapshot_id = tbl.metadata.current_snapshot_id
+    tbl.manage_snapshots().create_branch(snapshot_id, "audit").create_branch(snapshot_id, "other").commit()  # type: ignore
+
+    # The concurrent commit makes the staged sequence number stale, which is retried like in Java
+    with tbl.transaction() as txn:
+        txn.append(df, branch="audit")
+        catalog.load_table("default.branch_retry").append(df, branch="other")
+
+    refreshed = catalog.load_table("default.branch_retry")
+    assert refreshed.metadata.last_sequence_number == 3
+    assert len(refreshed.scan(snapshot_id=refreshed.snapshot_by_name("audit").snapshot_id).to_arrow()) == 2  # type: ignore
+
+
 def test_no_retry_without_snapshot_producers(catalog: Catalog) -> None:
     """Verify that a transaction with no snapshot producers has an empty producer list."""
     catalog.create_namespace("default")
@@ -1897,6 +1917,22 @@ def test_lost_response_on_the_final_retry_keeps_the_landed_snapshot(catalog: Cat
         table.append(pa.table({"x": [1, 2, 3]}))
 
     _assert_single_readable_snapshot(catalog, "default.lost_response_final_retry", [{"x": 1}, {"x": 2}, {"x": 3}])
+
+
+def test_lost_response_on_replace_table_keeps_the_landed_snapshot(catalog: Catalog) -> None:
+    """A replace that lands but reports failure succeeds and keeps its files."""
+    catalog.create_namespace("default")
+    catalog.create_table("default.lost_response_replace", schema=_test_schema())
+
+    import pyarrow as pa
+
+    with (
+        _commit_outcomes(catalog, "lost"),
+        catalog.create_or_replace_table_transaction("default.lost_response_replace", _test_schema()) as txn,
+    ):
+        txn.append(pa.table({"x": [1, 2, 3]}))
+
+    _assert_single_readable_snapshot(catalog, "default.lost_response_replace", [{"x": 1}, {"x": 2}, {"x": 3}])
 
 
 def test_lost_response_on_overwrite_of_an_empty_table_keeps_the_landed_snapshot(catalog: Catalog) -> None:
