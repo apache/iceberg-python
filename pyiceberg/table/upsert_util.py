@@ -16,7 +16,7 @@
 # under the License.
 import functools
 import operator
-from typing import cast
+from typing import Any, cast
 
 import pyarrow as pa
 from pyarrow import Table as pyarrow_table
@@ -92,10 +92,10 @@ def _values_differ(
     if pa.types.is_floating(source_values.type) and pa.types.is_floating(target_values.type):
         # NaN never equals NaN under pc.equal, but two NaNs in the same column hold the same value
         both_nan = pc.and_(
-            pc.fill_null(pc.is_nan(source_values), False),
-            pc.fill_null(pc.is_nan(target_values), False),
+            pc.fill_null(cast(pa.Array | pa.ChunkedArray, pc.is_nan(source_values)), cast(Any, False)),
+            pc.fill_null(cast(pa.Array | pa.ChunkedArray, pc.is_nan(target_values)), cast(Any, False)),
         )
-        equal = pc.or_(equal, both_nan)
+        equal = pc.or_(cast(pa.Array | pa.ChunkedArray, equal), both_nan)
     return cast(pa.Array | pa.ChunkedArray, pc.invert(equal))
 
 
