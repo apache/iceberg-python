@@ -17,9 +17,11 @@
 
 import base64
 import datetime as py_datetime
+import math
 import struct
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from decimal import Decimal, localcontext
 from enum import IntEnum
 from functools import singledispatch
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Optional, TypeAlias, TypeVar, cast
@@ -70,7 +72,9 @@ from pyiceberg.types import (
     BinaryType,
     DateType,
     DecimalType,
+    DoubleType,
     FixedType,
+    FloatType,
     GeographyType,
     GeometryType,
     IcebergType,
@@ -973,6 +977,88 @@ def _(value: int, _type: IcebergType) -> str:
 @_human_string.register(bool)
 def _(value: bool, _type: IcebergType) -> str:
     return str(value).lower()
+
+
+@_human_string.register(float)
+def _(value: float, _type: IcebergType) -> str:
+    # Match the shortest representations used by Float.toString/Double.toString since JDK 19.
+    if not isinstance(_type, (FloatType, DoubleType)):
+        return str(value)
+    if math.isnan(value):
+        return "NaN"
+    if math.isinf(value):
+        return "-Infinity" if value < 0 else "Infinity"
+    if value == 0:
+        return "-0.0" if math.copysign(1, value) < 0 else "0.0"
+
+    is_float = isinstance(_type, FloatType)
+    if is_float:
+        try:
+            packed_value = struct.pack(">f", value)
+        except OverflowError:
+            return "-Infinity" if value < 0 else "Infinity"
+    else:
+        packed_value = struct.pack(">d", value)
+
+    pack_format = ">f" if is_float else ">d"
+    value = struct.unpack(pack_format, packed_value)[0]
+    bits = int.from_bytes(packed_value, byteorder="big")
+    exponent_mask = 0x7F800000 if is_float else 0x7FF0000000000000
+    max_precision = 9 if is_float else 17
+
+    def round_trips(candidate: Decimal) -> bool:
+        try:
+            return struct.pack(pack_format, float(candidate)) == packed_value
+        except OverflowError:
+            return False
+
+    with localcontext() as context:
+        context.prec = 50
+        exact_value = Decimal(value)
+
+        # Java uses two significant digits for subnormal float and double values.
+        min_precision = 2 if bits & exponent_mask == 0 else 1
+        for precision in range(min_precision, max_precision + 1):
+            rounded = Decimal(format(value, f".{precision}g"))
+            if round_trips(rounded):
+                return _decimal_to_java_floating_string(rounded)
+
+            unit = Decimal(1).scaleb(exact_value.copy_abs().adjusted() - precision + 1)
+            candidates = [candidate for candidate in (rounded - unit, rounded + unit) if round_trips(candidate)]
+            if candidates:
+                nearest = min(
+                    candidates,
+                    key=lambda candidate: (abs(candidate - exact_value), int(candidate.as_tuple().digits[-1]) % 2),
+                )
+                return _decimal_to_java_floating_string(nearest)
+
+    raise ArithmeticError(f"Unable to format {value!r} as a Java {'float' if is_float else 'double'}")
+
+
+def _decimal_to_java_floating_string(value: Decimal) -> str:
+    sign = "-" if value.is_signed() else ""
+    decimal_value = value.copy_abs()
+    parts = decimal_value.as_tuple()
+    digits = "".join(str(digit) for digit in parts.digits)
+    exponent = parts.exponent
+    if not isinstance(exponent, int):
+        raise ArithmeticError(f"Unable to format non-finite decimal {value!r}")
+    while len(digits) > 1 and digits.endswith("0"):
+        digits = digits[:-1]
+        exponent += 1
+
+    scientific_exponent = len(digits) + exponent - 1
+    if scientific_exponent < -3 or scientific_exponent >= 7:
+        return f"{sign}{digits[0]}.{digits[1:] or '0'}E{scientific_exponent}"
+
+    decimal_point = scientific_exponent + 1
+    if decimal_point <= 0:
+        formatted = f"0.{'0' * -decimal_point}{digits}"
+    elif decimal_point >= len(digits):
+        formatted = f"{digits}{'0' * (decimal_point - len(digits))}.0"
+    else:
+        formatted = f"{digits[:decimal_point]}.{digits[decimal_point:]}"
+    return sign + formatted
 
 
 @singledispatch
