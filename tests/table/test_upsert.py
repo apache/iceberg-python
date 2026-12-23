@@ -93,9 +93,7 @@ def gen_source_dataset(start_row: int, end_row: int, composite_key: bool, add_du
         {dup_row}
     """
 
-    df = ctx.sql(sql).to_arrow_table()
-
-    return df
+    return ctx.sql(sql).to_arrow_table()
 
 
 def gen_target_iceberg_table(

@@ -55,6 +55,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.statistics import StatisticsFile
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
@@ -688,6 +689,36 @@ def test_purge_table_respects_gc_enabled(
     # Data files can be shared with another table when gc.enabled is false, so they are kept. Metadata is always removed.
     assert [table.io.new_input(path).exists() for path in data_file_paths] == [data_files_kept] * len(data_file_paths)
     assert not table.io.new_input(metadata_location).exists()
+
+
+def test_purge_table_deletes_statistics_files(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    snapshot_id = table.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    statistics_path = f"{table.location()}/metadata/{snapshot_id}.stats"
+    partition_statistics_path = f"{table.location()}/metadata/partition-stats-{snapshot_id}.parquet"
+    for path in (statistics_path, partition_statistics_path):
+        with table.io.new_output(path).create() as output_stream:
+            output_stream.write(b"statistics")
+    table.update_statistics().set_statistics(
+        StatisticsFile(
+            snapshot_id=snapshot_id,
+            statistics_path=statistics_path,
+            file_size_in_bytes=10,
+            file_footer_size_in_bytes=0,
+            blob_metadata=[],
+        )
+    ).commit()
+    table.update_partition_statistics().set_partition_statistics(snapshot_id, partition_statistics_path, 10).commit()
+
+    catalog.purge_table(test_table_identifier)
+
+    assert not table.io.new_input(statistics_path).exists()
+    assert not table.io.new_input(partition_statistics_path).exists()
 
 
 def test_purge_encrypted_table_without_kms_client(
@@ -1686,7 +1717,7 @@ def test_create_namespace_with_null_properties(catalog: Catalog, test_namespace:
         catalog.create_namespace(namespace=test_namespace, properties={"key": None})
 
 
-@pytest.mark.parametrize("empty_namespace", ["", (), (""), ("", ""), " ", (" ")])
+@pytest.mark.parametrize("empty_namespace", ["", (), ("",), ("", ""), " ", (" ",)])
 def test_create_namespace_with_empty_identifier(catalog: Catalog, empty_namespace: Any) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.create_namespace(empty_namespace)

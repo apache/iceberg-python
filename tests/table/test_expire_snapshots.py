@@ -142,6 +142,7 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
 
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
+            "current_snapshot_id": head_snapshot,
             "refs": {
                 "main": MagicMock(snapshot_id=head_snapshot, snapshot_ref_type="branch"),
                 "mytag": MagicMock(snapshot_id=tagged_snapshot, snapshot_ref_type="tag"),

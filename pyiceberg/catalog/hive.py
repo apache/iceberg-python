@@ -196,8 +196,7 @@ class _HiveClient:
         socket = TSocket.TSocket(url_parts.hostname, url_parts.port)
         if not self._kerberos_auth:
             return TTransport.TBufferedTransport(socket)
-        else:
-            return TTransport.TSaslClientTransport(socket, host=self._kerberos_service_host, service=self._kerberos_service_name)
+        return TTransport.TSaslClientTransport(socket, host=self._kerberos_service_host, service=self._kerberos_service_name)
 
     def _client(self) -> Client:
         protocol = TBinaryProtocol.TBinaryProtocol(self._transport)
@@ -351,14 +350,13 @@ class SchemaToHiveConverter(SchemaVisitor[str]):
     def primitive(self, primitive: PrimitiveType) -> str:
         if isinstance(primitive, DecimalType):
             return f"decimal({primitive.precision},{primitive.scale})"
-        elif self.hive2_compatible and isinstance(primitive, TimestamptzType):
+        if self.hive2_compatible and isinstance(primitive, TimestamptzType):
             # Hive2 doesn't support timestamp with local time zone
             return "timestamp"
-        elif (hive_type := HIVE_PRIMITIVE_TYPES.get(type(primitive))) is None:
+        if (hive_type := HIVE_PRIMITIVE_TYPES.get(type(primitive))) is None:
             # Java's HiveSchemaUtil also rejects the types Hive cannot represent
             raise TypeError(f"Unsupported type for Hive: {primitive}")
-        else:
-            return hive_type
+        return hive_type
 
 
 class HiveCatalog(MetastoreCatalog):
@@ -403,8 +401,7 @@ class HiveCatalog(MetastoreCatalog):
             return clients[0]
         if last_exception is not None:
             raise last_exception
-        else:
-            raise ValueError(f"Unable to connect to hive using uri: {properties[URI]}")
+        raise ValueError(f"Unable to connect to hive using uri: {properties[URI]}")
 
     def _convert_hive_into_iceberg(self, table: HiveTable) -> Table:
         properties: dict[str, str] = dict(table.parameters or {})
@@ -653,12 +650,11 @@ class HiveCatalog(MetastoreCatalog):
             response: LockResponse = open_client.check_lock(CheckLockRequest(lockid=lockid))
             if response.state == LockState.ACQUIRED:
                 return response
-            elif response.state == LockState.WAITING:
+            if response.state == LockState.WAITING:
                 msg = f"Wait on lock for {database_name}.{table_name}"
                 logger.warning(msg)
                 raise WaitingForLockException(msg)
-            else:
-                raise CommitFailedException(f"Failed to check lock for {database_name}.{table_name}, state: {response.state}")
+            raise CommitFailedException(f"Failed to check lock for {database_name}.{table_name}, state: {response.state}")
 
         return _do_wait_for_lock()
 

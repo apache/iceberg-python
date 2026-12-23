@@ -122,8 +122,7 @@ class Config:
                     if not isinstance(file_config, dict):
                         # An empty or comment-only document parses as None
                         return None
-                    file_config_lowercase = _lowercase_dictionary_keys(file_config)
-                    return file_config_lowercase
+                    return _lowercase_dictionary_keys(file_config)
             return None
 
         # Directories to search for the configuration file

@@ -59,6 +59,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.metadata import INITIAL_ROW_ID
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -274,8 +275,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                             )
                     added_manifests.append(writer.to_manifest_file())
                 return added_manifests
-            else:
-                return []
+            return []
 
         def _write_delete_manifest() -> list[ManifestFile]:
             if len(deleted_entries) > 0:
@@ -289,8 +289,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                             writer.add_entry(entry)
                     deleted_manifests.append(writer.to_manifest_file())
                 return deleted_manifests
-            else:
-                return []
+            return []
 
         # Updates self._predicate with computed partition predicate for manifest pruning
         self._build_delete_files_partition_predicate()
@@ -357,6 +356,11 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         manifest_list_file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifest_lists.append(manifest_list_file_path)
 
+        first_row_id: int | None = None
+
+        if self._transaction.table_metadata.format_version >= 3:
+            first_row_id = self._transaction.table_metadata.next_row_id or INITIAL_ROW_ID
+
         with write_manifest_list(
             format_version=self._transaction.table_metadata.format_version,
             output_file=self._io.new_output(manifest_list_file_path),
@@ -364,13 +368,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             parent_snapshot_id=self._parent_snapshot_id,
             sequence_number=next_sequence_number,
             avro_compression=self._compression,
+            first_row_id=first_row_id,
         ) as writer:
             writer.add_manifests(new_manifests)
-
-        first_row_id: int | None = None
-
-        if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = self._transaction.table_metadata.next_row_id
 
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,
@@ -389,29 +389,28 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                 (add_snapshot_update,),
                 (),
             )
-        else:
-            existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
-            return (
-                (
-                    add_snapshot_update,
-                    SetSnapshotRefUpdate(
-                        snapshot_id=self._snapshot_id,
-                        ref_name=self._target_branch,
-                        type=SnapshotRefType.BRANCH,
-                        max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
-                        max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
-                        min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
-                    ),
+        existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
+        return (
+            (
+                add_snapshot_update,
+                SetSnapshotRefUpdate(
+                    snapshot_id=self._snapshot_id,
+                    ref_name=self._target_branch,
+                    type=SnapshotRefType.BRANCH,
+                    max_ref_age_ms=existing_ref.max_ref_age_ms if existing_ref else None,
+                    max_snapshot_age_ms=existing_ref.max_snapshot_age_ms if existing_ref else None,
+                    min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                 ),
-                (
-                    AssertRefSnapshotId(
-                        snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
-                        if self._target_branch in self._transaction.table_metadata.refs
-                        else None,
-                        ref=self._target_branch,
-                    ),
+            ),
+            (
+                AssertRefSnapshotId(
+                    snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
+                    if self._target_branch in self._transaction.table_metadata.refs
+                    else None,
+                    ref=self._target_branch,
                 ),
-            )
+            ),
+        )
 
     @property
     def snapshot_id(self) -> int:
@@ -622,8 +621,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         # Only produce a commit when there is something to delete
         if self.files_affected:
             return super()._commit()
-        else:
-            return (), ()
+        return (), ()
 
     @cached_property
     def _compute_deletes(self) -> tuple[list[ManifestFile], list[ManifestEntry], bool]:

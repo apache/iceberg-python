@@ -57,7 +57,7 @@ from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, TableVersio
 from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
-DECIMAL_REGEX = re.compile(r"decimal\((\d+),\s*(\d+)\)")
+DECIMAL_REGEX = re.compile(r"decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 FIXED = "fixed"
 FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 
@@ -65,6 +65,7 @@ FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
+_GEOGRAPHY_ALGORITHMS = ("spherical", "vincenty", "thomas", "andoyer", "karney")
 
 # Accept Java's unquoted parameters and the existing quoted forms.
 _GEOSPATIAL_PARAMETER = r"""('[^']+'|"[^"]+"|[^'",()\s][^'",()]*?)"""
@@ -86,24 +87,21 @@ def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     if isinstance(decimal, str):
-        matches = DECIMAL_REGEX.search(decimal)
+        matches = DECIMAL_REGEX.fullmatch(decimal)
         if matches:
             return int(matches.group(1)), int(matches.group(2))
-        else:
-            raise ValidationError(f"Could not parse {decimal} into a DecimalType")
-    elif isinstance(decimal, dict):
+        raise ValidationError(f"Could not parse {decimal} into a DecimalType")
+    if isinstance(decimal, dict):
         return decimal["precision"], decimal["scale"]
-    else:
-        return decimal
+    return decimal
 
 
 def _parse_fixed_type(fixed: Any) -> int:
     if isinstance(fixed, str):
         return FIXED_PARSER.match(fixed)
-    elif isinstance(fixed, dict):
+    if isinstance(fixed, dict):
         return fixed["length"]
-    else:
-        return fixed
+    return fixed
 
 
 def _parse_geospatial_parameter(value: str | None, default: str) -> str:
@@ -125,12 +123,10 @@ def _parse_geometry_type(geometry: Any) -> str:
         match = GEOMETRY_REGEX.fullmatch(geometry.strip())
         if match:
             return _parse_geospatial_parameter(match.group(1), DEFAULT_GEOMETRY_CRS)
-        else:
-            raise ValidationError(f"Could not parse {geometry} into a GeometryType")
-    elif isinstance(geometry, dict):
+        raise ValidationError(f"Could not parse {geometry} into a GeometryType")
+    if isinstance(geometry, dict):
         return geometry.get("crs", DEFAULT_GEOMETRY_CRS)
-    else:
-        return geometry
+    return geometry
 
 
 def _parse_geography_type(geography: Any) -> tuple[str, str]:
@@ -146,16 +142,14 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
         match = GEOGRAPHY_REGEX.fullmatch(geography.strip())
         if match:
             crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
-            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM).lower()
+            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM)
             return crs, algorithm
-        else:
-            raise ValidationError(f"Could not parse {geography} into a GeographyType")
-    elif isinstance(geography, dict):
+        raise ValidationError(f"Could not parse {geography} into a GeographyType")
+    if isinstance(geography, dict):
         crs = geography.get("crs", DEFAULT_GEOGRAPHY_CRS)
         algorithm = geography.get("algorithm", DEFAULT_GEOGRAPHY_ALGORITHM)
         return crs, algorithm
-    else:
-        return geography
+    return geography
 
 
 def strtobool(val: str) -> bool:
@@ -168,20 +162,19 @@ def strtobool(val: str) -> bool:
     val = val.lower()
     if val in ("y", "yes", "t", "true", "on", "1"):
         return True
-    elif val in ("n", "no", "f", "false", "off", "0"):
+    if val in ("n", "no", "f", "false", "off", "0"):
         return False
-    else:
-        raise ValueError(f"Invalid truth value: {val!r}")
+    raise ValueError(f"Invalid truth value: {val!r}")
 
 
 def _parse_primitive_type(v: str) -> PrimitiveType:
     if v == "boolean":
         return BooleanType()
-    elif v == "string":
+    if v == "string":
         return StringType()
-    elif v == "int":
+    if v == "int":
         return IntegerType()
-    elif v == "long":
+    if v == "long":
         return LongType()
     if v == "float":
         return FloatType()
@@ -216,8 +209,7 @@ def _parse_primitive_type(v: str) -> PrimitiveType:
     if v.lstrip().lower().startswith("geography"):
         crs, algorithm = _parse_geography_type(v)
         return GeographyType(crs, algorithm)
-    else:
-        raise ValueError(f"Type not recognized: {v}")
+    raise ValueError(f"Type not recognized: {v}")
 
 
 class IcebergType(IcebergBaseModel):
@@ -250,12 +242,11 @@ class IcebergType(IcebergBaseModel):
             complex_type = v.get("type")
             if complex_type == "list":
                 return ListType(**v)
-            elif complex_type == "map":
+            if complex_type == "map":
                 return MapType(**v)
-            elif complex_type == "struct":
+            if complex_type == "struct":
                 return StructType(**v)
-            else:
-                return NestedField(**v)
+            return NestedField(**v)
         return handler(v)
 
     @property
@@ -401,8 +392,7 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
         if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
             raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
         return from_json(field_type, v)
-    else:
-        return None
+    return None
 
 
 DefaultValue = Annotated[L, BeforeValidator(_deserialize_default_value)]
@@ -1109,6 +1099,14 @@ class GeographyType(PrimitiveType):
 
     def __init__(self, crs: str = DEFAULT_GEOGRAPHY_CRS, algorithm: str = DEFAULT_GEOGRAPHY_ALGORITHM) -> None:
         super().__init__(root=(crs, algorithm))
+
+    @field_validator("root")
+    @classmethod
+    def check_algorithm(cls, root: tuple[str, str]) -> tuple[str, str]:
+        crs, algorithm = root
+        if algorithm.lower() not in _GEOGRAPHY_ALGORITHMS:
+            raise ValidationError(f"Invalid edge interpolation algorithm: {algorithm}")
+        return crs, algorithm.lower()
 
     @model_serializer
     def ser_model(self) -> str:

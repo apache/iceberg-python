@@ -281,11 +281,6 @@ def test_partition_to_py_raise_on_incorrect_precision_or_scale(
         (TimestamptzNanoType(), b"\00\x84\xd7\x17\x00\x00\x00\x00", 400000000),
         (StringType(), b"ABC", "ABC"),
         (StringType(), b"foo", "foo"),
-        (
-            UUIDType(),
-            b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
-            uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
-        ),
         (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
         (FixedType(3), b"foo", b"foo"),
         (BinaryType(), b"foo", b"foo"),
@@ -344,11 +339,6 @@ def test_from_bytes_date_bound_promoted_to_timestamp_beyond_int64() -> None:
         (TimestampType(), b"\x00\xe8vH\x17\x00\x00\x00", 100000000000),
         (StringType(), b"ABC", "ABC"),
         (StringType(), b"foo", "foo"),
-        (
-            UUIDType(),
-            b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
-            uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
-        ),
         (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7")),
         (FixedType(3), b"foo", b"foo"),
         (BinaryType(), b"foo", b"foo"),
@@ -388,7 +378,7 @@ def test_round_trip_conversion(primitive_type: PrimitiveType, b: bytes, result: 
             uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"),
             b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7",
         ),
-        (UUIDType(), uuid.UUID("f79c3e09-677c-4bbd-a479-3f349cb785e7"), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7"),
+        (UUIDType(), b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7", b"\xf7\x9c>\tg|K\xbd\xa4y?4\x9c\xb7\x85\xe7"),
     ],
 )
 def test_uuid_to_bytes(primitive_type: PrimitiveType, v: Any, result: bytes) -> None:

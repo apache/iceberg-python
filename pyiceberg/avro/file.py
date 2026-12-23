@@ -32,7 +32,7 @@ from typing import (
     TypeVar,
 )
 
-from pyiceberg.avro.codecs import AVRO_CODEC_KEY, CODEC_MAPPING_ICEBERG_TO_AVRO, KNOWN_CODECS
+from pyiceberg.avro.codecs import AVRO_CODEC_KEY, KNOWN_CODECS, _avro_codec_name
 from pyiceberg.avro.codecs.codec import Codec
 from pyiceberg.avro.decoder import BinaryDecoder, new_decoder
 from pyiceberg.avro.encoder import BinaryEncoder
@@ -106,8 +106,7 @@ class AvroFileHeader(Record):
     def get_schema(self) -> Schema:
         if _SCHEMA_KEY in self.meta:
             return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
-        else:
-            raise ValueError("No schema found in Avro file headers")
+        raise ValueError("No schema found in Avro file headers")
 
 
 D = TypeVar("D", bound=StructProtocol)
@@ -285,9 +284,7 @@ class AvroOutputFile(Generic[D]):
     def _write_header(self) -> None:
         from pyiceberg.table import TableProperties
 
-        codec_name = self.metadata.get(AVRO_CODEC_KEY, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT)
-        if avro_codec_name := CODEC_MAPPING_ICEBERG_TO_AVRO.get(codec_name):
-            codec_name = avro_codec_name
+        codec_name = _avro_codec_name(self.metadata.get(AVRO_CODEC_KEY, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT))
 
         json_schema = json.dumps(AvroSchemaConversion().iceberg_to_avro(self.file_schema, schema_name=self.schema_name))
 
@@ -303,10 +300,7 @@ class AvroOutputFile(Generic[D]):
         """
         from pyiceberg.table import TableProperties
 
-        codec_name = self.metadata.get(AVRO_CODEC_KEY, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT)
-
-        if avro_codec_name := CODEC_MAPPING_ICEBERG_TO_AVRO.get(codec_name):
-            codec_name = avro_codec_name
+        codec_name = _avro_codec_name(self.metadata.get(AVRO_CODEC_KEY, TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT))
 
         if codec_name not in KNOWN_CODECS:
             raise ValueError(f"Unsupported codec: {codec_name}")

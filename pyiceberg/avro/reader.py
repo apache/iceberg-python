@@ -304,7 +304,7 @@ class OptionReader(Reader):
 
     def skip(self, decoder: BinaryDecoder) -> None:
         if decoder.read_int() > 0:
-            return self.option.skip(decoder)
+            self.option.skip(decoder)
 
 
 class StructReader(Reader):

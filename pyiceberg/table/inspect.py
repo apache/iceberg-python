@@ -120,13 +120,11 @@ class InspectTable:
         if snapshot_id is not None:
             if snapshot := self.tbl.metadata.snapshot_by_id(snapshot_id):
                 return snapshot
-            else:
-                raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
+            raise ValueError(f"Cannot find snapshot with ID {snapshot_id}")
 
         if snapshot := self.tbl.metadata.current_snapshot():
             return snapshot
-        else:
-            raise ValueError("Cannot get a snapshot as the table does not have any.")
+        raise ValueError("Cannot get a snapshot as the table does not have any.")
 
     def _get_snapshots_by_id(self) -> dict[int, Snapshot]:
         """Index the snapshots by ID."""
@@ -190,11 +188,11 @@ class InspectTable:
         Returns:
             pa.Table: A table with columns: ``status``, ``snapshot_id``,
                 ``sequence_number``, ``file_sequence_number``, ``data_file``
-                (struct), and ``readable_metrics`` (struct).
+                (struct), and ``readable_metrics`` (struct). Empty if the
+                table has no snapshots and snapshot_id is None.
 
         Raises:
-            ValueError: If the specified snapshot does not exist, or if the
-                table has no snapshots and snapshot_id is None.
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
@@ -259,6 +257,9 @@ class InspectTable:
                 pa.field("readable_metrics", pa.struct(readable_metrics_struct), nullable=True),
             ]
         )
+
+        if snapshot_id is None and self.tbl.metadata.current_snapshot() is None:
+            return entries_schema.empty_table()
 
         entries = []
         snapshot = self._get_snapshot(snapshot_id)
@@ -384,11 +385,11 @@ class InspectTable:
                 ``file_count``, ``total_data_file_size_in_bytes``,
                 ``position_delete_record_count``, ``position_delete_file_count``,
                 ``equality_delete_record_count``, ``equality_delete_file_count``,
-                ``last_updated_at``, and ``last_updated_snapshot_id``.
+                ``last_updated_at``, and ``last_updated_snapshot_id``. Empty if
+                the table has no snapshots and snapshot_id is None.
 
         Raises:
-            ValueError: If the specified snapshot does not exist, or if the
-                table has no snapshots and snapshot_id is None.
+            ValueError: If the specified snapshot does not exist.
         """
         import pyarrow as pa
 
@@ -409,8 +410,14 @@ class InspectTable:
             ]
         )
 
-        snapshot = self._get_snapshot(snapshot_id)
-        spec_ids = {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+        snapshot = (
+            None if snapshot_id is None and self.tbl.metadata.current_snapshot() is None else self._get_snapshot(snapshot_id)
+        )
+        spec_ids = (
+            {manifest.partition_spec_id for manifest in snapshot.manifests(self.tbl.io, self.tbl.encryption_manager)}
+            if snapshot is not None
+            else None
+        )
         partition_record = self.tbl.metadata.specs_struct(spec_ids=spec_ids)
         has_partitions = len(partition_record.fields) > 0
         id_to_name = {field.field_id: field.name for field in partition_record.fields}
@@ -425,6 +432,9 @@ class InspectTable:
             )
 
             table_schema = pa.unify_schemas([partitions_schema, table_schema])
+
+        if snapshot is None:
+            return table_schema.empty_table()
 
         scan = DataScan(
             table_metadata=self.tbl.metadata,
@@ -533,7 +543,7 @@ class InspectTable:
             ]
         )
 
-        manifest_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("path", pa.string(), nullable=False),
@@ -549,7 +559,6 @@ class InspectTable:
                 pa.field("partition_summaries", pa.list_(partition_summary_schema), nullable=False),
             ]
         )
-        return manifest_schema
 
     def _get_all_manifests_schema(self) -> pa.Schema:
         """Return the PyArrow schema for the all_manifests metadata table.
@@ -566,8 +575,7 @@ class InspectTable:
 
         all_manifests_schema = self._get_manifests_schema()
         all_manifests_schema = all_manifests_schema.append(pa.field("reference_snapshot_id", pa.int64(), nullable=False))
-        all_manifests_schema = all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
-        return all_manifests_schema
+        return all_manifests_schema.append(pa.field("key_metadata", pa.binary(), nullable=True))
 
     def _generate_manifests_table(self, snapshot: Snapshot | None, is_all_manifests_table: bool = False) -> pa.Table:
         """Build a manifests PyArrow Table for the given snapshot.
@@ -882,7 +890,7 @@ class InspectTable:
             for field in self.tbl.metadata.schema().fields
         )
 
-        files_schema = pa.schema(
+        return pa.schema(
             [
                 pa.field("content", pa.int8(), nullable=False),
                 pa.field("file_path", pa.string(), nullable=False),
@@ -905,7 +913,6 @@ class InspectTable:
                 pa.field("readable_metrics", pa.struct(readable_metrics_struct), nullable=True),
             ]
         )
-        return files_schema
 
     def _files(self, snapshot_id: int | None = None, data_file_filter: set[DataFileContent] | None = None) -> pa.Table:
         """Return file metadata for a snapshot, optionally filtered by content type.

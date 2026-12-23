@@ -93,6 +93,8 @@ MANIFEST = "manifest"
 MANIFEST_LIST = "manifest list"
 PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
+STATISTICS = "statistics"
+PARTITION_STATISTICS = "partition statistics"
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -259,14 +261,12 @@ def infer_catalog_type(name: str, catalog_properties: RecursiveDict) -> CatalogT
         if isinstance(uri, str):
             if uri.startswith("http"):
                 return CatalogType.REST
-            elif uri.startswith("thrift"):
+            if uri.startswith("thrift"):
                 return CatalogType.HIVE
-            elif uri.startswith(("sqlite", "postgresql")):
+            if uri.startswith(("sqlite", "postgresql")):
                 return CatalogType.SQL
-            else:
-                raise ValueError(f"Could not infer the catalog type from the uri: {uri}")
-        else:
-            raise ValueError(f"Expects the URI to be a string, got: {type(uri)}")
+            raise ValueError(f"Could not infer the catalog type from the uri: {uri}")
+        raise ValueError(f"Expects the URI to be a string, got: {type(uri)}")
     raise ValueError(
         f"URI missing, please provide using --uri, the config or environment variable PYICEBERG_CATALOG__{name.upper()}__URI"
     )
@@ -316,8 +316,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         if catalog := _import_catalog(name, cast(str, catalog_impl), cast(dict[str, str], conf)):
             logger.info("Loaded Catalog: %s", catalog_impl)
             return catalog
-        else:
-            raise ValueError(f"Could not initialize Catalog: {catalog_impl}")
+        raise ValueError(f"Could not initialize Catalog: {catalog_impl}")
 
     catalog_type = None
     if provided_catalog_type and isinstance(provided_catalog_type, str):
@@ -1079,6 +1078,8 @@ class MetastoreCatalog(Catalog, ABC):
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.statistics}, STATISTICS)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.partition_statistics}, PARTITION_STATISTICS)
         delete_files(io, {table.metadata_location}, METADATA)
 
     @override
@@ -1268,8 +1269,7 @@ class MetastoreCatalog(Catalog, ABC):
             except ValueError:
                 return -1
             return int(file_name_match.group(1))
-        else:
-            return -1
+        return -1
 
     @staticmethod
     def _check_for_overlap(removals: set[str] | None, updates: Properties) -> None:

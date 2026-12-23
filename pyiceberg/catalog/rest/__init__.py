@@ -1222,8 +1222,7 @@ class RestCatalog(Catalog):
 
         if url := self.properties.get(OAUTH2_SERVER_URI):
             return url
-        else:
-            return self.url(Endpoints.get_token, prefixed=False)
+        return self.url(Endpoints.get_token, prefixed=False)
 
     def _warn_oauth_tokens_deprecation(self) -> None:
         has_oauth_server_uri = OAUTH2_SERVER_URI in self.properties
@@ -1848,17 +1847,6 @@ class RestCatalog(Catalog):
 
         return self.load_table(to_identifier)
 
-    def _remove_catalog_name_from_table_request_identifier(self, table_request: CommitTableRequest) -> CommitTableRequest:
-        if table_request.identifier.namespace.root[0] == self.name:
-            return table_request.model_copy(
-                update={
-                    "identifier": TableIdentifier(
-                        namespace=table_request.identifier.namespace.root[1:], name=table_request.identifier.name
-                    )
-                }
-            )
-        return table_request
-
     @retry(**_RETRY_ARGS)
     @override
     def list_views(self, namespace: str | Identifier) -> list[Identifier]:
@@ -2091,7 +2079,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -2126,7 +2114,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -2160,7 +2148,7 @@ class RestCatalog(Catalog):
         )
         if response.status_code == 404:
             return False
-        elif response.status_code in [200, 204]:
+        if response.status_code in [200, 204]:
             return True
 
         try:
