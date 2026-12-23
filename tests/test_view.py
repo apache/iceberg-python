@@ -201,7 +201,15 @@ def test_view_metadata_with_multiple_queries_for_one_dialect(example_view_metada
     assert [representation.root.sql for representation in metadata.versions[0].representations] == ["SELECT 1", "SELECT 2"]
 
 
-def test_view_version_check_dialects() -> None:
+def test_view_with_current_schema_without_fields(example_view_metadata_v1: dict[str, Any]) -> None:
+    """A schema without fields is falsy, and is still the current schema."""
+    schema = {"type": "struct", "schema-id": 1, "fields": []}
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1, "schemas": [schema]})
+    view = View(("default", "test_view"), metadata)
+    assert view.schema() == Schema(schema_id=1)
+
+
+def test_view_version_validate_representations() -> None:
     representations = [
         ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark")),
         ViewRepresentation(SQLViewRepresentation(sql="SELECT 2", dialect="Spark")),
@@ -209,6 +217,8 @@ def test_view_version_check_dialects() -> None:
     version = ViewVersion(version_id=1, schema_id=1, representations=representations, default_namespace=("default",))
     # Like Java, dialects are compared case-insensitively
     with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
-        version.check_dialects()
+        version.validate_representations()
 
-    ViewVersion(version_id=1, schema_id=1, representations=representations[:1], default_namespace=("default",)).check_dialects()
+    ViewVersion(
+        version_id=1, schema_id=1, representations=representations[:1], default_namespace=("default",)
+    ).validate_representations()

@@ -16,7 +16,6 @@
 # under the License.
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
 
 from pyiceberg.schema import Schema
@@ -56,7 +55,8 @@ class View:
             ValueError: If the view metadata has no schema with the ID of the current version's schema.
         """
         schema_id = self.current_version().schema_id
-        if schema := next((schema for schema in self.metadata.schemas if schema.schema_id == schema_id), None):
+        # A schema without fields is falsy, so compare against None
+        if (schema := next((schema for schema in self.metadata.schemas if schema.schema_id == schema_id), None)) is not None:
             return schema
         # Like Java, metadata with an unknown current schema can be read, and fails when the schema is accessed
         raise ValueError(
@@ -73,7 +73,7 @@ class View:
         Raises:
             ValueError: If the view metadata has no version with the current version ID.
         """
-        if version := self.version(self.metadata.current_version_id):
+        if (version := self.version(self.metadata.current_version_id)) is not None:
             return version
         # Like Java, metadata with an unknown current version can be read, and fails when the version is accessed
         raise ValueError(
@@ -114,7 +114,7 @@ class View:
             None,
         )
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the View class."""
         return (
             self.name() == other.name() and self.metadata == other.metadata and self.metadata_location == other.metadata_location

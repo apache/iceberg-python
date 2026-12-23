@@ -86,11 +86,10 @@ def _parse_numeric_string(value: str) -> Decimal:
     return number
 
 
-def _to_integral(value: Decimal, type_var: IcebergType) -> int:
-    """Convert a Decimal to an int, rejecting values with a fractional part instead of rounding them."""
+def _check_integral(value: Decimal, type_var: IcebergType) -> None:
+    """Reject values with a fractional part instead of rounding them."""
     if value != value.to_integral_value():
         raise ValueError(f"Could not convert {value} into a {type_var}, value has a fractional part")
-    return int(value)
 
 
 def _check_nanos_range(nanos: int, source: int | str) -> int:
@@ -100,7 +99,7 @@ def _check_nanos_range(nanos: int, source: int | str) -> int:
     return nanos
 
 
-class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
+class Literal(IcebergRootModel[L], ABC, Generic[L]):  # type: ignore
     """Literal which has a value and can be converted between types."""
 
     root: L = Field()
@@ -135,13 +134,13 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
         """Return a hashed representation of the Literal class."""
         return hash(self.value)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Literal class."""
         if not isinstance(other, Literal):
             return False
         return self.value == other.value
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         """Return the inequality of two instances of the Literal class."""
         return not self.__eq__(other)
 
@@ -199,7 +198,7 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, time):
         result = TimeLiteral(time_to_micros(value))
     else:
-        raise TypeError(f"Invalid literal value: {repr(value)}")
+        raise TypeError(f"Invalid literal value: {value!r}")
     return cast(Literal[L], result)
 
 
@@ -338,16 +337,15 @@ class LongLiteral(Literal[int]):
     def _(self, _: LongType) -> Literal[int]:
         if LongType.max < self.value:
             return LongAboveMax()
-        elif LongType.min > self.value:
+        if LongType.min > self.value:
             return LongBelowMin()
-        else:
-            return self
+        return self
 
     @to.register(IntegerType)
     def _(self, _: IntegerType) -> Literal[int]:
         if IntegerType.max < self.value:
             return IntAboveMax()
-        elif IntegerType.min > self.value:
+        if IntegerType.min > self.value:
             return IntBelowMin()
         return self
 
@@ -355,7 +353,7 @@ class LongLiteral(Literal[int]):
     def _(self, _: FloatType) -> Literal[float]:
         if FloatType.max < self.value:
             return FloatAboveMax()
-        elif self.value < FloatType.min:
+        if self.value < FloatType.min:
             return FloatBelowMin()
         return FloatLiteral(float(self.value))
 
@@ -367,7 +365,7 @@ class LongLiteral(Literal[int]):
     def _(self, _: DateType) -> Literal[int]:
         if IntegerType.max < self.value:
             return IntAboveMax()
-        elif IntegerType.min > self.value:
+        if IntegerType.min > self.value:
             return IntBelowMin()
         return DateLiteral(self.value)
 
@@ -394,10 +392,9 @@ class LongLiteral(Literal[int]):
         unscaled = Decimal(self.value)
         if type_var.scale == 0:
             return DecimalLiteral(unscaled)
-        else:
-            sign, digits, _ = unscaled.as_tuple()
-            zeros = (0,) * type_var.scale
-            return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
+        sign, digits, _ = unscaled.as_tuple()
+        zeros = (0,) * type_var.scale
+        return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
 
 
 def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
@@ -417,7 +414,7 @@ class FloatLiteral(Literal[float]):
             value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
         return self.value == other
 
@@ -476,7 +473,7 @@ class DoubleLiteral(Literal[float]):
             return FloatLiteral(self.value)
         if FloatType.max < self.value:
             return FloatAboveMax()
-        elif FloatType.min > self.value:
+        if FloatType.min > self.value:
             return FloatBelowMin()
         return FloatLiteral(self.value)
 
@@ -695,33 +692,31 @@ class DecimalLiteral(Literal[Decimal]):
 
     @to.register(IntegerType)
     def _(self, type_var: IntegerType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > IntegerType.max:
+        _check_integral(self.value, type_var)
+        # Compare as Decimal so a large exponent such as 1E+1000000 is not expanded into an int
+        if self.value > IntegerType.max:
             return IntAboveMax()
-        elif value_int < IntegerType.min:
+        if self.value < IntegerType.min:
             return IntBelowMin()
-        else:
-            return LongLiteral(value_int)
+        return LongLiteral(int(self.value))
 
     @to.register(LongType)
     def _(self, type_var: LongType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > LongType.max:
+        _check_integral(self.value, type_var)
+        if self.value > LongType.max:
             return LongAboveMax()
-        elif value_int < LongType.min:
+        if self.value < LongType.min:
             return LongBelowMin()
-        else:
-            return LongLiteral(value_int)
+        return LongLiteral(int(self.value))
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
         value_float = float(self.value)
         if value_float > FloatType.max:
             return FloatAboveMax()
-        elif value_float < FloatType.min:
+        if value_float < FloatType.min:
             return FloatBelowMin()
-        else:
-            return FloatLiteral(value_float)
+        return FloatLiteral(value_float)
 
     @to.register(DoubleType)
     def _(self, _: DoubleLiteral) -> Literal[float]:
@@ -747,13 +742,13 @@ class StringLiteral(Literal[str]):
             # Check the fractional part before the range check, mirroring
             # DecimalLiteral: a fractional value is not representable at all,
             # so it raises instead of returning AboveMax/BelowMin
-            value_int = _to_integral(number, type_var)
+            _check_integral(number, type_var)
 
-            if IntegerType.max < value_int:
+            if IntegerType.max < number:
                 return IntAboveMax()
-            elif IntegerType.min > value_int:
+            if IntegerType.min > number:
                 return IntBelowMin()
-            return LongLiteral(value_int)
+            return LongLiteral(int(number))
         except (ArithmeticError, OverflowError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -761,13 +756,12 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: LongType) -> Literal[int]:
         try:
             long_value = _parse_numeric_string(self.value)
-            value_long = _to_integral(long_value, type_var)
-            if LongType.max < value_long:
+            _check_integral(long_value, type_var)
+            if LongType.max < long_value:
                 return LongAboveMax()
-            elif LongType.min > value_long:
+            if LongType.min > long_value:
                 return LongBelowMin()
-            else:
-                return LongLiteral(value_long)
+            return LongLiteral(int(long_value))
         except (ArithmeticError, OverflowError, TypeError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -811,16 +805,14 @@ class StringLiteral(Literal[str]):
         scale = -int(dec.as_tuple().exponent)
         if type_var.scale == scale:
             return DecimalLiteral(dec)
-        else:
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, scales differ {type_var.scale} <> {scale}")
+        raise ValueError(f"Could not convert {self.value} into a {type_var}, scales differ {type_var.scale} <> {scale}")
 
     @to.register(BooleanType)
     def _(self, type_var: BooleanType) -> Literal[bool]:
         value_upper = self.value.upper()
         if value_upper in ["TRUE", "FALSE"]:
             return BooleanLiteral(value_upper == "TRUE")
-        else:
-            raise ValueError(f"Could not convert {self.value} into a {type_var}")
+        raise ValueError(f"Could not convert {self.value} into a {type_var}")
 
     @to.register(FloatType)
     def _(self, type_var: FloatType) -> Literal[float]:
@@ -828,7 +820,7 @@ class StringLiteral(Literal[str]):
             number = float(self.value)
             if FloatType.max < number:
                 return FloatAboveMax()
-            elif FloatType.min > number:
+            if FloatType.min > number:
                 return FloatBelowMin()
             return FloatLiteral(number)
         except ValueError as e:
@@ -844,7 +836,7 @@ class StringLiteral(Literal[str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the StringLiteral class."""
-        return f"literal({repr(self.value)})"
+        return f"literal({self.value!r})"
 
 
 class UUIDLiteral(Literal[UUID]):
@@ -867,10 +859,7 @@ class UUIDLiteral(Literal[UUID]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(type_var) == UUID_BYTES_LENGTH:
             return FixedLiteral(self.value.bytes)
-        else:
-            raise TypeError(
-                f"Cannot convert UUIDLiteral into {type_var}, different length: {len(type_var)} <> {UUID_BYTES_LENGTH}"
-            )
+        raise TypeError(f"Cannot convert UUIDLiteral into {type_var}, different length: {len(type_var)} <> {UUID_BYTES_LENGTH}")
 
     @to.register(BinaryType)
     def _(self, _: BinaryType) -> Literal[bytes]:
@@ -893,10 +882,9 @@ class FixedLiteral(Literal[bytes]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(self.value) == len(type_var):
             return self
-        else:
-            raise ValueError(
-                f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {len(type_var)}"
-            )
+        raise ValueError(
+            f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {len(type_var)}"
+        )
 
     @to.register(BinaryType)
     def _(self, _: BinaryType) -> Literal[bytes]:
@@ -906,10 +894,9 @@ class FixedLiteral(Literal[bytes]):
     def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
             return UUIDLiteral(UUID(bytes=self.value))
-        else:
-            raise TypeError(
-                f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {UUID_BYTES_LENGTH}"
-            )
+        raise TypeError(
+            f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {UUID_BYTES_LENGTH}"
+        )
 
 
 class BinaryLiteral(Literal[bytes]):
@@ -932,16 +919,12 @@ class BinaryLiteral(Literal[bytes]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(type_var) == len(self.value):
             return FixedLiteral(self.value)
-        else:
-            raise TypeError(
-                f"Cannot convert BinaryLiteral into {type_var}, different length: {len(type_var)} <> {len(self.value)}"
-            )
+        raise TypeError(f"Cannot convert BinaryLiteral into {type_var}, different length: {len(type_var)} <> {len(self.value)}")
 
     @to.register(UUIDType)
     def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
             return UUIDLiteral(UUID(bytes=self.value))
-        else:
-            raise TypeError(
-                f"Cannot convert BinaryLiteral into {type_var}, different length: {UUID_BYTES_LENGTH} <> {len(self.value)}"
-            )
+        raise TypeError(
+            f"Cannot convert BinaryLiteral into {type_var}, different length: {UUID_BYTES_LENGTH} <> {len(self.value)}"
+        )

@@ -315,7 +315,7 @@ def drop() -> None:
 @click.option("--purge", is_flag=True, help="Request that the catalog purge all table files.", default=False)
 @click.pass_context
 @catch_exception()
-def table(ctx: Context, identifier: str, purge: bool) -> None:  # noqa: F811
+def table(ctx: Context, identifier: str, purge: bool) -> None:
     """Drop a table."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -343,7 +343,7 @@ def namespace(ctx: Context, identifier: str) -> None:  # noqa: F811
 @click.argument("identifier")
 @click.pass_context
 @catch_exception()
-def view(ctx: Context, identifier: str) -> None:  # noqa: F811
+def view(ctx: Context, identifier: str) -> None:
     """Drop a view."""
     catalog, output = _catalog_and_output(ctx)
 

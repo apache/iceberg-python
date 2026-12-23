@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 import math
 import os
 import random
@@ -66,7 +67,7 @@ from pyiceberg.types import (
     UUIDType,
 )
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewVersion
-from utils import TABLE_SCHEMA, _create_table
+from utils import TABLE_SCHEMA, _create_table, _null_counts
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -151,9 +152,9 @@ def test_query_count(spark: SparkSession, format_version: int) -> None:
 def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 1, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 2, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 1, f"Expected 1 row for {col}"
+        assert non_nulls == 2, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -161,9 +162,9 @@ def test_query_filter_null(spark: SparkSession, arrow_table_with_null: pa.Table,
 def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_without_data"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 0, f"Expected 0 row for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 0, f"Expected 0 row for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -171,9 +172,9 @@ def test_query_filter_without_data(spark: SparkSession, arrow_table_with_null: p
 def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_with_only_nulls"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 2 rows for {col}"
-        assert df.where(f"{col} is not null").count() == 0, f"Expected 0 row for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 2 rows for {col}"
+        assert non_nulls == 0, f"Expected 0 row for {col}"
 
 
 @pytest.mark.integration
@@ -181,9 +182,9 @@ def test_query_filter_only_nulls(spark: SparkSession, arrow_table_with_null: pa.
 def test_query_filter_appended_null(spark: SparkSession, arrow_table_with_null: pa.Table, format_version: int) -> None:
     identifier = f"default.arrow_table_v{format_version}_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -193,9 +194,9 @@ def test_query_filter_v1_v2_append_null(
 ) -> None:
     identifier = "default.arrow_table_v1_v2_appended_with_null"
     df = spark.table(identifier)
-    for col in arrow_table_with_null.column_names:
-        assert df.where(f"{col} is null").count() == 2, f"Expected 1 row for {col}"
-        assert df.where(f"{col} is not null").count() == 4, f"Expected 2 rows for {col}"
+    for col, (nulls, non_nulls) in _null_counts(df, arrow_table_with_null.column_names).items():
+        assert nulls == 2, f"Expected 1 row for {col}"
+        assert non_nulls == 4, f"Expected 2 rows for {col}"
 
 
 @pytest.mark.integration
@@ -276,7 +277,7 @@ def test_summaries(spark: SparkSession, session_catalog: Catalog, arrow_table_wi
 @pytest.mark.integration
 def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catalog) -> None:
     identifier = "default.test_summaries_partial_overwrite"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -286,7 +287,7 @@ def test_summaries_partial_overwrite(spark: SparkSession, session_catalog: Catal
             pa.field("name", pa.string()),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": "2"}, schema=pa_schema)
     with tbl.update_spec() as txn:
         txn.add_identity("id")
@@ -450,7 +451,7 @@ def test_python_writes_special_character_column_with_spark_reads(
 ) -> None:
     identifier = "default.python_writes_special_character_column_with_spark_reads"
     column_name_with_special_character = "letter/abc"
-    TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN = {
+    test_data_with_special_character_column = {
         column_name_with_special_character: ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -478,7 +479,7 @@ def test_python_writes_special_character_column_with_spark_reads(
             ),
         ]
     )
-    arrow_table_with_special_character_column = pa.Table.from_pydict(TEST_DATA_WITH_SPECIAL_CHARACTER_COLUMN, schema=pa_schema)
+    arrow_table_with_special_character_column = pa.Table.from_pydict(test_data_with_special_character_column, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table_with_special_character_column)
@@ -493,7 +494,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_dictionary_encoded_column_with_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "id": [1, 2, 3, 1, 1],
         "name": ["AB", "CD", "EF", "CD", "EF"],
     }
@@ -503,7 +504,7 @@ def test_python_writes_dictionary_encoded_column_with_spark_reads(
             pa.field("name", pa.dictionary(pa.int32(), pa.string(), False)),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
 
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
@@ -526,7 +527,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = "default.python_writes_with_small_and_large_types_spark_reads"
-    TEST_DATA = {
+    test_data = {
         "foo": ["a", None, "z"],
         "id": [1, 2, 3],
         "name": ["AB", "CD", "EF"],
@@ -554,7 +555,7 @@ def test_python_writes_with_small_and_large_types_spark_reads(
             ),
         ]
     )
-    arrow_table = pa.Table.from_pydict(TEST_DATA, schema=pa_schema)
+    arrow_table = pa.Table.from_pydict(test_data, schema=pa_schema)
     tbl = _create_table(session_catalog, identifier, {"format-version": format_version}, schema=pa_schema)
 
     tbl.append(arrow_table)
@@ -683,10 +684,10 @@ def test_write_parquet_other_properties(
     identifier = "default.test_write_parquet_other_properties"
 
     # The properties we test cannot be checked on the resulting Parquet file, so we spy on the ParquetWriter call instead
-    ParquetWriter = mocker.spy(pq, "ParquetWriter")
+    parquet_writer = mocker.spy(pq, "ParquetWriter")
     _create_table(session_catalog, identifier, properties, [arrow_table_with_null])
 
-    call_kwargs = ParquetWriter.call_args[1]
+    call_kwargs = parquet_writer.call_args[1]
     for key, value in expected_kwargs.items():
         assert call_kwargs.get(key) == value
 
@@ -792,10 +793,10 @@ def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog, arrow_
     identifier = "default.arrow_data_files"
     tbl = _create_table(session_catalog, identifier, {"format-version": "1"}, [])
 
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.overwrite("not a df")
 
-    with pytest.raises(ValueError, match="Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
+    with pytest.raises(ValueError, match=r"Expected pa.Table, pa.RecordBatchReader, or an object implementing"):
         tbl.append("not a df")
 
 
@@ -930,10 +931,8 @@ def test_duckdb_url_import(warehouse: Path, arrow_table_with_null: pa.Table) -> 
 def test_write_and_evolve(session_catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_write_data_and_evolve_schema_v{format_version}"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -974,10 +973,8 @@ def test_write_and_evolve(session_catalog: Catalog, format_version: int) -> None
 def test_create_table_transaction(catalog: Catalog, format_version: int) -> None:
     identifier = f"default.arrow_create_table_transaction_{catalog.name}_{format_version}"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     pa_table = pa.Table.from_pydict(
         {
@@ -1027,15 +1024,11 @@ def test_create_table_with_non_default_values(catalog: Catalog, table_schema_wit
     identifier = f"default.arrow_create_table_transaction_with_non_default_values_{catalog.name}_{format_version}"
     identifier_ref = f"default.arrow_create_table_transaction_with_non_default_values_ref_{catalog.name}_{format_version}"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier=identifier_ref)
-    except NoSuchTableError:
-        pass
 
     iceberg_spec = PartitionSpec(
         *[PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="integer_partition")]
@@ -1248,10 +1241,9 @@ def test_hive_catalog_storage_descriptor_has_changed(
         session_catalog_hive, "default.test_storage_descriptor", {"format-version": format_version}, [arrow_table_with_null]
     )
 
-    with tbl.transaction() as tx:
-        with tx.update_schema() as schema:
-            schema.update_column("string_long", doc="this is string_long")
-            schema.update_column("binary", doc="this is binary")
+    with tbl.transaction() as tx, tx.update_schema() as schema:
+        schema.update_column("string_long", doc="this is string_long")
+        schema.update_column("binary", doc="this is binary")
 
     with session_catalog_hive._client as open_client:
         hive_table = session_catalog_hive._get_hive_table(open_client, "default", "test_storage_descriptor")
@@ -1263,10 +1255,8 @@ def test_hive_catalog_storage_descriptor_has_changed(
 @pytest.mark.parametrize("catalog", [lf("session_catalog_hive"), lf("session_catalog")])
 def test_sanitize_character_partitioned(catalog: Catalog) -> None:
     table_name = "default.test_table_partitioned_sanitized_character"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(table_name)
-    except NoSuchTableError:
-        pass
 
     tbl = _create_table(
         session_catalog=catalog,
@@ -1285,10 +1275,8 @@ def test_sanitize_character_partitioned(catalog: Catalog) -> None:
 @pytest.mark.parametrize("catalog", [lf("session_catalog")])
 def test_sanitize_character_partitioned_avro_bug(catalog: Catalog) -> None:
     table_name = "default.test_table_partitioned_sanitized_character_avro"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(table_name)
-    except NoSuchTableError:
-        pass
 
     schema = Schema(
         NestedField(id=1, name="😎", field_type=StringType(), required=False),
@@ -1354,14 +1342,10 @@ def test_cross_platform_special_character_compatibility(
         table_name = f"{identifier}_{format_version}_{i}"
         pyiceberg_table_name = f"{identifier}_pyiceberg_{format_version}_{i}"
 
-        try:
+        with contextlib.suppress(Exception):
             session_catalog.drop_table(table_name)
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             session_catalog.drop_table(pyiceberg_table_name)
-        except Exception:
-            pass
 
         try:
             # Test 1: Spark writes, PyIceberg reads
@@ -1402,14 +1386,10 @@ def test_cross_platform_special_character_compatibility(
             assert spark_result[0][special_char] == "pyiceberg_value"
 
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 session_catalog.drop_table(table_name)
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 session_catalog.drop_table(pyiceberg_table_name)
-            except Exception:
-                pass
 
 
 @pytest.mark.integration
@@ -1853,12 +1833,10 @@ def test_delete_threshold(session_catalog: Catalog) -> None:
 
     partition_spec = PartitionSpec(PartitionField(source_id=103, field_id=2000, transform=DayTransform(), name="created_at_day"))
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(
             identifier="default.scores",
         )
-    except NoSuchTableError:
-        pass
 
     session_catalog.create_table(
         identifier="default.scores",
@@ -1903,20 +1881,18 @@ def test_delete_threshold(session_catalog: Catalog) -> None:
 @pytest.mark.integration
 def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) -> None:
     random.seed(876)
-    N = 1440
+    n = 1440
     d = {
-        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(N)]),
-        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(N)]),
-        "value": pa.array([random.gauss(0, 1) for _ in range(N)]),
+        "timestamp": pa.array([datetime(2023, 1, 1, 0, 0, 0) + timedelta(minutes=i) for i in range(n)]),
+        "category": pa.array([random.choice(["A", "B", "C"]) for _ in range(n)]),
+        "value": pa.array([random.gauss(0, 1) for _ in range(n)]),
     }
     data = pa.Table.from_pydict(d)
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(
             identifier="default.test_error_table",
         )
-    except NoSuchTableError:
-        pass
 
     table = session_catalog.create_table(
         "default.test_error_table",
@@ -1979,12 +1955,10 @@ def test_writing_null_structs(session_catalog: Catalog) -> None:
         {},
     ]
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(
             identifier="default.test_writing_null_structs",
         )
-    except NoSuchTableError:
-        pass
 
     table = session_catalog.create_table("default.test_writing_null_structs", schema)
 
@@ -2008,11 +1982,10 @@ def test_abort_table_transaction_on_exception(
     assert len(tbl.scan().to_pandas()) == table_size
 
     # try to commit a transaction that raises exception at the middle
-    with pytest.raises(ValueError):
-        with tbl.transaction() as txn:
-            txn.append(arrow_table_with_null)
-            raise ValueError
-            txn.append(arrow_table_with_null)  # type: ignore
+    with pytest.raises(ValueError), tbl.transaction() as txn:
+        txn.append(arrow_table_with_null)
+        raise ValueError
+        txn.append(arrow_table_with_null)  # type: ignore
 
     # Validate the transaction is aborted and no partial update is applied
     assert len(tbl.scan().to_pandas()) == table_size  # type: ignore
@@ -2148,10 +2121,8 @@ def test_uuid_partitioning(session_catalog: Catalog, spark: SparkSession, transf
 
     schema = Schema(NestedField(field_id=1, name="uuid", field_type=UUIDType(), required=True))
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=transform, name="uuid_identity"))
 

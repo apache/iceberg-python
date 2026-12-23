@@ -425,7 +425,7 @@ def test_read_legacy_long_equality_ids(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_read_manifest_list(generated_manifest_file_file_v1: str) -> None:
     input_file = PyArrowFileIO().new_input(generated_manifest_file_file_v1)
-    manifest_list = list(read_manifest_list(input_file))[0]
+    manifest_list = next(iter(read_manifest_list(input_file)))
 
     assert manifest_list.manifest_length == 7989
     assert manifest_list.partition_spec_id == 0
@@ -479,7 +479,7 @@ def test_read_manifest_list_v3_fields(tmp_path: Path) -> None:
     ) as writer:
         writer.write_block([manifest])
 
-    read_manifest = list(read_manifest_list(io.new_input(path)))[0]
+    read_manifest = next(iter(read_manifest_list(io.new_input(path))))
     assert read_manifest.first_row_id == 34
 
 
@@ -710,16 +710,18 @@ def test_write_empty_manifest() -> None:
     with TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp_avro_file = tmpdir + "/test_write_manifest.avro"
 
-        with pytest.raises(ValueError, match="An empty manifest file has been written"):
-            with write_manifest(
+        with (
+            pytest.raises(ValueError, match="An empty manifest file has been written"),
+            write_manifest(
                 format_version=1,
                 spec=UNPARTITIONED_PARTITION_SPEC,
                 schema=test_schema,
                 output_file=io.new_output(tmp_avro_file),
                 snapshot_id=8744736658442914487,
                 avro_compression="deflate",
-            ) as _:
-                pass
+            ) as _,
+        ):
+            pass
 
 
 @pytest.mark.parametrize("format_version", [1, 2])
