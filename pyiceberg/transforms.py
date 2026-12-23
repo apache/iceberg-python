@@ -22,12 +22,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import IntEnum
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Optional, TypeAlias, TypeVar, cast
 from typing import Literal as LiteralType
 from uuid import UUID
 
 import mmh3
-from pydantic import Field, PositiveInt, PrivateAttr
+from pydantic import BeforeValidator, Field, PlainSerializer, PositiveInt, PrivateAttr, WithJsonSchema, model_validator
 
 from pyiceberg.expressions import (
     BoundEqualTo,
@@ -65,7 +65,7 @@ from pyiceberg.expressions.literals import (
     TimestampNanoLiteral,
     literal,
 )
-from pyiceberg.typedef import IcebergRootModel, L
+from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L
 from pyiceberg.types import (
     BinaryType,
     DateType,
@@ -233,6 +233,38 @@ def parse_transform(v: Any) -> Transform[Any, Any]:
             return HourTransform()
         return UnknownTransform(transform=v)
     return v
+
+
+if TYPE_CHECKING:
+    SerializedTransform: TypeAlias = Transform[Any, Any]
+else:
+    SerializedTransform = Annotated[
+        Transform,
+        BeforeValidator(parse_transform),
+        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
+        WithJsonSchema({"type": "string"}, mode="serialization"),
+    ]
+
+
+class SingleSourceField(IcebergBaseModel):
+    """Base model for transform fields accepting `source-id` or a mutually exclusive single-element `source-ids` list."""
+
+    source_id: int = Field(alias="source-id")
+
+    @model_validator(mode="before")
+    @classmethod
+    def map_source_ids_onto_source_id(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "source-ids" in data:
+            if "source-id" in data:
+                raise ValueError("source-id and source-ids are mutually exclusive")
+            source_ids = data["source-ids"]
+            if isinstance(source_ids, list):
+                if len(source_ids) == 0:
+                    raise ValueError("Empty source-ids is not allowed")
+                if len(source_ids) > 1:
+                    raise ValueError("Multi argument transforms are not yet supported")
+                data["source-id"] = source_ids[0]
+        return data
 
 
 class BucketTransform(Transform[S, int]):

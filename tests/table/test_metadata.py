@@ -39,7 +39,7 @@ from pyiceberg.table.metadata import (
     new_table_metadata,
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import (
     AddPartitionSpecUpdate,
     AddSchemaUpdate,
@@ -1245,3 +1245,23 @@ def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[st
         snapshot.pop("sequence-number", None)
 
     assert len(TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots) == len(metadata["snapshots"])
+
+
+def test_v1_sort_orders_default_and_model_construct(example_table_metadata_v1: dict[str, Any]) -> None:
+    assert TableMetadataV1.model_construct(last_column_id=-1, schema=Schema()).sort_orders == []
+
+    overrides: tuple[dict[str, Any], ...] = ({}, {"sort-orders": []}, {"sort-orders": None})
+    for override in overrides:
+        metadata = deepcopy(example_table_metadata_v1)
+        metadata.pop("sort-orders", None)
+        metadata.update(override)
+        parsed = TableMetadataUtil.parse_obj(metadata)
+        assert parsed.sort_orders == [UNSORTED_SORT_ORDER]
+
+
+def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v2)
+    metadata["schemas"][0]["fields"][0]["type"] = "bogus_type"
+
+    with pytest.raises(PydanticValidationError, match="bogus_type"):
+        TableMetadataUtil.parse_obj(metadata)
