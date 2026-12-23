@@ -231,19 +231,6 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._deleted_data_files.add(data_file)
         return self
 
-    def _calculate_added_rows(self, manifests: list[ManifestFile]) -> int:
-        """Calculate the number of added rows from a list of manifest files."""
-        added_rows = 0
-        for manifest in manifests:
-            if manifest.added_snapshot_id is None or manifest.added_snapshot_id == self._snapshot_id:
-                if manifest.added_rows_count is None:
-                    raise ValueError(
-                        "Cannot determine number of added rows in snapshot because "
-                        f"the entry for manifest {manifest.manifest_path} is missing the field `added-rows-count`"
-                    )
-                added_rows += manifest.added_rows_count
-        return added_rows
-
     @abstractmethod
     def _deleted_entries(self) -> list[ManifestEntry]: ...
 
