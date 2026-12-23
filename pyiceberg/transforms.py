@@ -21,7 +21,7 @@ import math
 import struct
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from enum import IntEnum
 from functools import singledispatch
 from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
@@ -959,13 +959,19 @@ def _(value: float, _type: IcebergType) -> str:
         return "-0.0" if math.copysign(1, value) < 0 else "0.0"
 
     is_float = isinstance(_type, FloatType)
+    if is_float:
+        try:
+            packed_value = struct.pack(">f", value)
+        except OverflowError:
+            return "-Infinity" if value < 0 else "Infinity"
+    else:
+        packed_value = struct.pack(">d", value)
+
     pack_format = ">f" if is_float else ">d"
-    packed_value = struct.pack(pack_format, value)
     value = struct.unpack(pack_format, packed_value)[0]
     bits = int.from_bytes(packed_value, byteorder="big")
     exponent_mask = 0x7F800000 if is_float else 0x7FF0000000000000
     max_precision = 9 if is_float else 17
-    exact_value = Decimal(value)
 
     def round_trips(candidate: Decimal) -> bool:
         try:
@@ -973,21 +979,25 @@ def _(value: float, _type: IcebergType) -> str:
         except OverflowError:
             return False
 
-    # Java uses two significant digits for subnormal float and double values.
-    min_precision = 2 if bits & exponent_mask == 0 else 1
-    for precision in range(min_precision, max_precision + 1):
-        rounded = Decimal(format(value, f".{precision}g"))
-        if round_trips(rounded):
-            return _decimal_to_java_floating_string(rounded)
+    with localcontext() as context:
+        context.prec = 50
+        exact_value = Decimal(value)
 
-        unit = Decimal(1).scaleb(exact_value.copy_abs().adjusted() - precision + 1)
-        candidates = [candidate for candidate in (rounded - unit, rounded + unit) if round_trips(candidate)]
-        if candidates:
-            nearest = min(
-                candidates,
-                key=lambda candidate: (abs(candidate - exact_value), int(candidate.as_tuple().digits[-1]) % 2),
-            )
-            return _decimal_to_java_floating_string(nearest)
+        # Java uses two significant digits for subnormal float and double values.
+        min_precision = 2 if bits & exponent_mask == 0 else 1
+        for precision in range(min_precision, max_precision + 1):
+            rounded = Decimal(format(value, f".{precision}g"))
+            if round_trips(rounded):
+                return _decimal_to_java_floating_string(rounded)
+
+            unit = Decimal(1).scaleb(exact_value.copy_abs().adjusted() - precision + 1)
+            candidates = [candidate for candidate in (rounded - unit, rounded + unit) if round_trips(candidate)]
+            if candidates:
+                nearest = min(
+                    candidates,
+                    key=lambda candidate: (abs(candidate - exact_value), int(candidate.as_tuple().digits[-1]) % 2),
+                )
+                return _decimal_to_java_floating_string(nearest)
 
     raise ArithmeticError(f"Unable to format {value!r} as a Java {'float' if is_float else 'double'}")
 

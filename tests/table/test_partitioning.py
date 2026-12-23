@@ -401,6 +401,8 @@ def test_uuid_identity_partition_record_value_and_path() -> None:
     [
         (FloatType(), 0.1, "f=0.1"),
         (DoubleType(), 1.0e7, "f=1.0E7"),
+        (FloatType(), 1.0e39, "f=Infinity"),
+        (FloatType(), -1.0e39, "f=-Infinity"),
     ],
 )
 def test_float_identity_partition_path(source_type: PrimitiveType, value: float, expected: str) -> None:
