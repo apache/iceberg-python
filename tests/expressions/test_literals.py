@@ -215,6 +215,26 @@ def test_double_to_float_infinity() -> None:
     assert literal(-math.inf).to(FloatType()) == FloatLiteral(-math.inf)
 
 
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "inf", "-inf"])
+def test_infinity_string_to_float(value: str) -> None:
+    assert literal(value).to(FloatType()) == FloatLiteral(float(value))
+
+
+def test_out_of_range_numeric_string_to_float() -> None:
+    assert literal("1e400").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e400").to(FloatType()) == FloatBelowMin()
+    # Exponents beyond what Decimal can parse are out of range too
+    assert literal("1e1000000000000000000").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e1000000000000000000").to(FloatType()) == FloatBelowMin()
+
+
+@pytest.mark.parametrize("literal_type", [FloatLiteral, DoubleLiteral])
+def test_infinite_literal_serialization(literal_type: type[FloatLiteral] | type[DoubleLiteral]) -> None:
+    assert literal_type(math.inf).model_dump_json() == '"Infinity"'
+    assert literal_type(-math.inf).model_dump_json() == '"-Infinity"'
+    assert literal_type(math.inf).model_dump() == math.inf
+
+
 def test_long_to_double_conversion() -> None:
     lit = literal(34).to(LongType())
     dbl_lit = lit.to(DoubleType())
