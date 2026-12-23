@@ -103,6 +103,34 @@ def test_schema_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]
     assert capsys.readouterr().out.count(_RICH_MARKUP) == 2
 
 
+def test_describe_refs_does_not_truncate_long_values(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "80")
+    ref_name = "a" * 100 + "_end"
+    max_ref_age_ms = "1234567890" * 5
+
+    ConsoleOutput().describe_refs(
+        [
+            (
+                ref_name,
+                SnapshotRefType.BRANCH,
+                {
+                    "min_snapshots_to_keep": "1",
+                    "max_snapshot_age_ms": "432000000",
+                    "max_ref_age_ms": max_ref_age_ms,
+                },
+            )
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert "…" not in output
+
+    # Long values are folded over multiple lines, join the lines of each column again
+    rows = [line.split("│")[1:-1] for line in output.splitlines() if line.startswith("│")]
+    columns = ["".join(cell.strip() for cell in column) for column in zip(*rows, strict=True)]
+    assert columns == [ref_name, "branch", max_ref_age_ms, "1", "432000000"]
+
+
 def test_describe_refs_renders_rich_markup_literally(capsys: pytest.CaptureFixture[str]) -> None:
     ConsoleOutput().describe_refs(
         [
