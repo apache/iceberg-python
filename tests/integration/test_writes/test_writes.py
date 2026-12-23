@@ -2739,10 +2739,8 @@ def test_append_record_batch_reader_multifile(
 @pytest.mark.integration
 def test_create_or_replace_table(spark: SparkSession, session_catalog: Catalog) -> None:
     identifier = "default.test_create_or_replace_table"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
     old = pa.table({"id": pa.array([1, 2], pa.int64()), "name": ["a", "b"]})
     new = pa.table({"id": pa.array([3], pa.int64()), "score": pa.array([0.5])})
 

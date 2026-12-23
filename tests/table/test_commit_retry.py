@@ -1926,9 +1926,11 @@ def test_lost_response_on_replace_table_keeps_the_landed_snapshot(catalog: Catal
 
     import pyarrow as pa
 
-    with _commit_outcomes(catalog, "lost"):
-        with catalog.create_or_replace_table_transaction("default.lost_response_replace", _test_schema()) as txn:
-            txn.append(pa.table({"x": [1, 2, 3]}))
+    with (
+        _commit_outcomes(catalog, "lost"),
+        catalog.create_or_replace_table_transaction("default.lost_response_replace", _test_schema()) as txn,
+    ):
+        txn.append(pa.table({"x": [1, 2, 3]}))
 
     _assert_single_readable_snapshot(catalog, "default.lost_response_replace", [{"x": 1}, {"x": 2}, {"x": 3}])
 
