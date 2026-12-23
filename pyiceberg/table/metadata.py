@@ -36,7 +36,7 @@ from pydantic import (
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, assign_fresh_partition_spec_ids
+from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionField, PartitionSpec, assign_fresh_partition_spec_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table.name_mapping import NameMapping, parse_mapping_from_json
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -334,11 +334,19 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
         :return: A StructType that represents the combined PartitionSpecs of the table
         """
-        specs = self.specs()
-        selected_specs = specs.values() if spec_ids is None else [specs[spec_id] for spec_id in spec_ids if spec_id in specs]
+        selected_spec_ids = None if spec_ids is None else set(spec_ids)
 
-        # Collect all the fields
-        struct_fields = {field.field_id: field for spec in selected_specs for field in spec.fields}
+        # Collect all the fields, ordered by the last spec that has them
+        struct_fields: dict[int, PartitionField] = {}
+        for spec in self.partition_specs:
+            if selected_spec_ids is None or spec.spec_id in selected_spec_ids:
+                for field in spec.fields:
+                    struct_fields.pop(field.field_id, None)
+                    struct_fields[field.field_id] = field
+
+        # A V2 spec leaves out removed fields, so a later field can have the same name. The latest field
+        # keeps it, and the others get the name that UpdateSpec gives to a void field on a V1 table.
+        name_to_field_id = {field.name: field.field_id for field in struct_fields.values()}
 
         nested_fields = []
         # Sort them by field_id in order to get a deterministic output
@@ -346,7 +354,10 @@ class TableMetadataCommonFields(IcebergBaseModel):
             field = struct_fields[field_id]
             source_type = self._resolve_field_type(field.source_id)
             result_type = field.transform.result_type(source_type)
-            nested_fields.append(NestedField(field_id=field.field_id, name=field.name, type=result_type, required=False))
+            name = field.name
+            while name_to_field_id.setdefault(name, field_id) != field_id:
+                name = f"{name}_{field_id}"
+            nested_fields.append(NestedField(field_id=field.field_id, name=name, type=result_type, required=False))
 
         return StructType(*nested_fields)
 
