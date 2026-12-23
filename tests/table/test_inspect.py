@@ -228,12 +228,54 @@ def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCa
 
     for metadata_table in [tbl.inspect.entries(), tbl.inspect.files(), tbl.inspect.all_files()]:
         readable_metrics_type = metadata_table.schema.field("readable_metrics").type
-        assert readable_metrics_type.field("l").type.field("lower_bound").type == pa.large_list(pa.field("element", pa.uuid()))
-        assert readable_metrics_type.field("m").type.field("lower_bound").type == pa.map_(pa.large_string(), pa.uuid())
-        # Bounds are kept for the leaf fields, so the list and map columns have none
+        assert readable_metrics_type.field("l.element").type.field("lower_bound").type == pa.uuid()
+        assert readable_metrics_type.field("m.value").type.field("lower_bound").type == pa.uuid()
+        # Bounds are not kept for fields in a list or map
         readable_metrics = metadata_table.to_pydict()["readable_metrics"][0]
-        assert readable_metrics["l"]["lower_bound"] is None
-        assert readable_metrics["m"]["upper_bound"] is None
+        assert readable_metrics["l.element"]["lower_bound"] is None
+        assert readable_metrics["m.value"]["upper_bound"] is None
+
+
+def test_inspect_files_and_entries_readable_metrics_of_nested_columns(catalog: InMemoryCatalog) -> None:
+    df = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "location": pa.array(
+                [{"lat": 1.5, "lon": 2.5}, {"lat": 3.5, "lon": 4.5}], pa.struct([("lat", pa.float64()), ("lon", pa.float64())])
+            ),
+            "tags": pa.array([["a", "b"], ["c"]], pa.large_list(pa.large_string())),
+            "props": pa.array([[("k1", 10)], [("k2", 20)]], pa.map_(pa.large_string(), pa.int64())),
+        }
+    )
+    tbl = catalog.create_table("default.nested_readable_metrics", schema=df.schema)
+    tbl.append(df)
+
+    # Like Java, one entry per primitive leaf, keyed by its full name and sorted by name, with
+    # (value_count, null_value_count, nan_value_count, lower_bound, upper_bound). List and map leaves have no bounds.
+    expected = {
+        "id": (2, 0, None, 1, 2),
+        "location.lat": (2, 0, 0, 1.5, 3.5),
+        "location.lon": (2, 0, 0, 2.5, 4.5),
+        "props.key": (2, 0, None, None, None),
+        "props.value": (2, 0, None, None, None),
+        "tags.element": (3, 0, None, None, None),
+    }
+    field_ids = {name: tbl.schema().find_field(name).field_id for name in expected}
+    for metadata_table in [tbl.inspect.entries(), tbl.inspect.files(), tbl.inspect.all_files()]:
+        row = metadata_table.to_pylist()[0]
+        # entries() nests the file columns in data_file
+        column_sizes = dict(row.get("data_file", row)["column_sizes"])
+        readable_metrics = row["readable_metrics"]
+        assert list(readable_metrics) == list(expected)
+        for name, (value_count, null_value_count, nan_value_count, lower_bound, upper_bound) in expected.items():
+            assert readable_metrics[name] == {
+                "column_size": column_sizes[field_ids[name]],
+                "value_count": value_count,
+                "null_value_count": null_value_count,
+                "nan_value_count": nan_value_count,
+                "lower_bound": lower_bound,
+                "upper_bound": upper_bound,
+            }, name
 
 
 def test_from_pylist_casts_uuid_inside_plain_and_fixed_size_lists() -> None:
