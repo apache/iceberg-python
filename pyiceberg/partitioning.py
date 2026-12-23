@@ -264,15 +264,17 @@ class PartitionSpec(IcebergBaseModel):
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
 
         Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
+        Void fields, which a V1 table keeps for removed partition fields, are null and not expected in the path.
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
         to another inference strategy.
         """
         from pyiceberg.conversions import partition_to_py
 
-        if self.is_unpartitioned():
+        active_fields = [field for field in self.fields if not isinstance(field.transform, VoidTransform)]
+        if not active_fields:
             return None
 
-        for field in self.fields:
+        for field in active_fields:
             if not isinstance(field.transform, IdentityTransform):
                 return None
             source_field = schema.find_field(field.source_id)
@@ -282,7 +284,7 @@ class PartitionSpec(IcebergBaseModel):
 
         segments = [segment for segment in location.split("/") if segment]
 
-        partition_size = len(self.fields)
+        partition_size = len(active_fields)
         partition_end_index_exclusive = len(segments) - 1  # exclude the file name
         partition_start_index = partition_end_index_exclusive - partition_size
         if partition_start_index < 0:
@@ -292,11 +294,11 @@ class PartitionSpec(IcebergBaseModel):
         if not all("=" in segment for segment in partition_segments):
             return None
 
-        partition_type = self.partition_type(schema)
-        field_types = partition_type.fields
+        field_types = {field.field_id: field.field_type for field in self.partition_type(schema).fields}
 
-        values = []
-        for partition_field, segment, field_type in zip(self.fields, partition_segments, field_types, strict=True):
+        values: dict[int, Any] = {}
+        for partition_field, segment in zip(active_fields, partition_segments, strict=True):
+            field_type = field_types[partition_field.field_id]
             key, _, raw_value = segment.partition("=")
             key = unquote(key)
             if key.lower() != partition_field.name.lower():
@@ -305,17 +307,13 @@ class PartitionSpec(IcebergBaseModel):
             value_str = unquote(raw_value)
             try:
                 # An empty string is a real value for a string field, distinct from null
-                value = (
-                    partition_to_py(field_type.field_type, value_str)
-                    if value_str or isinstance(field_type.field_type, StringType)
-                    else None
-                )
+                value = partition_to_py(field_type, value_str) if value_str or isinstance(field_type, StringType) else None
             except (ValueError, ArithmeticError):
                 # e.g. calendar strings for date/time types are not supported yet
                 return None
-            values.append(value)
+            values[partition_field.field_id] = value
 
-        return Record(*values)
+        return Record(*[values.get(field.field_id) for field in self.fields])
 
     def check_compatible(self, schema: Schema, allow_missing_fields: bool = False) -> None:
         # if the underlying field is dropped, we cannot check they are compatible -- continue

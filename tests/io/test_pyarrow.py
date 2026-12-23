@@ -7906,6 +7906,34 @@ def test_orc_stripe_based_batching(tmp_path: Path) -> None:
         assert total_rows == 10000, f"Expected 10000 total rows, got {total_rows}"
 
 
+@pytest.mark.parametrize("format_version", ["1", "2"])
+def test_add_files_infers_partition_from_path_after_removing_partition_field(
+    catalog: InMemoryCatalog, tmp_path: Path, format_version: str
+) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("region", pa.string()), ("kind", pa.string())])
+    table = catalog.create_table(
+        "default.add_files_void_field", schema, properties={TableProperties.FORMAT_VERSION: format_version}
+    )
+    with table.update_spec() as update:
+        update.add_field("region", IdentityTransform())
+        update.add_field("kind", IdentityTransform())
+    # A V1 table keeps the removed field in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    file_path = tmp_path / "kind=a" / "data.parquet"
+    file_path.parent.mkdir()
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
+    table.add_files([str(file_path)])
+
+    assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
+    assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
+    assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
+
+
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
     """Test column projection on partitioned table after schema evolution (https://github.com/apache/iceberg-python/issues/2672)."""
     initial_schema = Schema(

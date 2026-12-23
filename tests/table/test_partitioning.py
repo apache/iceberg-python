@@ -247,6 +247,33 @@ def test_partition_from_path_empty_string() -> None:
     assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=/00000-0.parquet", schema) == Record("hello", None)
 
 
+@pytest.mark.parametrize("void_position", [0, 1, 2])
+@pytest.mark.parametrize("void_source_id", [2, 99])  # 99 is not in the schema, like a dropped column
+def test_partition_from_path_skips_void_fields(void_position: int, void_source_id: int) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="bar", field_type=StringType(), required=False),
+        NestedField(field_id=3, name="baz", field_type=IntegerType(), required=False),
+    )
+    fields = [
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+        PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="baz"),
+    ]
+    fields.insert(void_position, PartitionField(source_id=void_source_id, field_id=1002, transform=VoidTransform(), name="bar"))
+    expected: list[str | int | None] = ["hello", 123]
+    expected.insert(void_position, None)
+
+    partition = PartitionSpec(*fields)._partition_from_path("s3://bucket/table/data/foo=hello/baz=123/00000-0.parquet", schema)
+
+    assert partition == Record(*expected)
+
+
+def test_partition_from_path_only_void_fields() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="foo"))
+    assert spec._partition_from_path("s3://bucket/table/data/foo=hello/00000-0.parquet", schema) is None
+
+
 def test_partition_from_path_unpartitioned() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     assert UNPARTITIONED_PARTITION_SPEC._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
