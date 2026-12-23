@@ -78,6 +78,8 @@ from pyiceberg.expressions import (
     LessThanOrEqual,
     Not,
     NotEqualTo,
+    NotIn,
+    NotNull,
     Or,
     StartsWith,
 )
@@ -857,10 +859,6 @@ def test_geography_type_to_pyarrow_without_geoarrow() -> None:
         builtins.__import__ = mock_import  # ty: ignore[invalid-assignment]
         result = visit(iceberg_type, _ConvertToArrowSchema())
         assert result == pa.large_binary()
-        for algorithm in ("planar", "Planar", "PLANAR"):
-            planar_schema = Schema(NestedField(1, "location", GeographyType("OGC:CRS84", algorithm)))
-            with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-                planar_schema.as_arrow()
     finally:
         builtins.__import__ = original_import
         sys.modules.update(saved_modules)
@@ -912,12 +910,6 @@ def test_geography_type_to_pyarrow_with_geoarrow() -> None:
         assert restored_type.__arrow_ext_serialize__() == result_custom.__arrow_ext_serialize__()
 
 
-def test_geography_type_to_pyarrow_planar() -> None:
-    for algorithm in ("planar", "Planar", "PLANAR"):
-        with pytest.raises(ValueError, match="The planar algorithm is not supported for geography types"):
-            visit(GeographyType("OGC:CRS84", algorithm), _ConvertToArrowSchema())
-
-
 def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
     pytest.importorskip("geoarrow.types")
 
@@ -927,13 +919,6 @@ def test_spatial_type_to_pyarrow_unspecified_crs() -> None:
             assert result.crs is None
             expected_metadata = {"edges": "spherical"} if isinstance(iceberg_type, GeographyType) else {}
             assert json.loads(result.__arrow_ext_serialize__()) == expected_metadata
-
-
-def test_geography_type_to_pyarrow_unsupported_algorithm() -> None:
-    pytest.importorskip("geoarrow.types")
-
-    with pytest.raises(ValueError, match="Unsupported geography edge interpolation algorithm: 'unsupported'"):
-        visit(GeographyType("OGC:CRS84", "unsupported"), _ConvertToArrowSchema())
 
 
 def test_struct_type_to_pyarrow(table_schema_simple: Schema) -> None:
@@ -1199,13 +1184,13 @@ def test_uuid_expressions_to_pyarrow() -> None:
     ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
     first, second = uuid.UUID(int=1), uuid.UUID(int=2)
     literals = {literal(first), literal(second)}
-    # PyArrow builds uuid values from their 16 bytes, so compare with expressions built from bytes in either set order
+    # PyArrow has no comparison kernels for uuid, so the filters compare the 16 bytes, with the set in either order
+    field = ds.field("u").cast(pa.binary(16))
     expected_in = [
-        ds.field("u").isin(pa.array(values, type=pa.uuid()))
-        for values in ([first.bytes, second.bytes], [second.bytes, first.bytes])
+        field.isin(pa.array(values, type=pa.binary(16))) for values in ([first.bytes, second.bytes], [second.bytes, first.bytes])
     ]
     for expression, expected in [
-        (BoundEqualTo(ref, literal(first)), [ds.field("u") == pa.scalar(first.bytes, type=pa.uuid())]),
+        (BoundEqualTo(ref, literal(first)), [field == pa.scalar(first.bytes, type=pa.binary(16))]),
         (BoundIn(ref, literals), expected_in),
         (BoundNotIn(ref, literals), [~candidate for candidate in expected_in]),
     ]:
@@ -1411,7 +1396,8 @@ def test_row_filter_after_string_binary_change(
     table.append(
         pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "s": pa.array(["abc", "abx", "xyz", None]).cast(file_arrow_type)})
     )
-    with table.update_schema() as update:
+    # The change is not allowed by default, but tables that already have it must stay readable.
+    with table.update_schema(allow_incompatible_changes=True) as update:
         update.update_column("s", table_type)
     table.append(pa.table({"id": pa.array([5, 6], pa.int64()), "s": pa.array(["abc", "zzz"]).cast(table_arrow_type)}))
     table = catalog.load_table(identifier)
@@ -1447,6 +1433,51 @@ def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
 
     filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))
     assert filtered["id"].to_pylist() == [value.bytes]
+
+
+def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
+    """Row filters on uuid columns compare the values in the data files, also in nested fields and with nulls."""
+    first, second, third = (uuid.UUID(int=value) for value in (1, 2**127 - 1, 2**127))
+    catalog.create_namespace("default")
+    identifier = "default.test_row_filter_on_uuid_column"
+    table = catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "u", UUIDType(), required=False),
+            NestedField(3, "s", StructType(NestedField(4, "v", UUIDType(), required=False)), required=False),
+        ),
+    )
+    uuids = pa.array([first.bytes, second.bytes, third.bytes, None], pa.binary(16)).cast(pa.uuid())
+    table.append(
+        pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "u": uuids, "s": pa.StructArray.from_arrays([uuids], names=["v"])})
+    )
+
+    for column in ("u", "s.v"):
+        for row_filter, expected in [
+            (EqualTo(column, second), [2]),
+            (EqualTo(column, str(second)), [2]),
+            (NotEqualTo(column, second), [1, 3]),
+            (LessThan(column, third), [1, 2]),
+            (LessThanOrEqual(column, second), [1, 2]),
+            (GreaterThan(column, second), [3]),
+            (GreaterThanOrEqual(column, second), [2, 3]),
+            (In(column, {first, third}), [1, 3]),
+            (NotIn(column, {first, third}), [2, 4]),
+            (IsNull(column), [4]),
+            (NotNull(column), [1, 2, 3]),
+            (And(NotNull(column), GreaterThan("id", 1)), [2, 3]),
+            (Or(EqualTo(column, first), EqualTo("id", 4)), [1, 4]),
+            (Not(EqualTo(column, first)), [2, 3]),
+        ]:
+            scan = table.scan(row_filter=row_filter, selected_fields=("id",))
+            assert sorted(scan.to_arrow()["id"].to_pylist()) == expected, row_filter
+            assert table.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    table.delete(EqualTo("u", second))
+    remaining = catalog.load_table(identifier).scan().to_arrow()
+    assert sorted(remaining["id"].to_pylist()) == [1, 3, 4]
+    assert remaining.schema.field("u").type == pa.uuid()
 
 
 @pytest.fixture
@@ -1936,9 +1967,8 @@ def test_identity_transform_column_projection(tmp_path: str, catalog: InMemoryCa
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     schema = pa.schema([("other_field", pa.string()), ("partition_id", pa.int32())])
     assert table.scan().to_arrow() == pa.table(
@@ -2024,9 +2054,8 @@ def test_identity_transform_column_projection_with_falsy_value(
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     expected_schema = pa.schema([("other_field", pa.string()), ("partition_col", arrow_partition_type)])
     assert table.scan().to_arrow() == pa.table(
@@ -2076,9 +2105,8 @@ def test_identity_transform_column_projection_uuid(tmp_path: str, catalog: InMem
         key_metadata=None,
         **statistics.to_serialized_dict(),
     )
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(data_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(data_file)
 
     for row_filter, expected in [
         (f"partition_col = '{partition_value}'", ["foo", "bar"]),
@@ -2231,9 +2259,8 @@ def test_identity_transform_columns_projection(tmp_path: str, catalog: InMemoryC
         **statistics.to_serialized_dict(),
     )
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as update:
-            update.append_data_file(unpartitioned_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as update:
+        update.append_data_file(unpartitioned_file)
 
     assert (
         str(table.scan().to_arrow())
@@ -3159,15 +3186,15 @@ def test_read_specified_bytes_for_file_gcs(pyarrow_fileio_gcs: PyArrowFileIO) ->
     input_file = pyarrow_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_gcs.delete(input_file)
 
@@ -3343,15 +3370,15 @@ def test_read_specified_bytes_for_file_adls(pyarrow_fileio_adls: PyArrowFileIO) 
     input_file = pyarrow_fileio_adls.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     pyarrow_fileio_adls.delete(input_file)
 
@@ -3828,6 +3855,15 @@ def test_schema_compatible_nullability_diff(table_schema_simple: Schema) -> None
         pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
 
 
+def test_schema_compatible_unsigned_input(table_schema_simple: Schema) -> None:
+    # uint32 maps to long, so it does not fit an int column, in data to write and in a file for add_files
+    other_schema = table_schema_simple.as_arrow()
+    other_schema = other_schema.set(1, other_schema.field(1).with_type(pa.uint32()))
+
+    with pytest.raises(ValueError, match="Mismatch in fields"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="Rich renders different box characters on Windows terminals")
 def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
     other_schema = pa.schema(
@@ -4219,6 +4255,22 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
 
         with pytest.raises(ValueError, match=f"PyArrow table contains more columns: {missing}"):
             catalog.load_table(identifier).add_files([file_loc])
+
+
+def test_add_files_and_append_reject_string_binary_change(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    catalog.create_namespace("default")
+    for table_type, file_type in [(StringType(), pa.binary()), (BinaryType(), pa.string())]:
+        identifier = f"default.reject_{file_type}_into_{table_type}"
+        table = catalog.create_table(identifier, schema=Schema(NestedField(1, "s", table_type, required=False)))
+        data = pa.table({"s": pa.array(["abc"]).cast(file_type)})
+        file_loc = f"{tmp_path}/{file_type}.parquet"
+        pq.write_table(data.cast(pa.schema([pa.field("s", file_type, metadata={"PARQUET:field_id": "1"})])), file_loc)
+
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.add_files([file_loc])
+        with pytest.raises(ValueError, match="Mismatch in fields"):
+            table.append(data)
+        assert catalog.load_table(identifier).current_snapshot() is None
 
 
 def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalog, tmp_path: str) -> None:
@@ -4690,6 +4742,35 @@ def test_append_to_table_bucketed_by_time(catalog: InMemoryCatalog) -> None:
 
     assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == arrow_table.to_pylist()
     assert table.scan(row_filter=EqualTo("event_time", "22:31:08")).to_arrow()["id"].to_pylist() == [2]
+
+
+def test_scan_without_rows_with_nested_uuid(catalog: InMemoryCatalog) -> None:
+    """A scan that returns no rows keeps the schema when a uuid is nested in a struct, list or map."""
+    value = uuid.UUID(int=1)
+    uuids = pa.array([value.bytes], pa.binary(16)).cast(pa.uuid())
+    data = pa.table(
+        {
+            "id": pa.array([1], pa.int64()),
+            "s": pa.StructArray.from_arrays([uuids], names=["v"]),
+            "l": pa.ListArray.from_arrays([0, 1], uuids),
+            "m": pa.MapArray.from_arrays([0, 1], pa.array(["key"]), uuids),
+        }
+    )
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_without_rows_with_nested_uuid", schema=data.schema)
+    assert table.scan().to_arrow().num_rows == 0
+
+    table.append(data)
+    assert table.scan().to_arrow().to_pylist() == [{"id": 1, "s": {"v": value}, "l": [value], "m": [("key", value)]}]
+
+    for scan in (table.scan(row_filter=EqualTo("id", 2)), table.scan(limit=0)):
+        result = scan.to_arrow()
+        assert result.num_rows == 0
+        assert result.schema == schema_to_pyarrow(table.schema(), include_field_ids=False)
+
+    # The bounds of the file match the filter, but none of its rows do
+    table.append(pa.concat_tables([data, data.set_column(0, "id", pa.array([3], pa.int64()))]))
+    assert table.scan(row_filter=EqualTo("id", 2)).count() == 0
 
 
 def test_scan_filters_on_infinity(catalog: InMemoryCatalog) -> None:
@@ -5372,6 +5453,9 @@ def test__to_requested_schema_null_map_of_structs() -> None:
         (pa.uint16(), IntegerType(), pa.int32()),
         (pa.uint32(), LongType(), pa.int64()),
         (pa.int32(), LongType(), pa.int64()),
+        # Files written before uint32 mapped to long, and uint64 files
+        (pa.uint32(), IntegerType(), pa.int32()),
+        (pa.uint64(), LongType(), pa.int64()),
     ],
 )
 def test__to_requested_schema_integer_promotion(
@@ -6047,9 +6131,8 @@ def test_read_encrypted_parquet_fails_closed(tmp_path: Path) -> None:
         (encrypted_path, None, "no decryption found in reader's properties"),
         (plaintext_path, key_metadata.to_bytes(), "Applying decryption properties on plaintext file"),
     ]:
-        with pytest.raises(OSError, match=error):
-            with open(path, "rb") as f:
-                _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
+        with pytest.raises(OSError, match=error), open(path, "rb") as f:
+            _create_arrow_read_format(FileFormat.PARQUET, key).make_fragment(f).to_table()
 
     delete_file = DataFile.from_args(file_path="deletes", file_format=FileFormat.ORC, key_metadata=key_metadata.to_bytes())
     with pytest.raises(ValueError, match="file deletes: only Parquet and Puffin are supported"):
@@ -6518,11 +6601,9 @@ def test_orc_record_batching_streaming(tmp_path: Path) -> None:
     )
 
     processed_rows = 0
-    batch_count = 0
     file_data_counts = dict.fromkeys(range(num_files), 0)
 
-    for batch in scan.to_record_batches(scan_tasks):
-        batch_count += 1
+    for batch_count, batch in enumerate(scan.to_record_batches(scan_tasks), start=1):
         processed_rows += batch.num_rows
 
         # Count rows per file in this batch

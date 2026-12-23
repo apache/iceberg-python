@@ -46,8 +46,7 @@ def _to_literal_set(values: Iterable[L] | Iterable[Literal[L]]) -> set[Literal[L
 def _to_literal(value: L | Literal[L]) -> Literal[L]:
     if isinstance(value, Literal):
         return value
-    else:
-        return literal(value)
+    return literal(value)
 
 
 class BooleanExpression(IcebergBaseModel, ABC):
@@ -87,43 +86,43 @@ class BooleanExpression(IcebergBaseModel, ABC):
             # Unary
             if field_type == "is-null":
                 return IsNull(**v)
-            elif field_type == "not-null":
+            if field_type == "not-null":
                 return NotNull(**v)
-            elif field_type == "is-nan":
+            if field_type == "is-nan":
                 return IsNaN(**v)
-            elif field_type == "not-nan":
+            if field_type == "not-nan":
                 return NotNaN(**v)
 
             # Literal
-            elif field_type == "lt":
+            if field_type == "lt":
                 return LessThan(**v)
-            elif field_type == "lt-eq":
+            if field_type == "lt-eq":
                 return LessThanOrEqual(**v)
-            elif field_type == "gt":
+            if field_type == "gt":
                 return GreaterThan(**v)
-            elif field_type == "gt-eq":
+            if field_type == "gt-eq":
                 return GreaterThanOrEqual(**v)
-            elif field_type == "eq":
+            if field_type == "eq":
                 return EqualTo(**v)
-            elif field_type == "not-eq":
+            if field_type == "not-eq":
                 return NotEqualTo(**v)
-            elif field_type == "starts-with":
+            if field_type == "starts-with":
                 return StartsWith(**v)
-            elif field_type == "not-starts-with":
+            if field_type == "not-starts-with":
                 return NotStartsWith(**v)
 
             # Set
-            elif field_type == "in":
+            if field_type == "in":
                 return In(**v)
-            elif field_type == "not-in":
+            if field_type == "not-in":
                 return NotIn(**v)
 
             # Other
-            elif field_type == "and":
+            if field_type == "and":
                 return And(**v)
-            elif field_type == "or":
+            if field_type == "or":
                 return Or(**v)
-            elif field_type == "not":
+            if field_type == "not":
                 return Not(**v)
 
         return handler(v)
@@ -318,12 +317,11 @@ class And(BooleanExpression):
             return _build_balanced_tree(And, (left, right, *rest))
         if left is AlwaysFalse() or right is AlwaysFalse():
             return AlwaysFalse()
-        elif left is AlwaysTrue():
+        if left is AlwaysTrue():
             return right
-        elif right is AlwaysTrue():
+        if right is AlwaysTrue():
             return left
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the And class."""
@@ -370,12 +368,11 @@ class Or(BooleanExpression):
             return _build_balanced_tree(Or, (left, right, *rest))
         if left is AlwaysTrue() or right is AlwaysTrue():
             return AlwaysTrue()
-        elif left is AlwaysFalse():
+        if left is AlwaysFalse():
             return right
-        elif right is AlwaysFalse():
+        if right is AlwaysFalse():
             return left
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __str__(self) -> str:
         """Return the string representation of the Or class."""
@@ -418,12 +415,11 @@ class Not(BooleanExpression):
     def __new__(cls, child: BooleanExpression, **_: Any) -> BooleanExpression:
         if child is AlwaysTrue():
             return AlwaysFalse()
-        elif child is AlwaysFalse():
+        if child is AlwaysFalse():
             return AlwaysTrue()
-        elif isinstance(child, Not):
+        if isinstance(child, Not):
             return child.child
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __str__(self) -> str:
         """Return the string representation of the Not class."""
@@ -787,10 +783,9 @@ class BoundIn(BoundSetPredicate):
         count = len(literals)
         if count == 0:
             return AlwaysFalse()
-        elif count == 1:
+        if count == 1:
             return BoundEqualTo(term, next(iter(literals)))
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
@@ -814,10 +809,9 @@ class BoundNotIn(BoundSetPredicate):
         count = len(literals)
         if count == 0:
             return AlwaysTrue()
-        elif count == 1:
+        if count == 1:
             return BoundNotEqualTo(term, next(iter(literals)))
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
@@ -849,10 +843,9 @@ class In(SetPredicate):
         count = len(literals_set)
         if count == 0:
             return AlwaysFalse()
-        elif count == 1:
+        if count == 1:
             return EqualTo(term, next(iter(literals_set)))
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
@@ -884,10 +877,9 @@ class NotIn(SetPredicate, ABC):
         count = len(literals_set)
         if count == 0:
             return AlwaysTrue()
-        elif count == 1:
+        if count == 1:
             return NotEqualTo(term, next(iter(literals_set)))
-        else:
-            return super().__new__(cls)
+        return super().__new__(cls)
 
     def __invert__(self) -> BooleanExpression:
         """Transform the Expression into its negated version."""
@@ -921,17 +913,15 @@ class LiteralPredicate(UnboundPredicate, ABC):
         if isinstance(lit, AboveMax):
             if isinstance(self, (LessThan, LessThanOrEqual, NotEqualTo)):
                 return AlwaysTrue()
-            elif isinstance(self, (GreaterThan, GreaterThanOrEqual, EqualTo)):
+            if isinstance(self, (GreaterThan, GreaterThanOrEqual, EqualTo)):
                 return AlwaysFalse()
-            else:
-                raise ValueError(f"Cannot bind {type(self).__name__} with AboveMax literal")
-        elif isinstance(lit, BelowMin):
+            raise ValueError(f"Cannot bind {type(self).__name__} with AboveMax literal")
+        if isinstance(lit, BelowMin):
             if isinstance(self, (GreaterThan, GreaterThanOrEqual, NotEqualTo)):
                 return AlwaysTrue()
-            elif isinstance(self, (LessThan, LessThanOrEqual, EqualTo)):
+            if isinstance(self, (LessThan, LessThanOrEqual, EqualTo)):
                 return AlwaysFalse()
-            else:
-                raise ValueError(f"Cannot bind {type(self).__name__} with BelowMin literal")
+            raise ValueError(f"Cannot bind {type(self).__name__} with BelowMin literal")
 
         return self.as_bound(bound_term, lit)
 

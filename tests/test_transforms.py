@@ -418,6 +418,8 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampType(), 1512151975500000, "2017-12-01T18:12:55.5"),
+        (TimestamptzType(), 1512151975500000, "2017-12-01T18:12:55.5+00:00"),
         (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
         (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
         (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
@@ -606,6 +608,9 @@ def test_truncate_transform_serialize() -> None:
 def test_unknown_transform_deserialize() -> None:
     transform = FauxModel.model_validate_json('"unknown"').root
     assert transform == UnknownTransform("unknown")
+
+    for value in ["bucket[16]foo", "truncate[16]foo", "bucketfoo"]:
+        assert FauxModel.model_validate_json(f'"{value}"').root == UnknownTransform(value)
 
 
 def test_unknown_transform_str() -> None:
@@ -1772,7 +1777,6 @@ def test_ymd_pyarrow_transforms(
             pa.chunked_array([pa.array([6, 2], type=pa.int32()), pa.array([5, 0], type=pa.int32())]),
             10,
         ),
-        (IntegerType(), pa.array([1, 2]), pa.array([6, 2], type=pa.int32()), 10),
     ],
 )
 def test_bucket_pyarrow_transforms(

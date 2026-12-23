@@ -128,11 +128,12 @@ dev = [
     "ty==1.0.0",
     "datafusion>=53",
     "datasketches>=5.1.0; python_version < '3.14'",
+    "pytest-xdist==3.9.0",
 ]
-coverage = ["coverage[toml]>=7.4.2"]
-# for mkdocs
+coverage = ["coverage[toml]>=7.10.0"]
+# for properdocs
 docs = [
-    "mkdocs==1.6.1",
+    "properdocs==1.6.7",
     "griffe==2.4.1",
     "jinja2==3.1.6",
     "mkdocstrings==1.0.8",
@@ -199,6 +200,15 @@ select = [
     "PIE", # flake8-pie
     "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
+    "SIM", # flake8-simplify
+    "RET", # flake8-return
+    "RSE", # flake8-raise
+    "FLY", # flynt
+    "PT001", # flake8-pytest-style (fixture parentheses)
+    "PT003", # flake8-pytest-style (extraneous function scope)
+    "PT022", # flake8-pytest-style (useless yield fixture)
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
@@ -207,6 +217,8 @@ select = [
     "ANN2", # flake8-annotations (return types)
     "N", # pep8-naming
     "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
+    "PT014", # flake8-pytest-style (duplicate parametrize cases)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
@@ -301,6 +313,8 @@ missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']
+# Measure pytest-xdist workers
+patch = ["subprocess"]
 
 [tool.codespell]
 ignore-words-list = "BoundIn,fo,MoR,NotIn,notIn,oT"
