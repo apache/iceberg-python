@@ -26,6 +26,7 @@ import pydantic_core
 import pytest
 
 from pyiceberg.exceptions import ValidationError
+from pyiceberg.schema import Schema
 from pyiceberg.types import (
     DEFAULT_GEOGRAPHY_ALGORITHM,
     DEFAULT_GEOGRAPHY_CRS,
@@ -53,6 +54,7 @@ from pyiceberg.types import (
     TimestamptzNanoType,
     TimestamptzType,
     TimeType,
+    UnknownType,
     UUIDType,
     strtobool,
     transform_dict_value_to_str,
@@ -277,6 +279,29 @@ def test_nested_field() -> None:
 
     with pytest.raises(pydantic_core.ValidationError, match="Cannot deserialize value, value is not a valid string"):
         _ = (NestedField(1, "field", StringType(), required=True, write_default=(1, "a", True)),)  # type: ignore
+
+
+@pytest.mark.parametrize("field_type", [UnknownType(), "unknown"], ids=["instance", "string"])
+def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type: field"):
+        NestedField(1, "field", field_type, required=True)
+
+    assert NestedField(1, "field", field_type).optional
+
+
+@pytest.mark.parametrize(
+    "field_type",
+    [
+        {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "unknown", "required": True}]},
+        {"type": "list", "element-id": 2, "element": "unknown", "element-required": True},
+        {"type": "map", "key-id": 2, "key": "unknown", "value-id": 3, "value": "string", "value-required": False},
+        {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "unknown", "value-required": True},
+    ],
+    ids=["struct-child", "list-element", "map-key", "map-value"],
+)
+def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
@@ -545,11 +570,20 @@ def test_deserialization_decimal() -> None:
     assert decimal.scale == 19
 
 
+def test_deserialization_decimal_optional_whitespace() -> None:
+    # Readers accept optional whitespace around parameters and the separator.
+    for decimal_str in ["decimal(9,2)", "decimal(9, 2)", "decimal( 9, 2 )", "decimal( 9 , 2 )", "decimal(9 ,2)"]:
+        assert DecimalType.model_validate_json(f'"{decimal_str}"') == DecimalType(9, 2)
+
+
 def test_deserialization_decimal_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _ = DecimalType.model_validate_json('"decimal(abc, def)"')
 
     assert "Could not parse decimal(abc, def) into a DecimalType" in str(exc_info.value)
+
+    with pytest.raises(ValidationError, match="Could not parse decimal\\(9, 2\\)foo into a DecimalType"):
+        DecimalType.model_validate_json('"decimal(9, 2)foo"')
 
 
 def test_str_decimal() -> None:
@@ -586,6 +620,57 @@ def test_nested_field_decimal_default_json_number() -> None:
 
     field = NestedField.model_validate_json('{"id": 1, "name": "f", "type": "decimal(9, 2)", "write-default": "1.00"}')
     assert field.write_default == Decimal("1.00")
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize(
+    "type_str, invalid",
+    [
+        ("fixed[4]", 1),
+        ("fixed[4]", True),
+        ("fixed[4]", [1, 2, 3, 4]),
+        ("binary", 1),
+        ("binary", True),
+        ("binary", ["01"]),
+        ("uuid", 1),
+        ("uuid", True),
+        ("uuid", ["00000000-0000-0000-0000-000000000000"]),
+        ("float", True),
+        ("float", "1.5"),
+        ("float", [1.5]),
+        ("double", True),
+        ("double", "1.5"),
+        ("double", [1.5]),
+        ("date", True),
+        ("date", 1.5),
+        ("date", ["2020-01-01"]),
+        ("time", True),
+        ("time", 1.5),
+        ("time", ["12:00:00"]),
+        ("timestamp", True),
+        ("timestamp", 1.5),
+        ("timestamp", ["2020-01-01T00:00:00"]),
+        ("timestamptz", True),
+        ("timestamptz", 1.5),
+        ("timestamptz", ["2020-01-01T00:00:00+00:00"]),
+        ("timestamp_ns", True),
+        ("timestamp_ns", 1.5),
+        ("timestamp_ns", ["2020-01-01T00:00:00"]),
+        ("timestamptz_ns", True),
+        ("timestamptz_ns", 1.5),
+        ("timestamptz_ns", ["2020-01-01T00:00:00+00:00"]),
+    ],
+)
+def test_nested_field_default_invalid_json_value(key: str, type_str: str, invalid: Any) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {type_str}: {invalid!r}")):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: invalid}))
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize("type_str", ["timestamptz", "timestamptz_ns"])
+def test_nested_field_timestamptz_default_rejects_non_utc_offset(key: str, type_str: str) -> None:
+    with pytest.raises(ValueError, match=r"offset must be \+00:00"):
+        NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: "2007-12-03T10:15:30+01:00"}))
 
 
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
@@ -627,6 +712,19 @@ def test_nested_field_integer_default_range() -> None:
         for key in ["initial-default", "write-default"]:
             for invalid in [min_value - 1, max_value + 1, "1", True, 1.0]:
                 with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
+
+
+def test_nested_field_floating_default_rejects_non_finite() -> None:
+    for field_type, invalid_values in [
+        (FloatType(), [1e39, 10**400, float("inf"), float("-inf"), float("nan")]),
+        (DoubleType(), [10**400, float("inf"), float("-inf"), float("nan")]),
+    ]:
+        for key in ["initial-default", "write-default"]:
+            for invalid in invalid_values:
+                with pytest.raises(
+                    ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}")
+                ):
                     NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
@@ -842,7 +940,7 @@ def test_geometry_type_default() -> None:
     """Test GeometryType with default CRS."""
     type_var = GeometryType()
     assert type_var.crs == DEFAULT_GEOMETRY_CRS
-    assert str(type_var) == "geometry"
+    assert str(type_var) == "geometry(OGC:CRS84)"
     assert repr(type_var) == "GeometryType()"
     assert type_var.minimum_format_version() == 3
     assert type_var.is_primitive
@@ -852,7 +950,7 @@ def test_geometry_type_custom_crs() -> None:
     """Test GeometryType with custom CRS."""
     type_var = GeometryType("EPSG:4326")
     assert type_var.crs == "EPSG:4326"
-    assert str(type_var) == "geometry('EPSG:4326')"
+    assert str(type_var) == "geometry(EPSG:4326)"
     assert repr(type_var) == "GeometryType(crs='EPSG:4326')"
 
 
@@ -873,8 +971,10 @@ def test_geometry_type_pickle() -> None:
 
 def test_geometry_type_serialization() -> None:
     """Test GeometryType JSON serialization."""
-    assert GeometryType().model_dump_json() == '"geometry"'
-    assert GeometryType("EPSG:4326").model_dump_json() == "\"geometry('EPSG:4326')\""
+    assert GeometryType().model_dump_json() == '"geometry(OGC:CRS84)"'
+    assert GeometryType("EPSG:4326").model_dump_json() == '"geometry(EPSG:4326)"'
+    assert GeometryType.model_validate_json(GeometryType().model_dump_json()) == GeometryType()
+    assert GeometryType.model_validate_json(GeometryType("EPSG:4326").model_dump_json()) == GeometryType("EPSG:4326")
 
 
 def test_geometry_type_deserialization() -> None:
@@ -911,7 +1011,7 @@ def test_geography_type_default() -> None:
     type_var = GeographyType()
     assert type_var.crs == DEFAULT_GEOGRAPHY_CRS
     assert type_var.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM
-    assert str(type_var) == "geography"
+    assert str(type_var) == "geography(OGC:CRS84, spherical)"
     assert repr(type_var) == "GeographyType()"
     assert type_var.minimum_format_version() == 3
     assert type_var.is_primitive
@@ -922,47 +1022,52 @@ def test_geography_type_custom_crs() -> None:
     type_var = GeographyType("EPSG:4326")
     assert type_var.crs == "EPSG:4326"
     assert type_var.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM
-    assert str(type_var) == "geography('EPSG:4326')"
+    assert str(type_var) == "geography(EPSG:4326, spherical)"
     assert repr(type_var) == "GeographyType(crs='EPSG:4326')"
 
 
 def test_geography_type_custom_crs_and_algorithm() -> None:
     """Test GeographyType with custom CRS and algorithm."""
-    type_var = GeographyType("EPSG:4326", "planar")
+    type_var = GeographyType("EPSG:4326", "karney")
     assert type_var.crs == "EPSG:4326"
-    assert type_var.algorithm == "planar"
-    assert str(type_var) == "geography('EPSG:4326', 'planar')"
-    assert repr(type_var) == "GeographyType(crs='EPSG:4326', algorithm='planar')"
+    assert type_var.algorithm == "karney"
+    assert str(type_var) == "geography(EPSG:4326, karney)"
+    assert repr(type_var) == "GeographyType(crs='EPSG:4326', algorithm='karney')"
 
 
 def test_geography_type_equality() -> None:
     """Test GeographyType equality and hashing."""
     assert GeographyType() == GeographyType()
     assert GeographyType("EPSG:4326") == GeographyType("EPSG:4326")
-    assert GeographyType("EPSG:4326", "planar") == GeographyType("EPSG:4326", "planar")
+    assert GeographyType("EPSG:4326", "karney") == GeographyType("EPSG:4326", "karney")
     assert GeographyType() != GeographyType("EPSG:4326")
-    assert GeographyType("EPSG:4326") != GeographyType("EPSG:4326", "planar")
+    assert GeographyType("EPSG:4326") != GeographyType("EPSG:4326", "karney")
     assert hash(GeographyType()) == hash(GeographyType())
 
 
 def test_geography_type_pickle() -> None:
     """Test GeographyType pickle round-trip."""
     assert GeographyType() == pickle.loads(pickle.dumps(GeographyType()))
-    assert GeographyType("EPSG:4326", "planar") == pickle.loads(pickle.dumps(GeographyType("EPSG:4326", "planar")))
+    assert GeographyType("EPSG:4326", "karney") == pickle.loads(pickle.dumps(GeographyType("EPSG:4326", "karney")))
 
 
 def test_geography_type_serialization() -> None:
     """Test GeographyType JSON serialization."""
-    assert GeographyType().model_dump_json() == '"geography"'
-    assert GeographyType("EPSG:4326").model_dump_json() == "\"geography('EPSG:4326')\""
-    assert GeographyType("EPSG:4326", "planar").model_dump_json() == "\"geography('EPSG:4326', 'planar')\""
+    assert GeographyType().model_dump_json() == '"geography(OGC:CRS84, spherical)"'
+    assert GeographyType("EPSG:4326").model_dump_json() == '"geography(EPSG:4326, spherical)"'
+    assert GeographyType("EPSG:4326", "karney").model_dump_json() == '"geography(EPSG:4326, karney)"'
+    assert GeographyType.model_validate_json(GeographyType().model_dump_json()) == GeographyType()
+    assert GeographyType.model_validate_json(GeographyType("EPSG:4326").model_dump_json()) == GeographyType("EPSG:4326")
+    assert GeographyType.model_validate_json(GeographyType("EPSG:4326", "karney").model_dump_json()) == GeographyType(
+        "EPSG:4326", "karney"
+    )
 
 
 def test_geography_type_deserialization() -> None:
     """Test GeographyType JSON deserialization."""
     assert GeographyType.model_validate_json('"geography"') == GeographyType()
     assert GeographyType.model_validate_json("\"geography('EPSG:4326')\"") == GeographyType("EPSG:4326")
-    assert GeographyType.model_validate_json("\"geography('EPSG:4326', 'planar')\"") == GeographyType("EPSG:4326", "planar")
+    assert GeographyType.model_validate_json("\"geography('EPSG:4326', 'karney')\"") == GeographyType("EPSG:4326", "karney")
     for value in (
         "geography(OGC:CRS84, spherical)",
         " GEOGRAPHY ( OGC:CRS84 , SPHERICAL ) ",
@@ -977,6 +1082,10 @@ def test_geography_type_deserialization() -> None:
         assert GeographyType.model_validate_json(json.dumps(f"geography(EPSG:4326, {algorithm})")) == GeographyType(
             "EPSG:4326", algorithm
         )
+    for raw in (["EPSG:4326", "KARNEY"], {"crs": "EPSG:4326", "algorithm": "Karney"}):
+        geography = GeographyType.model_validate(raw)
+        assert geography == GeographyType("EPSG:4326", "karney")
+        assert str(geography) == "geography(EPSG:4326, karney)"
 
 
 def test_geography_type_deserialization_failure() -> None:
@@ -995,11 +1104,22 @@ def test_geography_type_deserialization_failure() -> None:
             GeographyType.model_validate_json(json.dumps(value))
 
 
+def test_geography_type_deserialization_invalid_algorithm() -> None:
+    for value in ("geography(OGC:CRS84, bogus)", "geography(OGC:CRS84, planar)"):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate_json(json.dumps(value))
+    for raw in (["OGC:CRS84", "bogus"], {"crs": "OGC:CRS84", "algorithm": "planar"}):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate(raw)
+    with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+        GeographyType("OGC:CRS84", "bogus")
+
+
 def test_geography_type_singleton() -> None:
     """Test that GeographyType uses singleton pattern for same parameters."""
     assert id(GeographyType()) == id(GeographyType())
     assert id(GeographyType("EPSG:4326")) == id(GeographyType("EPSG:4326"))
-    assert id(GeographyType("EPSG:4326", "planar")) == id(GeographyType("EPSG:4326", "planar"))
+    assert id(GeographyType("EPSG:4326", "karney")) == id(GeographyType("EPSG:4326", "karney"))
     assert id(GeographyType()) != id(GeographyType("EPSG:4326"))
 
 
@@ -1015,10 +1135,10 @@ def test_nested_field_with_geometry() -> None:
 
 def test_nested_field_with_geography() -> None:
     """Test NestedField with GeographyType."""
-    field = NestedField(1, "location", GeographyType("EPSG:4326", "planar"), required=True)
+    field = NestedField(1, "location", GeographyType("EPSG:4326", "karney"), required=True)
     assert isinstance(field.field_type, GeographyType)
     assert field.field_type.crs == "EPSG:4326"
-    assert field.field_type.algorithm == "planar"
+    assert field.field_type.algorithm == "karney"
 
 
 def test_nested_field_geometry_as_string() -> None:
@@ -1045,10 +1165,33 @@ def test_nested_field_geometry_with_params_as_string() -> None:
 
 def test_nested_field_geography_with_params_as_string() -> None:
     """Test NestedField with parameterized geography type as string."""
-    field = NestedField(1, "location", "geography('EPSG:4326', 'planar')", required=True)
+    field = NestedField(1, "location", "geography('EPSG:4326', 'karney')", required=True)
     assert isinstance(field.field_type, GeographyType)
     assert field.field_type.crs == "EPSG:4326"
-    assert field.field_type.algorithm == "planar"
+    assert field.field_type.algorithm == "karney"
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize(
+    "field_type, default",
+    [
+        (UnknownType(), "a"),
+        (GeometryType(), "POINT (30 10)"),
+        (GeometryType("EPSG:4326"), b"\x01\x01"),
+        (GeographyType(), "POINT (30 10)"),
+        (GeographyType("EPSG:4326", "karney"), b"\x01\x01"),
+    ],
+    ids=str,
+)
+def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes, key: str) -> None:
+    error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
+    # Both as constructed in Python and as loaded from JSON, where the type is a string
+    for type_value in (field_type, str(field_type)):
+        field = {"id": 1, "name": "field", "type": type_value, "required": False}
+        with pytest.raises(ValueError, match=error):
+            NestedField.model_validate({**field, key: default})
+
+        assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
 
 
 def test_decimal_precision_validation() -> None:

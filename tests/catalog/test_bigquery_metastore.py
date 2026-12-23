@@ -104,9 +104,20 @@ def test_drop_table_with_database_location(
     # Expect that the table no longer exists.
     try:
         test_catalog.load_table(identifier)
-        raise AssertionError()
+        raise AssertionError
     except NoSuchTableError:
         assert True
+
+
+def test_drop_table_that_does_not_exist(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_table.side_effect = NotFound("Not found: Table")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchTableError, match=f"^Table does not exist: {gcp_dataset_name}.{table_name}$"):
+        catalog.drop_table((gcp_dataset_name, table_name))
 
 
 def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
@@ -204,3 +215,18 @@ def test_load_namespace_properties_rejects_multipart_namespace(mocker: MockFixtu
         catalog.load_namespace_properties(("dataset", "table"))
 
     client_mock.get_dataset.assert_not_called()
+
+
+def test_both_credential_properties_error_names_the_real_keys(mocker: MockFixture) -> None:
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=MagicMock())
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    properties = {
+        "gcp.bigquery.project-id": "my-project",
+        "gcp.bigquery.credential-file": "/path/to/service-account.json",
+        "gcp.bigquery.credentials-info": '{"type": "service_account"}',
+    }
+
+    with pytest.raises(ValueError) as exc_info:
+        BigQueryMetastoreCatalog("test_catalog", **properties)
+
+    assert str(exc_info.value) == "Cannot specify both `gcp.bigquery.credential-file` and `gcp.bigquery.credentials-info`"

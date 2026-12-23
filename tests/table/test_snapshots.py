@@ -15,8 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name,eval-used
+import gc
 import re
 import uuid
+import weakref
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
@@ -27,6 +29,7 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.expressions import AlwaysFalse
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -85,6 +88,12 @@ def test_serialize_summary() -> None:
     assert Summary(Operation.APPEND).model_dump_json() == """{"operation":"append"}"""
 
 
+def test_summary_set_operation() -> None:
+    summary = Summary(Operation.APPEND)
+    summary["operation"] = "delete"
+    assert summary.operation == Operation.DELETE
+
+
 def test_serialize_summary_with_properties() -> None:
     summary = Summary(Operation.APPEND, property="yes")
     assert summary.model_dump_json() == """{"operation":"append","property":"yes"}"""
@@ -131,6 +140,16 @@ def test_deserialize_summary_with_properties() -> None:
     summary = Summary.model_validate_json("""{"operation": "append", "property": "yes"}""")
     assert summary.operation == Operation.APPEND
     assert summary.additional_properties == {"property": "yes"}
+
+
+def test_summary_as_mapping() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3", "total-records": "3"})
+    assert list(summary) == ["operation", "added-records", "total-records"]
+    assert list(summary.keys()) == ["operation", "added-records", "total-records"]
+    assert dict(summary) == {"operation": Operation.APPEND, "added-records": "3", "total-records": "3"}
+    assert "added-records" in summary
+    assert "operation" in summary
+    assert "deleted-records" not in summary
 
 
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
@@ -425,6 +444,33 @@ def test_merge_snapshot_summaries_empty() -> None:
             "total-equality-deletes": "0",
         },
     )
+
+
+def test_merge_snapshot_summaries_empty_previous_summary_writes_no_totals() -> None:
+    # A previous snapshot without a summary has no totals to build on (Java emits no total-* keys either)
+    actual = update_snapshot_summaries(
+        Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"}),
+        previous_summary={},
+    )
+    assert actual == Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"})
+
+
+def test_append_to_snapshot_without_summary_writes_no_totals(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    tbl = catalog.create_table("default.no_summary_parent", schema)
+    data = pa.table({"x": pa.array([1, 2, 3], pa.int32())}, schema=pa.schema([pa.field("x", pa.int32())]))
+    tbl.append(data)
+    assert tbl.current_snapshot().summary["total-records"] == "3"  # type: ignore
+
+    # The summary is optional in v1, so the parent snapshot may not have one
+    parent = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [parent]})
+    tbl.append(data)
+
+    summary = tbl.current_snapshot().summary  # type: ignore
+    assert summary["added-records"] == "3"  # type: ignore
+    assert not any(key.startswith("total-") for key in summary.additional_properties)  # type: ignore
 
 
 def test_merge_snapshot_summaries_new_summary() -> None:
@@ -779,6 +825,26 @@ def test_append_snapshot_producer_uses_fast_append_when_manifest_merge_disabled(
     assert type(append) is _FastAppendFiles
 
 
+def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(table_v2: Table) -> None:
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        producer = table_v2.transaction().update_snapshot().overwrite()
+        spec_id = table_v2.spec().spec_id
+        partition_filters = producer.partition_filters
+        assert partition_filters[spec_id] is AlwaysFalse()
+        producer._build_manifest_evaluator(spec_id)
+        producer_ref = weakref.ref(producer)
+
+        del producer
+
+        assert producer_ref() is None
+        assert partition_filters[spec_id] is AlwaysFalse()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
 @pytest.fixture
 def overwrite_table(catalog: Catalog, arrow_table_simple: pa.Table) -> Table:
     catalog.create_namespace("default")
@@ -851,10 +917,9 @@ def test_overwrite_replaces_existing_file(overwrite_table: Table, arrow_table_si
     original_file = next(iter(overwrite_table.scan().plan_files())).file
     replacement = _write_data_file(overwrite_table, arrow_table_simple.slice(0, 1))
 
-    with overwrite_table.transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(original_file)
-            overwrite.append_data_file(replacement)
+    with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(original_file)
+        overwrite.append_data_file(replacement)
 
     assert overwrite_table.scan().to_arrow()["foo"].to_pylist() == ["a"]
     assert _total_data_file_count(overwrite_table) == 1
@@ -865,19 +930,20 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     stale_rows = overwrite_table.scan().to_arrow()
 
     # Delete the file before the replacement transaction begins
-    with catalog.load_table(overwrite_table.name()).transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(stale_file)
+    with catalog.load_table(overwrite_table.name()).transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(stale_file)
 
     current = catalog.load_table(overwrite_table.name())
     replacement = _write_data_file(current, stale_rows)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with current.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
-                overwrite.append_data_file(replacement)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        current.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)
+        overwrite.append_data_file(replacement)
 
     metadata_path = Path(urlparse(current.location()).path) / "metadata"
     assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
@@ -894,7 +960,9 @@ def test_overwrite_rejects_explicit_delete_without_parent_snapshot(
     empty = catalog.create_table("default.empty", arrow_table_simple.schema)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with empty.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        empty.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)

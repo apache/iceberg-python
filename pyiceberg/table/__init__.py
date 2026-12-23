@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -194,6 +194,9 @@ class TableProperties:
     WRITE_AVRO_COMPRESSION = "write.avro.compression-codec"
     WRITE_AVRO_COMPRESSION_DEFAULT = "gzip"
 
+    MANIFEST_COMPRESSION = "write.manifest.compression-codec"
+    MANIFEST_COMPRESSION_DEFAULT = "gzip"
+
     DEFAULT_WRITE_METRICS_MODE = "write.metadata.metrics.default"
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
@@ -261,6 +264,9 @@ class TableProperties:
     METADATA_DELETE_AFTER_COMMIT_ENABLED = "write.metadata.delete-after-commit.enabled"
     METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT = False
 
+    GC_ENABLED = "gc.enabled"
+    GC_ENABLED_DEFAULT = True
+
     MAX_SNAPSHOT_AGE_MS = "history.expire.max-snapshot-age-ms"
     MAX_SNAPSHOT_AGE_MS_DEFAULT = 5 * 24 * 60 * 60 * 1000  # 5 days
 
@@ -310,7 +316,7 @@ class Transaction:
             return self._table.metadata
         return update_table_metadata(self._table.metadata, self._updates)
 
-    def __enter__(self) -> Transaction:
+    def __enter__(self) -> Self:
         """Start a transaction to update the table."""
         return self
 
@@ -347,7 +353,7 @@ class Transaction:
         existing_requirements = {_requirement_key(requirement) for requirement in self._requirements}
         for new_requirement in requirements:
             if _requirement_key(new_requirement) not in existing_requirements:
-                self._requirements = self._requirements + (new_requirement,)
+                self._requirements = (*self._requirements, new_requirement)
 
         return self
 
@@ -840,8 +846,6 @@ class Transaction:
             case_sensitive: A bool determine if the provided `delete_filter` is case-sensitive
             branch: Branch Reference to run the delete operation
         """
-        from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
-
         if (
             self.table_metadata.properties.get(TableProperties.DELETE_MODE, TableProperties.DELETE_MODE_DEFAULT)
             == TableProperties.DELETE_MODE_MERGE_ON_READ
@@ -858,6 +862,8 @@ class Transaction:
 
         # Check if there are any files that require an actual rewrite of a data file
         if delete_snapshot.rewrites_needed is True:
+            from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
+
             bound_delete_filter = bind(self.table_metadata.schema(), delete_filter, case_sensitive)
             preserve_row_filter = _expression_to_complementary_pyarrow(bound_delete_filter, self.table_metadata.schema())
 
@@ -976,7 +982,8 @@ class Transaction:
             An UpsertResult class (contains details of rows updated and inserted)
         """
         try:
-            import pyarrow as pa  # noqa: F401
+            import pyarrow as pa
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -994,6 +1001,13 @@ class Transaction:
 
         if len(join_cols) == 0:
             raise ValueError("Join columns could not be found, please set identifier-field-ids or pass in explicitly.")
+
+        if not case_sensitive:
+            # The join columns select columns of the dataframe, which carry the names of the table schema
+            schema = self.table_metadata.schema()
+            join_cols = [
+                schema.find_column_name(schema.find_field(col, case_sensitive=False).field_id) or col for col in join_cols
+            ]
 
         if not when_matched_update_all and not when_not_matched_insert_all:
             raise ValueError("no upsert options selected...exiting")
@@ -1055,7 +1069,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1130,7 +1145,7 @@ class Transaction:
 
         if self.table_metadata.name_mapping() is None:
             self.set_properties(
-                **{TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
+                {TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
             )
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
             if check_duplicate_files:
@@ -1226,28 +1241,26 @@ class Transaction:
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
-                    properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-                ),
+                property_as_int(properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT),
             )
             # All retry properties are clamped to non-negative values: a negative wait
             # would raise ValueError from time.sleep mid-retry and mask the original
             # CommitFailedException.
             min_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MIN_RETRY_WAIT_MS, TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             max_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MAX_RETRY_WAIT_MS, TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             total_timeout_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT
                 ),
             )
@@ -2092,7 +2105,7 @@ class Table:
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Table class."""
         return (
             self.name() == other.name() and self.metadata == other.metadata and self.metadata_location == other.metadata_location
@@ -2107,8 +2120,7 @@ class Table:
         partition_str = f"partition by: [{', '.join(field.name for field in self.spec().fields if self.spec())}]"
         sort_order_str = f"sort order: [{', '.join(str(field) for field in self.sort_order().fields if self.sort_order())}]"
         snapshot_str = f"snapshot: {str(self.current_snapshot()) if self.current_snapshot() else 'null'}"
-        result_str = f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
-        return result_str
+        return f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
 
     def to_daft(self) -> daft.DataFrame:
         """Read a Daft DataFrame lazily from this Iceberg table.
@@ -2161,18 +2173,23 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
-        if content.endswith(".metadata.json"):
+        content = lines[0] if lines else ""
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
-        elif content.isnumeric():
-            return f"{metadata_dir}/v{content}.metadata.json"
-        else:
-            return f"{metadata_dir}/{content}.metadata.json"
+        if content.isnumeric():
+            # Like Java's HadoopTableOperations, the version's file may be gzip compressed, possibly with the legacy name
+            candidates = [
+                f"{metadata_dir}/v{content}{suffix}" for suffix in (".metadata.json", ".gz.metadata.json", ".metadata.json.gz")
+            ]
+            return next((candidate for candidate in candidates if io.new_input(candidate).exists()), candidates[0])
+        return f"{metadata_dir}/{content}.metadata.json"
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)
@@ -2240,9 +2257,6 @@ def _parse_row_filter(expr: str | BooleanExpression) -> BooleanExpression:
     return parser.parse(expr) if isinstance(expr, str) else expr
 
 
-A = TypeVar("A", bound="BaseScan", covariant=True)
-
-
 class BaseScan(ABC):
     """A base class for all table scans."""
 
@@ -2272,6 +2286,8 @@ class BaseScan(ABC):
         self.selected_fields = selected_fields
         self.case_sensitive = case_sensitive
         self.options = options
+        if limit is not None and limit < 0:
+            raise ValueError(f"Limit must be non-negative, got: {limit}")
         self.limit = limit
         self.encryption_manager = encryption_manager
 
@@ -2281,7 +2297,7 @@ class BaseScan(ABC):
     @abstractmethod
     def to_arrow(self) -> pa.Table: ...
 
-    def update(self: A, **overrides: Any) -> A:
+    def update(self, **overrides: Any) -> Self:
         """Create a copy of this table scan with updated fields."""
         from inspect import signature
 
@@ -2292,15 +2308,23 @@ class BaseScan(ABC):
 
         return type(self)(**{**kwargs, **overrides})
 
-    def select(self: A, *field_names: str) -> A:
+    def select(self, *field_names: str) -> Self:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        return self.update(selected_fields=tuple(set(self.selected_fields).intersection(set(field_names))))
+        if "*" in field_names:
+            # "*" keeps the current selection under the narrowing semantics of chained select
+            return self.update(selected_fields=self.selected_fields)
 
-    def filter(self: A, expr: str | BooleanExpression) -> A:
+        def key(name: str) -> str:
+            return name if self.case_sensitive else name.lower()
+
+        requested = {key(name) for name in field_names}
+        return self.update(selected_fields=tuple(name for name in dict.fromkeys(self.selected_fields) if key(name) in requested))
+
+    def filter(self, expr: str | BooleanExpression) -> Self:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))
 
-    def with_case_sensitive(self: A, case_sensitive: bool = True) -> A:
+    def with_case_sensitive(self, case_sensitive: bool = True) -> Self:
         return self.update(case_sensitive=case_sensitive)
 
     def to_pandas(self, **kwargs: Any) -> pd.DataFrame:
@@ -2347,9 +2371,6 @@ class BaseScan(ABC):
             result = result.to_frame()
 
         return result
-
-
-S = TypeVar("S", bound="TableScan", covariant=True)
 
 
 class TableScan(BaseScan):
@@ -2412,7 +2433,7 @@ class TableScan(BaseScan):
 
         return project_schema(current_schema, self.selected_fields, self.case_sensitive, self.table_metadata.format_version)
 
-    def use_ref(self: S, name: str) -> S:
+    def use_ref(self, name: str) -> Self:
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
@@ -2615,7 +2636,7 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
                     field.with_type(first_batch.schema.field(field.name).type) if field.name in dict_col_set else field
                     for field in target_schema
                 ],
-                metadata=target_schema.metadata,
+                metadata=cast(dict[bytes | str, bytes | str] | None, target_schema.metadata),
             )
 
     return pa.RecordBatchReader.from_batches(target_schema, batches).cast(target_schema)
@@ -2759,14 +2780,15 @@ class DataScan(TableScan):
         return reader.__arrow_c_stream__(requested_schema)
 
     def count(self) -> int:
-        from pyiceberg.io.pyarrow import ArrowScan
-
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
         # every task is a FileScanTask
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2774,19 +2796,19 @@ class DataScan(TableScan):
                 # Every File has a metadata stat that stores the file record count
                 res += task.file.record_count
             else:
+                from pyiceberg.io.pyarrow import ArrowScan
+
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
-
-
-IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)
+        return res if self.limit is None else min(res, self.limit)
 
 
 class IncrementalAppendScan(BaseScan):
@@ -2853,15 +2875,15 @@ class IncrementalAppendScan(BaseScan):
         self.from_snapshot_inclusive = from_snapshot_inclusive
         self.to_snapshot_id = to_snapshot_id
 
-    def from_snapshot_id_exclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_exclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (exclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=False)
 
-    def from_snapshot_id_inclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_inclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (inclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=True)
 
-    def to_snapshot_id_inclusive(self: IAS, to_snapshot_id: int) -> IAS:
+    def to_snapshot_id_inclusive(self, to_snapshot_id: int) -> Self:
         """Return a copy of this scan that ends (inclusively) at the given snapshot ID."""
         return self.update(to_snapshot_id=to_snapshot_id)
 

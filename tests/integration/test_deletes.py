@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from collections.abc import Generator
 from datetime import datetime
 
@@ -41,7 +42,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
         spark.sql(sql)
 
 
-@pytest.fixture()
+@pytest.fixture
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
     identifier = "default.__test_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])
@@ -503,10 +504,8 @@ def test_delete_no_match(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_no_match"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -533,10 +532,8 @@ def test_delete_overwrite(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -575,10 +572,8 @@ def test_delete_truncate(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -607,10 +602,8 @@ def test_delete_overwrite_table_with_null(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite_with_null"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -650,10 +643,8 @@ def test_delete_overwrite_table_with_nan(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite_with_nan"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -710,10 +701,8 @@ def test_delete_after_partition_evolution_from_unpartitioned(session_catalog: Re
         names=["idx"],
     )
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier,
@@ -759,10 +748,8 @@ def test_delete_after_partition_evolution_from_partitioned(session_catalog: Rest
         names=["idx", "ts"],
     )
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier,
@@ -930,10 +917,8 @@ def test_delete_on_empty_table(spark: SparkSession, session_catalog: RestCatalog
 @pytest.mark.integration
 def test_manifest_entry_after_deletes(session_catalog: RestCatalog) -> None:
     identifier = "default.test_manifest_entry_after_deletes"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     schema = pa.schema(
         [
@@ -982,10 +967,8 @@ def test_manifest_entry_after_deletes(session_catalog: RestCatalog) -> None:
 @pytest.mark.integration
 def test_manifest_entry_snapshot_id_after_partial_deletes(session_catalog: RestCatalog) -> None:
     identifier = "default.test_manifest_entry_snapshot_id_after_partial_deletes"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     schema = pa.schema(
         [

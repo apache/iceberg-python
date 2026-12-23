@@ -18,12 +18,21 @@
 from collections.abc import Mapping
 from typing import (
     Any,
+    overload,
 )
 
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 
 HEADER_PREFIX = "header."
+
+
+@overload
+def property_as_int(properties: Mapping[str, Any], property_name: str, default: int) -> int: ...
+
+
+@overload
+def property_as_int(properties: Mapping[str, Any], property_name: str, default: int | None = None) -> int | None: ...
 
 
 def property_as_int(
@@ -38,6 +47,14 @@ def property_as_int(
             raise ValueError(f"Could not parse table property {property_name} to an integer: {value}") from e
     else:
         return default
+
+
+@overload
+def property_as_float(properties: Mapping[str, Any], property_name: str, default: float) -> float: ...
+
+
+@overload
+def property_as_float(properties: Mapping[str, Any], property_name: str, default: float | None = None) -> float | None: ...
 
 
 def property_as_float(
