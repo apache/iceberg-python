@@ -23,11 +23,17 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum, StrEnum
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     TypedDict,
     cast,
 )
@@ -38,6 +44,8 @@ from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
+from urllib3.connectionpool import ConnectionPool
+from urllib3.exceptions import MaxRetryError, ResponseError
 from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
@@ -157,6 +165,7 @@ from pyiceberg.view.metadata import ViewMetadata, ViewVersion
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from urllib3.response import BaseHTTPResponse
 
 logger = logging.getLogger(__name__)
 
@@ -559,6 +568,89 @@ class ListViewsResponse(IcebergBaseModel):
 _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 
+_TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryContext:
+    idempotency_key_deadline: float | None = None
+
+    @classmethod
+    def for_request(
+        cls,
+        request: PreparedRequest,
+        idempotency_key_lifetime: timedelta | None,
+    ) -> _RetryContext | None:
+        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
+            return None
+        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+
+
+# Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
+_RETRY_CONTEXT: ContextVar[_RetryContext | None] = ContextVar("_RETRY_CONTEXT", default=None)
+
+
+@contextmanager
+def _retry_context(ctx: _RetryContext | None) -> Generator[None, None, None]:
+    token = _RETRY_CONTEXT.set(ctx)
+    try:
+        yield
+    finally:
+        _RETRY_CONTEXT.reset(token)
+
+
+def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
+    """Parse the ISO-8601 `idempotency-key-lifetime` advertised by the server.
+
+    Returns None (no bound) when the value is missing or malformed, following the Java client.
+    A zero or negative lifetime is returned as zero, which disables retries of keyed requests.
+    """
+    if lifetime is None:
+        return None
+    try:
+        parsed = _TIMEDELTA_ADAPTER.validate_python(lifetime)
+    except ValueError:
+        logger.warning("Ignoring malformed idempotency-key lifetime: %s", lifetime)
+        return None
+    return max(parsed, timedelta(0))
+
+
+class _IdempotencyKeyLifetimeRetry(Retry):
+    """Retry that declines to retry a keyed request once the next attempt would outlive the key.
+
+    The REST spec says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since
+    the server may have forgotten the key and apply the mutation again. Mirrors the Java client's
+    `ExponentialHttpRequestRetryStrategy`: a retry is declined when the time since the first attempt
+    plus the next sleep reaches the lifetime.
+    """
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: ConnectionPool | None = None,
+        _stacktrace: TracebackType | None = None,
+    ) -> Self:
+        new_retry = super().increment(method, url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace)
+        ctx = _RETRY_CONTEXT.get()
+        deadline = ctx.idempotency_key_deadline if ctx is not None else None
+        if deadline is not None and time.monotonic() + new_retry._max_sleep(response) >= deadline:
+            # Same as running out of retries: urllib3 returns the last response (raise_on_status=False)
+            # so `_handle_non_200_response` raises the typed error, or re-raises the connection error.
+            reason = error or ResponseError(f"next retry would exceed the {IDEMPOTENCY_KEY_HEADER} lifetime")
+            raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
+        return new_retry
+
+    def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
+        """Upper bound of what `Retry.sleep` will wait before the next attempt."""
+        if self.respect_retry_after_header and response is not None and (retry_after := self.get_retry_after(response)):
+            return retry_after
+        # No jitter is configured, so this is exactly what the next backoff will be.
+        return self.get_backoff_time()
+
+
 class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     """HTTPAdapter that applies a default per-request timeout.
 
@@ -567,36 +659,49 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     The adapter applies `self._timeout` whenever a per-call timeout is not set.
     """
 
-    def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
+    # HTTPAdapter pickles only the attributes listed in `__attrs__`.
+    __attrs__ = [*HTTPAdapter.__attrs__, "_timeout", "_idempotency_key_lifetime"]  # noqa: RUF012
+
+    def __init__(
+        self,
+        timeout: float | None = None,
+        max_retries: Retry | int = DEFAULT_RETRIES,
+        idempotency_key_lifetime: timedelta | None = None,
+    ) -> None:
         self._timeout = timeout
+        self._idempotency_key_lifetime = idempotency_key_lifetime
         super().__init__(max_retries=max_retries)
 
     def send(
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float | None, float | None] = None,
+        timeout: float | tuple[float | None, float | None] | None = None,
         verify: bool | str = True,
-        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(
-            request,
-            stream=stream,
-            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
-            verify=verify,
-            cert=cast(str | tuple[str, str] | None, cert),
-            proxies=cast(dict[str, str] | None, proxies),
-        )
+        with _retry_context(_RetryContext.for_request(request, self._idempotency_key_lifetime)):
+            return super().send(
+                request,
+                stream=stream,
+                timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+                verify=verify,
+                cert=cast(str | tuple[str, str] | None, cert),
+                proxies=cast(dict[str, str] | None, proxies),
+            )
 
 
-def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
+def _create_connection_adapter(
+    properties: Properties, retry_post: bool = False, idempotency_key_lifetime: timedelta | None = None
+) -> _RetryTimeoutHTTPAdapter | None:
     """Build a connection adapter from the optional `rest.client.*` properties.
 
     Returns None when no connection properties are supplied, leaving the default
     Session behavior unchanged. POST requests are retried only when `retry_post` is set.
+    Retries of requests carrying an Idempotency-Key stop before `idempotency_key_lifetime` elapses.
     Raises ValueError on invalid input.
     """
     connection_timeout_ms = property_as_int(properties, REST_CLIENT_CONNECTION_TIMEOUT_MS)
@@ -619,14 +724,15 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
         return None
 
     # requests uses a single timeout and cannot split connect vs socket, so follow the Java client
-    # and sum the two (milliseconds), flooring to whole seconds.
+    # and sum the two (milliseconds), converted to fractional seconds.
     timeout: float | None = None
     if connection_timeout_ms is not None or socket_timeout_ms is not None:
-        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) // 1000
+        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) / 1000
 
     return _RetryTimeoutHTTPAdapter(
         timeout=timeout,
-        max_retries=Retry(
+        idempotency_key_lifetime=idempotency_key_lifetime,
+        max_retries=_IdempotencyKeyLifetimeRetry(
             # `retries` and `backoff_factor` fall back to a no-op Retry when unset, so a user can
             # configure only one without having to specify the rest of the policy.
             total=retries if retries is not None else DEFAULT_RETRIES,
@@ -642,6 +748,17 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
     )
 
 
+def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
+    """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
+    if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
+        session.verify = ssl_ca_bundle
+    if ssl_client := ssl_config.get(CLIENT):
+        if all(k in ssl_client for k in (CERT, KEY)):
+            session.cert = (ssl_client[CERT], ssl_client[KEY])
+        elif ssl_client_cert := ssl_client.get(CERT):
+            session.cert = ssl_client_cert
+
+
 class RestCatalog(Catalog):
     uri: str
     _session: Session
@@ -649,6 +766,7 @@ class RestCatalog(Catalog):
     _supported_endpoints: set[Endpoint]
     _namespace_separator: str
     _idempotency_enabled: bool = False
+    _idempotency_key_lifetime: timedelta | None = None
 
     def __init__(self, name: str, **properties: str):
         """Rest Catalog.
@@ -671,7 +789,11 @@ class RestCatalog(Catalog):
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
-        if (connection_adapter := _create_connection_adapter(self.properties, self._idempotency_enabled)) is not None:
+        if (
+            connection_adapter := _create_connection_adapter(
+                self.properties, self._idempotency_enabled, self._idempotency_key_lifetime
+            )
+        ) is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
 
@@ -680,13 +802,7 @@ class RestCatalog(Catalog):
 
         # Sets the client side and server side SSL cert verification, if provided as properties.
         if ssl_config := self.properties.get(SSL):
-            if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-                session.verify = ssl_ca_bundle
-            if ssl_client := ssl_config.get(CLIENT):
-                if all(k in ssl_client for k in (CERT, KEY)):
-                    session.cert = (ssl_client[CERT], ssl_client[KEY])
-                elif ssl_client_cert := ssl_client.get(CERT):
-                    session.cert = ssl_client_cert
+            _apply_ssl_config(session, ssl_config)
 
         if auth_config := self.properties.get(AUTH):
             auth_type = auth_config.get("type")
@@ -731,9 +847,8 @@ class RestCatalog(Catalog):
 
         best_match: StorageCredential | None = None
         for cred in storage_credentials:
-            if location.startswith(cred.prefix):
-                if best_match is None or len(cred.prefix) > len(best_match.prefix):
-                    best_match = cred
+            if location.startswith(cred.prefix) and (best_match is None or len(cred.prefix) > len(best_match.prefix)):
+                best_match = cred
 
         return best_match.config if best_match else {}
 
@@ -942,19 +1057,21 @@ class RestCatalog(Catalog):
         self, identifier: str | Identifier, response: PlanCompleted, fallback_residual: BooleanExpression
     ) -> list[FileScanTask]:
         """Expand a completed plan response into FileScanTask objects, including pagination."""
-        tasks: list[FileScanTask] = []
-
         # Collect tasks from initial response
-        for task in response.file_scan_tasks:
-            tasks.append(FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual))
+        tasks: list[FileScanTask] = [
+            FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual)
+            for task in response.file_scan_tasks
+        ]
 
         # Fetch and collect from additional batches
         pending_tasks = deque(response.plan_tasks)
         while pending_tasks:
             plan_task = pending_tasks.popleft()
             batch = self._fetch_scan_tasks(identifier, plan_task)
-            for task in batch.file_scan_tasks:
-                tasks.append(FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual))
+            tasks.extend(
+                FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual)
+                for task in batch.file_scan_tasks
+            )
             pending_tasks.extend(batch.plan_tasks)
 
         return tasks
@@ -1167,6 +1284,7 @@ class RestCatalog(Catalog):
         self.uri = config[URI]
 
         self._idempotency_enabled = config_response.idempotency_key_lifetime is not None
+        self._idempotency_key_lifetime = _parse_idempotency_key_lifetime(config_response.idempotency_key_lifetime)
 
         # Determine supported endpoints
         endpoints = config_response.endpoints

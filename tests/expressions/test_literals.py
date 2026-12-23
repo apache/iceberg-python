@@ -424,11 +424,11 @@ def test_string_to_timestamp_literal() -> None:
     # Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
     timestamp_str = literal("2017-08-18T14:21")
     timestamp = timestamp_str.to(TimestampType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
     timestamp_str = literal("2017-08-18T14:21+00:00")
     timestamp = timestamp_str.to(TimestamptzType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
 
 def test_timestamp_with_zone_without_zone_in_literal() -> None:
@@ -586,7 +586,7 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)
+    assert abs(decimal_lit.value.as_tuple().exponent) == 3
     assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 
@@ -646,7 +646,7 @@ def test_python_date_conversion() -> None:
         (literal(3400000000), LongType()),
         (literal(34.11), FloatType()),
         (literal(3.5028235e38), DoubleType()),
-        (literal(Decimal(34.55).quantize(Decimal("0.01"))), DecimalType(9, 2)),
+        (literal(Decimal("34.55").quantize(Decimal("0.01"))), DecimalType(9, 2)),
         (literal("2017-08-18"), DateType()),
         (literal("14:21:01.919"), TimeType()),
         (literal("2017-08-18T14:21:01.919"), TimestampType()),
@@ -1096,6 +1096,13 @@ def test_string_to_integer_large_scientific_notation_above_max() -> None:
 
 def test_string_to_long_large_scientific_notation_above_max() -> None:
     assert isinstance(literal("1e1000000").to(LongType()), LongAboveMax)
+
+
+def test_decimal_large_exponent_out_of_range() -> None:
+    assert isinstance(literal(Decimal("1E+1000000")).to(IntegerType()), IntAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(IntegerType()), IntBelowMin)
+    assert isinstance(literal(Decimal("1E+1000000")).to(LongType()), LongAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(LongType()), LongBelowMin)
 
 
 def test_decimal_to_long_above_max() -> None:

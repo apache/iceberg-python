@@ -16,6 +16,7 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 
+import contextlib
 import multiprocessing
 import os
 import re
@@ -126,9 +127,8 @@ ARROW_TABLE_UPDATED = pa.Table.from_pylist(
 
 def _write_parquet(io: FileIO, file_path: str, arrow_schema: pa.Schema, arrow_table: pa.Table) -> None:
     fo = io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=arrow_schema) as writer:
-            writer.write_table(arrow_table)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=arrow_schema) as writer:
+        writer.write_table(arrow_table)
 
 
 def _create_table(
@@ -138,10 +138,8 @@ def _create_table(
     partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
     schema: Schema = TABLE_SCHEMA,
 ) -> Table:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     return session_catalog.create_table(
         identifier=identifier,
@@ -166,9 +164,8 @@ def test_add_files_to_unpartitioned_table(spark: SparkSession, session_catalog: 
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -207,13 +204,12 @@ def test_add_files_to_unpartitioned_table_raises_file_not_found(
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     with pytest.raises(FileNotFoundError):
-        tbl.add_files(file_paths=file_paths + ["s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
+        tbl.add_files(file_paths=[*file_paths, "s3://warehouse/default/unpartitioned_raises_not_found/unknown.parquet"])
 
 
 @pytest.mark.integration
@@ -227,9 +223,8 @@ def test_add_files_to_unpartitioned_table_with_field_ids(
     # write parquet files with field IDs matching the table schema
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA_WITH_IDS) as writer:
-                writer.write_table(ARROW_TABLE_WITH_IDS)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA_WITH_IDS) as writer:
+            writer.write_table(ARROW_TABLE_WITH_IDS)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -290,9 +285,8 @@ def test_add_files_parallelized(spark: SparkSession, session_catalog: Catalog, f
         # write parquet files
         for file_path in file_paths:
             fo = tbl.io.new_output(file_path)
-            with fo.create(overwrite=True) as fos:
-                with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                    writer.write_table(ARROW_TABLE)
+            with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+                writer.write_table(ARROW_TABLE)
 
         tbl.add_files(file_paths=file_paths)
 
@@ -317,9 +311,8 @@ def test_add_files_to_unpartitioned_table_with_schema_updates(
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -334,9 +327,8 @@ def test_add_files_to_unpartitioned_table_with_schema_updates(
     file_path = f"s3://warehouse/default/unpartitioned_schema_updates/v{format_version}/test-6.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=ARROW_SCHEMA_UPDATED) as writer:
-            writer.write_table(ARROW_TABLE_UPDATED)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA_UPDATED) as writer:
+        writer.write_table(ARROW_TABLE_UPDATED)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=[file_path])
@@ -381,21 +373,20 @@ def test_add_files_to_partitioned_table(spark: SparkSession, session_catalog: Ca
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(
-                    pa.Table.from_pylist(
-                        [
-                            {
-                                "foo": True,
-                                "bar": "bar_string",
-                                "baz": 123,
-                                "qux": next(date_iter),
-                            }
-                        ],
-                        schema=ARROW_SCHEMA,
-                    )
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(
+                pa.Table.from_pylist(
+                    [
+                        {
+                            "foo": True,
+                            "bar": "bar_string",
+                            "baz": 123,
+                            "qux": next(date_iter),
+                        }
+                    ],
+                    schema=ARROW_SCHEMA,
                 )
+            )
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -451,21 +442,20 @@ def test_add_files_to_bucket_partitioned_table_fails(spark: SparkSession, sessio
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(
-                    pa.Table.from_pylist(
-                        [
-                            {
-                                "foo": True,
-                                "bar": "bar_string",
-                                "baz": next(int_iter),
-                                "qux": date(2024, 3, 7),
-                            }
-                        ],
-                        schema=ARROW_SCHEMA,
-                    )
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(
+                pa.Table.from_pylist(
+                    [
+                        {
+                            "foo": True,
+                            "bar": "bar_string",
+                            "baz": next(int_iter),
+                            "qux": date(2024, 3, 7),
+                        }
+                    ],
+                    schema=ARROW_SCHEMA,
                 )
+            )
 
     # add the parquet files as data files
     with pytest.raises(ValueError) as exc_info:
@@ -493,27 +483,26 @@ def test_add_files_to_partitioned_table_fails_with_lower_and_upper_mismatch(
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(
-                    pa.Table.from_pylist(
-                        [
-                            {
-                                "foo": True,
-                                "bar": "bar_string",
-                                "baz": 123,
-                                "qux": date(2024, 3, 7),
-                            },
-                            {
-                                "foo": True,
-                                "bar": "bar_string",
-                                "baz": 124,
-                                "qux": date(2024, 3, 7),
-                            },
-                        ],
-                        schema=ARROW_SCHEMA,
-                    )
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(
+                pa.Table.from_pylist(
+                    [
+                        {
+                            "foo": True,
+                            "bar": "bar_string",
+                            "baz": 123,
+                            "qux": date(2024, 3, 7),
+                        },
+                        {
+                            "foo": True,
+                            "bar": "bar_string",
+                            "baz": 124,
+                            "qux": date(2024, 3, 7),
+                        },
+                    ],
+                    schema=ARROW_SCHEMA,
                 )
+            )
 
     # add the parquet files as data files
     with pytest.raises(ValueError) as exc_info:
@@ -533,9 +522,8 @@ def test_add_files_snapshot_properties(spark: SparkSession, session_catalog: Cat
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths, snapshot_properties={"snapshot_prop_a": "test_prop_a"})
@@ -565,27 +553,26 @@ def test_add_files_fails_on_schema_mismatch(spark: SparkSession, session_catalog
     file_path = f"s3://warehouse/default/table_schema_mismatch_fails/v{format_version}/test.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
-            writer.write_table(
-                pa.Table.from_pylist(
-                    [
-                        {
-                            "foo": True,
-                            "bar": "bar_string",
-                            "baz": "123",
-                            "qux": date(2024, 3, 7),
-                        },
-                        {
-                            "foo": True,
-                            "bar": "bar_string",
-                            "baz": "124",
-                            "qux": date(2024, 3, 7),
-                        },
-                    ],
-                    schema=wrong_schema,
-                )
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=wrong_schema) as writer:
+        writer.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "foo": True,
+                        "bar": "bar_string",
+                        "baz": "123",
+                        "qux": date(2024, 3, 7),
+                    },
+                    {
+                        "foo": True,
+                        "bar": "bar_string",
+                        "baz": "124",
+                        "qux": date(2024, 3, 7),
+                    },
+                ],
+                schema=wrong_schema,
             )
+        )
 
     expected = """Mismatch in fields:
 ┏━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -624,27 +611,26 @@ def test_add_files_with_field_ids_fails_on_schema_mismatch(
     file_path = f"s3://warehouse/default/table_with_field_ids_schema_mismatch_fails/v{format_version}/test.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=wrong_schema) as writer:
-            writer.write_table(
-                pa.Table.from_pylist(
-                    [
-                        {
-                            "qux_": date(2024, 3, 7),
-                            "baz_": "123",
-                            "bar_": "bar_string",
-                            "foo_": True,
-                        },
-                        {
-                            "qux_": date(2024, 3, 7),
-                            "baz_": "124",
-                            "bar_": "bar_string",
-                            "foo_": True,
-                        },
-                    ],
-                    schema=wrong_schema,
-                )
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=wrong_schema) as writer:
+        writer.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "qux_": date(2024, 3, 7),
+                        "baz_": "123",
+                        "bar_": "bar_string",
+                        "foo_": True,
+                    },
+                    {
+                        "qux_": date(2024, 3, 7),
+                        "baz_": "124",
+                        "bar_": "bar_string",
+                        "foo_": True,
+                    },
+                ],
+                schema=wrong_schema,
             )
+        )
 
     expected = """Mismatch in fields:
 ┏━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -741,9 +727,8 @@ def test_add_files_with_timestamp_tz_ns_fails(session_catalog: Catalog, format_v
     file_path = f"s3://warehouse/default/test_timestamp_tz/v{format_version}/test.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=nanoseconds_schema) as writer:
-            writer.write_table(arrow_table)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=nanoseconds_schema) as writer:
+        writer.write_table(arrow_table)
 
     # add the parquet files as data files
     with pytest.raises(
@@ -783,9 +768,8 @@ def test_add_file_with_valid_nullability_diff(spark: SparkSession, session_catal
     file_path = f"s3://warehouse/default/test_add_file_with_valid_nullability_diff/v{format_version}/test.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=other_schema) as writer:
-            writer.write_table(arrow_table)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=other_schema) as writer:
+        writer.write_table(arrow_table)
 
     tbl.add_files(file_paths=[file_path])
     # table's long field should cast to be optional on read
@@ -815,9 +799,8 @@ def test_add_files_with_valid_upcast(
     file_path = f"s3://warehouse/default/test_add_files_with_valid_upcast/v{format_version}/test.parquet"
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=pyarrow_schema_with_promoted_types) as writer:
-            writer.write_table(pyarrow_table_with_promoted_types)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=pyarrow_schema_with_promoted_types) as writer:
+        writer.write_table(pyarrow_table_with_promoted_types)
 
     tbl.add_files(file_paths=[file_path], check_duplicate_files=False)
     # table's long field should cast to long on read
@@ -862,9 +845,8 @@ def test_add_files_subset_of_schema(spark: SparkSession, session_catalog: Catalo
 
     # write parquet files
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=arrow_table_without_some_columns.schema) as writer:
-            writer.write_table(arrow_table_without_some_columns)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=arrow_table_without_some_columns.schema) as writer:
+        writer.write_table(arrow_table_without_some_columns)
 
     tbl.add_files(file_paths=[file_path])
     written_arrow_table = tbl.scan().to_arrow()
@@ -915,9 +897,8 @@ def test_add_files_that_referenced_by_current_snapshot(
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -940,9 +921,8 @@ def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_file
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -971,9 +951,8 @@ def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_file
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
@@ -1003,9 +982,8 @@ def test_add_files_hour_transform(session_catalog: Catalog) -> None:
     )
 
     fo = tbl.io.new_output(file_path)
-    with fo.create(overwrite=True) as fos:
-        with pq.ParquetWriter(fos, schema=schema_arrow) as writer:
-            writer.write_table(arrow_table)
+    with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=schema_arrow) as writer:
+        writer.write_table(arrow_table)
 
     tbl.add_files(file_paths=[file_path])
 
@@ -1030,14 +1008,13 @@ def test_add_files_infers_partition_from_hive_style_path(
     ]
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=file_schema) as writer:
-                writer.write_table(
-                    pa.Table.from_pylist(
-                        [{"foo": True, "bar": "bar_string", "qux": date(2024, 3, 7)}],
-                        schema=file_schema,
-                    )
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=file_schema) as writer:
+            writer.write_table(
+                pa.Table.from_pylist(
+                    [{"foo": True, "bar": "bar_string", "qux": date(2024, 3, 7)}],
+                    schema=file_schema,
                 )
+            )
 
     tbl.add_files(file_paths=file_paths)
 
@@ -1067,14 +1044,13 @@ def test_add_files_prefers_file_stats_over_hive_style_path(
     files = {f"{base_path}/bar=null/test-0.parquet": None, f"{base_path}/bar=other/test-1.parquet": "bar_string"}
     for file_path, bar in files.items():
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(
-                    pa.Table.from_pylist(
-                        [{"foo": True, "bar": bar, "baz": 123, "qux": date(2024, 3, 7)}],
-                        schema=ARROW_SCHEMA,
-                    )
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(
+                pa.Table.from_pylist(
+                    [{"foo": True, "bar": bar, "baz": 123, "qux": date(2024, 3, 7)}],
+                    schema=ARROW_SCHEMA,
                 )
+            )
 
     tbl.add_files(file_paths=list(files))
 
@@ -1093,9 +1069,8 @@ def test_add_files_to_branch(spark: SparkSession, session_catalog: Catalog, form
     # write parquet files
     for file_path in file_paths:
         fo = tbl.io.new_output(file_path)
-        with fo.create(overwrite=True) as fos:
-            with pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
-                writer.write_table(ARROW_TABLE)
+        with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=ARROW_SCHEMA) as writer:
+            writer.write_table(ARROW_TABLE)
 
     # Dummy write to avoid failures on creating branch in empty table
     tbl.append(ARROW_TABLE)

@@ -77,6 +77,7 @@ from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, Bo
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
+    _is_string_binary_change,
     bind,
     extract_field_ids,
     resolve_missing_columns,
@@ -152,7 +153,7 @@ from pyiceberg.schema import (
     SchemaVisitorPerPrimitiveType,
     SchemaWithPartnerVisitor,
     _check_schema_compatible,
-    _IndexByName,
+    _DuplicateFieldIdError,
     build_position_accessors,
     pre_order_visit,
     promote,
@@ -239,7 +240,7 @@ def _cached_resolve_s3_region(bucket: str) -> str | None:
     try:
         return resolve_s3_region(bucket=bucket)
     except (OSError, TypeError):
-        logger.warning(f"Unable to resolve region for bucket {bucket}")
+        logger.warning("Unable to resolve region for bucket %s", bucket)
         return None
 
 
@@ -464,7 +465,7 @@ class PyArrowFileIO(FileIO):
 
     def _initialize_fs(self, scheme: str, netloc: str | None = None) -> FileSystem:
         """Initialize FileSystem for different scheme."""
-        if scheme in {"oss"}:
+        if scheme == "oss":
             return self._initialize_oss_fs()
 
         elif scheme in {"s3", "s3a", "s3n", "cos", "cosn"}:
@@ -479,7 +480,7 @@ class PyArrowFileIO(FileIO):
         elif scheme in ADLS_SCHEMES:
             return self._initialize_azure_fs(netloc)
 
-        elif scheme in {"file"}:
+        elif scheme == "file":
             return self._initialize_local_fs()
 
         else:
@@ -554,8 +555,10 @@ class PyArrowFileIO(FileIO):
             bucket_region = _cached_resolve_s3_region(bucket=netloc) or provided_region
             if provided_region is not None and bucket_region != provided_region:
                 logger.warning(
-                    f"PyArrow FileIO overriding S3 bucket region for bucket {netloc}: "
-                    f"provided region {provided_region}, actual region {bucket_region}"
+                    "PyArrow FileIO overriding S3 bucket region for bucket %s: provided region %s, actual region %s",
+                    netloc,
+                    provided_region,
+                    bucket_region,
                 )
         else:
             bucket_region = provided_region
@@ -950,6 +953,10 @@ class _ConvertToArrowSchema(SchemaVisitorPerPrimitiveType[Any]):
             raise ValueError(f"Unsupported geography edge interpolation algorithm: {geography_type.algorithm!r}") from e
 
 
+# PyArrow has no comparison kernels for arrow.uuid, so compare the 16 bytes
+_UUID_STORAGE_TYPE = pa.binary(16)
+
+
 def _literal_arrow_type(iceberg_type: IcebergType, values: Iterable[Any]) -> pa.DataType:
     """Return the Arrow type for literals compared with a column of the given type.
 
@@ -959,6 +966,8 @@ def _literal_arrow_type(iceberg_type: IcebergType, values: Iterable[Any]) -> pa.
     if isinstance(iceberg_type, DecimalType):
         digits = [len(value.as_tuple().digits) for value in values if isinstance(value, Decimal)]
         return pa.decimal128(max([iceberg_type.precision, *digits]), iceberg_type.scale)
+    if isinstance(iceberg_type, UUIDType):
+        return _UUID_STORAGE_TYPE
     return visit(iceberg_type, _ConvertToArrowSchema())
 
 
@@ -1022,6 +1031,8 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         """Get the field, cast to the table's type when the file holds a narrower promoted type."""
         field_ref = pc.field(self._get_field_name(term))
         table_type = term.ref().field.field_type
+        if isinstance(table_type, UUIDType):
+            return field_ref.cast(_UUID_STORAGE_TYPE)
         if self._schema is not None:
             try:
                 file_type = self._schema.find_type(term.ref().field.field_id)
@@ -1346,6 +1357,8 @@ def pyarrow_to_schema(
             schema, _ConvertToIceberg(downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version)
         )
     elif name_mapping is not None:
+        # Name mapping discards the file's field IDs, so reject duplicates before they are lost
+        visit_pyarrow(schema, _RejectDuplicateFieldIds())
         schema_without_ids = _pyarrow_to_schema_without_ids(
             schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
         )
@@ -1432,7 +1445,7 @@ def _(obj: pa.DictionaryType, visitor: PyArrowSchemaVisitor[T]) -> T:
     # as an encoding detail, not as a separate type.
     # We will follow this approach in determining the Iceberg Type,
     # as we only support parquet in PyIceberg for now.
-    logger.warning(f"Iceberg does not have a dictionary type. {type(obj)} will be inferred as {obj.value_type} on read.")
+    logger.warning("Iceberg does not have a dictionary type. %s will be inferred as %s on read.", type(obj), obj.value_type)
     return visit_pyarrow(obj.value_type, visitor)
 
 
@@ -1547,6 +1560,67 @@ class _HasIds(PyArrowSchemaVisitor[bool]):
         return True
 
 
+class _RejectDuplicateFieldIds(PyArrowSchemaVisitor[None]):
+    """Reject duplicate explicit field IDs before any name-mapping fallback."""
+
+    def __init__(self) -> None:
+        self._id_to_name: dict[int, str] = {}
+        self._field_names: builtins.list[str] = []
+
+    def before_field(self, field: pa.Field) -> None:
+        self._field_names.append(field.name)
+
+    def after_field(self, field: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_list_element(self, element: pa.Field) -> None:
+        self._field_names.append(element.name)
+
+    def after_list_element(self, element: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_map_key(self, key: pa.Field) -> None:
+        self._field_names.append(key.name)
+
+    def after_map_key(self, key: pa.Field) -> None:
+        self._field_names.pop()
+
+    def before_map_value(self, value: pa.Field) -> None:
+        self._field_names.append(value.name)
+
+    def after_map_value(self, value: pa.Field) -> None:
+        self._field_names.pop()
+
+    def schema(self, schema: pa.Schema, struct_result: None) -> None:
+        return None
+
+    def struct(self, struct: pa.StructType, field_results: builtins.list[None]) -> None:
+        return None
+
+    def field(self, field: pa.Field, field_result: None) -> None:
+        self._check(field)
+
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: None) -> None:
+        self._check(list_type.value_field)
+
+    def map(self, map_type: pa.MapType, key_result: None, value_result: None) -> None:
+        self._check(map_type.key_field)
+        self._check(map_type.item_field)
+
+    def primitive(self, primitive: pa.DataType) -> None:
+        return None
+
+    def _check(self, field: pa.Field) -> None:
+        field_id = _get_field_id(field)
+        # Field ID -1 marks fields that have not been assigned an ID yet, so it can repeat.
+        if field_id is None or field_id == -1:
+            return
+        full_name = ".".join([*self._field_names, field.name])
+        if field_id in self._id_to_name:
+            raise _DuplicateFieldIdError(field_id, self._id_to_name[field_id], full_name)
+        self._id_to_name[field_id] = full_name
+
+
 def _geoarrow_crs_to_iceberg(crs: object) -> str:
     """Convert GeoArrow CRS metadata to a compact Iceberg CRS identifier."""
     # Missing CRS has a specific meaning in GeoArrow that aligns with a
@@ -1599,7 +1673,7 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
 
     def __init__(
         self, downcast_ns_timestamp_to_us: bool = False, format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION
-    ) -> None:  # noqa: F821
+    ) -> None:
         self._field_names = []
         self._downcast_ns_timestamp_to_us = downcast_ns_timestamp_to_us
         self._format_version = format_version
@@ -1639,7 +1713,8 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
             return BooleanType()
         elif pa.types.is_integer(primitive):
             width = primitive.bit_width
-            if width <= 32:
+            # Unsigned 32-bit integers need a long to hold every value, like Java's MessageTypeToType
+            if width < 32 or (width == 32 and pa.types.is_signed_integer(primitive)):
                 return IntegerType()
             elif width <= 64:
                 return LongType()
@@ -1851,6 +1926,18 @@ def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
     return result
 
 
+class _ConvertToStorageTypes(_ConvertViewTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
+
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    """
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        if isinstance(primitive, pa.BaseExtensionType):
+            return primitive.storage_type
+        return primitive
+
+
 class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
     """
     Converts PyArrowSchema to Iceberg Schema with all -1 ids.
@@ -1952,11 +2039,18 @@ def _task_to_record_batches(
             # matches the same predicate that decided whether its file was read
             bound_file_filter = rewrite_not(file_row_filter)
             pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema)
-            # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
-            # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
-            # filter that cannot drop such rows are pushed down.
-            nan_safe_filter = boolean_expression_visit(bound_file_filter, _ConvertToArrowExpression(file_schema, nan_safe=True))
-            scanner_filter = pyarrow_filter if nan_safe_filter.equals(pyarrow_filter) else nan_safe_filter
+            # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
+            filters_uuid = any(
+                isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
+            )
+            if not filters_uuid:
+                # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
+                # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
+                # filter that cannot drop such rows are pushed down.
+                nan_safe_filter = boolean_expression_visit(
+                    bound_file_filter, _ConvertToArrowExpression(file_schema, nan_safe=True)
+                )
+                scanner_filter = pyarrow_filter if nan_safe_filter.equals(pyarrow_filter) else nan_safe_filter
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
@@ -2011,10 +2105,7 @@ def _task_to_record_batches(
                 if positions is not None:
                     positions = table.column(_POSITION_COLUMN).combine_chunks()
                     table = table.drop_columns([_POSITION_COLUMN])
-                if table.num_rows == 0:
-                    current_batch = current_batch.slice(0, 0)
-                else:
-                    current_batch = table.combine_chunks().to_batches()[0]
+                current_batch = current_batch.slice(0, 0) if table.num_rows == 0 else table.combine_chunks().to_batches()[0]
 
             # skip empty batches
             if current_batch.num_rows == 0:
@@ -2183,8 +2274,8 @@ class ArrowScan:
         try:
             first_batch = next(batches)
         except StopIteration:
-            # Empty
-            return self._arrow_schema.empty_table()
+            # Schema.empty_table() fails on an extension type nested in a struct, list or map, such as arrow.uuid
+            return pa.Table.from_batches([], schema=self._arrow_schema)
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
@@ -2377,19 +2468,26 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif field.field_type == TimeType():
-                    if pa.types.is_time(target_type) and pa.types.is_time(values.type):
-                        # Downcasting of nanoseconds to microseconds
-                        if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                    # Downcasting of nanoseconds to microseconds
+                    if (
+                        pa.types.is_time(target_type)
+                        and pa.types.is_time(values.type)
+                        and target_type.unit == "us"
+                        and values.type.unit == "ns"
+                        and self._downcast_ns_timestamp_to_us
+                    ):
+                        return values.cast(target_type, safe=False)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
                 elif isinstance(field.field_type, (IntegerType, LongType)):
                     # Cast smaller integer types to target type for cross-platform compatibility
                     # Only allow widening conversions (smaller bit width to larger)
                     # Narrowing conversions fall through to promote() handling below
-                    if pa.types.is_integer(values.type):
-                        source_width = values.type.bit_width
+                    source_type = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+                    if pa.types.is_integer(source_type):
+                        source_width = source_type.bit_width
                         target_width = target_type.bit_width
-                        if source_width < target_width:
+                        # Unsigned integers are written as signed, the checked cast raises on overflow
+                        if source_width < target_width or pa.types.is_unsigned_integer(source_type):
                             return values.cast(target_type)
                 elif isinstance(field.field_type, (FloatType, DoubleType)):
                     # Cast smaller float types to target type for cross-platform compatibility
@@ -2402,10 +2500,12 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                             return values.cast(target_type)
 
             if field.field_type != file_field.field_type:
-                target_schema = schema_to_pyarrow(
-                    promote(file_field.field_type, field.field_type), include_field_ids=self._include_field_ids
-                )
-                return values.cast(target_schema)
+                # promote() rejects string <-> binary, but tables changed by older versions must stay readable
+                if _is_string_binary_change(file_field.field_type, field.field_type):
+                    read_type = field.field_type
+                else:
+                    read_type = promote(file_field.field_type, field.field_type)
+                return values.cast(schema_to_pyarrow(read_type, include_field_ids=self._include_field_ids))
 
         return values
 
@@ -2661,12 +2761,12 @@ class StatsAggregator:
         if expected_physical_type != physical_type_string:
             # Allow promotable physical types
             # INT32 -> INT64 and FLOAT -> DOUBLE are safe type casts
-            if (physical_type_string == "INT32" and expected_physical_type == "INT64") or (
-                physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE"
+            if (
+                (physical_type_string == "INT32" and expected_physical_type == "INT64")
+                or (physical_type_string == "FLOAT" and expected_physical_type == "DOUBLE")
+                # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
+                or (isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"))
             ):
-                pass
-            # Allow DECIMAL to be stored as FIXED_LEN_BYTE_ARRAY, INT32 or INT64, also after its precision is widened
-            elif isinstance(iceberg_type, DecimalType) and physical_type_string in ("FIXED_LEN_BYTE_ARRAY", "INT32", "INT64"):
                 pass
             else:
                 raise ValueError(
@@ -2927,10 +3027,7 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         else:
             metrics_mode = match_metrics_mode(self._default_mode)
 
-        if (
-            not (isinstance(primitive, StringType) or isinstance(primitive, BinaryType))
-            and metrics_mode.type == MetricModeTypes.TRUNCATE
-        ):
+        if not isinstance(primitive, (StringType, BinaryType)) and metrics_mode.type == MetricModeTypes.TRUNCATE:
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
         if self._collection_depth > 0 and metrics_mode.type in (MetricModeTypes.TRUNCATE, MetricModeTypes.FULL):
@@ -3605,6 +3702,9 @@ def _check_pyarrow_schema_compatible(
             downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
             format_version=format_version,
         )
+    except _DuplicateFieldIdError:
+        # Two provided columns resolve to one field ID, which is not an extra-column problem
+        raise
     except ValueError as e:
         schema_without_ids = _pyarrow_to_schema_without_ids(
             provided_schema, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
@@ -3636,16 +3736,14 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
     schema = table_metadata.schema()
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
-    file_schema = _check_pyarrow_schema_compatible(
-        schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
-    )
-    # Two columns can resolve to one field ID, for example the old and the new name of a renamed column.
-    names_by_id: dict[int, list[str]] = {}
-    for name, field_id in visit(file_schema, _IndexByName()).items():
-        names_by_id.setdefault(field_id, []).append(name)
-    for field_id, names in sorted(names_by_id.items()):
-        if len(names) > 1:
-            raise ValueError(f"Multiple file columns resolve to field ID {field_id}: {', '.join(sorted(names))}")
+    try:
+        file_schema = _check_pyarrow_schema_compatible(
+            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+        )
+    except _DuplicateFieldIdError as e:
+        # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
+        # Schema construction rejects the duplicate, so no file schema exists to inspect here.
+        raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
     stats_columns = compute_statistics_plan(schema, table_metadata.properties)
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)

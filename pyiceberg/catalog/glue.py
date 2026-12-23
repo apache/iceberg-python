@@ -309,9 +309,10 @@ def _description_from_properties(properties: Properties) -> str | None:
 def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
     # "Description" is the legacy key for the Glue description, map it to "comment"
     updates = dict(updates)
-    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
-        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
-            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
     removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
     return updates, removals
 
@@ -591,7 +592,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
@@ -689,10 +692,11 @@ class GlueCatalog(MetastoreCatalog):
             raise NotImplementedError("`overwrite` isn't supported")
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
-        properties = EMPTY_DICT
         io = self._load_file_io(location=metadata_location)
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
+        # only the description, Glue limits the length of parameter keys and values
+        properties = {k: v for k, v in metadata.properties.items() if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY)}
         table_input = _construct_table_input(table_name, metadata_location, properties, metadata)
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
         return self.load_table(identifier=identifier)

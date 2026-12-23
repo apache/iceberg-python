@@ -22,7 +22,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any
+from typing import Any, ClassVar
 
 import requests
 from requests import HTTPError, PreparedRequest, Session
@@ -368,7 +368,7 @@ class AuthManagerAdapter(AuthBase):
 
 
 class AuthManagerFactory:
-    _registry: dict[str, type["AuthManager"]] = {}
+    _registry: ClassVar[dict[str, type["AuthManager"]]] = {}
 
     @classmethod
     def register(cls, name: str, auth_manager_class: type["AuthManager"]) -> None:

@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import contextlib
 from collections.abc import Generator
 from datetime import datetime
 from pathlib import PosixPath
@@ -24,7 +25,7 @@ from datafusion import SessionContext
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
-from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNull, Or, Reference
+from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
 from pyiceberg.io.pyarrow import schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -46,10 +47,8 @@ def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
 
 
 def _drop_table(catalog: Catalog, identifier: str) -> None:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
 
 def show_iceberg_table(table: Table, ctx: SessionContext) -> None:
@@ -305,7 +304,7 @@ def test_merge_source_dups(catalog: Catalog) -> None:
     table = gen_target_iceberg_table(1, 10, False, ctx, catalog, identifier)
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
+    with pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"):
         table.upsert(df=source_df, join_cols=["order_id"])
 
 
@@ -513,7 +512,7 @@ def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
     )
 
     with pytest.raises(
-        ValueError, match="Join columns could not be found, please set identifier-field-ids or pass in explicitly."
+        ValueError, match=r"Join columns could not be found, please set identifier-field-ids or pass in explicitly."
     ):
         tbl.upsert(df)
 
@@ -632,6 +631,21 @@ def test_upsert_with_struct_field_as_non_join_key(catalog: Catalog) -> None:
     assert_upsert_result(res, expected_updated, expected_inserted)
 
 
+def test_upsert_unchanged_rows_with_nested_uuid(catalog: Catalog) -> None:
+    uuids = pa.array([b"0123456789abcdef"], pa.binary(16)).cast(pa.uuid())
+    data = pa.table({"id": pa.array([1], pa.int32()), "nested_type": pa.StructArray.from_arrays([uuids], names=["sub1"])})
+    tbl = catalog.create_table("default.test_upsert_unchanged_rows_with_nested_uuid", schema=data.schema)
+    tbl.append(data)
+
+    upd = tbl.upsert(data, join_cols=["id"])
+    assert upd.rows_updated == 0
+    assert upd.rows_inserted == 0
+
+    rows_to_update = get_rows_to_update(data, data.slice(length=0), join_cols=["id"])
+    assert rows_to_update.num_rows == 0
+    assert rows_to_update.schema == data.schema
+
+
 def test_upsert_with_struct_field_as_join_key(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_struct_field_as_join_key"
     _drop_table(catalog, identifier)
@@ -744,6 +758,44 @@ def test_upsert_with_null_join_keys(catalog: Catalog) -> None:
     ]
 
 
+def test_create_match_filter_nan_keys() -> None:
+    nan = float("nan")
+    single = pa.table({"k": pa.array([1.5, nan, None, nan], type=pa.float64())})
+    assert create_match_filter(single, ["k"]) == Or(IsNull("k"), IsNaN("k"), In("k", [1.5]))
+    assert create_match_filter(pa.table({"k": pa.array([nan], type=pa.float32())}), ["k"]) == IsNaN("k")
+
+    composite = pa.table({"k": pa.array([nan], type=pa.float64()), "j": [1]})
+    assert create_match_filter(composite, ["k", "j"]) == And(IsNaN("k"), EqualTo("j", 1))
+
+
+@pytest.mark.parametrize("join_cols", [["k"], ["k", "j"]])
+def test_upsert_with_nan_join_keys(catalog: Catalog, join_cols: list[str]) -> None:
+    identifier = "default.test_upsert_with_nan_join_keys"
+    _drop_table(catalog, identifier)
+
+    nan = float("nan")
+    schema = pa.schema([("k", pa.float64()), ("j", pa.int64()), ("v", pa.int64())])
+    table = catalog.create_table(identifier, schema)
+    table.append(pa.Table.from_pylist([{"k": 1.5, "j": 1, "v": 1}], schema=schema))
+    # a file of its own: Parquet min/max statistics leave out NaN, so PyArrow can skip a mixed
+    # row group for is_nan (#4346); a file with only NaN has no min/max to skip on
+    table.append(pa.Table.from_pylist([{"k": nan, "j": 1, "v": 2}], schema=schema))
+
+    # the NaN key matches the existing NaN row and is updated, the new key is inserted
+    result = table.upsert(
+        pa.Table.from_pylist([{"k": nan, "j": 1, "v": 9}, {"k": 2.5, "j": 1, "v": 3}], schema=schema), join_cols=join_cols
+    )
+    assert (result.rows_updated, result.rows_inserted) == (1, 1)
+
+    # an unchanged NaN row is neither updated nor inserted again
+    result = table.upsert(pa.Table.from_pylist([{"k": nan, "j": 1, "v": 9}], schema=schema), join_cols=join_cols)
+    assert (result.rows_updated, result.rows_inserted) == (0, 0)
+
+    rows = sorted(table.scan().to_arrow().to_pylist(), key=lambda r: r["v"])
+    assert [(r["k"], r["v"]) for r in rows if r["v"] != 9] == [(1.5, 1), (2.5, 3)]
+    assert [r["v"] for r in rows if r["k"] != r["k"]] == [9]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)
@@ -836,10 +888,12 @@ def test_transaction(catalog: Catalog) -> None:
 
     source_df = gen_source_dataset(5, 15, False, True, ctx)
 
-    with pytest.raises(Exception, match="Duplicate rows found in source dataset based on the key columns. No upsert executed"):
-        with table.transaction() as tx:
-            tx.delete(delete_filter=AlwaysTrue())
-            tx.upsert(df=source_df, join_cols=["order_id"])
+    with (
+        pytest.raises(Exception, match=r"Duplicate rows found in source dataset based on the key columns. No upsert executed"),
+        table.transaction() as tx,
+    ):
+        tx.delete(delete_filter=AlwaysTrue())
+        tx.upsert(df=source_df, join_cols=["order_id"])
 
     df = table.scan().to_arrow()
 

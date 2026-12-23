@@ -48,12 +48,12 @@ if TYPE_CHECKING:
 
 class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
     _transaction: Transaction
-    _name_to_field: dict[str, PartitionField] = {}
-    _name_to_added_field: dict[str, PartitionField] = {}
-    _transform_to_field: dict[tuple[int, str], PartitionField] = {}
-    _transform_to_added_field: dict[tuple[int, str], PartitionField] = {}
-    _renames: dict[str, str] = {}
-    _added_time_fields: dict[int, PartitionField] = {}
+    _name_to_field: dict[str, PartitionField]
+    _name_to_added_field: dict[str, PartitionField]
+    _transform_to_field: dict[tuple[int, str], PartitionField]
+    _transform_to_added_field: dict[tuple[int, str], PartitionField]
+    _renames: dict[str, str]
+    _added_time_fields: dict[int, PartitionField]
     _case_sensitive: bool
     _adds: list[PartitionField]
     _deletes: set[int]
@@ -290,15 +290,15 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
     def _partition_field(self, transform_key: tuple[int, Transform[Any, Any]], name: str | None) -> PartitionField:
         if self._transaction.table_metadata.format_version >= 2:
             source_id, transform = transform_key
-            historical_fields = []
-            for spec in self._transaction.table_metadata.specs().values():
-                for field in spec.fields:
-                    historical_fields.append(field)
+            historical_fields = [field for spec in self._transaction.table_metadata.specs().values() for field in spec.fields]
 
             for field in historical_fields:
-                if field.source_id == source_id and repr(field.transform) == repr(transform):
-                    if name is None or field.name == name:
-                        return PartitionField(source_id, field.field_id, transform, field.name)
+                if (
+                    field.source_id == source_id
+                    and repr(field.transform) == repr(transform)
+                    and (name is None or field.name == name)
+                ):
+                    return PartitionField(source_id, field.field_id, transform, field.name)
 
         new_field_id = self._new_field_id()
         if name is None:

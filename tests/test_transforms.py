@@ -418,6 +418,8 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampType(), 1512151975500000, "2017-12-01T18:12:55.5"),
+        (TimestamptzType(), 1512151975500000, "2017-12-01T18:12:55.5+00:00"),
         (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
         (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
         (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
@@ -1022,60 +1024,61 @@ def test_projection_truncate_string_set_not_in(bound_reference_str: BoundReferen
 
 def test_projection_truncate_decimal_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_decimal_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal(19.25)), literal(Decimal(18.15))})
+        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal("19.25")), literal(Decimal("18.15"))})
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
     )
 
 
 def test_projection_truncate_long_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_long_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal(19.25)), DecimalLiteral(Decimal(18.15))})
+        "name",
+        BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal("19.25")), DecimalLiteral(Decimal("18.15"))}),
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
     )
 

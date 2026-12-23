@@ -280,17 +280,17 @@ def test_bind_visitor_already_bound(table_schema_simple: Schema) -> None:
     )
     with pytest.raises(TypeError) as exc_info:
         visit(bound, visitor=BindVisitor(schema=table_schema_simple, case_sensitive=True))
-    assert (
+    assert str(exc_info.value) == (
         "Found already bound predicate: BoundEqualTo(term=BoundReference("
         "field=NestedField(field_id=1, name='foo', field_type=StringType(), required=False), "
         "accessor=Accessor(position=0,inner=None)), literal=literal('hello'))"
-    ) == str(exc_info.value)
+    )
 
 
 def test_visit_bound_visitor_unknown_predicate() -> None:
     with pytest.raises(TypeError) as exc_info:
         visit_bound_predicate({"something"}, FooBoundBooleanExpressionVisitor())  # type: ignore
-    assert "Unknown predicate: {'something'}" == str(exc_info.value)
+    assert str(exc_info.value) == "Unknown predicate: {'something'}"
 
 
 def test_always_true_expression_binding(table_schema_simple: Schema) -> None:
@@ -2225,5 +2225,4 @@ def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
                 bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
                 resolve_missing_columns(bound_expr, file_schema)
 
-    assert (StringType(), BinaryType()) in changes
-    assert (BinaryType(), StringType()) in changes
+    assert (IntegerType(), LongType()) in changes

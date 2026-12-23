@@ -128,8 +128,9 @@ dev = [
     "ty==1.0.0",
     "datafusion>=53",
     "datasketches>=5.1.0; python_version < '3.14'",
+    "pytest-xdist==3.9.0",
 ]
-coverage = ["coverage[toml]>=7.4.2"]
+coverage = ["coverage[toml]>=7.10.0"]
 # for mkdocs
 docs = [
     "mkdocs==1.6.1",
@@ -199,6 +200,9 @@ select = [
     "PIE", # flake8-pie
     "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
+    "SIM", # flake8-simplify
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
@@ -206,6 +210,8 @@ select = [
     "ANN0", # flake8-annotations (arguments)
     "ANN2", # flake8-annotations (return types)
     "N", # pep8-naming
+    "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
@@ -213,6 +219,8 @@ ignore = [
     "D404", "D405", "D406", "D407", "D411", "D413", "D415", "D417",
     "N805", # pydantic validators use `cls`
     "N818", # public exceptions mirror Java names
+    # Intentional non-ASCII characters in docstrings, comments and strings
+    "RUF001", "RUF002", "RUF003",
 ]
 
 # Allow autofix for all enabled rules (when `--fix`) is provided.
@@ -298,6 +306,8 @@ missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']
+# Measure pytest-xdist workers
+patch = ["subprocess"]
 
 [tool.codespell]
 ignore-words-list = "BoundIn,fo,MoR,NotIn,notIn,oT"

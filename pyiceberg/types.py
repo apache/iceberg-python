@@ -478,13 +478,13 @@ class NestedField(IcebergType):
     ):
         # We need an init when we want to use positional arguments, but
         # need also to support the aliases.
-        data["id"] = data["id"] if "id" in data else field_id
+        data["id"] = data.get("id", field_id)
         data["name"] = name
-        data["type"] = data["type"] if "type" in data else field_type
+        data["type"] = data.get("type", field_type)
         data["required"] = required
         data["doc"] = doc
-        data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
-        data["write-default"] = data["write-default"] if "write-default" in data else write_default
+        data["initial-default"] = data.get("initial-default", initial_default)
+        data["write-default"] = data.get("write-default", write_default)
         super().__init__(**data)
         self._initial_default_value = None
         if self.initial_default is not None:
@@ -644,9 +644,9 @@ class ListType(IcebergType):
     def __init__(
         self, element_id: int | None = None, element: IcebergType | None = None, element_required: bool = True, **data: Any
     ):
-        data["element-id"] = data["element-id"] if "element-id" in data else element_id
+        data["element-id"] = data.get("element-id", element_id)
         data["element"] = element or data["element_type"]
-        data["element-required"] = data["element-required"] if "element-required" in data else element_required
+        data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
         self._hash = hash(data.values())
 
@@ -701,11 +701,11 @@ class MapType(IcebergType):
         value_required: bool = True,
         **data: Any,
     ):
-        data["key-id"] = data["key-id"] if "key-id" in data else key_id
-        data["key"] = data["key"] if "key" in data else key_type
-        data["value-id"] = data["value-id"] if "value-id" in data else value_id
-        data["value"] = data["value"] if "value" in data else value_type
-        data["value-required"] = data["value-required"] if "value-required" in data else value_required
+        data["key-id"] = data.get("key-id", key_id)
+        data["key"] = data.get("key", key_type)
+        data["value-id"] = data.get("value-id", value_id)
+        data["value"] = data.get("value", value_type)
+        data["value-required"] = data.get("value-required", value_required)
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 

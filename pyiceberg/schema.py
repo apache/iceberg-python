@@ -227,10 +227,7 @@ class Schema(IcebergBaseModel):
         Raises:
             ValueError: When case_sensitive is False and two fields have names that differ only by case.
         """
-        if case_sensitive:
-            field_id = self._name_to_id.get(name)
-        else:
-            field_id = self._lazy_name_to_id_lower.get(name.lower())
+        field_id = self._name_to_id.get(name) if case_sensitive else self._lazy_name_to_id_lower.get(name.lower())
 
         if field_id is None:
             return None
@@ -1124,11 +1121,21 @@ def _index_parents(schema_or_type: Schema | IcebergType) -> dict[int, int]:
     return visit(schema_or_type, _IndexParents())
 
 
+class _DuplicateFieldIdError(ValueError):
+    """Two fields in a schema share one field ID."""
+
+    def __init__(self, field_id: int, first_name: str, second_name: str) -> None:
+        super().__init__(f"Invalid schema, multiple fields for id {field_id}: {first_name} and {second_name}")
+        self.field_id = field_id
+        self.field_names = (first_name, second_name)
+
+
 class _IndexByName(SchemaVisitor[dict[str, int]]):
     """A schema visitor for generating a field name to field ID index."""
 
     def __init__(self) -> None:
         self._index: dict[str, int] = {}
+        self._id_to_name: dict[int, str] = {}
         self._short_name_to_id: dict[str, int] = {}
         self._combined_index: dict[str, int] = {}
         self._field_names: list[str] = []
@@ -1195,7 +1202,7 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
             field_id (int): The field ID.
 
         Raises:
-            ValueError: If the field name is already contained in the index.
+            ValueError: If the field name or field ID is already contained in the index.
         """
         full_name = name
 
@@ -1204,6 +1211,12 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
 
         if full_name in self._index:
             raise ValueError(f"Invalid schema, multiple fields for name {full_name}: {self._index[full_name]} and {field_id}")
+        # Field ID -1 marks fields that have not been assigned an ID yet, so it can repeat.
+        # A duplicate full name already raised above, so a repeated ID here is another field.
+        if field_id != -1:
+            if field_id in self._id_to_name:
+                raise _DuplicateFieldIdError(field_id, self._id_to_name[field_id], full_name)
+            self._id_to_name[field_id] = full_name
         self._index[full_name] = field_id
 
         if self._short_field_names:
@@ -1375,17 +1388,10 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], IcebergType]]) -> StructType:
         new_ids = [self._get_and_increment(field.field_id) for field in struct.fields]
-        new_fields = []
-        for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True):
-            new_fields.append(
-                NestedField(
-                    field_id=field_id,
-                    name=field.name,
-                    field_type=field_type(),
-                    required=field.required,
-                    doc=field.doc,
-                )
-            )
+        new_fields = [
+            field.model_copy(update={"field_id": field_id, "field_type": field_type()})
+            for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True)
+        ]
         return StructType(*new_fields)
 
     def field(self, field: NestedField, field_result: Callable[[], IcebergType]) -> IcebergType:
@@ -1443,10 +1449,7 @@ def _valid_avro_name(name: str) -> bool:
     if not (first.isalpha() or first == "_"):
         return False
 
-    for character in name[1:]:
-        if not (character.isalnum() or character == "_"):
-            return False
-    return True
+    return all(character.isalnum() or character == "_" for character in name[1:])
 
 
 def _sanitize_name(name: str) -> str:
@@ -1468,7 +1471,7 @@ def _sanitize_name(name: str) -> str:
 def _sanitize_char(character: str) -> str:
     if character.isdigit():
         return "_" + character
-    return "_x" + hex(ord(character))[2:].upper()
+    return f"_x{ord(character):X}"
 
 
 def sanitize_column_names(schema: Schema) -> Schema:
@@ -1720,23 +1723,7 @@ def _(file_type: FloatType, read_type: IcebergType) -> IcebergType:
         raise ResolveError(f"Cannot promote an float to {read_type}")
 
 
-@promote.register(StringType)
-def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, BinaryType):
-        # Not a valid promotion in the spec, but allowed on purpose: strings and binary are both stored as bytes, so one
-        # can be read as the other. See https://github.com/apache/iceberg/pull/5151. Schema updates use this rule too.
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an string to {read_type}")
-
-
-@promote.register(BinaryType)
-def _(file_type: BinaryType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, StringType):
-        # Not a valid promotion in the spec, but allowed on purpose, see string -> binary above
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an binary to {read_type}")
+# String <-> binary has no handler: it is not a valid promotion in the spec.
 
 
 @promote.register(DecimalType)
@@ -1820,12 +1807,9 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
             return False
 
         # Check type compatibility
-        if lhs.field_type == rhs.field_type:
-            self.rich_table.add_row("✅", str(lhs), str(rhs))
-            return True
         # We only check that the parent node is also of the same type.
         # We check the type of the child nodes when we traverse them later.
-        elif any(
+        if lhs.field_type == rhs.field_type or any(
             (isinstance(lhs.field_type, container_type) and isinstance(rhs.field_type, container_type))
             for container_type in {StructType, MapType, ListType}
         ):
@@ -1853,7 +1837,7 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
                             "This may be due to table format version limitations "
                             "(V1/V2 tables don't support UnknownType promotion)."
                         )
-                    self.rich_table.add_row("❌", str(lhs), f"{str(rhs)} - {error_msg}")
+                    self.rich_table.add_row("❌", str(lhs), f"{rhs!s} - {error_msg}")
                 else:
                     self.rich_table.add_row("❌", str(lhs), str(rhs))
                 return False

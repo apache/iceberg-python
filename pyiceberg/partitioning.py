@@ -55,6 +55,7 @@ from pyiceberg.types import (
     IcebergType,
     NestedField,
     PrimitiveType,
+    StringType,
     StructType,
     TimestampNanoType,
     TimestampType,
@@ -237,11 +238,8 @@ class PartitionSpec(IcebergBaseModel):
         nested_fields = []
         schema_ids = schema._lazy_id_to_field
         for field in self.fields:
-            if source_field := schema_ids.get(field.source_id):
-                source_type = source_field.field_type
-            else:
-                # Source field dropped: transforms with a fixed result type still work
-                source_type = UnknownType()
+            # Source field dropped: transforms with a fixed result type still work
+            source_type = source_field.field_type if (source_field := schema_ids.get(field.source_id)) else UnknownType()
             nested_fields.append(
                 NestedField(field.field_id, field.name, field.transform.result_type(source_type), required=False)
             )
@@ -307,7 +305,12 @@ class PartitionSpec(IcebergBaseModel):
 
             value_str = unquote(raw_value)
             try:
-                value = partition_to_py(field_type.field_type, value_str) if value_str else None
+                # An empty string is a real value for a string field, distinct from null
+                value = (
+                    partition_to_py(field_type.field_type, value_str)
+                    if value_str or isinstance(field_type.field_type, StringType)
+                    else None
+                )
             except (ValueError, ArithmeticError):
                 # e.g. calendar strings for date/time types are not supported yet
                 return None
@@ -527,15 +530,14 @@ class PartitionKey:
 
     @cached_property
     def partition(self) -> Record:  # partition key transformed with iceberg internal representation as input
-        iceberg_typed_key_values = []
-        for raw_partition_field_value in self.field_values:
-            iceberg_typed_key_values.append(
-                partition_record_value(
-                    partition_field=raw_partition_field_value.field,
-                    value=raw_partition_field_value.value,
-                    schema=self.schema,
-                )
+        iceberg_typed_key_values = [
+            partition_record_value(
+                partition_field=raw_partition_field_value.field,
+                value=raw_partition_field_value.value,
+                schema=self.schema,
             )
+            for raw_partition_field_value in self.field_values
+        ]
         return Record(*iceberg_typed_key_values)
 
     def to_path(self) -> str:
