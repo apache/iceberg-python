@@ -135,7 +135,15 @@ from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
-from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
+from pyiceberg.transforms import (
+    BucketTransform,
+    HourTransform,
+    IdentityTransform,
+    Transform,
+    TruncateTransform,
+    VoidTransform,
+    YearTransform,
+)
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
@@ -7990,6 +7998,37 @@ def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCata
     result_sorted = result.sort_by("name")
     assert result_sorted["name"].to_pylist() == ["Alice", "Bob", "Charlie", "David"]
     assert result_sorted["new_column"].to_pylist() == [None, None, "new1", "new2"]
+
+
+@pytest.mark.parametrize("other_partition", [False, True])
+def test_write_after_dropping_removed_partition_column(catalog: InMemoryCatalog, other_partition: bool) -> None:
+    catalog.create_namespace("default")
+    data = pa.table({"id": pa.array([1, 2], pa.int64()), "region": ["eu", "us"], "kind": ["a", "b"]})
+    table = catalog.create_table(
+        "default.dropped_partition_column", data.schema, properties={TableProperties.FORMAT_VERSION: "1"}
+    )
+    with table.update_spec() as update:
+        update.add_field("region", IdentityTransform())
+        if other_partition:
+            update.add_field("kind", IdentityTransform())
+    table.append(data)
+
+    # In a V1 table, a removed partition field stays in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    assert table.spec().fields[0].transform == VoidTransform()
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    new_data = pa.table({"id": pa.array([3, 4], pa.int64()), "kind": ["a", "b"]})
+    table.append(new_data)
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [1, 2, 3, 4]
+    new_files = [file for file in table.inspect.files().to_pylist() if file["spec_id"] == table.spec().spec_id]
+    assert new_files
+    assert all(file["partition"]["region"] is None for file in new_files)
+
+    table.overwrite(pa.table({"id": pa.array([5], pa.int64()), "kind": ["a"]}), overwrite_filter="id <= 3")
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [4, 5]
 
 
 def test_to_arrow_batch_reader_preserves_dictionary_columns(tmpdir: str) -> None:
