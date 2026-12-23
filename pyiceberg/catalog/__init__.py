@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import re
@@ -36,6 +37,7 @@ from typing_extensions import override
 
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
     NotInstalledError,
@@ -92,6 +94,8 @@ MANIFEST = "manifest"
 MANIFEST_LIST = "manifest list"
 PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
+STATISTICS = "statistics"
+PARTITION_STATISTICS = "partition statistics"
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -154,7 +158,7 @@ TABLE_METADATA_FILE_NAME_REGEX = re.compile(
     \.metadata\.json   # file extension
     (?:\.gz)?          # legacy gzip suffix, which Java still reads
     """,
-    re.X,
+    re.VERBOSE,
 )
 
 
@@ -258,14 +262,12 @@ def infer_catalog_type(name: str, catalog_properties: RecursiveDict) -> CatalogT
         if isinstance(uri, str):
             if uri.startswith("http"):
                 return CatalogType.REST
-            elif uri.startswith("thrift"):
+            if uri.startswith("thrift"):
                 return CatalogType.HIVE
-            elif uri.startswith(("sqlite", "postgresql")):
+            if uri.startswith(("sqlite", "postgresql")):
                 return CatalogType.SQL
-            else:
-                raise ValueError(f"Could not infer the catalog type from the uri: {uri}")
-        else:
-            raise ValueError(f"Expects the URI to be a string, got: {type(uri)}")
+            raise ValueError(f"Could not infer the catalog type from the uri: {uri}")
+        raise ValueError(f"Expects the URI to be a string, got: {type(uri)}")
     raise ValueError(
         f"URI missing, please provide using --uri, the config or environment variable PYICEBERG_CATALOG__{name.upper()}__URI"
     )
@@ -315,8 +317,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
         if catalog := _import_catalog(name, cast(str, catalog_impl), cast(dict[str, str], conf)):
             logger.info("Loaded Catalog: %s", catalog_impl)
             return catalog
-        else:
-            raise ValueError(f"Could not initialize Catalog: {catalog_impl}")
+        raise ValueError(f"Could not initialize Catalog: {catalog_impl}")
 
     catalog_type = None
     if provided_catalog_type and isinstance(provided_catalog_type, str):
@@ -351,9 +352,9 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
         except FileNotFoundError:
             # The file is already gone, for example because a REST catalog server removed it
             # during the commit. The desired end state is reached, so don't warn about it.
-            logger.debug(f"{file_type.capitalize()} file {file} was already deleted")
+            logger.debug("%s file %s was already deleted", file_type.capitalize(), file)
         except OSError:
-            logger.warning(f"Failed to delete {file_type} file {file}", exc_info=logger.isEnabledFor(logging.DEBUG))
+            logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
 def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
@@ -373,7 +374,7 @@ def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> No
                 try:
                     io.delete(path)
                 except OSError:
-                    logger.warning(f"Failed to delete data file {path}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    logger.warning("Failed to delete data file %s", path, exc_info=logger.isEnabledFor(logging.DEBUG))
                 deleted_files[path] = True
 
 
@@ -387,7 +388,7 @@ def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Cat
         class_ = getattr(module, class_name)
         return class_(name, **properties)
     except ModuleNotFoundError:
-        logger.warning(f"Could not initialize Catalog: {catalog_impl}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        logger.warning("Could not initialize Catalog: %s", catalog_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
         return None
 
 
@@ -646,10 +647,8 @@ class Catalog(ABC):
             namespace (str | Identifier): Namespace identifier.
             properties (Properties): A string dictionary of properties for the given namespace.
         """
-        try:
+        with contextlib.suppress(NamespaceAlreadyExistsError):
             self.create_namespace(namespace, properties)
-        except NamespaceAlreadyExistsError:
-            pass
 
     @abstractmethod
     def drop_namespace(self, namespace: str | Identifier) -> None:
@@ -1028,7 +1027,15 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
-        if self.table_exists(identifier):
+        try:
+            self.load_table(identifier)
+        except NoSuchIcebergTableError:
+            # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
+            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
+        except NoSuchTableError:
+            pass
+        else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
@@ -1080,6 +1087,8 @@ class MetastoreCatalog(Catalog, ABC):
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.statistics}, STATISTICS)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.partition_statistics}, PARTITION_STATISTICS)
         delete_files(io, {table.metadata_location}, METADATA)
 
     @override
@@ -1269,8 +1278,7 @@ class MetastoreCatalog(Catalog, ABC):
             except ValueError:
                 return -1
             return int(file_name_match.group(1))
-        else:
-            return -1
+        return -1
 
     @staticmethod
     def _check_for_overlap(removals: set[str] | None, updates: Properties) -> None:

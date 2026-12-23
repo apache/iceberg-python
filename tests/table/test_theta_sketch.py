@@ -26,7 +26,7 @@ from pyiceberg.table.theta_sketch import theta_sketches_from_puffin_file
 
 pytest.importorskip("datasketches")
 
-from datasketches import compact_theta_sketch, update_theta_sketch  # noqa: E402
+from datasketches import compact_theta_sketch, update_theta_sketch
 
 
 def _open_fixture(file: str) -> bytes:

@@ -335,6 +335,21 @@ def test_table_scan_select(table_fixture: Table) -> None:
     assert scan.select("a", "c").select("a").selected_fields == ("a",)
 
 
+def test_table_scan_select_chained_case_insensitive_and_wildcard(table_v2: Table, table_v3: Table) -> None:
+    scan = table_v2.scan(case_sensitive=False)
+
+    assert scan.select("X", "Y").select("x").selected_fields == ("X",)
+    assert scan.select("x", "y").select("X").selected_fields == ("x",)
+    assert [field.name for field in scan.select("X", "Y").select("x").projection().fields] == ["x"]
+    assert scan.select("x", "y").select("*").selected_fields == ("x", "y")
+    assert table_v2.scan().select("x", "y").select("*").selected_fields == ("x", "y")
+    assert table_v2.scan().select("x", "y").select("*", "y").selected_fields == ("x", "y")
+    assert table_v2.scan().select("x", "y").select("X").selected_fields == ()
+    assert table_v2.scan().select("y", "x").select("x", "y").selected_fields == ("y", "x")
+    assert table_v3.scan().select("*", "_row_id").selected_fields == ("*", "_row_id")
+    assert table_v3.scan().select("*", "_row_id").projection().fields == (*table_v3.schema().fields, ROW_ID)
+
+
 def test_table_scan_row_filter(table_v2: Table) -> None:
     scan = table_v2.scan()
     assert scan.row_filter == AlwaysTrue()
@@ -440,18 +455,14 @@ def test_case_insensitive_operations_raise_on_case_variant_columns(catalog: Cata
         table.scan(row_filter=EqualTo("ID", 5), case_sensitive=False).to_arrow()
     with pytest.raises(ValueError, match=collision):
         table.update_sort_order(case_sensitive=False).asc("ID", IdentityTransform()).commit()
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.delete_column("ID")
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.rename_column("ID", "key")
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.add_column("Id", LongType())
-    with pytest.raises(ValueError, match=collision):
-        with table.update_schema(case_sensitive=False) as update:
-            update.move_first("ID")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.delete_column("ID")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.rename_column("ID", "key")
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.add_column("Id", LongType())
+    with pytest.raises(ValueError, match=collision), table.update_schema(case_sensitive=False) as update:
+        update.move_first("ID")
 
     reloaded = catalog.load_table("default.case_variants")
     assert reloaded.schema() == schema
@@ -475,6 +486,42 @@ def test_case_sensitive_and_unambiguous_operations_are_unchanged(catalog: Catalo
     unambiguous.append(pa.table({"ID": pa.array([5, 6], pa.int64())}))
     unambiguous.delete("id = 5", case_sensitive=False)
     assert unambiguous.scan().to_arrow()["ID"].to_pylist() == [6]
+
+
+def test_append_arrow_table_with_duplicate_field_ids_raises(catalog: Catalog) -> None:
+    """Two Arrow columns sharing one PARQUET:field_id must not append as one column."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "full_name", StringType(), required=False),
+        NestedField(2, "other", StringType(), required=False),
+    )
+    table = catalog.create_table("default.duplicate_field_ids", schema=schema)
+    arrow_schema = pa.schema(
+        [
+            pa.field("full_name", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("other", pa.string(), metadata={"PARQUET:field_id": "1"}),
+        ]
+    )
+    df = pa.Table.from_arrays([pa.array(["a"]), pa.array(["z"])], schema=arrow_schema)
+
+    with pytest.raises(ValueError, match="multiple fields for id 1: full_name and other"):
+        table.append(df)
+
+    # An extra column must not turn this into a more-columns error either
+    arrow_schema_with_extra = pa.schema(
+        [
+            pa.field("full_name", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("other", pa.string(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("extra", pa.string(), metadata={"PARQUET:field_id": "3"}),
+        ]
+    )
+    df_with_extra = pa.Table.from_arrays([pa.array(["a"]), pa.array(["z"]), pa.array(["e"])], schema=arrow_schema_with_extra)
+    with pytest.raises(ValueError, match="multiple fields for id 1: full_name and other"):
+        table.append(df_with_extra)
+
+    assert table.scan().to_arrow().num_rows == 0
 
 
 def test_table_scan_projection_unknown_column(table_v2: Table) -> None:
@@ -700,13 +747,13 @@ def test_incremental_append_scan_inclusive_from_resolves_to_parent(table_v2: Tab
     bad_scan = table_v2.incremental_append_scan(to_snapshot_id_inclusive=older_snapshot_id).from_snapshot_id_inclusive(
         current_snapshot_id
     )
-    with pytest.raises(ValueError, match="Starting snapshot .inclusive. .* is not an ancestor"):
+    with pytest.raises(ValueError, match=r"Starting snapshot .inclusive. .* is not an ancestor"):
         bad_scan._validate_and_resolve_snapshots()
 
     # Unlike an exclusive start (which admits an expired snapshot), an inclusive start must be
     # present in the metadata, since its parent is needed to form the exclusive boundary.
     missing_scan = table_v2.incremental_append_scan().from_snapshot_id_inclusive(42)
-    with pytest.raises(ValueError, match="Start snapshot .inclusive. not found in table metadata: 42"):
+    with pytest.raises(ValueError, match=r"Start snapshot .inclusive. not found in table metadata: 42"):
         missing_scan._validate_and_resolve_snapshots()
 
 
@@ -890,6 +937,31 @@ def test_static_table_version_hint_legacy_gz_name(table_v2: Table, tmp_path: Pat
     static_table = StaticTable.from_metadata(str(tmp_path))
     assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_location.name}"
     assert static_table.metadata == table_v2.metadata
+
+
+@pytest.mark.parametrize("metadata_file", ["v3.gz.metadata.json", "v3.metadata.json.gz"])
+def test_static_table_numeric_version_hint_gz(table_v2: Table, tmp_path: Path, metadata_file: str) -> None:
+    # Like Java's HadoopTableOperations, a numeric version hint also finds gzip metadata files
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    with gzip.open(metadata_dir / metadata_file, "wb") as f:
+        f.write(table_v2.metadata.model_dump_json().encode("utf-8"))
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/{metadata_file}"
+    assert static_table.metadata == table_v2.metadata
+
+
+def test_static_table_numeric_version_hint_prefers_uncompressed(table_v2: Table, tmp_path: Path) -> None:
+    metadata_dir = tmp_path / "metadata"
+    metadata_dir.mkdir()
+    (metadata_dir / "v3.metadata.json").write_text(table_v2.metadata.model_dump_json(), encoding="utf-8")
+    (metadata_dir / "v3.gz.metadata.json").write_bytes(b"not read")
+    (metadata_dir / "version-hint.text").write_text("3", encoding="utf-8")
+
+    static_table = StaticTable.from_metadata(str(tmp_path))
+    assert static_table.metadata_location == f"{tmp_path}/metadata/v3.metadata.json"
 
 
 def test_static_table_version_hint_uri_location(table_v2: Table, tmp_path: Path) -> None:
@@ -1183,7 +1255,7 @@ def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) ->
 
     # A field of another struct is still rejected
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema).add_column(("points", "z"), DoubleType())
-    with pytest.raises(ValueError, match="Cannot move field points.z to a different struct"):
+    with pytest.raises(ValueError, match=r"Cannot move field points.z to a different struct"):
         update.move_before(("points", "z"), ("struct", "field1"))
 
 
@@ -2025,15 +2097,14 @@ def test_update_metadata_drops_intermediate_snapshots_from_snapshot_log(table_v2
 
     # Snapshot 25 is replaced by 26 in the same commit, so it was never the current snapshot
     table_v2.metadata = update_table_metadata(metadata, tuple(updates))
-    assert table_v2.history() == metadata.snapshot_log + [SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1)]
+    assert table_v2.history() == [*metadata.snapshot_log, SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1)]
     assert table_v2.snapshot_by_id(25) is not None
     assert table_v2.snapshot_as_of_timestamp(timestamp_ms) == table_v2.snapshot_by_id(metadata.snapshot_log[-1].snapshot_id)
     assert table_v2.snapshot_as_of_timestamp(timestamp_ms + 1) == table_v2.snapshot_by_id(26)
 
     # Committed separately, both snapshots have been current
-    assert update_table_metadata(
-        update_table_metadata(metadata, tuple(updates[:2])), tuple(updates[2:])
-    ).snapshot_log == metadata.snapshot_log + [
+    assert update_table_metadata(update_table_metadata(metadata, tuple(updates[:2])), tuple(updates[2:])).snapshot_log == [
+        *metadata.snapshot_log,
         SnapshotLogEntry(snapshot_id=25, timestamp_ms=timestamp_ms),
         SnapshotLogEntry(snapshot_id=26, timestamp_ms=timestamp_ms + 1),
     ]
@@ -2235,7 +2306,7 @@ def test_update_metadata_add_partition_spec_uses_current_schema(
         SetCurrentSchemaUpdate(schema_id=-1),
     )
     spec_update = AddPartitionSpecUpdate(spec=spec)
-    updates = schema_updates + (spec_update,) if set_current_schema_first else (schema_updates[0], spec_update, schema_updates[1])
+    updates = (*schema_updates, spec_update) if set_current_schema_first else (schema_updates[0], spec_update, schema_updates[1])
 
     if error is None:
         assert update_table_metadata(table_v2.metadata, updates).partition_specs[-1] == spec
@@ -2280,7 +2351,7 @@ def test_update_metadata_add_sort_order_uses_current_schema(
     )
     sort_order_update = AddSortOrderUpdate(sort_order=sort_order)
     updates = (
-        schema_updates + (sort_order_update,)
+        (*schema_updates, sort_order_update)
         if set_current_schema_first
         else (schema_updates[0], sort_order_update, schema_updates[1])
     )
@@ -2757,10 +2828,10 @@ def test_update_spec_rename_onto_void_rejects_removal_in_same_update(table_v1: T
         txn = table.transaction()
         txn.update_spec().add_field("y", VoidTransform(), "y_shard").commit()
 
-        with pytest.raises(ValueError, match="^Cannot delete and rename partition field y_shard$"):
+        with pytest.raises(ValueError, match=r"^Cannot delete and rename partition field y_shard$"):
             txn.update_spec().remove_field("y_shard").rename_field("x", "y_shard").commit()
 
-        with pytest.raises(ValueError, match="^Cannot rename and delete field y_shard$"):
+        with pytest.raises(ValueError, match=r"^Cannot rename and delete field y_shard$"):
             txn.update_spec().rename_field("x", "y_shard").remove_field("y_shard").commit()
 
 
@@ -3695,9 +3766,8 @@ def test_overwrite_delete_data_file_on_bucket_partition(catalog: Catalog) -> Non
     table.append(pa.Table.from_pylist([{"tenant_id": "tenant-a", "value": 1}], schema=schema_to_pyarrow(schema)))
     data_file = next(iter(table.scan().plan_files())).file
 
-    with table.transaction() as transaction:
-        with transaction.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(data_file)
+    with table.transaction() as transaction, transaction.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(data_file)
 
     assert table.scan().to_arrow().num_rows == 0
 
@@ -3912,6 +3982,10 @@ def test_manifest_compression_codec(catalog: Catalog) -> None:
             ({TableProperties.MANIFEST_COMPRESSION: "zstd"}, "zstandard"),
             ({TableProperties.MANIFEST_COMPRESSION: "zstd", TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "zstandard"),
             ({TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "null"),
+            # Like Java, Iceberg codec names are matched case-insensitively and include uncompressed
+            ({TableProperties.MANIFEST_COMPRESSION: "uncompressed"}, "null"),
+            ({TableProperties.MANIFEST_COMPRESSION: "ZSTD"}, "zstandard"),
+            ({TableProperties.WRITE_AVRO_COMPRESSION: "UNCOMPRESSED"}, "null"),
         ]
     ):
         table = catalog.create_table(f"default.manifest_compression_{i}", schema=schema, properties=properties)

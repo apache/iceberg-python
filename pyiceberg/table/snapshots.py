@@ -231,8 +231,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return a key as it is a map."""
         if key.lower() == "operation":
             return self.operation
-        else:
-            return self._additional_properties.get(key)
+        return self._additional_properties.get(key)
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
@@ -271,8 +270,8 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the Summary class."""
-        repr_properties = f", **{repr(self._additional_properties)}" if self._additional_properties else ""
-        return f"Summary({repr(self.operation)}{repr_properties})"
+        repr_properties = f", **{self._additional_properties!r}" if self._additional_properties else ""
+        return f"Summary({self.operation!r}{repr_properties})"
 
     def __eq__(self, other: object) -> bool:
         """Compare if the summary is equal to another summary."""
@@ -306,8 +305,7 @@ class Snapshot(IcebergBaseModel):
         operation = f"{self.summary.operation}: " if self.summary else ""
         parent_id = f", parent_id={self.parent_snapshot_id}" if self.parent_snapshot_id else ""
         schema_id = f", schema_id={self.schema_id}" if self.schema_id is not None else ""
-        result_str = f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
-        return result_str
+        return f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
 
     def __repr__(self) -> str:
         """Return the string representation of the Snapshot class."""
@@ -317,7 +315,7 @@ class Snapshot(IcebergBaseModel):
             f"sequence_number={self.sequence_number}",
             f"timestamp_ms={self.timestamp_ms}",
             f"manifest_list='{self.manifest_list}'",
-            f"summary={repr(self.summary)}" if self.summary else None,
+            f"summary={self.summary!r}" if self.summary else None,
             f"schema_id={self.schema_id}" if self.schema_id is not None else None,
             f"first_row_id={self.first_row_id}" if self.first_row_id is not None else None,
             f"added_rows={self.added_rows}" if self.added_rows is not None else None,

@@ -179,7 +179,7 @@ def test_output_file_to_input_file() -> None:
     [
         "foo/bar/baz.parquet",
         "file:/foo/bar/baz.parquet",
-        "file:/foo/bar/baz.parquet",
+        "file:///foo/bar/baz.parquet",
     ],
 )
 def test_custom_file_io_locations(string_uri: str) -> None:
