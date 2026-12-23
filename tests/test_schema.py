@@ -1340,6 +1340,34 @@ def test_add_top_level_map_of_primitives(primitive_fields: NestedField, table_v2
         assert applied.as_struct() == new_schema.as_struct()
 
 
+def test_union_by_name_updates_write_default(table_v3: Table) -> None:
+    current = Schema(NestedField(1, "aCol", IntegerType(), required=True, initial_default=34, write_default=34))
+    new_schema = Schema(NestedField(1, "aCol", IntegerType(), required=True, initial_default=99, write_default=35))
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current).union_by_name(new_schema)._apply()
+
+    assert applied.find_field("aCol").write_default == 35
+    assert applied.find_field("aCol").initial_default == 34
+
+
+@pytest.mark.parametrize("field_type", [TimestampNanoType(), TimestamptzNanoType()])
+@pytest.mark.parametrize("current_default, new_default", [(0, 2), (2, 1700000000000000000)])
+def test_union_by_name_updates_nano_timestamp_write_default(
+    table_v3: Table, field_type: PrimitiveType, current_default: int, new_default: int
+) -> None:
+    current = Schema(
+        NestedField(1, "aCol", field_type, required=True, initial_default=current_default, write_default=current_default)
+    )
+    new_schema = Schema(
+        NestedField(1, "aCol", field_type, required=True, initial_default=current_default, write_default=new_default)
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current).union_by_name(new_schema)._apply()
+
+    assert applied.find_field("aCol").write_default == new_default
+    assert applied.find_field("aCol").initial_default == current_default
+
+
 def test_add_top_struct_of_primitives(primitive_fields: NestedField, table_v2: Table) -> None:
     for primitive_type in TEST_PRIMITIVE_TYPES:
         new_schema = Schema(
