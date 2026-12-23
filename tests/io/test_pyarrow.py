@@ -5988,6 +5988,51 @@ def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir:
             assert actual_ids == expected_ids, f"{iceberg_type}: {row_filter}"
 
 
+@pytest.mark.parametrize(
+    "row_filter, expected_scanner_filter",
+    [
+        # The NaN-sensitive predicate becomes true, so the id predicate can still prune row groups
+        (And(IsNaN("x"), EqualTo("id", 0)), "(true and (id == 0))"),
+        (IsNaN("x"), "true"),
+        # A filter without NaN-sensitive predicates is pushed down unchanged
+        (EqualTo("id", 0), "(id == 0)"),
+    ],
+)
+def test_task_to_record_batches_pushes_down_nan_safe_filter(
+    tmpdir: str, row_filter: BooleanExpression, expected_scanner_filter: str
+) -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        (
+            pa.field("id", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("x", pa.float64(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        )
+    )
+    arrow_table = pa.table(
+        {"id": pa.array([0, 1, 2], type=pa.int32()), "x": pa.array([float("nan"), 5.0, 5.0], type=pa.float64())},
+        schema=arrow_schema,
+    )
+    data_file = _write_table_to_data_file(f"{tmpdir}/nan_safe_pushdown.parquet", arrow_schema, arrow_table)
+    table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
+
+    with patch("pyarrow.dataset.Scanner", wraps=ds.Scanner) as scanner:
+        list(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1, 2},
+                positional_deletes=None,
+                case_sensitive=True,
+            )
+        )
+
+    assert str(scanner.from_fragment.call_args.kwargs["filter"]) == expected_scanner_filter
+
+
 def test_convert_to_arrow_expression_nan_safe_replaces_nan_sensitive_predicates() -> None:
     from pyiceberg.expressions.visitors import bind
     from pyiceberg.expressions.visitors import visit as boolean_expression_visit
