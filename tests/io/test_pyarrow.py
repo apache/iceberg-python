@@ -4716,18 +4716,18 @@ def test_append_finds_partition_source_column_by_field_id(catalog: InMemoryCatal
     table = catalog.create_table("default.test_append_partition_source_by_id", schema=schema, partition_spec=spec)
     table.append(pa.table({"a": ["x"], "b": ["y"]}))
 
-    # Read a data file as written, with its field IDs and the column names from before the renames
+    # Read a data file as written, with its field IDs and the column names from before the swap
     (task,) = table.scan().plan_files()
     with table.io.new_input(task.file.file_path).open() as data_file:
         arrow_table = pq.read_table(data_file)
-    with table.update_schema() as update:
-        update.rename_column("a", "c")
-        update.rename_column("b", "a")
+    for name, new_name in [("a", "tmp"), ("b", "a"), ("tmp", "b")]:
+        with table.update_schema() as update:
+            update.rename_column(name, new_name)
 
     table.append(arrow_table)
 
     assert [task.file.partition for task in table.scan().plan_files()] == [Record("x"), Record("x")]
-    assert table.scan(row_filter="c == 'x'").to_arrow().to_pylist() == [{"c": "x", "a": "y"}] * 2
+    assert table.scan(row_filter="b == 'x'").to_arrow().to_pylist() == [{"b": "x", "a": "y"}] * 2
 
 
 def test_determine_partitions_without_source_column_with_default() -> None:
