@@ -2859,19 +2859,25 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
 
 @contextmanager
 def _local_rest_server_503_then_200(
-    num_failures: int, idempotency_key_lifetime: str | None = None, retry_after: str | None = None
+    num_failures: int = 0,
+    idempotency_key_lifetime: str | None = None,
+    retry_after: str | None = None,
+    *,
+    token_failures: int = 0,
+    token_failure_status: int = 503,
+    token_retry_after: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stand up a loopback HTTP server that returns `num_failures` 503s for `/v1/namespaces` then a 200.
+    """Stand up a loopback HTTP server that returns failures before 200 for `/v1/namespaces` and `/oauth/tokens`.
 
     Used in place of `requests_mock`, which replaces the HTTPAdapter and would bypass the retry logic.
 
-    Yields a dict with `port`, `namespace_calls` and `idempotency_keys` keys, updated in-place as requests arrive.
+    Yields a dict with `port`, `namespace_calls`, `idempotency_keys`, `token_calls`, and `user_agents` keys.
     """
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    state: dict[str, Any] = {"namespace_calls": 0, "idempotency_keys": []}
+    state: dict[str, Any] = {"namespace_calls": 0, "idempotency_keys": [], "token_calls": 0, "user_agents": []}
     config: dict[str, Any] = {
         "defaults": {},
         "overrides": {},
@@ -2880,11 +2886,22 @@ def _local_rest_server_503_then_200(
     if idempotency_key_lifetime is not None:
         config["idempotency-key-lifetime"] = idempotency_key_lifetime
     config_body = json.dumps(config).encode()
+    token_body = json.dumps({"access_token": "retried_token", "expires_in": 3600}).encode()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            self.do_GET()
+            path = urlsplit(self.path).path
+            if path.endswith("/oauth/tokens"):
+                state["token_calls"] += 1
+                state["user_agents"].append(self.headers.get("User-Agent"))
+                if state["token_calls"] <= token_failures:
+                    headers = {"Retry-After": token_retry_after} if token_retry_after is not None else {}
+                    self._respond(token_failure_status, b"", headers)
+                else:
+                    self._respond(200, token_body)
+            else:
+                self.do_GET()
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path

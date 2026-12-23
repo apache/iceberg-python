@@ -642,6 +642,13 @@ class _IdempotencyKeyLifetimeRetry(Retry):
             raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
         return new_retry
 
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if super().is_retry(method, status_code, has_retry_after=has_retry_after):
+            return True
+        # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
+        # still retry on 429, or on 503 when a Retry-After header is present.
+        return bool(self.total) and (status_code == 429 or (status_code == 503 and has_retry_after))
+
     def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
         """Upper bound of what `Retry.sleep` will wait before the next attempt."""
         if self.respect_retry_after_header and response is not None and (retry_after := self.get_retry_after(response)):
@@ -782,6 +789,17 @@ class RestCatalog(Catalog):
         self._fetch_config()
         self._session = self._create_session()
 
+    def _create_token_session(self) -> Session:
+        """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
+        session = Session()
+        if (connection_adapter := _create_connection_adapter(self.properties)) is not None:
+            session.mount("http://", connection_adapter)
+            session.mount("https://", connection_adapter)
+        session.headers["User-Agent"] = _user_agent()
+        if ssl_config := self.properties.get(SSL):
+            _apply_ssl_config(session, ssl_config)
+        return session
+
     def _create_session(self) -> Session:
         """Create a request session with provided catalog configuration."""
         session = Session()
@@ -816,19 +834,8 @@ class RestCatalog(Catalog):
             if auth_type != CUSTOM and auth_impl:
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
-            if auth_type == "oauth2":
-                auth_type_config = dict(auth_type_config)
-                auth_type_config.setdefault("verify", session.verify)
-                auth_type_config.setdefault("cert", session.cert)
-                if connection_adapter is not None:
-                    if connection_adapter._timeout:
-                        auth_type_config.setdefault("timeout", connection_adapter._timeout)
-                    if REST_CLIENT_MAX_RETRIES in self.properties:
-                        auth_type_config.setdefault("max_retries", property_as_int(self.properties, REST_CLIENT_MAX_RETRIES))
-                    if REST_CLIENT_RETRY_BACKOFF_FACTOR in self.properties:
-                        auth_type_config.setdefault(
-                            "backoff_factor", property_as_float(self.properties, REST_CLIENT_RETRY_BACKOFF_FACTOR)
-                        )
+            if auth_type == "oauth2" and "session" not in auth_type_config:
+                auth_type_config = {**auth_type_config, "session": self._create_token_session()}
 
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
             session.auth = AuthManagerAdapter(self._auth_manager)

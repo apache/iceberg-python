@@ -18,12 +18,7 @@
 import base64
 import json
 import pickle
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -36,6 +31,7 @@ from pyiceberg.catalog.rest import (
     REST_CLIENT_RETRY_BACKOFF_FACTOR,
     REST_CLIENT_SOCKET_TIMEOUT_MS,
     RestCatalog,
+    _RetryTimeoutHTTPAdapter,
     _user_agent,
 )
 from pyiceberg.catalog.rest.auth import (
@@ -48,6 +44,7 @@ from pyiceberg.catalog.rest.auth import (
     OAuth2AuthManager,
     OAuth2TokenProvider,
 )
+from tests.catalog.test_rest import _local_rest_server_503_then_200
 
 TEST_URI = "https://iceberg-test-catalog/"
 GOOGLE_CREDS_URI = "https://oauth2.googleapis.com/token"
@@ -372,193 +369,107 @@ def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:
         token_url,
         [{"json": {"access_token": "first", "expires_in": 3600}}, {"json": {"access_token": "second", "expires_in": 3600}}],
     )
-    provider = OAuth2TokenProvider(
-        client_id="client",
-        client_secret="secret",
-        token_url=token_url,
-        verify="/ca.pem",
-        cert=("/cert.pem", "/key.pem"),
-        timeout=15.0,
-        max_retries=2,
-        backoff_factor=0.5,
-    )
+    session = requests.Session()
+    session.verify = "/ca.pem"
+    session.cert = ("/cert.pem", "/key.pem")
+    session.headers["User-Agent"] = _user_agent()
+    adapter = _RetryTimeoutHTTPAdapter(timeout=15.0)
+    session.mount("https://", adapter)
+
+    provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url, session=session)
     assert provider.get_token() == "first"
-    assert provider._session is not None
 
     unpickled = pickle.loads(pickle.dumps(provider))
 
-    # The cached token and session are not carried over across processes
-    assert unpickled._session is None
+    # The cached token is not carried over, since its expiry is relative to the original process' clock,
+    # while the configured session (SSL, headers, adapter timeout) survives unpickling.
     assert unpickled.get_token() == "second"
     assert unpickled.client_id == "client"
-    assert unpickled.verify == "/ca.pem"
-    assert unpickled.cert == ("/cert.pem", "/key.pem")
-    assert unpickled.timeout == 15.0
-    assert unpickled.max_retries == 2
-    assert unpickled.backoff_factor == 0.5
-    assert requests_mock.last_request.timeout == 15.0
+    assert unpickled._session is not None
+    assert isinstance(unpickled._session.adapters["https://"], _RetryTimeoutHTTPAdapter)
+    assert unpickled._session.adapters["https://"]._timeout == 15.0
     assert requests_mock.last_request.verify == "/ca.pem"
     assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
-
-
-def test_oauth2_token_provider_session_headers_and_timeout(requests_mock: Mocker) -> None:
-    token_url = f"{TEST_URI}v1/oauth/tokens"
-    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
-
-    for timeout in (10.0, (2.0, 5.0)):
-        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url, timeout=timeout)
-        assert provider.get_token() == "token"
-        assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
-        assert requests_mock.last_request.timeout == timeout
-
-        session = provider._session
-        assert session is not None
-        provider._refresh_token()
-        assert provider._session is session
-        provider.close()
-        # Closing again or when no session exists is a no-op
-        provider.close()
-        assert provider._session is None
-
-
-def test_oauth2_auth_manager_accepts_ssl_and_client_settings(requests_mock: Mocker) -> None:
-    token_url = f"{TEST_URI}v1/oauth/tokens"
-    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
-    manager = OAuth2AuthManager(
-        client_id="client",
-        client_secret="secret",
-        token_url=token_url,
-        verify="/ca.pem",
-        cert=("/cert.pem", "/key.pem"),
-        timeout=30.0,
-        max_retries=3,
-        backoff_factor=0.5,
-    )
-
-    assert manager.auth_header() == "Bearer token"
-    assert requests_mock.last_request.verify == "/ca.pem"
-    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
-    assert requests_mock.last_request.timeout == 30.0
     assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
-    assert manager.token_provider._session is not None
-    manager.close()
-    assert manager.token_provider._session is None
 
 
-def test_oauth2_token_provider_invalid_http_settings() -> None:
+def test_oauth2_auth_manager_uses_provided_session_and_closes(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
-    invalid_kwargs: list[dict[str, Any]] = [
-        {"timeout": 0},
-        {"timeout": -1.0},
-        {"timeout": (1.0, 0.0)},
-        {"timeout": (-1.0, 1.0)},
-        {"max_retries": -1},
-        {"backoff_factor": -0.5},
-    ]
-    for kwargs in invalid_kwargs:
-        with pytest.raises(ValueError):
-            OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url, **kwargs)
+    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    session = requests.Session()
+    session.verify = "/ca.pem"
+    session.cert = ("/cert.pem", "/key.pem")
+    session.headers["User-Agent"] = _user_agent()
+
+    manager = OAuth2AuthManager(client_id="client", client_secret="secret", token_url=token_url, session=session)
+    assert manager.auth_header() == "Bearer token"
+    assert manager.token_provider._session is session
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+    assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
+
+    with patch.object(session, "close", wraps=session.close) as mock_close:
+        manager.close()
+        manager.close()
+        assert mock_close.call_count == 2
 
 
-@contextmanager
-def _local_oauth_server(token_failures: int) -> Iterator[dict[str, Any]]:
-    """Stand up a loopback HTTP server that returns `token_failures` 503s on /oauth/tokens before 200."""
-    state: dict[str, Any] = {"token_calls": 0, "user_agents": []}
-    config_body = json.dumps({"defaults": {}, "overrides": {}}).encode()
-    token_body = json.dumps({"access_token": "retried_token", "expires_in": 3600}).encode()
+def test_rest_catalog_oauth2_session_retries_matching_java() -> None:
+    # Java's ExponentialHttpRequestRetryStrategy retries unkeyed POST on 429, or 503 with Retry-After.
+    for status_code, retry_after in [(429, None), (503, "0")]:
+        with _local_rest_server_503_then_200(
+            token_failures=1, token_failure_status=status_code, token_retry_after=retry_after
+        ) as server:
+            uri = f"http://127.0.0.1:{server['port']}/"
+            oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": uri,
+                    "auth": {"type": "oauth2", "oauth2": oauth2_config},  # type: ignore[arg-type]
+                    REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
+                    REST_CLIENT_SOCKET_TIMEOUT_MS: "60000",
+                    REST_CLIENT_MAX_RETRIES: "2",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            try:
+                # Caller's original config dict must not be mutated
+                assert set(oauth2_config.keys()) == {"client_id", "client_secret", "token_url"}
+                assert isinstance(catalog._auth_manager, OAuth2AuthManager)
+                token_session = catalog._auth_manager.token_provider._session
+                assert token_session is not None
+                assert token_session.auth is None
+                adapter = token_session.adapters["http://"]
+                assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+                assert adapter._timeout == 65.0
+                assert adapter.max_retries.total == 2
+                assert catalog._auth_manager.auth_header() == "Bearer retried_token"
+            finally:
+                catalog.close()
 
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            if self.path.endswith("/oauth/tokens"):
-                state["token_calls"] += 1
-                state["user_agents"].append(self.headers.get("User-Agent"))
-                if state["token_calls"] <= token_failures:
-                    self._respond(503, b"")
-                else:
-                    self._respond(200, token_body)
-            else:
-                self._respond(404, b"")
-
-        def do_GET(self) -> None:
-            if self.path.endswith("/v1/config"):
-                self._respond(200, config_body)
-            else:
-                self._respond(404, b"")
-
-        def _respond(self, status: int, body: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    state["port"] = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield state
-    finally:
-        server.shutdown()
-        server.server_close()
+            # 2 calls during _fetch_config (failure then 200) + 1 call for the catalog session
+            assert server["token_calls"] == 3
+            assert server["user_agents"] == [_user_agent()] * 3
 
 
-def test_oauth2_token_provider_retries_transient_errors() -> None:
-    with _local_oauth_server(token_failures=2) as server:
-        token_url = f"http://127.0.0.1:{server['port']}/oauth/tokens"
-        provider = OAuth2TokenProvider(
-            client_id="client",
-            client_secret="secret",
-            token_url=token_url,
-            timeout=5.0,
-            max_retries=2,
-            backoff_factor=0.0,
-        )
-        try:
-            assert provider.get_token() == "retried_token"
-        finally:
-            provider.close()
-
-        assert server["token_calls"] == 3
-        assert server["user_agents"] == [_user_agent()] * 3
-
-
-def test_rest_catalog_passes_client_settings_to_oauth2_auth_manager() -> None:
-    with _local_oauth_server(token_failures=1) as server:
-        uri = f"http://127.0.0.1:{server['port']}/"
-        oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
-        catalog = RestCatalog(
-            "rest",
-            **{
-                "uri": uri,
-                "auth": {"type": "oauth2", "oauth2": oauth2_config},  # type: ignore[arg-type]
-                REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
-                REST_CLIENT_SOCKET_TIMEOUT_MS: "60000",
-                REST_CLIENT_MAX_RETRIES: "2",
-                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
-            },
-        )
-        try:
-            # Caller's original config dict must not be mutated
-            assert set(oauth2_config.keys()) == {"client_id", "client_secret", "token_url"}
-            assert isinstance(catalog._auth_manager, OAuth2AuthManager)
-            provider = catalog._auth_manager.token_provider
-            assert provider.timeout == 65
-            assert provider.max_retries == 2
-            assert provider.backoff_factor == 0.0
-            assert catalog._auth_manager.auth_header() == "Bearer retried_token"
-            assert provider._session is not None
-        finally:
-            catalog.close()
-
-        assert server["token_calls"] >= 2
-        assert all(ua == _user_agent() for ua in server["user_agents"])
-        assert provider._session is None
+def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> None:
+    # Unkeyed POST must not retry on bare 503 (without Retry-After) or 500, matching Java.
+    for status_code in (500, 503):
+        with _local_rest_server_503_then_200(token_failures=1, token_failure_status=status_code) as server:
+            uri = f"http://127.0.0.1:{server['port']}/"
+            oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
+            with pytest.raises(requests.HTTPError):
+                RestCatalog(
+                    "rest",
+                    **{
+                        "uri": uri,
+                        "auth": {"type": "oauth2", "oauth2": oauth2_config},  # type: ignore[arg-type]
+                        REST_CLIENT_MAX_RETRIES: "2",
+                        REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                    },
+                )
+            assert server["token_calls"] == 1
 
 
 class _AuthHeaderOnlyManager:
