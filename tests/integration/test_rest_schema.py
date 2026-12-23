@@ -1097,7 +1097,6 @@ def test_add_required_column(catalog: Catalog) -> None:
         (FloatType(), 19.25, 22.25),  # exact in float32, so it reads back unchanged
         (DoubleType(), 19.25, 22.27),
         (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
-        (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
         (StringType(), "abc", "def"),
         (DateType(), date(1990, 3, 1), date(1991, 3, 1)),
         (TimeType(), time(19, 25, 22), time(22, 25, 22)),
