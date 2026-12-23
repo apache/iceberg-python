@@ -23,11 +23,17 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum, StrEnum
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     TypedDict,
     cast,
 )
@@ -38,6 +44,8 @@ from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
+from urllib3.connectionpool import ConnectionPool
+from urllib3.exceptions import MaxRetryError, ResponseError
 from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
@@ -123,8 +131,16 @@ from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder, assign_fresh_sort_order_ids
 from pyiceberg.table.update import (
+    AddSchemaUpdate,
+    AddViewVersionUpdate,
+    AssertViewUUID,
+    SetCurrentViewVersionUpdate,
+    SetLocationUpdate,
+    SetPropertiesUpdate,
     TableRequirement,
     TableUpdate,
+    ViewRequirement,
+    ViewUpdate,
 )
 from pyiceberg.typedef import (
     EMPTY_DICT,
@@ -135,6 +151,7 @@ from pyiceberg.typedef import (
     NullableProperties,
     Properties,
     StringProperties,
+    TableVersion,
 )
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
@@ -148,6 +165,7 @@ from pyiceberg.view.metadata import ViewMetadata, ViewVersion
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from urllib3.response import BaseHTTPResponse
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +230,7 @@ class Endpoints:
     list_views: str = "namespaces/{namespace}/views"
     load_view: str = "namespaces/{namespace}/views/{view}"
     create_view: str = "namespaces/{namespace}/views"
+    update_view: str = "namespaces/{namespace}/views/{view}"
     register_view: str = "namespaces/{namespace}/register-view"
     drop_view: str = "namespaces/{namespace}/views/{view}"
     view_exists: str = "namespaces/{namespace}/views/{view}"
@@ -250,6 +269,7 @@ class Capability:
     V1_LOAD_VIEW = Endpoint(http_method=HttpMethod.GET, path=f"{API_PREFIX}/{Endpoints.load_view}")
     V1_VIEW_EXISTS = Endpoint(http_method=HttpMethod.HEAD, path=f"{API_PREFIX}/{Endpoints.view_exists}")
     V1_CREATE_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.create_view}")
+    V1_UPDATE_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.update_view}")
     V1_REGISTER_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.register_view}")
     V1_DELETE_VIEW = Endpoint(http_method=HttpMethod.DELETE, path=f"{API_PREFIX}/{Endpoints.drop_view}")
     V1_RENAME_VIEW = Endpoint(http_method=HttpMethod.POST, path=f"{API_PREFIX}/{Endpoints.rename_view}")
@@ -290,6 +310,7 @@ VIEW_ENDPOINTS: frozenset[Endpoint] = frozenset(
         Capability.V1_LIST_VIEWS,
         Capability.V1_LOAD_VIEW,
         Capability.V1_CREATE_VIEW,
+        Capability.V1_UPDATE_VIEW,
         Capability.V1_DELETE_VIEW,
         Capability.V1_RENAME_VIEW,
     )
@@ -479,6 +500,12 @@ class RegisterViewRequest(IcebergBaseModel):
     metadata_location: str = Field(..., alias="metadata-location")
 
 
+class CommitViewRequest(IcebergBaseModel):
+    identifier: TableIdentifier = Field()
+    requirements: tuple[ViewRequirement, ...] = Field(default_factory=tuple)
+    updates: tuple[ViewUpdate, ...] = Field(default_factory=tuple)
+
+
 class ConfigResponse(IcebergBaseModel):
     defaults: NullableProperties = Field(default_factory=dict)
     overrides: NullableProperties = Field(default_factory=dict)
@@ -532,6 +559,89 @@ class ListViewsResponse(IcebergBaseModel):
 _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 
+_TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryContext:
+    idempotency_key_deadline: float | None = None
+
+    @classmethod
+    def for_request(
+        cls,
+        request: PreparedRequest,
+        idempotency_key_lifetime: timedelta | None,
+    ) -> _RetryContext | None:
+        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
+            return None
+        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+
+
+# Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
+_RETRY_CONTEXT: ContextVar[_RetryContext | None] = ContextVar("_RETRY_CONTEXT", default=None)
+
+
+@contextmanager
+def _retry_context(ctx: _RetryContext | None) -> Generator[None, None, None]:
+    token = _RETRY_CONTEXT.set(ctx)
+    try:
+        yield
+    finally:
+        _RETRY_CONTEXT.reset(token)
+
+
+def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
+    """Parse the ISO-8601 `idempotency-key-lifetime` advertised by the server.
+
+    Returns None (no bound) when the value is missing or malformed, following the Java client.
+    A zero or negative lifetime is returned as zero, which disables retries of keyed requests.
+    """
+    if lifetime is None:
+        return None
+    try:
+        parsed = _TIMEDELTA_ADAPTER.validate_python(lifetime)
+    except ValueError:
+        logger.warning("Ignoring malformed idempotency-key lifetime: %s", lifetime)
+        return None
+    return max(parsed, timedelta(0))
+
+
+class _IdempotencyKeyLifetimeRetry(Retry):
+    """Retry that declines to retry a keyed request once the next attempt would outlive the key.
+
+    The REST spec says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since
+    the server may have forgotten the key and apply the mutation again. Mirrors the Java client's
+    `ExponentialHttpRequestRetryStrategy`: a retry is declined when the time since the first attempt
+    plus the next sleep reaches the lifetime.
+    """
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: ConnectionPool | None = None,
+        _stacktrace: TracebackType | None = None,
+    ) -> Self:
+        new_retry = super().increment(method, url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace)
+        ctx = _RETRY_CONTEXT.get()
+        deadline = ctx.idempotency_key_deadline if ctx is not None else None
+        if deadline is not None and time.monotonic() + new_retry._max_sleep(response) >= deadline:
+            # Same as running out of retries: urllib3 returns the last response (raise_on_status=False)
+            # so `_handle_non_200_response` raises the typed error, or re-raises the connection error.
+            reason = error or ResponseError(f"next retry would exceed the {IDEMPOTENCY_KEY_HEADER} lifetime")
+            raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
+        return new_retry
+
+    def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
+        """Upper bound of what `Retry.sleep` will wait before the next attempt."""
+        if self.respect_retry_after_header and response is not None and (retry_after := self.get_retry_after(response)):
+            return retry_after
+        # No jitter is configured, so this is exactly what the next backoff will be.
+        return self.get_backoff_time()
+
+
 class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     """HTTPAdapter that applies a default per-request timeout.
 
@@ -540,36 +650,49 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     The adapter applies `self._timeout` whenever a per-call timeout is not set.
     """
 
-    def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
+    # HTTPAdapter pickles only the attributes listed in `__attrs__`.
+    __attrs__ = [*HTTPAdapter.__attrs__, "_timeout", "_idempotency_key_lifetime"]  # noqa: RUF012
+
+    def __init__(
+        self,
+        timeout: float | None = None,
+        max_retries: Retry | int = DEFAULT_RETRIES,
+        idempotency_key_lifetime: timedelta | None = None,
+    ) -> None:
         self._timeout = timeout
+        self._idempotency_key_lifetime = idempotency_key_lifetime
         super().__init__(max_retries=max_retries)
 
     def send(
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float | None, float | None] = None,
+        timeout: float | tuple[float | None, float | None] | None = None,
         verify: bool | str = True,
-        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(
-            request,
-            stream=stream,
-            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
-            verify=verify,
-            cert=cast(str | tuple[str, str] | None, cert),
-            proxies=cast(dict[str, str] | None, proxies),
-        )
+        with _retry_context(_RetryContext.for_request(request, self._idempotency_key_lifetime)):
+            return super().send(
+                request,
+                stream=stream,
+                timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+                verify=verify,
+                cert=cast(str | tuple[str, str] | None, cert),
+                proxies=cast(dict[str, str] | None, proxies),
+            )
 
 
-def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
+def _create_connection_adapter(
+    properties: Properties, retry_post: bool = False, idempotency_key_lifetime: timedelta | None = None
+) -> _RetryTimeoutHTTPAdapter | None:
     """Build a connection adapter from the optional `rest.client.*` properties.
 
     Returns None when no connection properties are supplied, leaving the default
     Session behavior unchanged. POST requests are retried only when `retry_post` is set.
+    Retries of requests carrying an Idempotency-Key stop before `idempotency_key_lifetime` elapses.
     Raises ValueError on invalid input.
     """
     connection_timeout_ms = property_as_int(properties, REST_CLIENT_CONNECTION_TIMEOUT_MS)
@@ -592,14 +715,15 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
         return None
 
     # requests uses a single timeout and cannot split connect vs socket, so follow the Java client
-    # and sum the two (milliseconds), flooring to whole seconds.
+    # and sum the two (milliseconds), converted to fractional seconds.
     timeout: float | None = None
     if connection_timeout_ms is not None or socket_timeout_ms is not None:
-        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) // 1000
+        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) / 1000
 
     return _RetryTimeoutHTTPAdapter(
         timeout=timeout,
-        max_retries=Retry(
+        idempotency_key_lifetime=idempotency_key_lifetime,
+        max_retries=_IdempotencyKeyLifetimeRetry(
             # `retries` and `backoff_factor` fall back to a no-op Retry when unset, so a user can
             # configure only one without having to specify the rest of the policy.
             total=retries if retries is not None else DEFAULT_RETRIES,
@@ -615,6 +739,17 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
     )
 
 
+def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
+    """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
+    if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
+        session.verify = ssl_ca_bundle
+    if ssl_client := ssl_config.get(CLIENT):
+        if all(k in ssl_client for k in (CERT, KEY)):
+            session.cert = (ssl_client[CERT], ssl_client[KEY])
+        elif ssl_client_cert := ssl_client.get(CERT):
+            session.cert = ssl_client_cert
+
+
 class RestCatalog(Catalog):
     uri: str
     _session: Session
@@ -622,6 +757,7 @@ class RestCatalog(Catalog):
     _supported_endpoints: set[Endpoint]
     _namespace_separator: str
     _idempotency_enabled: bool = False
+    _idempotency_key_lifetime: timedelta | None = None
 
     def __init__(self, name: str, **properties: str):
         """Rest Catalog.
@@ -644,7 +780,11 @@ class RestCatalog(Catalog):
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
-        if (connection_adapter := _create_connection_adapter(self.properties, self._idempotency_enabled)) is not None:
+        if (
+            connection_adapter := _create_connection_adapter(
+                self.properties, self._idempotency_enabled, self._idempotency_key_lifetime
+            )
+        ) is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
 
@@ -653,13 +793,7 @@ class RestCatalog(Catalog):
 
         # Sets the client side and server side SSL cert verification, if provided as properties.
         if ssl_config := self.properties.get(SSL):
-            if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-                session.verify = ssl_ca_bundle
-            if ssl_client := ssl_config.get(CLIENT):
-                if all(k in ssl_client for k in (CERT, KEY)):
-                    session.cert = (ssl_client[CERT], ssl_client[KEY])
-                elif ssl_client_cert := ssl_client.get(CERT):
-                    session.cert = ssl_client_cert
+            _apply_ssl_config(session, ssl_config)
 
         if auth_config := self.properties.get(AUTH):
             auth_type = auth_config.get("type")
@@ -704,9 +838,8 @@ class RestCatalog(Catalog):
 
         best_match: StorageCredential | None = None
         for cred in storage_credentials:
-            if location.startswith(cred.prefix):
-                if best_match is None or len(cred.prefix) > len(best_match.prefix):
-                    best_match = cred
+            if location.startswith(cred.prefix) and (best_match is None or len(cred.prefix) > len(best_match.prefix)):
+                best_match = cred
 
         return best_match.config if best_match else {}
 
@@ -915,19 +1048,21 @@ class RestCatalog(Catalog):
         self, identifier: str | Identifier, response: PlanCompleted, fallback_residual: BooleanExpression
     ) -> list[FileScanTask]:
         """Expand a completed plan response into FileScanTask objects, including pagination."""
-        tasks: list[FileScanTask] = []
-
         # Collect tasks from initial response
-        for task in response.file_scan_tasks:
-            tasks.append(FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual))
+        tasks: list[FileScanTask] = [
+            FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual)
+            for task in response.file_scan_tasks
+        ]
 
         # Fetch and collect from additional batches
         pending_tasks = deque(response.plan_tasks)
         while pending_tasks:
             plan_task = pending_tasks.popleft()
             batch = self._fetch_scan_tasks(identifier, plan_task)
-            for task in batch.file_scan_tasks:
-                tasks.append(FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual))
+            tasks.extend(
+                FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual)
+                for task in batch.file_scan_tasks
+            )
             pending_tasks.extend(batch.plan_tasks)
 
         return tasks
@@ -1078,8 +1213,7 @@ class RestCatalog(Catalog):
 
         if url := self.properties.get(OAUTH2_SERVER_URI):
             return url
-        else:
-            return self.url(Endpoints.get_token, prefixed=False)
+        return self.url(Endpoints.get_token, prefixed=False)
 
     def _warn_oauth_tokens_deprecation(self) -> None:
         has_oauth_server_uri = OAUTH2_SERVER_URI in self.properties
@@ -1140,6 +1274,7 @@ class RestCatalog(Catalog):
         self.uri = config[URI]
 
         self._idempotency_enabled = config_response.idempotency_key_lifetime is not None
+        self._idempotency_key_lifetime = _parse_idempotency_key_lifetime(config_response.idempotency_key_lifetime)
 
         # Determine supported endpoints
         endpoints = config_response.endpoints
@@ -1296,7 +1431,10 @@ class RestCatalog(Catalog):
         self._check_endpoint(Capability.V1_CREATE_TABLE)
         iceberg_schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
         fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, iceberg_schema, fresh_schema)
@@ -1408,6 +1546,84 @@ class RestCatalog(Catalog):
             response.raise_for_status()
         except HTTPError as exc:
             _handle_non_200_response(exc, {409: ViewAlreadyExistsError})
+
+        view_response = ViewResponse.model_validate_json(response.text)
+        return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
+
+    @override
+    @retry(**_RETRY_ARGS)
+    def replace_view(
+        self,
+        identifier: str | Identifier,
+        schema: Schema | pa.Schema,
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        self._check_endpoint(Capability.V1_UPDATE_VIEW)
+        iceberg_schema = self._convert_schema_if_needed(schema)
+
+        namespace_and_view = self._split_identifier_for_path(identifier, IdentifierKind.VIEW)
+        if self.table_exists(identifier):
+            raise TableAlreadyExistsError(f"Table with same name already exists: {identifier}")
+
+        current_view = self.load_view(identifier)
+
+        if location:
+            location = location.rstrip("/")
+
+        # Check if schema already exists in view metadata by comparing structure
+        schema_id = None
+        for existing_schema in current_view.metadata.schemas:
+            if existing_schema == iceberg_schema:
+                schema_id = existing_schema.schema_id
+                break
+
+        updates: list[ViewUpdate] = []
+        if schema_id is None:
+            # Schema not found, add new schema with next schema_id
+            next_schema_id = max((s.schema_id for s in current_view.metadata.schemas), default=0) + 1
+            schema_to_add = iceberg_schema.model_copy(update={"schema_id": next_schema_id})
+            updates.append(AddSchemaUpdate(schema_=schema_to_add))
+            schema_id = next_schema_id
+
+        next_version_id = max((v.version_id for v in current_view.metadata.versions), default=0) + 1
+        fresh_view_version = view_version.model_copy(update={"version_id": next_version_id, "schema_id": schema_id})
+        updates.append(AddViewVersionUpdate(view_version=fresh_view_version))
+        # -1 refers to the last added version
+        updates.append(SetCurrentViewVersionUpdate(view_version_id=-1))
+        if location:
+            updates.append(SetLocationUpdate(location=location))
+        if properties:
+            updates.append(SetPropertiesUpdate(updates=properties))
+
+        requirements: tuple[ViewRequirement, ...] = (AssertViewUUID(uuid=current_view.metadata.view_uuid),)
+
+        identifier = current_view.name()
+        view_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
+        request = CommitViewRequest(identifier=view_identifier, requirements=requirements, updates=tuple(updates))
+
+        serialized_json = request.model_dump_json().encode(UTF8)
+        response = self._session.post(
+            self.url(Endpoints.update_view, **namespace_and_view),
+            data=serialized_json,
+            headers=self._mutation_headers(),
+        )
+
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            _handle_non_200_response(
+                exc,
+                {
+                    404: NoSuchViewError,
+                    409: CommitFailedException,
+                    500: CommitStateUnknownException,
+                    502: CommitStateUnknownException,
+                    503: CommitStateUnknownException,
+                    504: CommitStateUnknownException,
+                },
+            )
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
@@ -1865,7 +2081,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -1900,7 +2116,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -1934,7 +2150,7 @@ class RestCatalog(Catalog):
         )
         if response.status_code == 404:
             return False
-        elif response.status_code in [200, 204]:
+        if response.status_code in [200, 204]:
             return True
 
         try:

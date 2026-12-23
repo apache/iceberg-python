@@ -191,7 +191,7 @@ class StructWriter(Writer):
             # When pos is None, then it is a default value
             writer.write(encoder, val[pos] if pos is not None else None)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Implement the equality operator for this object."""
         return self.field_writers == other.field_writers if isinstance(other, StructWriter) else False
 
@@ -249,5 +249,5 @@ class DefaultWriter(Writer):
     writer: Writer
     value: Any
 
-    def write(self, encoder: BinaryEncoder, _: Any) -> None:
+    def write(self, encoder: BinaryEncoder, val: Any) -> None:
         self.writer.write(encoder, self.value)

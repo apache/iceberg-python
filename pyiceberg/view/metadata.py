@@ -59,6 +59,17 @@ class ViewVersion(IcebergBaseModel):
     default_namespace: Identifier = Field(alias="default-namespace")
     """Namespace to use when a reference in the SELECT is a single identifier"""
 
+    def validate_representations(self) -> None:
+        """Validate that there is at least one query and at most one per dialect."""
+        if not self.representations:
+            raise ValueError("Cannot create view without specifying a query")
+        dialects: set[str] = set()
+        for representation in self.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+
 
 class ViewHistoryEntry(IcebergBaseModel):
     """A log entry of a view version change."""

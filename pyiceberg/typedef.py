@@ -166,7 +166,7 @@ class IcebergBaseModel(BaseModel):
         # A small trick to exclude private properties. Properties are serialized by pydantic,
         # regardless if they start with an underscore.
         # This will look at the dict, and find the fields and exclude them
-        private = {field for field in self.__dict__ if field.startswith("_") and not field == "__root__"}
+        private = {field for field in self.__dict__ if field.startswith("_") and field != "__root__"}
         if isinstance(exclude, Mapping):
             return {**exclude, **dict.fromkeys(private, True)}
         return private.union(exclude or set())
@@ -200,7 +200,7 @@ StringProperties = Annotated[dict[str, str], BeforeValidator(transform_dict_valu
 """A string-to-string properties dict that coerces primitive values to strings and rejects None."""
 
 
-def IdIn(
+def IdIn(  # noqa: N802
     collection: str,
     *,
     attr: str,
@@ -260,9 +260,7 @@ class Record(StructProtocol):
         field_names = {field.name for field in struct.fields}
         if unknown_fields := arguments.keys() - field_names:
             raise TypeError(f"Unexpected {cls.__name__} fields: {', '.join(sorted(unknown_fields))}")
-        return cls(
-            *[arguments[field.name] if field.name in arguments else field.initial_default_value for field in struct.fields]
-        )
+        return cls(*[arguments.get(field.name, field.initial_default_value) for field in struct.fields])
 
     def __init__(self, *data: Any) -> None:
         self._data = list(data)
@@ -275,7 +273,7 @@ class Record(StructProtocol):
         """Fetch a value from a Record."""
         return self._data[pos]
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare records, treating NaN floats at the same position as equal."""
         if not isinstance(other, Record) or len(self._data) != len(other._data):
             return False

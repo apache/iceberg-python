@@ -152,7 +152,7 @@ def test_id_in_validator() -> None:
     with pytest.raises(ValidationError, match="selected_id 99 can't be found in items"):
         Container(items=[Item(item_id=1)], selected_id=99)
 
-    with pytest.raises(PydanticValidationError, match="items.0.item_id"):
+    with pytest.raises(PydanticValidationError, match=r"items\.0\.item_id"):
         Container.model_validate({"items": [{"item_id": "not-an-int"}], "selected_id": 1})
 
     # JSON validation path (pydantic 2.13.0 had info.data=None; 2.13.1 had info.field_name=None)

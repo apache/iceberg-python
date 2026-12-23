@@ -99,8 +99,7 @@ class PackingIterator(Generic[T]):
             bin_ = max(self.bins, key=lambda b: b.weight())
             self.bins.remove(bin_)
             return bin_
-        else:
-            return self.bins.pop(0)
+        return self.bins.pop(0)
 
 
 class ListPacker(Generic[T]):

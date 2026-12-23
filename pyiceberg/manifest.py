@@ -27,6 +27,7 @@ from types import TracebackType
 from typing import (
     Any,
     Literal,
+    Self,
 )
 
 from cachetools import LRUCache
@@ -84,10 +85,10 @@ class _MemoryInputFile(InputFile):
 
 def _open_metadata_file(io: FileIO, location: str) -> InputFile:
     """Open a metadata file, reading its bytes through the content cache when the FileIO has one."""
-    if io._read_cached is None:
+    if (read_cached := io.read_cached) is None:
         return io.new_input(location)
 
-    return _MemoryInputFile(location, io._read_cached(location))
+    return _MemoryInputFile(location, read_cached(location))
 
 
 class DataFileContent(int, Enum):
@@ -148,7 +149,7 @@ class FileFormat(StrEnum):
     PUFFIN = "PUFFIN"
 
     @classmethod
-    def _missing_(cls, value: object) -> None | str:
+    def _missing_(cls, value: object) -> str | None:
         for member in cls:
             if member.value == str(value).upper():
                 return member
@@ -504,8 +505,7 @@ class DataFile(Record):
     def from_args(
         cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, *, spec_id: int | None = None, **arguments: Any
     ) -> DataFile:
-        struct = DATA_FILE_TYPE[_table_format_version]
-        data_file = super()._bind(struct, **arguments)
+        data_file = super()._bind(DATA_FILE_TYPE[DEFAULT_READ_VERSION], **arguments)
         if spec_id is not None:
             data_file.spec_id = spec_id
         return data_file
@@ -616,7 +616,7 @@ class DataFile(Record):
         """Return the hash of the file path."""
         return hash(self.file_path)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the datafile with another object.
 
         If it is a datafile, it will compare based on the file_path.
@@ -661,7 +661,7 @@ def manifest_entry_schema_with_data_file(format_version: TableVersion, data_file
 class ManifestEntry(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestEntry:
-        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_ENTRY_SCHEMAS_STRUCT[DEFAULT_READ_VERSION])
 
     @property
     def status(self) -> ManifestEntryStatus:
@@ -858,7 +858,7 @@ POSITIONAL_DELETE_SCHEMA = Schema(
 class ManifestFile(Record):
     @classmethod
     def from_args(cls, _table_format_version: TableVersion = DEFAULT_READ_VERSION, **arguments: Any) -> ManifestFile:
-        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[_table_format_version])
+        return super()._bind(**arguments, struct=MANIFEST_LIST_FILE_STRUCTS[DEFAULT_READ_VERSION])
 
     @property
     def manifest_path(self) -> str:
@@ -985,7 +985,7 @@ class ManifestFile(Record):
 
             return result
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the ManifestFile class."""
         return self.manifest_path == other.manifest_path if isinstance(other, ManifestFile) else False
 
@@ -1188,7 +1188,7 @@ class ManifestWriter(ABC):
         self._partitions = []
         self._compression = avro_compression
 
-    def __enter__(self) -> ManifestWriter:
+    def __enter__(self) -> Self:
         """Open the writer."""
         self._writer = self.new_writer()
         self._writer.__enter__()
@@ -1401,10 +1401,9 @@ def write_manifest(
 ) -> ManifestWriter:
     if format_version == 1:
         return ManifestWriterV1(spec, schema, output_file, snapshot_id, avro_compression)
-    elif format_version == 2:
+    if format_version == 2:
         return ManifestWriterV2(spec, schema, output_file, snapshot_id, avro_compression)
-    else:
-        raise ValueError(f"Cannot write manifest for table version: {format_version}")
+    raise ValueError(f"Cannot write manifest for table version: {format_version}")
 
 
 class ManifestListWriter(ABC):
@@ -1421,7 +1420,7 @@ class ManifestListWriter(ABC):
         self._meta = meta
         self._manifest_files = []
 
-    def __enter__(self) -> ManifestListWriter:
+    def __enter__(self) -> Self:
         """Open the writer for writing."""
         self._writer = AvroOutputFile[ManifestFile](
             output_file=self._output_file,
@@ -1536,9 +1535,8 @@ def write_manifest_list(
 ) -> ManifestListWriter:
     if format_version == 1:
         return ManifestListWriterV1(output_file, snapshot_id, parent_snapshot_id, avro_compression)
-    elif format_version == 2:
+    if format_version == 2:
         if sequence_number is None:
             raise ValueError(f"Sequence-number is required for V2 tables: {sequence_number}")
         return ManifestListWriterV2(output_file, snapshot_id, parent_snapshot_id, sequence_number, avro_compression)
-    else:
-        raise ValueError(f"Cannot write manifest list for table version: {format_version}")
+    raise ValueError(f"Cannot write manifest list for table version: {format_version}")

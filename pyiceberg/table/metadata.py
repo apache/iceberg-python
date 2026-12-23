@@ -276,8 +276,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Return the table's field-id NameMapping."""
         if name_mapping_json := self.properties.get("schema.name-mapping.default"):
             return parse_mapping_from_json(name_mapping_json)
-        else:
-            return None
+        return None
 
     def spec(self) -> PartitionSpec:
         """Return the partition spec of this table."""
@@ -389,9 +388,7 @@ def _generate_snapshot_id() -> int:
         byteorder="little",
         signed=True,
     )
-    snapshot_id = snapshot_id if snapshot_id >= 0 else snapshot_id * -1
-
-    return snapshot_id
+    return snapshot_id if snapshot_id >= 0 else snapshot_id * -1
 
 
 class TableMetadataV1(TableMetadataCommonFields):
@@ -641,7 +638,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    elif format_version == 2:
+    if format_version == 2:
         return TableMetadataV2(
             location=location,
             schemas=[fresh_schema],
@@ -655,7 +652,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    elif format_version == 3:
+    if format_version == 3:
         return TableMetadataV3(
             location=location,
             schemas=[fresh_schema],
@@ -669,8 +666,7 @@ def new_table_metadata(
             last_partition_id=fresh_partition_spec.last_assigned_field_id,
             table_uuid=table_uuid,
         )
-    else:
-        raise ValidationError(f"Unknown format version: {format_version}")
+    raise ValidationError(f"Unknown format version: {format_version}")
 
 
 class TableMetadataWrapper(IcebergRootModel[TableMetadata]):
@@ -695,12 +691,11 @@ class TableMetadataUtil:
 
         if format_version == 1:
             return TableMetadataV1(**data)
-        elif format_version == 2:
+        if format_version == 2:
             return TableMetadataV2(**data)
-        elif format_version == 3:
+        if format_version == 3:
             return TableMetadataV3(**data)
-        else:
-            raise ValidationError(f"Unknown format version: {format_version}")
+        raise ValidationError(f"Unknown format version: {format_version}")
 
     @staticmethod
     def _construct_without_validation(table_metadata: TableMetadata) -> TableMetadata:
@@ -714,9 +709,8 @@ class TableMetadataUtil:
 
         if table_metadata.format_version == 1:
             return TableMetadataV1.model_construct(**dict(table_metadata))
-        elif table_metadata.format_version == 2:
+        if table_metadata.format_version == 2:
             return TableMetadataV2.model_construct(**dict(table_metadata))
-        elif table_metadata.format_version == 3:
+        if table_metadata.format_version == 3:
             return TableMetadataV3.model_construct(**dict(table_metadata))
-        else:
-            raise ValidationError(f"Unknown format version: {table_metadata.format_version}")
+        raise ValidationError(f"Unknown format version: {table_metadata.format_version}")

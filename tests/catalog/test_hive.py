@@ -16,6 +16,7 @@
 #  under the License.
 # pylint: disable=protected-access,redefined-outer-name
 import base64
+import contextlib
 import copy
 import getpass
 import re
@@ -253,16 +254,12 @@ class SaslServer(threading.Thread):
         return self._port
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._socket.close()
-        except Exception:
-            pass
         self.join(timeout=5)
         for client in self._clients:
-            try:
+            with contextlib.suppress(Exception):
                 client.close()
-            except Exception:
-                pass
 
 
 @pytest.fixture(scope="session")
@@ -1293,7 +1290,7 @@ def test_create_database_rejects_owner_type_without_owner() -> None:
 
     catalog._client = MagicMock()
 
-    with pytest.raises(ValueError, match="hive.metastore.database.owner-type requires hive.metastore.database.owner"):
+    with pytest.raises(ValueError, match=r"hive.metastore.database.owner-type requires hive.metastore.database.owner"):
         catalog.create_namespace("default", {"hive.metastore.database.owner-type": "USER"})
 
 
@@ -1302,7 +1299,7 @@ def test_create_database_rejects_lowercase_owner_type() -> None:
 
     catalog._client = MagicMock()
 
-    with pytest.raises(ValueError, match="Invalid hive.metastore.database.owner-type: group"):
+    with pytest.raises(ValueError, match=r"Invalid hive.metastore.database.owner-type: group"):
         catalog.create_namespace(
             "default",
             {
@@ -1502,7 +1499,7 @@ def test_update_namespace_properties_hive2_rejects_blank_comment(hive_database: 
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.return_value = hive_database
 
-    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: comment$"):
+    with pytest.raises(ValueError, match=r"^Hive 2 cannot change namespace properties: comment$"):
         catalog.update_namespace_properties("default", updates={"comment": ""})
     catalog._client.__enter__().alter_database.assert_not_called()
 
@@ -1536,7 +1533,7 @@ def test_update_namespace_properties_hive2_rejects_changed_location_with_unchang
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.return_value = database
 
-    with pytest.raises(ValueError, match="^Hive 2 cannot change namespace properties: location$"):
+    with pytest.raises(ValueError, match=r"^Hive 2 cannot change namespace properties: location$"):
         catalog.update_namespace_properties("default", updates={"comment": "a comment", "location": "s3://warehouse/new"})
     catalog._client.__enter__().alter_database.assert_not_called()
 
@@ -1700,7 +1697,7 @@ def test_hive_lock_check_native_properties_take_precedence() -> None:
 
 
 def test_hive_lock_check_retries_must_be_integer() -> None:
-    with pytest.raises(ValueError, match="Could not parse table property lock-check-retries to an integer: 4.0"):
+    with pytest.raises(ValueError, match=r"Could not parse table property lock-check-retries to an integer: 4.0"):
         HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{LOCK_CHECK_RETRIES: "4.0"})
 
 
