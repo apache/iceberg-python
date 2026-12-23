@@ -37,6 +37,7 @@ from types import TracebackType
 from typing import (
     ClassVar,
     Protocol,
+    Self,
     runtime_checkable,
 )
 from urllib.parse import urlparse
@@ -44,7 +45,7 @@ from urllib.parse import urlparse
 from cachetools import TTLCache, cached
 
 from pyiceberg.typedef import EMPTY_DICT, Properties
-from pyiceberg.utils.properties import property_as_bool, property_as_int
+from pyiceberg.utils.properties import property_as_bool, property_as_float, property_as_int
 from pyiceberg.utils.transient import _TransientStateMixin
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,11 @@ S3_REMOTE_SIGNING_ENABLED = "s3.remote-signing-enabled"
 S3_SIGNER_URI = "s3.signer.uri"
 S3_SIGNER_ENDPOINT = "s3.signer.endpoint"
 S3_SIGNER_ENDPOINT_DEFAULT = "v1/aws/s3/sign"
+SIGNER_URI = "signer.uri"
+SIGNER_ENDPOINT = "signer.endpoint"
+# The REST catalog sets these properties on the FileIO of a table, for the remote signer.
+REMOTE_SIGNING_ENDPOINT = "rest.remote-signing.endpoint"
+REMOTE_SIGNING_CONFIG = "rest.remote-signing.config"
 S3_ROLE_ARN = "s3.role-arn"
 S3_ROLE_SESSION_NAME = "s3.role-session-name"
 S3_FORCE_VIRTUAL_ADDRESSING = "s3.force-virtual-addressing"
@@ -94,6 +100,21 @@ S3_RETRY_STRATEGY_IMPL = "s3.retry-strategy-impl"
 S3_ALLOW_DELAYED_OPEN = "s3.allow-delayed-open"
 S3_SERVER_SIDE_ENCRYPTION = "s3.server-side-encryption"
 S3_SSE_KMS_KEY_ID = "s3.sse-kms-key-id"
+S3_SSE_TYPE = "s3.sse.type"
+S3_SSE_KEY = "s3.sse.key"
+S3_PATH_STYLE_ACCESS = "s3.path-style-access"
+S3_PROXY_ENDPOINT = "http-client.proxy-endpoint"
+HTTP_CLIENT_TYPE = "http-client.type"
+S3_APACHE_CONNECT_TIMEOUT_MS = "http-client.apache.connection-timeout-ms"
+S3_APACHE_SOCKET_TIMEOUT_MS = "http-client.apache.socket-timeout-ms"
+S3_URLCONNECTION_CONNECT_TIMEOUT_MS = "http-client.urlconnection.connection-timeout-ms"
+S3_URLCONNECTION_SOCKET_TIMEOUT_MS = "http-client.urlconnection.socket-timeout-ms"
+
+S3_SSE_TYPE_TO_ENCRYPTION = {
+    "s3": "AES256",
+    "kms": "aws:kms",
+    "dsse-kms": "aws:kms:dsse",
+}
 HDFS_HOST = "hdfs.host"
 HDFS_PORT = "hdfs.port"
 HDFS_USER = "hdfs.user"
@@ -102,6 +123,8 @@ ADLS_CONNECTION_STRING = "adls.connection-string"
 ADLS_CREDENTIAL = "adls.credential"
 ADLS_ACCOUNT_NAME = "adls.account-name"
 ADLS_ACCOUNT_KEY = "adls.account-key"
+ADLS_SHARED_KEY_ACCOUNT_NAME = "adls.auth.shared-key.account.name"
+ADLS_SHARED_KEY_ACCOUNT_KEY = "adls.auth.shared-key.account.key"
 ADLS_SAS_TOKEN = "adls.sas-token"
 ADLS_TENANT_ID = "adls.tenant-id"
 ADLS_CLIENT_ID = "adls.client-id"
@@ -137,6 +160,47 @@ IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT = 8 * 1024 * 1024
 IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT = 60_000
 
 
+def _resolve_s3_properties(properties: Properties) -> Properties:
+    resolved: Properties = dict(properties)
+
+    if S3_FORCE_VIRTUAL_ADDRESSING not in resolved and resolved.get(S3_PATH_STYLE_ACCESS) not in (None, ""):
+        virtual_addressing = not property_as_bool(resolved, S3_PATH_STYLE_ACCESS, False)
+        resolved[S3_FORCE_VIRTUAL_ADDRESSING] = str(virtual_addressing).lower()
+
+    if S3_PROXY_URI not in resolved and (proxy_endpoint := resolved.get(S3_PROXY_ENDPOINT)) not in (None, ""):
+        resolved[S3_PROXY_URI] = proxy_endpoint
+
+    # Java only applies the timeouts of the configured HTTP client, see HttpClientProperties#applyHttpClientConfigurations
+    http_client_type = resolved.get(HTTP_CLIENT_TYPE) or "apache"
+    if http_client_type == "urlconnection":
+        connect_timeout_key, socket_timeout_key = S3_URLCONNECTION_CONNECT_TIMEOUT_MS, S3_URLCONNECTION_SOCKET_TIMEOUT_MS
+    elif http_client_type == "apache":
+        connect_timeout_key, socket_timeout_key = S3_APACHE_CONNECT_TIMEOUT_MS, S3_APACHE_SOCKET_TIMEOUT_MS
+    else:
+        raise ValueError(f"Unrecognized {HTTP_CLIENT_TYPE}: {http_client_type}")
+
+    if S3_CONNECT_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, connect_timeout_key)) is not None:
+        resolved[S3_CONNECT_TIMEOUT] = str(timeout_ms / 1000)
+
+    if S3_REQUEST_TIMEOUT not in resolved and (timeout_ms := property_as_float(resolved, socket_timeout_key)) is not None:
+        resolved[S3_REQUEST_TIMEOUT] = str(timeout_ms / 1000)
+
+    if S3_SERVER_SIDE_ENCRYPTION not in resolved and (sse_type := resolved.get(S3_SSE_TYPE)) not in (None, ""):
+        normalized_sse_type = str(sse_type).lower()
+        if normalized_sse_type != "none":
+            if (encryption := S3_SSE_TYPE_TO_ENCRYPTION.get(normalized_sse_type)) is None:
+                raise ValueError(f"Unsupported {S3_SSE_TYPE}: {sse_type}")
+            resolved[S3_SERVER_SIDE_ENCRYPTION] = encryption
+            if (
+                normalized_sse_type in ("kms", "dsse-kms")
+                and S3_SSE_KMS_KEY_ID not in resolved
+                and (sse_key := resolved.get(S3_SSE_KEY)) not in (None, "")
+            ):
+                resolved[S3_SSE_KMS_KEY_ID] = sse_key
+
+    return resolved
+
+
 @runtime_checkable
 class InputStream(Protocol):
     """A protocol for the file-like object returned by InputFile.open(...).
@@ -146,10 +210,10 @@ class InputStream(Protocol):
     """
 
     @abstractmethod
-    def read(self, size: int = 0) -> bytes: ...
+    def read(self, size: int = 0, /) -> bytes: ...
 
     @abstractmethod
-    def seek(self, offset: int, whence: int = SEEK_SET) -> int: ...
+    def seek(self, offset: int, whence: int = SEEK_SET, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -157,11 +221,13 @@ class InputStream(Protocol):
     @abstractmethod
     def close(self) -> None: ...
 
-    def __enter__(self) -> InputStream:
+    def __enter__(self) -> Self:
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -174,7 +240,7 @@ class OutputStream(Protocol):  # pragma: no cover
     """
 
     @abstractmethod
-    def write(self, b: bytes) -> int: ...
+    def write(self, b: bytes, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -187,7 +253,9 @@ class OutputStream(Protocol):  # pragma: no cover
         """Provide setup when opening an OutputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -296,13 +364,13 @@ def _cached_reader(io: FileIO) -> Callable[[str], bytes] | None:
     if not property_as_bool(properties, IO_MANIFEST_CACHE_ENABLED, False):
         return None
 
-    max_total_bytes: int = property_as_int(  # type: ignore[assignment]
+    max_total_bytes: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES, IO_MANIFEST_CACHE_MAX_TOTAL_BYTES_DEFAULT
     )
-    max_content_length: int = property_as_int(  # type: ignore[assignment]
+    max_content_length: int = property_as_int(
         properties, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH, IO_MANIFEST_CACHE_MAX_CONTENT_LENGTH_DEFAULT
     )
-    expiration_interval_ms: int = property_as_int(  # type: ignore[assignment]
+    expiration_interval_ms: int = property_as_int(
         properties, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS, IO_MANIFEST_CACHE_EXPIRATION_INTERVAL_MS_DEFAULT
     )
     cache: TTLCache[str, bytes] = TTLCache(
@@ -333,6 +401,11 @@ class FileIO(_TransientStateMixin, ABC):
     def _init_transient(self) -> None:
         # Unpickled FileIOs start with an empty cache
         self._read_cached = _cached_reader(self)
+
+    @property
+    def read_cached(self) -> Callable[[str], bytes] | None:
+        """Return the function that reads files through the manifest cache, or None when the cache is disabled."""
+        return self._read_cached
 
     @abstractmethod
     def new_input(self, location: str) -> InputFile:
@@ -377,6 +450,8 @@ SCHEMA_TO_FILE_IO: dict[str, list[str]] = {
     "s3a": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "s3n": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "oss": [ARROW_FILE_IO],
+    "cos": [ARROW_FILE_IO],
+    "cosn": [ARROW_FILE_IO],
     "gs": [ARROW_FILE_IO],
     "file": [ARROW_FILE_IO, FSSPEC_FILE_IO],
     "hdfs": [ARROW_FILE_IO],
@@ -399,7 +474,7 @@ def _import_file_io(io_impl: str, properties: Properties) -> FileIO | None:
         class_ = getattr(module, class_name)
         return class_(properties)
     except ModuleNotFoundError:
-        logger.warning(f"Could not initialize FileIO: {io_impl}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        logger.warning("Could not initialize FileIO: %s", io_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
         return None
 
 
@@ -429,8 +504,7 @@ def load_file_io(properties: Properties = EMPTY_DICT, location: str | None = Non
         if file_io := _import_file_io(io_impl, properties):
             logger.info("Loaded FileIO: %s", io_impl)
             return file_io
-        else:
-            raise ValueError(f"Could not initialize FileIO: {io_impl}")
+        raise ValueError(f"Could not initialize FileIO: {io_impl}")
 
     # Check the table location
     if location and (file_io := _infer_file_io_from_scheme(location, properties)):

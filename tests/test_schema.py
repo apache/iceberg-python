@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import Callable
 from textwrap import dedent
 from typing import Any
 
@@ -27,6 +28,7 @@ from pyiceberg.schema import (
     Accessor,
     Schema,
     _check_schema_compatible,
+    assign_fresh_schema_ids,
     build_position_accessors,
     index_by_id,
     index_by_name,
@@ -82,6 +84,16 @@ TEST_PRIMITIVE_TYPES = [
     FixedType(20),
     UUIDType(),
 ]
+
+
+def test_assign_fresh_schema_ids_preserves_defaults() -> None:
+    schema = Schema(NestedField(42, "retries", IntegerType(), initial_default=1, write_default=0))
+
+    field = assign_fresh_schema_ids(schema).find_field(1)
+
+    assert field.initial_default == 1
+    assert field.initial_default_value == 1
+    assert field.write_default == 0
 
 
 def test_schema_str(table_schema_simple: Schema) -> None:
@@ -148,6 +160,86 @@ def test_schema_raise_on_duplicate_names() -> None:
         )
 
     assert "Invalid schema, multiple fields for name baz: 3 and 4" in str(exc_info.value)
+
+
+def test_schema_raise_on_duplicate_field_ids() -> None:
+    # Unassigned fields carry ID -1 until fresh IDs are assigned, so -1 can repeat, also nested
+    Schema(
+        NestedField(field_id=-1, name="foo", field_type=IntegerType(), required=False),
+        NestedField(field_id=-1, name="bar", field_type=StringType(), required=False),
+        NestedField(
+            field_id=-1,
+            name="baz",
+            field_type=StructType(NestedField(field_id=-1, name="qux", field_type=IntegerType(), required=False)),
+            required=False,
+        ),
+        NestedField(
+            field_id=-1,
+            name="quux",
+            field_type=MapType(key_id=-1, key_type=StringType(), value_id=-1, value_type=IntegerType(), value_required=False),
+            required=False,
+        ),
+    )
+
+    # ID 0 is not an unassigned marker, so it cannot repeat either
+    with pytest.raises(ValueError, match="multiple fields for id 0"):
+        Schema(
+            NestedField(field_id=0, name="foo", field_type=IntegerType(), required=False),
+            NestedField(field_id=0, name="bar", field_type=StringType(), required=False),
+        )
+
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for id 1: foo and bar"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(field_id=1, name="bar", field_type=StringType(), required=False),
+        )
+
+    # Nested fields, list elements, and map keys share the same ID space
+    with pytest.raises(ValueError, match="multiple fields for id 2"):
+        Schema(
+            NestedField(
+                field_id=1,
+                name="foo",
+                field_type=StructType(
+                    NestedField(field_id=2, name="bar", field_type=IntegerType(), required=False),
+                    NestedField(field_id=2, name="baz", field_type=IntegerType(), required=False),
+                ),
+                required=False,
+            )
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=ListType(element_id=1, element_type=IntegerType(), element_required=False),
+                required=False,
+            ),
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=MapType(key_id=1, key_type=StringType(), value_id=3, value_type=IntegerType(), value_required=False),
+                required=False,
+            ),
+        )
+
+    with pytest.raises(ValueError, match="multiple fields for id 1"):
+        Schema(
+            NestedField(field_id=1, name="foo", field_type=IntegerType(), required=False),
+            NestedField(
+                field_id=2,
+                name="bar",
+                field_type=MapType(key_id=3, key_type=StringType(), value_id=1, value_type=IntegerType(), value_required=False),
+                required=False,
+            ),
+        )
 
 
 def test_schema_index_by_id_visitor(table_schema_nested: Schema) -> None:
@@ -495,7 +587,7 @@ def test_sanitize() -> None:
                 key_id=5,
                 key_type=StringType(),
                 value_id=6,
-                value_type=MapType(key_id=7, key_type=StringType(), value_id=10, value_type=IntegerType(), value_required=True),
+                value_type=MapType(key_id=7, key_type=StringType(), value_id=20, value_type=IntegerType(), value_required=True),
                 value_required=True,
             ),
             required=True,
@@ -556,7 +648,7 @@ def test_sanitize() -> None:
                 key_id=5,
                 key_type=StringType(),
                 value_id=6,
-                value_type=MapType(key_id=7, key_type=StringType(), value_id=10, value_type=IntegerType(), value_required=True),
+                value_type=MapType(key_id=7, key_type=StringType(), value_id=20, value_type=IntegerType(), value_required=True),
                 value_required=True,
             ),
             required=True,
@@ -617,6 +709,33 @@ def test_prune_columns_string_full(table_schema_nested_with_struct_key_map: Sche
         schema_id=1,
         identifier_field_ids=[1],
     )
+
+
+def test_prune_columns_keeps_nested_identifier_field() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=10,
+            name="s",
+            field_type=StructType(
+                NestedField(field_id=11, name="x", field_type=IntegerType(), required=True),
+                NestedField(field_id=12, name="y", field_type=IntegerType(), required=False),
+            ),
+            required=True,
+        ),
+        NestedField(field_id=20, name="b", field_type=IntegerType(), required=False),
+        schema_id=1,
+        identifier_field_ids=[11],
+    )
+
+    # Selecting the struct keeps the nested identifier field, so it stays an identifier
+    assert prune_columns(schema, {10}, True).identifier_field_ids == [11]
+    assert schema.select("s").identifier_field_ids == [11]
+    # Selecting the identifier field itself also keeps it
+    assert prune_columns(schema, {11}, False).identifier_field_ids == [11]
+    # Pruning the identifier field away drops it from the identifier fields
+    assert prune_columns(schema, {20}, True).identifier_field_ids == []
+    # The struct is retained but the identifier field inside it is pruned away
+    assert prune_columns(schema, {12}, False).identifier_field_ids == []
 
 
 def test_prune_columns_list(table_schema_nested: Schema) -> None:
@@ -911,7 +1030,7 @@ def test_schema_case_insensitive_lookup_of_nested_case_variant_names_raises() ->
         ),
     )
     assert schema.find_field("profile.code").field_id == 3
-    with pytest.raises(ValueError, match="Cannot build lower case index: profile.CODE and profile.code collide"):
+    with pytest.raises(ValueError, match=r"Cannot build lower case index: profile.CODE and profile.code collide"):
         schema.find_field("profile.code", case_sensitive=False)
 
 
@@ -961,6 +1080,103 @@ def test_identifier_field_lookup_propagates_case_collision(table_v2: Table) -> N
         update._apply()
 
 
+def test_update_a_column_added_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType())
+    update.set_default_value("data", "unknown")
+    update.update_column("data", doc="the data")
+
+    field = update._apply().find_field("data")
+    assert field.write_default == "unknown"
+    assert field.initial_default is None
+    assert field.doc == "the data"
+
+
+def test_update_the_type_of_a_column_added_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("count", IntegerType(), default_value=1)
+    update.update_column("count", field_type=LongType())
+
+    field = update._apply().find_field("count")
+    assert field.field_type == LongType()
+    assert field.initial_default == 1
+    assert field.write_default == 1
+
+
+def test_make_a_column_added_in_the_same_update_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType(), default_value="unknown")
+    update.update_column("data", required=True)
+
+    field = update._apply().find_field("data")
+    assert field.required
+    assert field.initial_default == "unknown"
+
+
+def test_make_a_column_added_without_a_default_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.add_column("data", StringType())
+
+    with pytest.raises(ValueError, match="Cannot change column nullability: data: optional -> required"):
+        update.update_column("data", required=True)
+
+
+def test_make_an_existing_column_with_a_default_required(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False, initial_default=7))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+
+    # Only a column added in this update can rely on its initial default, an existing one is still
+    # optional -> required, as in Java's SchemaUpdate.requireColumn
+    with pytest.raises(ValueError, match="Cannot change column nullability: x: optional -> required"):
+        update.update_column("x", required=True)
+
+
+def test_update_the_type_of_a_column_twice_in_the_same_update(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "amount", DecimalType(9, 2), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.update_column("amount", field_type=DecimalType(12, 2))
+
+    # The second change is checked against the pending decimal(12, 2), not against the decimal(9, 2) in
+    # the schema, so decimal(10, 2) is a narrowing and is rejected, as in Java's SchemaUpdate.updateColumn
+    with pytest.raises(ValidationError, match=r"Cannot change column type: amount: decimal\(12, 2\) -> decimal\(10, 2\)"):
+        update.update_column("amount", field_type=DecimalType(10, 2))
+
+
+def test_update_a_column_added_over_a_deleted_one(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "data", StringType(), required=False),
+    )
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+    update.delete_column("data")
+    update.add_column("data", StringType())
+
+    # As in Java, the name still resolves to the deleted column first
+    with pytest.raises(ValueError, match="Cannot update a column that will be deleted: data"):
+        update.set_default_value("data", "unknown")
+
+
+def test_update_a_column_that_does_not_exist(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+
+    with pytest.raises(ValueError, match="Could not find field with name missing"):
+        update.set_default_value("missing", "unknown")
+
+
+def test_update_a_column_added_in_the_same_update_case_insensitive(table_v2: Table) -> None:
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=schema, case_sensitive=False)
+    update.add_column("Data", StringType())
+    update.set_default_value("DATA", "unknown")
+
+    assert update._apply().find_field("Data").write_default == "unknown"
+
+
 def can_promote_decimal(file_type: DecimalType, read_type: DecimalType) -> bool:
     return file_type.precision <= read_type.precision and file_type.scale == read_type.scale
 
@@ -970,15 +1186,9 @@ def should_promote(file_type: IcebergType, read_type: IcebergType) -> bool:
         return True
     if isinstance(file_type, FloatType) and isinstance(read_type, DoubleType):
         return True
-    if isinstance(file_type, StringType) and isinstance(read_type, BinaryType):
-        return True
-    if isinstance(file_type, BinaryType) and isinstance(read_type, StringType):
-        return True
     if isinstance(file_type, DecimalType) and isinstance(read_type, DecimalType):
         return can_promote_decimal(file_type, read_type)
-    if isinstance(file_type, FixedType) and isinstance(read_type, UUIDType) and len(file_type) == 16:
-        return True
-    return False
+    return bool(isinstance(file_type, FixedType) and isinstance(read_type, UUIDType) and len(file_type) == 16)
 
 
 def test_identifier_fields_fails(table_schema_nested_with_struct_key_map: Schema) -> None:
@@ -1179,6 +1389,78 @@ def test_add_nested_primitives(primitive_fields: NestedField, table_v2: Table) -
     assert applied.as_struct() == new_schema.as_struct()
 
 
+@pytest.mark.parametrize("allow_incompatible_changes", [False, True])
+def test_union_adds_required_columns_as_optional(table_v2: Table, allow_incompatible_changes: bool) -> None:
+    current_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "address", StructType(NestedField(3, "street", StringType(), required=True)), required=True),
+    )
+    new_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "address",
+            StructType(
+                NestedField(3, "street", StringType(), required=True),
+                NestedField(4, "city", StringType(), required=True),
+            ),
+            required=True,
+        ),
+        NestedField(5, "name", StringType(), required=True),
+    )
+
+    applied = (
+        UpdateSchema(
+            transaction=Transaction(table_v2), allow_incompatible_changes=allow_incompatible_changes, schema=current_schema
+        )
+        .union_by_name(new_schema)
+        ._apply()
+    )
+
+    # The new columns become optional, the existing ones stay required
+    assert applied.find_field("address.city").optional
+    assert applied.find_field("name").optional
+    assert applied.find_field("id").required
+    assert applied.find_field("address").required
+    assert applied.find_field("address.street").required
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    "field_type, initial_default, write_default",
+    [
+        (LongType(), 34, 35),
+        (LongType(), None, 35),
+        (LongType(), 34, None),
+        (TimestampNanoType(), 1, 2),
+    ],
+)
+def test_union_keeps_defaults_of_new_columns(
+    table_v3: Table, required: bool, field_type: PrimitiveType, initial_default: int | None, write_default: int | None
+) -> None:
+    current_schema = Schema(
+        NestedField(1, "address", StructType(NestedField(2, "street", StringType(), required=False)), required=False),
+    )
+
+    def new_field(field_id: int) -> NestedField:
+        return NestedField(
+            field_id, "added", field_type, required=required, initial_default=initial_default, write_default=write_default
+        )
+
+    new_schema = Schema(
+        NestedField(1, "address", StructType(new_field(2)), required=False),
+        new_field(3),
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema).union_by_name(new_schema)._apply()
+
+    for name in ("added", "address.added"):
+        field = applied.find_field(name)
+        assert field.optional
+        assert field.initial_default == initial_default
+        assert field.write_default == write_default
+
+
 def test_add_nested_lists(primitive_fields: NestedField, table_v2: Table) -> None:
     new_schema = Schema(
         NestedField(
@@ -1331,7 +1613,7 @@ def test_detect_invalid_top_level_list(table_v2: Table) -> None:
         )
     )
 
-    with pytest.raises(ValidationError, match="Cannot change column type: aList.element: string -> double"):
+    with pytest.raises(ValidationError, match=r"Cannot change column type: aList.element: string -> double"):
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
@@ -1353,7 +1635,7 @@ def test_detect_invalid_top_level_maps(table_v2: Table) -> None:
         )
     )
 
-    with pytest.raises(ValidationError, match="Cannot change column type: aMap.key: string -> uuid"):
+    with pytest.raises(ValidationError, match=r"Cannot change column type: aMap.key: string -> uuid"):
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
@@ -1409,16 +1691,99 @@ def test_detect_invalid_promotion_string_to_float(table_v2: Table) -> None:
         _ = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)._apply()
 
 
-def test_update_column_allows_non_spec_promotions(table_v2: Table) -> None:
-    # Not valid promotions in the spec, but allowed on purpose, see promote()
-    for current_type, new_type in [(StringType(), BinaryType()), (BinaryType(), StringType()), (FixedType(16), UUIDType())]:
-        current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=current_type, required=False))
-        update = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", new_type)
-        assert update._apply().find_field("aCol").field_type == new_type
+def test_update_column_allows_fixed_to_uuid(table_v2: Table) -> None:
+    # Not a valid promotion in the spec, but allowed on purpose, see promote()
+    current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(16), required=False))
+    update = UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+    assert update._apply().find_field("aCol").field_type == UUIDType()
 
     current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=FixedType(15), required=False))
     with pytest.raises(ValidationError, match=r"^Cannot change column type: aCol: fixed\[15\] -> uuid$"):
         UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", UUIDType())
+
+
+def test_update_column_rejects_string_binary_change(table_v2: Table) -> None:
+    for current_type, new_type in [(StringType(), BinaryType()), (BinaryType(), StringType())]:
+        current_schema = Schema(NestedField(field_id=1, name="aCol", field_type=current_type, required=False))
+        new_schema = Schema(NestedField(field_id=1, name="aCol", field_type=new_type, required=False))
+        message = f"^Cannot change column type: aCol: {current_type} -> {new_type}$"
+        with pytest.raises(ValidationError, match=message):
+            UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).update_column("aCol", new_type)
+        with pytest.raises(ValidationError, match=message):
+            UpdateSchema(transaction=Transaction(table_v2), schema=current_schema).union_by_name(new_schema)
+
+
+@pytest.mark.parametrize(
+    "current_type, new_type, current_default, new_default",
+    [
+        (StringType(), BinaryType(), "2024", b"2024"),
+        (StringType(), BinaryType(), "abc", b"abc"),
+        (StringType(), BinaryType(), "\u00e9", b"\xc3\xa9"),
+        (BinaryType(), StringType(), b"hi", "hi"),
+    ],
+)
+def test_update_column_keeps_default_value_between_string_and_binary(
+    table_v3: Table, current_type: IcebergType, new_type: IcebergType, current_default: Any, new_default: Any
+) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1,
+            name="aCol",
+            field_type=current_type,
+            required=False,
+            initial_default=current_default,
+            write_default=current_default,
+        )
+    )
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True)
+        .update_column("aCol", new_type)
+        ._apply()
+    )
+
+    field = applied.find_field("aCol")
+    assert field.field_type == new_type
+    assert field.initial_default == new_default
+    assert field.write_default == new_default
+
+
+@pytest.mark.parametrize(
+    "pending_update",
+    [
+        lambda update: update.rename_column("aCol", "bCol"),
+        lambda update: update.update_column("aCol", doc="a doc"),
+        lambda update: update.make_column_optional("aCol"),
+    ],
+    ids=["rename", "doc", "optional"],
+)
+def test_update_column_keeps_default_value_after_pending_update(
+    table_v3: Table, pending_update: Callable[[UpdateSchema], UpdateSchema]
+) -> None:
+    current_schema = Schema(
+        NestedField(field_id=1, name="aCol", field_type=StringType(), required=True, initial_default="ab", write_default="ab")
+    )
+
+    update = UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True)
+    applied = pending_update(update).update_column("aCol", BinaryType())._apply()
+
+    field = applied.find_field(1)
+    assert field.field_type == BinaryType()
+    assert field.initial_default == b"ab"
+    assert field.write_default == b"ab"
+
+
+def test_update_column_rejects_binary_default_that_is_not_utf8(table_v3: Table) -> None:
+    current_schema = Schema(
+        NestedField(
+            field_id=1, name="aCol", field_type=BinaryType(), required=False, initial_default=b"\xff", write_default=b"\xff"
+        )
+    )
+
+    with pytest.raises(ValueError, match="is not valid UTF-8"):
+        UpdateSchema(transaction=Transaction(table_v3), schema=current_schema, allow_incompatible_changes=True).update_column(
+            "aCol", StringType()
+        )
 
 
 # decimal(P,S) Fixed-point decimal; precision P, scale S -> Scale is fixed [1],

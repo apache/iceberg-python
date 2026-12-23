@@ -25,6 +25,7 @@ import pytest
 from pyiceberg.catalog import Catalog
 from pyiceberg.expressions import (
     And,
+    BooleanExpression,
     BoundEqualTo,
     BoundGreaterThan,
     BoundIsNaN,
@@ -35,6 +36,8 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io.pyarrow import (
+    PYARROW_FIELD_DOC_KEY,
+    PYARROW_PARQUET_FIELD_ID_KEY,
     UnsupportedPyArrowTypeException,
     _ConvertToArrowSchema,
     _ConvertToIceberg,
@@ -43,9 +46,10 @@ from pyiceberg.io.pyarrow import (
     _geoarrow_crs_to_iceberg,
     _has_any_field_ids,
     _HasIds,
-    _NullNaNUnmentionedTermsCollector,
+    _NaNUnmentionedTermsCollector,
     _pyarrow_schema_ensure_large_types,
     _pyarrow_schema_ensure_small_types,
+    _to_requested_schema,
     pyarrow_to_schema,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -497,7 +501,7 @@ def test_every_supported_pyarrow_primitive_type_maps_to_iceberg() -> None:
         (pa.int64(), LongType()),
         (pa.uint8(), IntegerType()),
         (pa.uint16(), IntegerType()),
-        (pa.uint32(), IntegerType()),
+        (pa.uint32(), LongType()),
         (pa.uint64(), LongType()),
         (pa.float16(), FloatType()),
         (pa.float32(), FloatType()),
@@ -542,6 +546,27 @@ def test_every_unsupported_pyarrow_primitive_type_is_rejected() -> None:
             visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3))
 
 
+@pytest.mark.parametrize("doc", [None, "", "Column description"])
+def test_field_docs_round_trip_through_pyarrow(doc: str | None) -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=doc))
+    metadata = {PYARROW_PARQUET_FIELD_ID_KEY: b"1"}
+    if doc is not None:
+        metadata[PYARROW_FIELD_DOC_KEY] = doc.encode()
+    arrow_schema = pa.schema([pa.field("col", pa.int64(), metadata=metadata)])
+
+    assert schema_to_pyarrow(schema).equals(arrow_schema, check_metadata=True)
+    assert pyarrow_to_schema(arrow_schema).find_field(1).doc == doc
+
+
+def test_pyarrow_projection_preserves_empty_field_doc() -> None:
+    schema = Schema(NestedField(1, "col", LongType(), doc=""))
+    batch = pa.record_batch([[1]], names=["col"])
+
+    projected = _to_requested_schema(schema, schema, batch)
+
+    assert projected.schema.field("col").metadata == {PYARROW_FIELD_DOC_KEY: b""}
+
+
 def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
     """Every primitive Iceberg type maps to the expected Arrow type and back."""
     cases: list[tuple[IcebergType, pa.DataType]] = [
@@ -568,6 +593,29 @@ def test_every_iceberg_primitive_type_round_trips_through_pyarrow() -> None:
         pyarrow_type = visit(iceberg_type, _ConvertToArrowSchema())
         assert pyarrow_type == expected, iceberg_type
         assert visit_pyarrow(pyarrow_type, _ConvertToIceberg(format_version=3)) == iceberg_type, iceberg_type
+
+
+def test_unsigned_32_bit_integers_map_to_long_in_nested_types_and_dictionaries() -> None:
+    # The values of a dictionary are the data, its indices are not
+    assert visit_pyarrow(pa.dictionary(pa.int8(), pa.uint32()), _ConvertToIceberg()) == LongType()
+    assert visit_pyarrow(pa.dictionary(pa.uint32(), pa.string()), _ConvertToIceberg()) == StringType()
+
+    nested = pa.schema(
+        [
+            pa.field("list", pa.list_(pa.uint32())),
+            pa.field("large_list", pa.large_list(pa.uint32())),
+            pa.field("fixed_size_list", pa.list_(pa.uint32(), 2)),
+            pa.field("map", pa.map_(pa.uint32(), pa.uint16())),
+            pa.field("struct", pa.struct([pa.field("u", pa.uint32())])),
+        ]
+    )
+    assert visit_pyarrow(nested, _ConvertToIcebergWithoutIDs()) == Schema(
+        NestedField(-1, "list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "large_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "fixed_size_list", ListType(-1, LongType(), element_required=False), required=False),
+        NestedField(-1, "map", MapType(-1, LongType(), -1, IntegerType(), value_required=False), required=False),
+        NestedField(-1, "struct", StructType(NestedField(-1, "u", LongType(), required=False)), required=False),
+    )
 
 
 def test_round_schema_conversion_simple(table_schema_simple: Schema) -> None:
@@ -624,6 +672,92 @@ def test_simple_schema_has_missing_ids_partial() -> None:
     visitor = _HasIds()
     has_ids = visit_pyarrow(schema, visitor)
     assert not has_ids
+
+
+def test_pyarrow_to_schema_rejects_duplicate_explicit_ids_with_missing_ids() -> None:
+    schema = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    name_mapping = NameMapping(
+        [
+            MappedField(field_id=1, names=["a"]),
+            MappedField(field_id=2, names=["b"]),
+            MappedField(field_id=3, names=["c"]),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="Invalid schema, multiple fields for id 1: a and b"):
+        pyarrow_to_schema(schema, name_mapping=name_mapping)
+
+    duplicate_schemas = [
+        # Nested fields sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "s",
+                        pa.struct(
+                            [
+                                pa.field("x", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                                pa.field("y", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                            ]
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: s.x and s.y",
+        ),
+        # List element sharing the list field's ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "l",
+                        pa.list_(pa.field("element", pa.int64(), metadata={"PARQUET:field_id": "1"})),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 1: l.element and l",
+        ),
+        # Map key and value sharing an ID, with an untagged sibling
+        (
+            pa.schema(
+                [
+                    pa.field(
+                        "m",
+                        pa.map_(
+                            pa.field("key", pa.string(), nullable=False, metadata={"PARQUET:field_id": "2"}),
+                            pa.field("value", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+                        ),
+                        metadata={"PARQUET:field_id": "1"},
+                    ),
+                    pa.field("c", pa.int64()),
+                ]
+            ),
+            "multiple fields for id 2: m.key and m.value",
+        ),
+    ]
+    for duplicate_schema, message in duplicate_schemas:
+        with pytest.raises(ValueError, match=re.escape(message)):
+            pyarrow_to_schema(duplicate_schema, name_mapping=name_mapping)
+
+    # Repeated -1 is the unassigned marker, not a duplicate
+    unassigned = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "-1"}),
+            pa.field("c", pa.int64()),
+        ]
+    )
+    assert [field.field_id for field in pyarrow_to_schema(unassigned, name_mapping=name_mapping).fields] == [1, 2, 3]
 
 
 def test_nested_schema_has_missing_ids() -> None:
@@ -1247,7 +1381,7 @@ def bound_greater_than_float_field(bound_reference_float: BoundReference) -> Bou
 
 
 @pytest.fixture
-def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BoundIsNaN:
+def bound_is_nan_float_field(bound_reference_float: BoundReference) -> BooleanExpression:
     return BoundIsNaN(bound_reference_float)
 
 
@@ -1257,38 +1391,33 @@ def bound_eq_double_field(bound_reference_double: BoundReference) -> BoundEqualT
 
 
 @pytest.fixture
-def bound_is_null_double_field(bound_reference_double: BoundReference) -> BoundIsNull:
+def bound_is_null_double_field(bound_reference_double: BoundReference) -> BooleanExpression:
     return BoundIsNull(bound_reference_double)
 
 
-def test_collect_null_nan_unmentioned_terms(
-    bound_eq_str_field: BoundEqualTo, bound_is_nan_float_field: BoundIsNaN, bound_is_null_double_field: BoundIsNull
+def test_collect_nan_unmentioned_terms(
+    bound_eq_str_field: BoundEqualTo,
+    bound_is_nan_float_field: BooleanExpression,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(And(bound_eq_str_field, bound_is_nan_float_field), bound_is_null_double_field), Not(bound_is_nan_float_field)
     )
-    collector = _NullNaNUnmentionedTermsCollector()
+    collector = _NaNUnmentionedTermsCollector()
     collector.collect(bound_expr)
-    assert {t.ref().field.name for t in collector.null_unmentioned_bound_terms} == {
-        "float_field",
-        "string_field",
-    }
+    # double_field only appears in is_null, which already decides its NaN rows
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
-    }
-    assert {t.ref().field.name for t in collector.is_null_or_not_bound_terms} == {
-        "double_field",
     }
     assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
 
 
-def test_collect_null_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
+def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     """Test a single term appears multiple places in the expression tree"""
     bound_expr = And(
@@ -1299,17 +1428,10 @@ def test_collect_null_nan_unmentioned_terms_with_multiple_predicates_on_the_same
         ),
         Not(bound_is_null_double_field),
     )
-    collector = _NullNaNUnmentionedTermsCollector()
+    collector = _NaNUnmentionedTermsCollector()
     collector.collect(bound_expr)
-    assert {t.ref().field.name for t in collector.null_unmentioned_bound_terms} == {
-        "float_field",
-        "string_field",
-    }
     assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
         "string_field",
-        "double_field",
-    }
-    assert {t.ref().field.name for t in collector.is_null_or_not_bound_terms} == {
         "double_field",
     }
     assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
@@ -1318,9 +1440,9 @@ def test_collect_null_nan_unmentioned_terms_with_multiple_predicates_on_the_same
 def test_expression_to_complementary_pyarrow(
     bound_eq_str_field: BoundEqualTo,
     bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BoundIsNaN,
+    bound_is_nan_float_field: BooleanExpression,
     bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BoundIsNull,
+    bound_is_null_double_field: BooleanExpression,
 ) -> None:
     bound_expr = And(
         Or(
@@ -1331,13 +1453,16 @@ def test_expression_to_complementary_pyarrow(
         Not(bound_is_null_double_field),
     )
     result = _expression_to_complementary_pyarrow(bound_expr)
-    # Notice an isNan predicate on a str column is automatically converted to always false and removed from Or
-    # and thus will not appear in the pc.expr.
-    expected_repr = (
-        '<pyarrow.compute.Expression (((invert(((((string_field == "hello") and (float_field > 100)) '
-        "or ((is_nan(float_field) and (double_field == 0)) or (float_field > 100))) "
-        "and invert(is_null(double_field, {nan_is_null=false})))) "
-        "or is_null(float_field, {nan_is_null=false})) "
-        "or is_null(string_field, {nan_is_null=false})) or is_nan(double_field))>"
+    table = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4, 5], type=pa.int32()),
+            "string_field": pa.array(["hello", "hello", "x", "x", None], type=pa.string()),
+            "float_field": pa.array([200.0, 50.0, float("nan"), 200.0, None], type=pa.float32()),
+            "double_field": pa.array([1.0, 1.0, 0.0, None, 1.0], type=pa.float64()),
+        }
     )
-    assert repr(result) == expected_repr
+    # The complement keeps exactly the rows where bound_expr is not true:
+    # 1 matches (float_field > 100), 3 matches (is_nan(float_field) and double_field == 0),
+    # 2 does not match, 4 does not match because double_field is null,
+    # and 5 evaluates to null because string_field and float_field are null.
+    assert table.filter(result)["id"].to_pylist() == [2, 4, 5]

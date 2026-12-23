@@ -138,11 +138,11 @@ def _isolate_pyiceberg_config() -> None:
     Without this, tests will attempt to resolve a local ~/.pyiceberg.yaml while running pytest.
     This replaces the global catalog config once at session start with an env-only config.
     """
-    import pyiceberg.catalog as _catalog_module
-    from pyiceberg.utils.config import Config
+    from pyiceberg.utils.config import Config, get_env_config
 
+    get_env_config.cache_clear()
     with mock.patch.object(Config, "_from_configuration_files", return_value=None):
-        _catalog_module._ENV_CONFIG = Config()
+        _ = get_env_config().config
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -852,7 +852,7 @@ def example_table_metadata_v2_with_extensive_snapshots() -> dict[str, Any]:
         "format-version": 2,
         "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
         "location": "s3://bucket/test/location",
-        "last-sequence-number": 34,
+        "last-sequence-number": 1999,
         "last-updated-ms": 1602638573590,
         "last-column-id": 3,
         "current-schema-id": 1,
@@ -972,7 +972,7 @@ EXAMPLE_TABLE_METADATA_V3: dict[str, Any] = {
                 {"id": 1, "name": "x", "required": True, "type": "long"},
                 {"id": 2, "name": "y", "required": True, "type": "long", "doc": "comment"},
                 {"id": 3, "name": "z", "required": True, "type": "long"},
-                {"id": 4, "name": "u", "required": True, "type": "unknown"},
+                {"id": 4, "name": "u", "required": False, "type": "unknown"},
                 {"id": 5, "name": "ns", "required": True, "type": "timestamp_ns"},
                 {"id": 6, "name": "nstz", "required": True, "type": "timestamptz_ns"},
             ],
@@ -2378,8 +2378,7 @@ def moto_server() -> Generator["ThreadedMotoServer", None, None]:
 @pytest.fixture(scope="session")
 def moto_endpoint_url(moto_server: "ThreadedMotoServer") -> str:
     host, port = moto_server.get_host_and_port()
-    _url = f"http://{host}:{port}"
-    return _url
+    return f"http://{host}:{port}"
 
 
 @pytest.fixture(name="_s3", scope="function")
@@ -2405,8 +2404,7 @@ def fixture_dynamodb(_aws_credentials: None) -> Generator[boto3.client, None, No
 
 @pytest.fixture(scope="session")
 def empty_home_dir_path(tmp_path_factory: pytest.TempPathFactory) -> str:
-    home_path = str(tmp_path_factory.mktemp("home"))
-    return home_path
+    return str(tmp_path_factory.mktemp("home"))
 
 
 RANDOM_LENGTH = 8  # Keep short to stay within Windows MAX_PATH (260 chars)
@@ -2469,14 +2467,14 @@ TABLE_METADATA_LOCATION_REGEX = re.compile(
     r"""s3://test_bucket/my_iceberg_database-[a-z]{8}.db/
     my_iceberg_table-[a-z]{8}/metadata/
     [0-9]{5}-[a-f0-9]{8}-?[a-f0-9]{4}-?4[a-f0-9]{3}-?[89ab][a-f0-9]{3}-?[a-f0-9]{12}.metadata.json""",
-    re.X,
+    re.VERBOSE,
 )
 
 BQ_TABLE_METADATA_LOCATION_REGEX = re.compile(
     r"""gs://alexstephen-test-bq-bucket/my_iceberg_database_[a-z]{8}.db/
     my_iceberg_table-[a-z]{8}/metadata/
     [0-9]{5}-[a-f0-9]{8}-?[a-f0-9]{4}-?4[a-f0-9]{3}-?[89ab][a-f0-9]{3}-?[a-f0-9]{12}.metadata.json""",
-    re.X,
+    re.VERBOSE,
 )
 
 UNIFIED_AWS_SESSION_PROPERTIES = {
@@ -2488,7 +2486,7 @@ UNIFIED_AWS_SESSION_PROPERTIES = {
 
 
 @pytest.fixture(name="_bucket_initialize")
-def fixture_s3_bucket(_s3) -> None:  # type: ignore
+def fixture_s3_bucket(_s3: Any) -> None:
     _s3.create_bucket(Bucket=BUCKET_NAME)
 
 
@@ -2538,11 +2536,11 @@ def fixture_s3_client() -> boto3.client:
     yield boto3.client("s3")
 
 
-def clean_up(test_catalog: Catalog) -> None:
-    """Clean all databases and tables created during the integration test."""
+def clean_up(test_catalog: Catalog, prefix: str = "my_iceberg_database-") -> None:
+    """Clean databases and tables whose names start with the prefix."""
     for database_tuple in test_catalog.list_namespaces():
         database_name = database_tuple[0]
-        if "my_iceberg_database-" in database_name:
+        if database_name.startswith(prefix):
             for identifier in test_catalog.list_tables(database_name):
                 test_catalog.drop_table(identifier)
             try:
@@ -2839,9 +2837,7 @@ def spark() -> "SparkSession":
     from pyspark.sql import SparkSession
 
     # Create SparkSession against the remote Spark Connect server
-    spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
-
-    return spark
+    return SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 
 
 TEST_DATA_WITH_NULL = {
@@ -3200,9 +3196,8 @@ def ray_session() -> Generator[Any, None, None]:
     """Fixture to manage Ray initialization and shutdown for tests."""
     import ray
 
-    ray.init(
-        ignore_reinit_error=True,
-    )
+    # Ray's automatic CPU detection can leave the cgroup CPU quota file unclosed.
+    ray.init(num_cpus=2, ignore_reinit_error=True)
     yield ray
     ray.shutdown()
 
@@ -3223,6 +3218,7 @@ def _create_sql_catalog(name: str, warehouse: Path) -> Catalog:
         name,
         uri="sqlite:///:memory:",
         warehouse=f"file://{warehouse}",
+        **{"jdbc.strict-mode": "true"},
     )
     catalog.create_tables()
     return catalog
@@ -3232,8 +3228,9 @@ def _create_sql_without_rowcount_catalog(name: str, warehouse: Path) -> Catalog:
     from pyiceberg.catalog.sql import SqlCatalog
 
     props = {
-        "uri": f"sqlite:///{warehouse.as_posix()}/sql-catalog",
+        "uri": "sqlite:///:memory:",
         "warehouse": f"file://{warehouse}",
+        "jdbc.strict-mode": "true",
     }
     catalog = SqlCatalog(name, **props)
     catalog.engine.dialect.supports_sane_rowcount = False
@@ -3257,6 +3254,7 @@ def catalog(request: pytest.FixtureRequest, tmp_path: Path) -> Generator[Catalog
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(params=list(_CATALOG_FACTORIES.keys()))
@@ -3269,6 +3267,7 @@ def catalog_with_warehouse(
     yield cat
     if hasattr(cat, "destroy_tables"):
         cat.destroy_tables()
+    cat.close()
 
 
 @pytest.fixture(name="random_table_identifier")
@@ -3375,9 +3374,7 @@ def does_support_purge_table(catalog: Catalog) -> bool:
         return property_as_bool(catalog.properties, "supports_purge_table", True)
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, NoopCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
 
 
 def does_support_atomic_concurrent_updates(catalog: Catalog) -> bool:
@@ -3388,9 +3385,7 @@ def does_support_atomic_concurrent_updates(catalog: Catalog) -> bool:
         return property_as_bool(catalog.properties, "supports_atomic_concurrent_updates", True)
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, NoopCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
 
 
 def does_support_nested_namespaces(catalog: Catalog) -> bool:
@@ -3404,9 +3399,7 @@ def does_support_nested_namespaces(catalog: Catalog) -> bool:
     from pyiceberg.catalog.bigquery_metastore import BigQueryMetastoreCatalog
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, BigQueryMetastoreCatalog, NoopCatalog, GlueCatalog, DynamoDbCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, BigQueryMetastoreCatalog, NoopCatalog, GlueCatalog, DynamoDbCatalog))
 
 
 def does_support_schema_evolution(catalog: Catalog) -> bool:
@@ -3417,9 +3410,7 @@ def does_support_schema_evolution(catalog: Catalog) -> bool:
         return property_as_bool(catalog.properties, "supports_schema_evolution", True)
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, NoopCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
 
 
 def does_support_slash_in_identifier(catalog: Catalog) -> bool:
@@ -3431,9 +3422,7 @@ def does_support_slash_in_identifier(catalog: Catalog) -> bool:
         return property_as_bool(catalog.properties, "supports_slash_in_identifier", False)
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, NoopCatalog, SqlCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, NoopCatalog, SqlCatalog))
 
 
 def does_support_dot_in_identifier(catalog: Catalog) -> bool:
@@ -3445,6 +3434,4 @@ def does_support_dot_in_identifier(catalog: Catalog) -> bool:
         return property_as_bool(catalog.properties, "supports_dot_in_identifier", True)
     from pyiceberg.catalog.hive import HiveCatalog
 
-    if isinstance(catalog, (HiveCatalog, NoopCatalog, SqlCatalog)):
-        return False
-    return True
+    return not isinstance(catalog, (HiveCatalog, NoopCatalog, SqlCatalog))
