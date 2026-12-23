@@ -72,7 +72,9 @@ from pyiceberg.catalog.hive import (
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
+    NoSuchPropertyException,
     NoSuchTableError,
     TableAlreadyExistsError,
     WaitingForLockException,
@@ -1088,7 +1090,7 @@ def test_rename_table_from_does_not_exists() -> None:
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().alter_table_with_environment_context.side_effect = NoSuchObjectException(
+    catalog._client.__enter__().get_table_req.side_effect = NoSuchObjectException(
         message="hive.default.does_not_exists table not found"
     )
 
@@ -1098,11 +1100,12 @@ def test_rename_table_from_does_not_exists() -> None:
     assert "Table does not exist: does_not_exists" in str(exc_info.value)
 
 
-def test_rename_table_to_namespace_does_not_exists() -> None:
+def test_rename_table_to_namespace_does_not_exists(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
 
     catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
     catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
         message=(
             "Unable to change partition or table. Database default does not exist "
@@ -1124,6 +1127,37 @@ def test_rename_table_to_table_already_exists(hive_table: HiveTable) -> None:
         catalog.rename_table(("default", "some_table"), ("default", "new_tabl2e"))
 
     assert "Table already exists: new_tabl2e" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("table_parameters", "expected_exception"),
+    [
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339"},
+            NoSuchPropertyException,
+        ),
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339", "table_type": "hive"},
+            NoSuchIcebergTableError,
+        ),
+    ],
+)
+def test_rename_table_rejects_non_iceberg_table(
+    hive_table: HiveTable, table_parameters: dict[str, str], expected_exception: type[Exception]
+) -> None:
+    non_iceberg_table = copy.deepcopy(hive_table)
+    non_iceberg_table.parameters = table_parameters
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=non_iceberg_table)
+
+    with pytest.raises(expected_exception):
+        catalog.rename_table(("default", "hive_table"), ("default", "renamed_table"))
+
+    catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
 
 
 def test_drop_database_does_not_empty() -> None:
@@ -1782,6 +1816,41 @@ def test_create_hive_client_failure() -> None:
         with pytest.raises(Exception, match="Connection failed"):
             HiveCatalog._create_hive_client(properties)
         assert mock_hive_client.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("ugi", "expected"),
+    [
+        ("alice", ("alice", [])),
+        ("alice:staff", ("alice", ["staff"])),
+        ("alice:staff:dev", ("alice", ["staff", "dev"])),
+        ("alice:", ("alice", [])),
+        ("alice::dev", ("alice", ["dev"])),
+    ],
+)
+def test_hive_client_set_ugi_with_group_names(ugi: str, expected: tuple[str, list[str]]) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_called_once_with(*expected)
+
+
+@pytest.mark.parametrize("ugi", [None, ""])
+def test_hive_client_without_ugi_does_not_call_set_ugi(ugi: str | None) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_not_called()
+
+
+@pytest.mark.parametrize("ugi", [":staff", ":", "::dev"])
+def test_hive_client_rejects_empty_user_name(ugi: str) -> None:
+    with pytest.raises(ValueError, match="the user name must not be empty"):
+        _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")

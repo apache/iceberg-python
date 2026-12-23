@@ -1786,6 +1786,13 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+`older_than` keeps the snapshots that the retention policy of each branch keeps:
+
+- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
+- its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_max_snapshot_age_ms()`.
+
+`by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
+
 #### Real-world Example
 
 ```python
@@ -1907,7 +1914,7 @@ With the REST catalog, pass `referenced_by` when loading a table or view through
 table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
 ```
 
-Refreshing the returned table does not resend `referenced_by`; load it again instead.
+Calling `table.refresh()` resends the same `referenced_by` chain.
 
 ## Check if a view exists
 

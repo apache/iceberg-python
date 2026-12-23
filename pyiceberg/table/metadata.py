@@ -670,7 +670,7 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     """The table’s highest assigned sequence number, a monotonically
     increasing long that tracks the order of snapshots in a table."""
 
-    next_row_id: int | None = Field(alias="next-row-id", default=None)
+    next_row_id: int = Field(alias="next-row-id", default=INITIAL_ROW_ID)
     """A long higher than all assigned row IDs; the next snapshot's `first-row-id`."""
 
     encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list)
@@ -683,11 +683,6 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
         if not self.encryption_keys:
             serialized.pop("encryption-keys", None)
         return serialized
-
-    def model_dump_json(
-        self, exclude_none: bool = True, exclude: Any | None = None, by_alias: bool | None = True, **kwargs: Any
-    ) -> str:
-        raise NotImplementedError("Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551")
 
 
 TableMetadata = Annotated[TableMetadataV1 | TableMetadataV2 | TableMetadataV3, Field(discriminator="format_version")]
