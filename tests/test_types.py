@@ -576,6 +576,9 @@ def test_deserialization_decimal_failure() -> None:
 
     assert "Could not parse decimal(abc, def) into a DecimalType" in str(exc_info.value)
 
+    with pytest.raises(ValidationError, match="Could not parse decimal\\(9, 2\\)foo into a DecimalType"):
+        DecimalType.model_validate_json('"decimal(9, 2)foo"')
+
 
 def test_str_decimal() -> None:
     assert str(DecimalType(25, 19)) == "decimal(25, 19)"

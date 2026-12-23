@@ -86,7 +86,7 @@ def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     if isinstance(decimal, str):
-        matches = DECIMAL_REGEX.search(decimal)
+        matches = DECIMAL_REGEX.fullmatch(decimal)
         if matches:
             return int(matches.group(1)), int(matches.group(2))
         raise ValidationError(f"Could not parse {decimal} into a DecimalType")
