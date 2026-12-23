@@ -5489,16 +5489,14 @@ def test_write_default_fills_missing_required_and_nested_fields() -> None:
 
 
 def test_write_file_fills_write_default(tmp_path: Path) -> None:
-    from pyiceberg.table import WriteTask
-
     schema = Schema(
         NestedField(1, "id", LongType(), required=True),
         NestedField(2, "status", StringType(), required=False, initial_default="new", write_default="pending"),
     )
-    table_metadata = TableMetadataV2(
+    table_metadata = TableMetadataV3(
         location=f"file://{tmp_path}",
         last_column_id=2,
-        format_version=2,
+        format_version=3,
         schemas=[schema],
         partition_specs=[PartitionSpec()],
     )
