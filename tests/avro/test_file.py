@@ -652,11 +652,13 @@ def test_avro_codec_names_stay_case_sensitive(tmp_path: Path, codec: str) -> Non
     """Like Java, only the Iceberg codec names are matched case-insensitively, not the Avro names."""
     schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
 
-    with pytest.raises(ValueError, match=f"Unsupported codec: {codec}"):
-        with avro.AvroOutputFile[Record](
+    with (
+        pytest.raises(ValueError, match=f"Unsupported codec: {codec}"),
+        avro.AvroOutputFile[Record](
             PyArrowFileIO().new_output(str(tmp_path / "iceberg.avro")), schema, "compressed", metadata={"avro.codec": codec}
-        ) as out:
-            out.write_block([Record(1)])
+        ) as out,
+    ):
+        out.write_block([Record(1)])
 
 
 def manifest_entry(index: int) -> ManifestEntry:
