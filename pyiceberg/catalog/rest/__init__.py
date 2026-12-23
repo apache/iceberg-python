@@ -1343,7 +1343,12 @@ class RestCatalog(Catalog):
         identifier_tuple = self._identifier_to_validated_tuple(identifier)
         return {"namespace": identifier_tuple[:-1], "name": identifier_tuple[-1]}
 
-    def _response_to_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Table:
+    def _response_to_table(
+        self,
+        identifier_tuple: tuple[str, ...],
+        table_response: TableResponse,
+        referenced_by: Sequence[Identifier] | None = None,
+    ) -> Table:
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_config = self._resolve_storage_credentials(
             table_response.storage_credentials, table_response.metadata_location
@@ -1364,6 +1369,7 @@ class RestCatalog(Catalog):
             catalog=self,
             config=table_response.config,
             labels=table_response.labels,
+            referenced_by=referenced_by,
         )
 
     def _response_to_staged_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> StagedTable:
@@ -1760,9 +1766,12 @@ class RestCatalog(Catalog):
             else:
                 raise ValueError("Invalid snapshot-loading-mode: {}")
 
+        validated_referenced_by = (
+            tuple(self._identifier_to_validated_tuple(view) for view in referenced_by) if referenced_by else None
+        )
         response = self._session.get(
             self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
-            params=self._read_params(params, referenced_by),
+            params=self._read_params(params, validated_referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1770,7 +1779,9 @@ class RestCatalog(Catalog):
             _handle_non_200_response(exc, {404: NoSuchTableError})
 
         table_response = TableResponse.model_validate_json(response.text)
-        return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
+        return self._response_to_table(
+            self.identifier_to_tuple(identifier), table_response, referenced_by=validated_referenced_by
+        )
 
     @retry(**_RETRY_ARGS)
     def _load_credentials(
