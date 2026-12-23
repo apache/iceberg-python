@@ -31,7 +31,7 @@ spatial_data = table.scan(selected_fields=("location", "boundary")).to_arrow()
 print(spatial_data.schema)
 ```
 
-With the GeoArrow extra installed, the returned PyArrow table represents the geospatial columns as `geoarrow.wkb` extension types. Without `geoarrow-types`, converting the table schema to Arrow gives `large_binary` for geospatial columns. Scanning geospatial Parquet columns in that configuration can raise `ResolveError`.
+With the GeoArrow extra installed, the returned PyArrow table represents the geospatial columns as `geoarrow.wkb` extension types. Without `geoarrow-types`, the geospatial columns are returned as `large_binary`. In both cases the values are the WKB bytes stored in the data files.
 
 ### Declaring Columns
 
