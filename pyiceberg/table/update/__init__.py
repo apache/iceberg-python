@@ -58,9 +58,10 @@ from pyiceberg.types import (
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
+from pyiceberg.view.metadata import ViewVersion
 
 if TYPE_CHECKING:
-    from pydantic.functional_serializers import ModelWrapSerializerWithoutInfo
+    from pydantic import SerializerFunctionWrapHandler
 
     from pyiceberg.table import Transaction
 
@@ -239,6 +240,16 @@ class RemoveEncryptionKeyUpdate(IcebergBaseModel):
     key_id: str = Field(alias="key-id")
 
 
+class AddViewVersionUpdate(IcebergBaseModel):
+    action: Literal["add-view-version"] = Field(default="add-view-version")
+    view_version: ViewVersion = Field(alias="view-version")
+
+
+class SetCurrentViewVersionUpdate(IcebergBaseModel):
+    action: Literal["set-current-view-version"] = Field(default="set-current-view-version")
+    view_version_id: int = Field(alias="view-version-id")
+
+
 TableUpdate = Annotated[
     AssignUUIDUpdate
     | UpgradeFormatVersionUpdate
@@ -346,9 +357,9 @@ def _(
 ) -> TableMetadata:
     if update.format_version > SUPPORTED_TABLE_FORMAT_VERSION:
         raise ValueError(f"Unsupported table format version: {update.format_version}")
-    elif update.format_version < base_metadata.format_version:
+    if update.format_version < base_metadata.format_version:
         raise ValueError(f"Cannot downgrade v{base_metadata.format_version} table to v{update.format_version}")
-    elif update.format_version == base_metadata.format_version:
+    if update.format_version == base_metadata.format_version:
         return base_metadata
 
     updated_metadata = base_metadata.model_copy(update={"format_version": update.format_version})
@@ -367,6 +378,11 @@ def _(update: SetPropertiesUpdate, base_metadata: TableMetadata, context: _Table
     properties = dict(base_metadata.properties)
     properties.update(update.updates)
 
+    if properties == base_metadata.properties:
+        # Every key already has the requested value, so there is no change to record. Recording the
+        # update anyway would bump last_updated_ms and defeat the catalogs' skip-commit check.
+        return base_metadata
+
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
 
@@ -377,9 +393,16 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
         return base_metadata
 
     properties = dict(base_metadata.properties)
+    removed = False
     for key in update.removals:
         # Ignore keys that aren't set, since a concurrent commit may have removed them
-        properties.pop(key, None)
+        removed |= properties.pop(key, None) is not None
+
+    if not removed:
+        # Nothing was removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
 
     context.add_update(update)
     return base_metadata.model_copy(update={"properties": properties})
@@ -388,9 +411,21 @@ def _(update: RemovePropertiesUpdate, base_metadata: TableMetadata, context: _Ta
 @_apply_table_update.register(AddSchemaUpdate)
 def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     update.schema_.check_format_version_compatibility(base_metadata.format_version)
+
+    existing_schema = base_metadata.schema_by_id(update.schema_.schema_id)
+    if existing_schema is not None:
+        # Only raise in case of a discrepancy
+        if existing_schema != update.schema_:
+            raise ValueError(f"Schema with id {existing_schema.schema_id} already exists: {existing_schema}")
+
+        # The schema is already there, so there is nothing to add. The update is still recorded so that a
+        # following SetCurrentSchemaUpdate(-1) resolves to it.
+        context.add_update(update)
+        return base_metadata
+
     metadata_updates: dict[str, Any] = {
         "last_column_id": max(base_metadata.last_column_id, update.schema_.highest_field_id),
-        "schemas": base_metadata.schemas + [update.schema_],
+        "schemas": [*base_metadata.schemas, update.schema_],
     }
 
     context.add_update(update)
@@ -424,8 +459,16 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
         if spec.spec_id == update.spec.spec_id and spec != update.spec:
             raise ValueError(f"Partition spec with id {spec.spec_id} already exists: {spec}")
 
+    # As in Java, a spec that already exists is neither checked nor added again. The update is still
+    # recorded so that a following SetDefaultSpecUpdate(-1) resolves to it.
+    if update.spec in base_metadata.partition_specs:
+        context.add_update(update)
+        return base_metadata
+
+    update.spec.check_compatible(base_metadata.schema())
+
     metadata_updates: dict[str, Any] = {
-        "partition_specs": base_metadata.partition_specs + [update.spec],
+        "partition_specs": [*base_metadata.partition_specs, update.spec],
         "last_partition_id": max(
             max([field.field_id for field in update.spec.fields], default=0),
             base_metadata.last_partition_id or PARTITION_FIELD_ID_START - 1,
@@ -462,13 +505,13 @@ def _(update: SetDefaultSpecUpdate, base_metadata: TableMetadata, context: _Tabl
 def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     if len(base_metadata.schemas) == 0:
         raise ValueError("Attempting to add a snapshot before a schema is added")
-    elif len(base_metadata.partition_specs) == 0:
+    if len(base_metadata.partition_specs) == 0:
         raise ValueError("Attempting to add a snapshot before a partition spec is added")
-    elif len(base_metadata.sort_orders) == 0:
+    if len(base_metadata.sort_orders) == 0:
         raise ValueError("Attempting to add a snapshot before a sort order is added")
-    elif base_metadata.snapshot_by_id(update.snapshot.snapshot_id) is not None:
+    if base_metadata.snapshot_by_id(update.snapshot.snapshot_id) is not None:
         raise ValueError(f"Snapshot with id {update.snapshot.snapshot_id} already exists")
-    elif (
+    if (
         base_metadata.format_version >= 2
         and update.snapshot.sequence_number is not None
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
@@ -478,6 +521,18 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
+    if base_metadata.format_version < 3:
+        invalid_fields = [
+            field_name
+            for field_name, value in (
+                ("added-rows", update.snapshot.added_rows),
+                ("first-row-id", update.snapshot.first_row_id),
+                ("key-id", update.snapshot.key_id),
+            )
+            if value is not None
+        ]
+        if invalid_fields:
+            raise ValueError(f"Invalid snapshot fields for v{base_metadata.format_version}: {invalid_fields}")
     elif base_metadata.format_version >= 3 and update.snapshot.first_row_id is None:
         raise ValueError("Cannot add snapshot without first row id")
     elif (
@@ -495,7 +550,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
     metadata_updates: dict[str, Any] = {
         "last_updated_ms": update.snapshot.timestamp_ms,
         "last_sequence_number": update.snapshot.sequence_number,
-        "snapshots": base_metadata.snapshots + [update.snapshot],
+        "snapshots": [*base_metadata.snapshots, update.snapshot],
     }
 
     if base_metadata.format_version >= 3:
@@ -524,6 +579,9 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
     if snapshot is None:
         raise ValueError(f"Cannot set {update.ref_name} to unknown snapshot {snapshot_ref.snapshot_id}")
 
+    if update.ref_name == MAIN_BRANCH and snapshot_ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+        raise ValueError(f"Cannot set {MAIN_BRANCH} to a tag, it must be a branch")
+
     metadata_updates: dict[str, Any] = {}
     if context.is_added_snapshot(snapshot_ref.snapshot_id):
         metadata_updates["last_updated_ms"] = snapshot.timestamp_ms
@@ -533,11 +591,9 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
         if "last_updated_ms" not in metadata_updates:
             metadata_updates["last_updated_ms"] = datetime_to_millis(datetime.now().astimezone())
 
-        metadata_updates["snapshot_log"] = base_metadata.snapshot_log + [
-            SnapshotLogEntry(
-                snapshot_id=snapshot_ref.snapshot_id,
-                timestamp_ms=metadata_updates["last_updated_ms"],
-            )
+        metadata_updates["snapshot_log"] = [
+            *base_metadata.snapshot_log,
+            SnapshotLogEntry(snapshot_id=snapshot_ref.snapshot_id, timestamp_ms=metadata_updates["last_updated_ms"]),
         ]
 
     metadata_updates["refs"] = {**base_metadata.refs, update.ref_name: snapshot_ref}
@@ -547,6 +603,12 @@ def _(update: SetSnapshotRefUpdate, base_metadata: TableMetadata, context: _Tabl
 
 @_apply_table_update.register(RemoveSnapshotsUpdate)
 def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    if not update.snapshot_ids:
+        # Nothing is removed, so there is no change to record. Recording the update anyway
+        # would bump last_updated_ms and defeat the catalogs' skip-commit check, writing a
+        # new metadata version that changes nothing.
+        return base_metadata
+
     for remove_snapshot_id in update.snapshot_ids:
         if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
@@ -613,10 +675,18 @@ def _(update: AddSortOrderUpdate, base_metadata: TableMetadata, context: _TableM
         if sort.order_id == update.sort_order.order_id and sort != update.sort_order:
             raise ValueError(f"Sort-order with id {sort.order_id} already exists: {sort}")
 
+    # As in Java, a sort order that already exists is neither checked nor added again. The update is
+    # still recorded so that a following SetDefaultSortOrderUpdate(-1) resolves to it.
+    if update.sort_order in base_metadata.sort_orders:
+        context.add_update(update)
+        return base_metadata
+
+    update.sort_order.check_compatible(base_metadata.schema())
+
     context.add_update(update)
     return base_metadata.model_copy(
         update={
-            "sort_orders": base_metadata.sort_orders + [update.sort_order],
+            "sort_orders": [*base_metadata.sort_orders, update.sort_order],
         }
     )
 
@@ -650,13 +720,14 @@ def _(update: SetStatisticsUpdate, base_metadata: TableMetadata, context: _Table
     statistics = filter_statistics_by_snapshot_id(base_metadata.statistics, update.statistics.snapshot_id)
     context.add_update(update)
 
-    return base_metadata.model_copy(update={"statistics": statistics + [update.statistics]})
+    return base_metadata.model_copy(update={"statistics": [*statistics, update.statistics]})
 
 
 @_apply_table_update.register(RemoveStatisticsUpdate)
 def _(update: RemoveStatisticsUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
+    # Removing an absent entry is a no-op, so the metadata is not changed
     if not any(stat.snapshot_id == update.snapshot_id for stat in base_metadata.statistics):
-        raise ValueError(f"Statistics with snapshot id {update.snapshot_id} does not exist")
+        return base_metadata
 
     statistics = filter_statistics_by_snapshot_id(base_metadata.statistics, update.snapshot_id)
     context.add_update(update)
@@ -703,7 +774,7 @@ def _(update: SetPartitionStatisticsUpdate, base_metadata: TableMetadata, contex
     )
     context.add_update(update)
 
-    return base_metadata.model_copy(update={"partition_statistics": partition_statistics + [update.partition_statistics]})
+    return base_metadata.model_copy(update={"partition_statistics": [*partition_statistics, update.partition_statistics]})
 
 
 @_apply_table_update.register(RemovePartitionStatisticsUpdate)
@@ -729,7 +800,7 @@ def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _Ta
         return base_metadata
 
     context.add_update(update)
-    return base_metadata.model_copy(update={"encryption_keys": base_metadata.encryption_keys + [update.encryption_key]})
+    return base_metadata.model_copy(update={"encryption_keys": [*base_metadata.encryption_keys, update.encryption_key]})
 
 
 @_apply_table_update.register(RemoveEncryptionKeyUpdate)
@@ -786,10 +857,7 @@ def update_table_metadata(
 
     if enforce_validation:
         return TableMetadataUtil.parse_obj(new_metadata.model_dump())
-    else:
-        return new_metadata.model_copy(
-            update={name: value.copy() for name, value in new_metadata if isinstance(value, (list, dict))}
-        )
+    return new_metadata.model_copy(update={name: value.copy() for name, value in new_metadata if isinstance(value, (list, dict))})
 
 
 def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: str, last_updated_ms: int) -> TableMetadata:
@@ -812,14 +880,14 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
             base_metadata.properties,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX,
             TableProperties.METADATA_PREVIOUS_VERSIONS_MAX_DEFAULT,
-        ),  # type: ignore
+        ),
     )
     previous_metadata_log = base_metadata.metadata_log
-    if len(base_metadata.metadata_log) >= max_metadata_log_entries:  # type: ignore
-        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1  # type: ignore
+    if len(base_metadata.metadata_log) >= max_metadata_log_entries:
+        remove_index = len(base_metadata.metadata_log) - max_metadata_log_entries + 1
         previous_metadata_log = base_metadata.metadata_log[remove_index:]
     metadata_updates: dict[str, Any] = {
-        "metadata_log": previous_metadata_log + [MetadataLogEntry(metadata_file=metadata_location, timestamp_ms=last_updated_ms)]
+        "metadata_log": [*previous_metadata_log, MetadataLogEntry(metadata_file=metadata_location, timestamp_ms=last_updated_ms)]
     }
     return base_metadata.model_copy(update=metadata_updates)
 
@@ -827,8 +895,9 @@ def _update_table_metadata_log(base_metadata: TableMetadata, metadata_location: 
 class ValidatableTableRequirement(IcebergBaseModel):
     type: str
 
+    # Replaces the deprecated Pydantic classmethod
     @abstractmethod
-    def validate(self, base_metadata: TableMetadata | None) -> None:
+    def validate(self, base_metadata: TableMetadata | None) -> None:  # ty: ignore[incompatible-method-override]
         """Validate the requirement against the base metadata.
 
         Args:
@@ -859,8 +928,15 @@ class AssertTableUUID(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif self.uuid != base_metadata.table_uuid:
+        if self.uuid != base_metadata.table_uuid:
             raise CommitFailedException(f"Table UUID does not match: {self.uuid} != {base_metadata.table_uuid}")
+
+
+class AssertViewUUID(IcebergBaseModel):
+    """The view UUID must match the requirement's `uuid`."""
+
+    type: Literal["assert-view-uuid"] = Field(default="assert-view-uuid")
+    uuid: uuid.UUID
 
 
 class AssertRefSnapshotId(ValidatableTableRequirement):
@@ -874,7 +950,7 @@ class AssertRefSnapshotId(ValidatableTableRequirement):
     snapshot_id: int | None = Field(default=None, alias="snapshot-id")
 
     @model_serializer(mode="wrap")
-    def serialize_model(self, handler: ModelWrapSerializerWithoutInfo) -> dict[str, Any]:
+    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         partial_result = handler(self)
         # Ensure "snapshot-id" is always present, even if value is None
         return {**partial_result, "snapshot-id": self.snapshot_id}
@@ -882,15 +958,15 @@ class AssertRefSnapshotId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif len(base_metadata.snapshots) == 0 and self.ref != MAIN_BRANCH:
+        if len(base_metadata.snapshots) == 0 and self.ref != MAIN_BRANCH:
             raise CommitFailedException(
                 f"Requirement failed: Table has no snapshots and can only be written to the {MAIN_BRANCH} BRANCH."
             )
-        elif snapshot_ref := base_metadata.refs.get(self.ref):
+        if snapshot_ref := base_metadata.refs.get(self.ref):
             ref_type = snapshot_ref.snapshot_ref_type
             if self.snapshot_id is None:
                 raise CommitFailedException(f"Requirement failed: {ref_type} {self.ref} was created concurrently")
-            elif self.snapshot_id != snapshot_ref.snapshot_id:
+            if self.snapshot_id != snapshot_ref.snapshot_id:
                 raise CommitFailedException(
                     f"Requirement failed: {ref_type} {self.ref} has changed: "
                     f"expected id {self.snapshot_id}, found {snapshot_ref.snapshot_id}"
@@ -908,7 +984,7 @@ class AssertLastAssignedFieldId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif base_metadata.last_column_id != self.last_assigned_field_id:
+        if base_metadata.last_column_id != self.last_assigned_field_id:
             raise CommitFailedException(
                 f"Requirement failed: last assigned field id has changed: "
                 f"expected {self.last_assigned_field_id}, found {base_metadata.last_column_id}"
@@ -924,7 +1000,7 @@ class AssertCurrentSchemaId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif self.current_schema_id != base_metadata.current_schema_id:
+        if self.current_schema_id != base_metadata.current_schema_id:
             raise CommitFailedException(
                 f"Requirement failed: current schema id has changed: "
                 f"expected {self.current_schema_id}, found {base_metadata.current_schema_id}"
@@ -940,7 +1016,7 @@ class AssertLastAssignedPartitionId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif base_metadata.last_partition_id != self.last_assigned_partition_id:
+        if base_metadata.last_partition_id != self.last_assigned_partition_id:
             raise CommitFailedException(
                 f"Requirement failed: last assigned partition id has changed: "
                 f"expected {self.last_assigned_partition_id}, found {base_metadata.last_partition_id}"
@@ -956,7 +1032,7 @@ class AssertDefaultSpecId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif self.default_spec_id != base_metadata.default_spec_id:
+        if self.default_spec_id != base_metadata.default_spec_id:
             raise CommitFailedException(
                 f"Requirement failed: default spec id has changed: "
                 f"expected {self.default_spec_id}, found {base_metadata.default_spec_id}"
@@ -972,7 +1048,7 @@ class AssertDefaultSortOrderId(ValidatableTableRequirement):
     def validate(self, base_metadata: TableMetadata | None) -> None:
         if base_metadata is None:
             raise CommitFailedException("Requirement failed: current table metadata is missing")
-        elif self.default_sort_order_id != base_metadata.default_sort_order_id:
+        if self.default_sort_order_id != base_metadata.default_sort_order_id:
             raise CommitFailedException(
                 f"Requirement failed: default sort order id has changed: "
                 f"expected {self.default_sort_order_id}, found {base_metadata.default_sort_order_id}"
@@ -988,6 +1064,23 @@ TableRequirement = Annotated[
     | AssertLastAssignedPartitionId
     | AssertDefaultSpecId
     | AssertDefaultSortOrderId,
+    Field(discriminator="type"),
+]
+
+ViewUpdate = Annotated[
+    AssignUUIDUpdate
+    | UpgradeFormatVersionUpdate
+    | AddSchemaUpdate
+    | SetLocationUpdate
+    | SetPropertiesUpdate
+    | RemovePropertiesUpdate
+    | AddViewVersionUpdate
+    | SetCurrentViewVersionUpdate,
+    Field(discriminator="action"),
+]
+
+ViewRequirement = Annotated[
+    AssertViewUUID,
     Field(discriminator="type"),
 ]
 

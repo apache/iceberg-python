@@ -31,7 +31,7 @@ class ParseNumberFromBrackets:
         self.regex = re.compile(rf"{prefix}\[(\d+)\]")
 
     def match(self, str_repr: str) -> int:
-        matches = self.regex.search(str_repr)
+        matches = self.regex.fullmatch(str_repr)
         if matches:
             return int(matches.group(1))
         raise ValidationError(f"Could not match {str_repr}, expected format {self.prefix}[22]")

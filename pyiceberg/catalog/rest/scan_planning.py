@@ -74,7 +74,7 @@ class RESTContentFile(IcebergBaseModel):
     """Base model for data and delete files from REST API."""
 
     spec_id: int = Field(alias="spec-id")
-    partition: list[PrimitiveTypeValue] = Field(default_factory=list)
+    partition: list[PrimitiveTypeValue | None] = Field(default_factory=list)
     content: Literal["data", "position-deletes", "equality-deletes"]
     file_path: str = Field(alias="file-path")
     file_format: FileFormat = Field(alias="file-format")

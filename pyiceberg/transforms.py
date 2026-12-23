@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from enum import IntEnum
 from functools import singledispatch
-from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar, cast
 from typing import Literal as LiteralType
 from uuid import UUID
 
@@ -62,6 +62,7 @@ from pyiceberg.expressions.literals import (
     Literal,
     LongLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
     literal,
 )
 from pyiceberg.typedef import IcebergRootModel, L
@@ -128,19 +129,15 @@ def _pyiceberg_transform_wrapper(
     def _transform(array: "ArrayLike") -> "ArrayLike":
         def _cast_if_needed(arr: "ArrayLike") -> "ArrayLike":
             if expected_type is not None:
-                return arr.cast(expected_type)
-            else:
-                return arr
+                return cast("ArrayLike", arr.cast(expected_type))
+            return arr
 
         if isinstance(array, pa.Array):
             return _cast_if_needed(transform_func(array, *args))
-        elif isinstance(array, pa.ChunkedArray):
-            result_chunks = []
-            for arr in array.iterchunks():
-                result_chunks.append(_cast_if_needed(transform_func(arr, *args)))
-            return pa.chunked_array(result_chunks)
-        else:
-            raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
+        if isinstance(array, pa.ChunkedArray):
+            result_chunks = [_cast_if_needed(transform_func(arr, *args)) for arr in array.iterchunks()]
+            return cast("ArrayLike", pa.chunked_array(result_chunks))
+        raise ValueError(f"PyArrow array can only be of type pa.Array or pa.ChunkedArray, but found {type(array)}")
 
     return _transform
 
@@ -195,7 +192,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
     def satisfies_order_of(self, other: Any) -> bool:
         return self == other
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return str(value) if value is not None else "null"
 
     @property
@@ -206,7 +203,7 @@ class Transform(IcebergRootModel[str], ABC, Generic[S, T]):
         """Return the string representation of the Transform class."""
         return self.root
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Transform class."""
         if isinstance(other, Transform):
             return self.root == other.root
@@ -220,22 +217,21 @@ def parse_transform(v: Any) -> Transform[Any, Any]:
     if isinstance(v, str):
         if v == IDENTITY:
             return IdentityTransform()
-        elif v == VOID:
+        if v == VOID:
             return VoidTransform()
-        elif v.startswith(BUCKET):
-            return BucketTransform(num_buckets=BUCKET_PARSER.match(v))
-        elif v.startswith(TRUNCATE):
-            return TruncateTransform(width=TRUNCATE_PARSER.match(v))
-        elif v == YEAR:
+        if m := BUCKET_PARSER.regex.fullmatch(v):
+            return BucketTransform(num_buckets=int(m.group(1)))
+        if m := TRUNCATE_PARSER.regex.fullmatch(v):
+            return TruncateTransform(width=int(m.group(1)))
+        if v == YEAR:
             return YearTransform()
-        elif v == MONTH:
+        if v == MONTH:
             return MonthTransform()
-        elif v == DAY:
+        if v == DAY:
             return DayTransform()
-        elif v == HOUR:
+        if v == HOUR:
             return HourTransform()
-        else:
-            return UnknownTransform(transform=v)
+        return UnknownTransform(transform=v)
     return v
 
 
@@ -261,7 +257,7 @@ class BucketTransform(Transform[S, int]):
         return self._num_buckets
 
     def hash(self, value: S) -> int:
-        raise NotImplementedError()
+        raise NotImplementedError
 
     def apply(self, value: S | None) -> int | None:
         return (self.hash(value) & IntegerType.max) % self._num_buckets if value else None
@@ -274,32 +270,30 @@ class BucketTransform(Transform[S, int]):
 
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundEqualTo):
+        if isinstance(pred, BoundEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
-        elif isinstance(pred, BoundIn):  # NotIn can't be projected
+        if isinstance(pred, BoundIn):  # NotIn can't be projected
             return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
-        else:
-            # - Comparison predicates can't be projected, notEq can't be projected
-            # - Small ranges can be projected:
-            #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
-            return None  # type: ignore
+        # - Comparison predicates can't be projected, notEq can't be projected
+        # - Small ranges can be projected:
+        #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
+        return None  # type: ignore
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
 
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundNotEqualTo):
+        if isinstance(pred, BoundNotEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
-        elif isinstance(pred, BoundNotIn):
+        if isinstance(pred, BoundNotIn):
             return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
-        else:
-            # no strict projection for comparison or equality
-            return None  # type: ignore
+        # no strict projection for comparison or equality
+        return None  # type: ignore
 
     def can_transform(self, source: IcebergType) -> bool:
         return isinstance(
@@ -351,10 +345,7 @@ class BucketTransform(Transform[S, int]):
             def hash_func(v: Any) -> int:
                 # In order to bucket TimestampNano the same as Timestamp
                 # convert to micros before hashing.
-                if isinstance(v, py_datetime.datetime):
-                    v = datetime.datetime_to_micros(v)
-                else:
-                    v = datetime.nanos_to_micros(v)
+                v = datetime.datetime_to_micros(v) if isinstance(v, py_datetime.datetime) else datetime.nanos_to_micros(v)
 
                 return mmh3.hash(struct.pack("<q", v))
 
@@ -407,15 +398,15 @@ class TimeResolution(IntEnum):
     SECOND = 0
 
 
-class TimeTransform(Transform[S, int], Generic[S], Singleton):
+class TimeTransform(Transform[S, int], Singleton, Generic[S]):
     @property
     @abstractmethod
     def granularity(self) -> TimeResolution: ...
 
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
-        return self.granularity <= other.granularity if hasattr(other, "granularity") else False
+        return isinstance(other, TimeTransform) and self.granularity <= other.granularity
 
-    def result_type(self, source: IcebergType) -> IntegerType:
+    def result_type(self, source: IcebergType) -> IcebergType:
         return IntegerType()
 
     @abstractmethod
@@ -425,23 +416,25 @@ class TimeTransform(Transform[S, int], Generic[S], Singleton):
         transformer = self.transform(pred.term.ref().field.field_type)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return _truncate_number(name, pred, transformer)
-        elif isinstance(pred, BoundIn):  # NotIn can't be projected
+        if isinstance(pred, BoundIn):  # NotIn can't be projected
             return _set_apply_transform(name, pred, transformer)
+        return None  # type: ignore
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return _truncate_number_strict(name, pred, transformer)
-        elif isinstance(pred, BoundNotIn):
+        if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, transformer)
+        return None  # type: ignore
 
     @property
     def dedup_name(self) -> str:
@@ -461,7 +454,7 @@ class YearTransform(TimeTransform[S]):
         47
     """
 
-    root: LiteralType["year"] = Field(default="year")  # noqa: F821
+    root: LiteralType["year"] = Field(default="year")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -499,7 +492,7 @@ class YearTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.YEAR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_year(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -522,7 +515,7 @@ class MonthTransform(TimeTransform[S]):
         575
     """
 
-    root: LiteralType["month"] = Field(default="month")  # noqa: F821
+    root: LiteralType["month"] = Field(default="month")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -560,7 +553,7 @@ class MonthTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.MONTH
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_month(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -584,7 +577,7 @@ class DayTransform(TimeTransform[S]):
         17501
     """
 
-    root: LiteralType["day"] = Field(default="day")  # noqa: F821
+    root: LiteralType["day"] = Field(default="day")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, DateType):
@@ -630,7 +623,7 @@ class DayTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.DAY
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_day(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -654,7 +647,7 @@ class HourTransform(TimeTransform[S]):
         420042
     """
 
-    root: LiteralType["hour"] = Field(default="hour")  # noqa: F821
+    root: LiteralType["hour"] = Field(default="hour")
 
     def transform(self, source: IcebergType) -> Callable[[S | None], int | None]:
         if isinstance(source, (TimestampType, TimestamptzType)):
@@ -684,7 +677,7 @@ class HourTransform(TimeTransform[S]):
     def granularity(self) -> TimeResolution:
         return TimeResolution.HOUR
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return datetime.to_human_hour(value) if isinstance(value, int) else "null"
 
     def __repr__(self) -> str:
@@ -712,7 +705,7 @@ class IdentityTransform(Transform[S, S]):
         'hello-world'
     """
 
-    root: LiteralType["identity"] = Field(default="identity")  # noqa: F821
+    root: LiteralType["identity"] = Field(default="identity")
 
     def __init__(self) -> None:
         super().__init__("identity")
@@ -729,24 +722,22 @@ class IdentityTransform(Transform[S, S]):
     def project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
-        elif isinstance(pred, BoundUnaryPredicate):
+        if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return pred.as_unbound(Reference(name), pred.literal)
-        elif isinstance(pred, BoundSetPredicate):
+        if isinstance(pred, BoundSetPredicate):
             return pred.as_unbound(Reference(name), pred.literals)
-        else:
-            return None
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundLiteralPredicate):
+        if isinstance(pred, BoundLiteralPredicate):
             return pred.as_unbound(Reference(name), pred.literal)
-        elif isinstance(pred, BoundSetPredicate):
+        if isinstance(pred, BoundSetPredicate):
             return pred.as_unbound(Reference(name), pred.literals)
-        else:
-            return None
+        return None
 
     @property
     def preserves_order(self) -> bool:
@@ -769,6 +760,20 @@ class IdentityTransform(Transform[S, S]):
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
         return lambda v: v
+
+
+_INT_MIN = -(2**31)
+_LONG_MIN = -(2**63)
+
+
+def _truncate_int(value: int) -> int:
+    """Wrap a truncated int to the signed 32-bit range, matching Java overflow."""
+    return (value - _INT_MIN) % (2**32) + _INT_MIN
+
+
+def _truncate_long(value: int) -> int:
+    """Wrap a truncated long to the signed 64-bit range, matching Java overflow."""
+    return (value - _LONG_MIN) % (2**64) + _LONG_MIN
 
 
 class TruncateTransform(Transform[S, S]):
@@ -811,23 +816,21 @@ class TruncateTransform(Transform[S, S]):
 
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
-        elif isinstance(pred, BoundIn):
+        if isinstance(pred, BoundIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
+        if isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
-        elif isinstance(field_type, (BinaryType, StringType)):
-            if isinstance(pred, BoundLiteralPredicate):
-                if isinstance(pred, BoundNotStartsWith):
-                    literal_width = len(pred.literal.value)
-                    if literal_width < self.width:
-                        return pred.as_unbound(name, pred.literal.value)
-                    elif literal_width == self.width:
-                        return NotEqualTo(name, pred.literal.value)
-                    else:
-                        return None
-                else:
-                    return _truncate_array(name, pred, self.transform(field_type))
+        elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
+            if isinstance(pred, BoundNotStartsWith):
+                literal_width = len(pred.literal.value)
+                if literal_width < self.width:
+                    return pred.as_unbound(name, pred.literal.value)
+                if literal_width == self.width:
+                    return NotEqualTo(name, pred.literal.value)
+                return None
+            return _truncate_array(name, pred, self.transform(field_type))
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         field_type = pred.term.ref().field.field_type
@@ -841,35 +844,30 @@ class TruncateTransform(Transform[S, S]):
         if isinstance(field_type, (IntegerType, LongType, DecimalType)):
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number_strict(name, pred, self.transform(field_type))
-            elif isinstance(pred, BoundNotIn):
+            if isinstance(pred, BoundNotIn):
                 return _set_apply_transform(name, pred, self.transform(field_type))
-            else:
-                return None  # type: ignore
+            return None  # type: ignore
 
         if isinstance(pred, BoundLiteralPredicate):
             if isinstance(pred, BoundStartsWith):
                 literal_width = len(pred.literal.value)
                 if literal_width < self.width:
                     return pred.as_unbound(name, pred.literal.value)
-                elif literal_width == self.width:
+                if literal_width == self.width:
                     return EqualTo(name, pred.literal.value)
-                else:
-                    return None
-            elif isinstance(pred, BoundNotStartsWith):
+                return None
+            if isinstance(pred, BoundNotStartsWith):
                 literal_width = len(pred.literal.value)
                 if literal_width < self.width:
                     return pred.as_unbound(name, pred.literal.value)
-                elif literal_width == self.width:
+                if literal_width == self.width:
                     return NotEqualTo(name, pred.literal.value)
-                else:
-                    return pred.as_unbound(name, self.transform(field_type)(pred.literal.value))
-            else:
-                # ProjectionUtil.truncateArrayStrict(name, pred, this);
-                return _truncate_array_strict(name, pred, self.transform(field_type))
-        elif isinstance(pred, BoundNotIn):
+                return pred.as_unbound(name, self.transform(field_type)(pred.literal.value))
+            # ProjectionUtil.truncateArrayStrict(name, pred, this);
+            return _truncate_array_strict(name, pred, self.transform(field_type))
+        if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        else:
-            return None  # type: ignore
+        return None  # type: ignore
 
     @property
     def width(self) -> int:
@@ -877,9 +875,10 @@ class TruncateTransform(Transform[S, S]):
 
     def transform(self, source: IcebergType) -> Callable[[S | None], S | None]:
         if isinstance(source, (IntegerType, LongType)):
+            wrap = _truncate_int if isinstance(source, IntegerType) else _truncate_long
 
             def truncate_func(v: Any) -> Any:
-                return v - v % self._width
+                return wrap(v - v % self._width)
 
         elif isinstance(source, (StringType, BinaryType)):
 
@@ -899,20 +898,19 @@ class TruncateTransform(Transform[S, S]):
     def satisfies_order_of(self, other: Transform[S, T]) -> bool:
         if self == other:
             return True
-        elif isinstance(other, TruncateTransform):
+        if isinstance(other, TruncateTransform):
             # Matches the Java implementation: a truncation satisfies the order of any truncation with a
             # width less than or equal to its own.
             return self.width >= other.width
 
         return False
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         if value is None:
             return "null"
-        elif isinstance(value, bytes):
+        if isinstance(value, bytes):
             return _base64encode(value)
-        else:
-            return str(value)
+        return str(value)
 
     def __repr__(self) -> str:
         """Return the string representation of the TruncateTransform class."""
@@ -970,6 +968,16 @@ def _(_type: IcebergType, value: int) -> str:
     return datetime.to_human_timestamptz(value)
 
 
+@_int_to_human_string.register(TimestampNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamp_ns(value)
+
+
+@_int_to_human_string.register(TimestamptzNanoType)
+def _(_type: IcebergType, value: int) -> str:
+    return datetime.to_human_timestamptz_ns(value)
+
+
 class UnknownTransform(Transform[S, T]):
     """A transform that represents when an unknown transform is provided.
 
@@ -980,7 +988,7 @@ class UnknownTransform(Transform[S, T]):
       source_type (IcebergType): An Iceberg `Type`.
     """
 
-    root: LiteralType["unknown"] = Field(default="unknown")  # noqa: F821
+    root: LiteralType["unknown"] = Field(default="unknown")
     _transform: str = PrivateAttr()
 
     def __init__(self, transform: str, **data: Any):
@@ -1004,10 +1012,10 @@ class UnknownTransform(Transform[S, T]):
 
     def __repr__(self) -> str:
         """Return the string representation of the UnknownTransform class."""
-        return f"UnknownTransform(transform={repr(self._transform)})"
+        return f"UnknownTransform(transform={self._transform!r})"
 
     def pyarrow_transform(self, source: IcebergType) -> "Callable[[pa.Array], pa.Array]":
-        raise NotImplementedError()
+        raise NotImplementedError
 
 
 class VoidTransform(Transform[S, None], Singleton):
@@ -1018,7 +1026,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def transform(self, source: IcebergType) -> Callable[[S | None], T | None]:
         return lambda v: None
 
-    def can_transform(self, _: IcebergType) -> bool:
+    def can_transform(self, source: IcebergType) -> bool:
         return True
 
     def result_type(self, source: IcebergType) -> IcebergType:
@@ -1030,7 +1038,7 @@ class VoidTransform(Transform[S, None], Singleton):
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         return None
 
-    def to_human_string(self, _: IcebergType, value: S | None) -> str:
+    def to_human_string(self, source_type: IcebergType, value: S | None) -> str:
         return "null"
 
     def __repr__(self) -> str:
@@ -1051,21 +1059,20 @@ def _truncate_number(
 ) -> UnboundPredicate | None:
     boundary = pred.literal
 
-    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral)):
+    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral, TimestampNanoLiteral)):
         raise ValueError(f"Expected a numeric literal, got: {type(boundary)}")
 
     if isinstance(pred, BoundLessThan):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary.decrement()))
-    elif isinstance(pred, BoundLessThanOrEqual):
+    if isinstance(pred, BoundLessThanOrEqual):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundGreaterThan):
+    if isinstance(pred, BoundGreaterThan):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary.increment()))
-    elif isinstance(pred, BoundGreaterThanOrEqual):
+    if isinstance(pred, BoundGreaterThanOrEqual):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundEqualTo):
+    if isinstance(pred, BoundEqualTo):
         return EqualTo(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _truncate_number_strict(
@@ -1073,25 +1080,24 @@ def _truncate_number_strict(
 ) -> UnboundPredicate | None:
     boundary = pred.literal
 
-    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral)):
+    if not isinstance(boundary, (LongLiteral, DecimalLiteral, DateLiteral, TimestampLiteral, TimestampNanoLiteral)):
         raise ValueError(f"Expected a numeric literal, got: {type(boundary)}")
 
     if isinstance(pred, BoundLessThan):
         return LessThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundLessThanOrEqual):
+    if isinstance(pred, BoundLessThanOrEqual):
         return LessThan(Reference(name), _transform_literal(transform, boundary.increment()))
-    elif isinstance(pred, BoundGreaterThan):
+    if isinstance(pred, BoundGreaterThan):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundGreaterThanOrEqual):
+    if isinstance(pred, BoundGreaterThanOrEqual):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary.decrement()))
-    elif isinstance(pred, BoundNotEqualTo):
+    if isinstance(pred, BoundNotEqualTo):
         return NotEqualTo(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundEqualTo):
+    if isinstance(pred, BoundEqualTo):
         # there is no predicate that guarantees equality because adjacent longs transform to the
         # same value
         return None
-    else:
-        return None
+    return None
 
 
 def _truncate_array_strict(
@@ -1101,12 +1107,11 @@ def _truncate_array_strict(
 
     if isinstance(pred, (BoundLessThan, BoundLessThanOrEqual)):
         return LessThan(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
+    if isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
         return GreaterThan(Reference(name), _transform_literal(transform, boundary))
     if isinstance(pred, BoundNotEqualTo):
         return NotEqualTo(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _truncate_array(
@@ -1116,16 +1121,15 @@ def _truncate_array(
 
     if isinstance(pred, (BoundLessThan, BoundLessThanOrEqual)):
         return LessThanOrEqual(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
+    if isinstance(pred, (BoundGreaterThan, BoundGreaterThanOrEqual)):
         return GreaterThanOrEqual(Reference(name), _transform_literal(transform, boundary))
     if isinstance(pred, BoundEqualTo):
         return EqualTo(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundStartsWith):
+    if isinstance(pred, BoundStartsWith):
         return StartsWith(Reference(name), _transform_literal(transform, boundary))
-    elif isinstance(pred, BoundNotStartsWith):
+    if isinstance(pred, BoundNotStartsWith):
         return NotStartsWith(Reference(name), _transform_literal(transform, boundary))
-    else:
-        return None
+    return None
 
 
 def _project_transform_predicate(
@@ -1140,12 +1144,11 @@ def _project_transform_predicate(
 def _remove_transform(partition_name: str, pred: BoundPredicate) -> UnboundPredicate:
     if isinstance(pred, BoundUnaryPredicate):
         return pred.as_unbound(Reference(partition_name))
-    elif isinstance(pred, BoundLiteralPredicate):
+    if isinstance(pred, BoundLiteralPredicate):
         return pred.as_unbound(Reference(partition_name), pred.literal)
-    elif isinstance(pred, (BoundIn, BoundNotIn)):
+    if isinstance(pred, (BoundIn, BoundNotIn)):
         return pred.as_unbound(Reference(partition_name), pred.literals)  # type: ignore
-    else:
-        raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
+    raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
 
 
 def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable[[Any], Any]) -> UnboundPredicate:
@@ -1153,8 +1156,7 @@ def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable
     if isinstance(pred, BoundSetPredicate):
         transformed_literals = {_transform_literal(transform, literal) for literal in literals}
         return pred.as_unbound(Reference(name=name), literals=transformed_literals)
-    else:
-        raise ValueError(f"Unknown BoundSetPredicate: {pred}")
+    raise ValueError(f"Unknown BoundSetPredicate: {pred}")
 
 
 class BoundTransform(BoundTerm):

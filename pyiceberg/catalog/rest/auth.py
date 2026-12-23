@@ -22,7 +22,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any
+from typing import Any, ClassVar
 
 import requests
 from requests import HTTPError, PreparedRequest, Session
@@ -124,7 +124,9 @@ class LegacyOAuth2AuthManager(AuthManager):
         if self._credential is not None:
             self._token = self._fetch_access_token(self._credential)
 
-    def auth_header(self) -> str:
+    def auth_header(self) -> str | None:
+        if self._token is None:
+            return None
         return f"Bearer {self._token}"
 
 
@@ -137,9 +139,11 @@ class OAuth2TokenProvider(_TransientStateMixin):
     scope: str | None
     refresh_margin: int
     expires_in: int | None
+    verify: str | bool | None
+    cert: str | tuple[str, str] | None
 
     _token: str | None
-    _expires_at: int
+    _expires_at: float
     _lock: threading.Lock
 
     # The token expiry is based on time.monotonic(), which is only meaningful within one process.
@@ -153,6 +157,8 @@ class OAuth2TokenProvider(_TransientStateMixin):
         scope: str | None = None,
         refresh_margin: int = 60,
         expires_in: int | None = None,
+        verify: str | bool | None = True,
+        cert: str | tuple[str, str] | None = None,
     ):
         self.client_id = client_id
         self.client_secret = client_secret
@@ -160,6 +166,8 @@ class OAuth2TokenProvider(_TransientStateMixin):
         self.scope = scope
         self.refresh_margin = refresh_margin
         self.expires_in = expires_in
+        self.verify = verify
+        self.cert = cert
         self._init_transient()
 
     def _init_transient(self) -> None:
@@ -179,7 +187,13 @@ class OAuth2TokenProvider(_TransientStateMixin):
         if self.scope:
             data["scope"] = self.scope
 
-        response = requests.post(self.token_url, data=data, headers={"Authorization": self._client_secret_header})
+        response = requests.post(
+            self.token_url,
+            data=data,
+            headers={"Authorization": self._client_secret_header},
+            verify=self.verify,
+            cert=self.cert,
+        )
         response.raise_for_status()
         result = response.json()
 
@@ -338,23 +352,23 @@ class AuthManagerAdapter(AuthBase):
         """
         self.auth_manager = auth_manager
 
-    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+    def __call__(self, r: PreparedRequest) -> PreparedRequest:
         """
         Modify the outgoing request to include the Authorization header.
 
         Args:
-            request (requests.PreparedRequest): The HTTP request being prepared.
+            r (requests.PreparedRequest): The HTTP request being prepared.
 
         Returns:
             requests.PreparedRequest: The modified request with Authorization header.
         """
         if auth_header := self.auth_manager.auth_header():
-            request.headers["Authorization"] = auth_header
-        return request
+            r.headers["Authorization"] = auth_header
+        return r
 
 
 class AuthManagerFactory:
-    _registry: dict[str, type["AuthManager"]] = {}
+    _registry: ClassVar[dict[str, type["AuthManager"]]] = {}
 
     @classmethod
     def register(cls, name: str, auth_manager_class: type["AuthManager"]) -> None:
