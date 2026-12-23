@@ -465,7 +465,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             write_default=field.write_default,
         )
 
-    def _set_column_default_value(self, path: str | tuple[str, ...], default_value: Any) -> None:
+    def _set_column_default_value(self, path: str | tuple[str, ...], default_value: Any, *, convert: bool = True) -> None:
         path = (path,) if isinstance(path, str) else path
         name = ".".join(path)
 
@@ -473,7 +473,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         # Compare against a pending update of the same column, if any
         field = self._updates.get(field.field_id, field)
 
-        if default_value is not None:
+        if convert and default_value is not None:
             default_value = _to_default_value(default_value, field.field_type)
 
         if field.required and default_value == field.write_default:
@@ -1018,6 +1018,11 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
 
         if field.doc is not None and field.doc != existing_field.doc:
             self.update_schema.update_column(full_name, doc=field.doc)
+
+        if field.write_default is not None and field.write_default != existing_field.write_default:
+            # Incoming defaults are already normalized values of the field's type (for example epoch
+            # nanoseconds), so keep them as-is instead of passing them through _to_default_value.
+            self.update_schema._set_column_default_value(full_name, field.write_default, convert=False)
 
     def _find_field_type(self, field_id: int) -> IcebergType:
         if field_id == -1:
