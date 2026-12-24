@@ -78,6 +78,7 @@ from pyiceberg.types import (
     ListType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
     StructType,
     TimeType,
@@ -1534,3 +1535,13 @@ def test_bind_binary_and_fixed_predicates_after_json_round_trip() -> None:
     for predicate in predicates:
         restored = BooleanExpression.model_validate_json(predicate.model_dump_json())
         assert bind(schema, restored, case_sensitive=True) == bind(schema, predicate, case_sensitive=True)
+
+
+@pytest.mark.parametrize("field_type", [BinaryType(), FixedType(1)])
+@pytest.mark.parametrize("predicate_type", [StartsWith, NotStartsWith])
+def test_bind_starts_with_string_on_binary_is_not_hex_decoded(
+    predicate_type: type[StartsWith] | type[NotStartsWith], field_type: PrimitiveType
+) -> None:
+    schema = Schema(NestedField(1, "b", field_type))
+    with pytest.raises(TypeError, match="Cannot convert StringLiteral"):
+        bind(schema, predicate_type("b", "00"), case_sensitive=True)
