@@ -343,9 +343,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
         if not (self._moves.keys() - {TABLE_ROOT_ID}).isdisjoint(descendant_ids) or any(
-            move.field_id == field.field_id or move.other_field_id == field.field_id
-            for moves in self._moves.values()
-            for move in moves
+            field.field_id in (move.field_id, move.other_field_id) for moves in self._moves.values() for move in moves
         ):
             raise ValueError(f"Cannot delete a column that has moves: {full_name}")
 
@@ -603,7 +601,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             if not parent_field.field_type.is_struct:
                 raise ValueError(f"Cannot move fields in non-struct type: {parent_field.field_type}")
 
-            if move.op == _MoveOperation.After or move.op == _MoveOperation.Before:
+            if move.op in {_MoveOperation.After, _MoveOperation.Before}:
                 if move.other_field_id is None:
                     raise ValueError("Expected other field when performing before/after move")
 
@@ -613,7 +611,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             self._moves[parent_field.field_id] = [*self._moves.get(parent_field.field_id, []), move]
         else:
             # In the top level field
-            if move.op == _MoveOperation.After or move.op == _MoveOperation.Before:
+            if move.op in {_MoveOperation.After, _MoveOperation.Before}:
                 if move.other_field_id is None:
                     raise ValueError("Expected other field when performing before/after move")
 
@@ -1155,7 +1153,7 @@ def _move_fields(fields: tuple[NestedField, ...], moves: list[_Move]) -> tuple[N
 
         if move.op == _MoveOperation.First:
             reordered = [field, *reordered]
-        elif move.op == _MoveOperation.Before or move.op == _MoveOperation.After:
+        elif move.op in {_MoveOperation.Before, _MoveOperation.After}:
             other_field_id = move.other_field_id
             other_field_pos = next(i for i, field in enumerate(reordered) if field.field_id == other_field_id)
             if move.op == _MoveOperation.Before:
