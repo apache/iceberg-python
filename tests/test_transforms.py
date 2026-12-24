@@ -18,7 +18,7 @@
 # pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, getcontext
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -418,6 +418,8 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampType(), 1512151975500000, "2017-12-01T18:12:55.5"),
+        (TimestamptzType(), 1512151975500000, "2017-12-01T18:12:55.5+00:00"),
         (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
         (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
         (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
@@ -425,11 +427,42 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
         (FixedType(100), b"foo", "Zm9v"),
+        (FloatType(), 0.1, "0.1"),
+        (FloatType(), 0.10000000149011612, "0.1"),
+        (FloatType(), 1.100000023841858, "1.1"),
+        (FloatType(), 1.0e7, "1.0E7"),
+        (FloatType(), 1.0e6, "1000000.0"),
+        (FloatType(), 1.0e-4, "1.0E-4"),
+        (FloatType(), 1.401298464324817e-45, "1.4E-45"),
+        (FloatType(), 1.0e39, "Infinity"),
+        (FloatType(), -1.0e39, "-Infinity"),
+        (DoubleType(), 1.0e7, "1.0E7"),
+        (DoubleType(), 1.0e-3, "0.001"),
+        (DoubleType(), 1.0e-4, "1.0E-4"),
+        (DoubleType(), 1.0e16, "1.0E16"),
+        (DoubleType(), 1.0e23, "1.0E23"),
+        (DoubleType(), 5e-324, "4.9E-324"),
+        (DoubleType(), float("nan"), "NaN"),
+        (DoubleType(), float("inf"), "Infinity"),
+        (FloatType(), float("-inf"), "-Infinity"),
+        (FloatType(), -0.0, "-0.0"),
+        (DoubleType(), -0.0, "-0.0"),
     ],
 )
 def test_identity_human_string(type_var: PrimitiveType, value: Any, expected: str) -> None:
     identity = IdentityTransform()  # type: ignore
     assert identity.to_human_string(type_var, value) == expected
+
+
+def test_double_human_string_ignores_decimal_context() -> None:
+    identity = IdentityTransform()  # type: ignore
+    decimal_context = getcontext()
+    original_precision = decimal_context.prec
+    try:
+        decimal_context.prec = 10
+        assert identity.to_human_string(DoubleType(), 2.0**-24) == "5.960464477539063E-8"
+    finally:
+        decimal_context.prec = original_precision
 
 
 @pytest.mark.parametrize(
@@ -606,6 +639,9 @@ def test_truncate_transform_serialize() -> None:
 def test_unknown_transform_deserialize() -> None:
     transform = FauxModel.model_validate_json('"unknown"').root
     assert transform == UnknownTransform("unknown")
+
+    for value in ["bucket[16]foo", "truncate[16]foo", "bucketfoo"]:
+        assert FauxModel.model_validate_json(f'"{value}"').root == UnknownTransform(value)
 
 
 def test_unknown_transform_str() -> None:
@@ -1036,60 +1072,61 @@ def test_projection_truncate_string_set_not_in(bound_reference_str: BoundReferen
 
 def test_projection_truncate_decimal_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_decimal_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_decimal_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal(19.25)), literal(Decimal(18.15))})
+        "name", BoundIn(term=bound_reference_decimal, literals={literal(Decimal("19.25")), literal(Decimal("18.15"))})
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
     )
 
 
 def test_projection_truncate_long_literal_eq(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundEqualTo(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == EqualTo(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_literal_gt(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThan(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.26"))
 
 
 def test_projection_truncate_long_literal_gte(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal(19.25)))
+        "name", BoundGreaterThanOrEqual(term=bound_reference_decimal, literal=DecimalLiteral(Decimal("19.25")))
     ) == GreaterThanOrEqual(term="name", literal=Decimal("19.24"))
 
 
 def test_projection_truncate_long_in(bound_reference_decimal: BoundReference) -> None:
     assert TruncateTransform(2).project(
-        "name", BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal(19.25)), DecimalLiteral(Decimal(18.15))})
+        "name",
+        BoundIn(term=bound_reference_decimal, literals={DecimalLiteral(Decimal("19.25")), DecimalLiteral(Decimal("18.15"))}),
     ) == In(
         term="name",
         literals={
             Decimal("19.24"),
-            Decimal("18.14999999999999857891452847979962825775146484374"),
+            Decimal("18.14"),
         },
     )
 
@@ -1785,7 +1822,6 @@ def test_ymd_pyarrow_transforms(
             pa.chunked_array([pa.array([6, 2], type=pa.int32()), pa.array([5, 0], type=pa.int32())]),
             10,
         ),
-        (IntegerType(), pa.array([1, 2]), pa.array([6, 2], type=pa.int32()), 10),
     ],
 )
 def test_bucket_pyarrow_transforms(

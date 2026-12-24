@@ -16,6 +16,8 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 
+import contextlib
+
 import pytest
 from pytest_lazy_fixtures import lf
 
@@ -67,11 +69,9 @@ def _table_v2(catalog: Catalog) -> Table:
 def _create_table_with_schema(
     catalog: Catalog, schema: Schema, format_version: str, partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC
 ) -> Table:
-    tbl_name = "default.test_schema_evolution"
-    try:
+    tbl_name = "default.test_partition_evolution"
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(tbl_name)
-    except NoSuchTableError:
-        pass
 
     return catalog.create_table(
         identifier=tbl_name, schema=schema, partition_spec=partition_spec, properties={"format-version": format_version}

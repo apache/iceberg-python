@@ -107,7 +107,7 @@ class Schema(IcebergBaseModel):
         """Return the length of an instance of the Literal class."""
         return len(self.fields)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Schema class."""
         if not isinstance(other, Schema):
             return False
@@ -227,10 +227,7 @@ class Schema(IcebergBaseModel):
         Raises:
             ValueError: When case_sensitive is False and two fields have names that differ only by case.
         """
-        if case_sensitive:
-            field_id = self._name_to_id.get(name)
-        else:
-            field_id = self._lazy_name_to_id_lower.get(name.lower())
+        field_id = self._name_to_id.get(name) if case_sensitive else self._lazy_name_to_id_lower.get(name.lower())
 
         if field_id is None:
             return None
@@ -405,7 +402,7 @@ class Schema(IcebergBaseModel):
                 )
 
 
-class SchemaVisitor(Generic[T], ABC):
+class SchemaVisitor(ABC, Generic[T]):
     def before_field(self, field: NestedField) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 
@@ -437,31 +434,31 @@ class SchemaVisitor(Generic[T], ABC):
         self.after_field(value)
 
     @abstractmethod
-    def schema(self, schema: Schema, struct_result: T) -> T:
+    def schema(self, schema: Schema, struct_result: T, /) -> T:
         """Visit a Schema."""
 
     @abstractmethod
-    def struct(self, struct: StructType, field_results: builtins.list[T]) -> T:
+    def struct(self, struct: StructType, field_results: builtins.list[T], /) -> T:
         """Visit a StructType."""
 
     @abstractmethod
-    def field(self, field: NestedField, field_result: T) -> T:
+    def field(self, field: NestedField, field_result: T, /) -> T:
         """Visit a NestedField."""
 
     @abstractmethod
-    def list(self, list_type: ListType, element_result: T) -> T:
+    def list(self, list_type: ListType, element_result: T, /) -> T:
         """Visit a ListType."""
 
     @abstractmethod
-    def map(self, map_type: MapType, key_result: T, value_result: T) -> T:
+    def map(self, map_type: MapType, key_result: T, value_result: T, /) -> T:
         """Visit a MapType."""
 
     @abstractmethod
-    def primitive(self, primitive: PrimitiveType) -> T:
+    def primitive(self, primitive: PrimitiveType, /) -> T:
         """Visit a PrimitiveType."""
 
 
-class PreOrderSchemaVisitor(Generic[T], ABC):
+class PreOrderSchemaVisitor(ABC, Generic[T]):
     @abstractmethod
     def schema(self, schema: Schema, struct_result: Callable[[], T]) -> T:
         """Visit a Schema."""
@@ -487,7 +484,7 @@ class PreOrderSchemaVisitor(Generic[T], ABC):
         """Visit a PrimitiveType."""
 
 
-class SchemaWithPartnerVisitor(Generic[P, T], ABC):
+class SchemaWithPartnerVisitor(ABC, Generic[P, T]):
     def before_field(self, field: NestedField, field_partner: P | None) -> None:
         """Override this method to perform an action immediately before visiting a field."""
 
@@ -519,73 +516,72 @@ class SchemaWithPartnerVisitor(Generic[P, T], ABC):
         self.after_field(value, value_partner)
 
     @abstractmethod
-    def schema(self, schema: Schema, schema_partner: P | None, struct_result: T) -> T:
+    def schema(self, schema: Schema, schema_partner: P | None, struct_result: T, /) -> T:
         """Visit a schema with a partner."""
 
     @abstractmethod
-    def struct(self, struct: StructType, struct_partner: P | None, field_results: builtins.list[T]) -> T:
+    def struct(self, struct: StructType, struct_partner: P | None, field_results: builtins.list[T], /) -> T:
         """Visit a struct type with a partner."""
 
     @abstractmethod
-    def field(self, field: NestedField, field_partner: P | None, field_result: T) -> T:
+    def field(self, field: NestedField, field_partner: P | None, field_result: T, /) -> T:
         """Visit a nested field with a partner."""
 
     @abstractmethod
-    def list(self, list_type: ListType, list_partner: P | None, element_result: T) -> T:
+    def list(self, list_type: ListType, list_partner: P | None, element_result: T, /) -> T:
         """Visit a list type with a partner."""
 
     @abstractmethod
-    def map(self, map_type: MapType, map_partner: P | None, key_result: T, value_result: T) -> T:
+    def map(self, map_type: MapType, map_partner: P | None, key_result: T, value_result: T, /) -> T:
         """Visit a map type with a partner."""
 
     @abstractmethod
-    def primitive(self, primitive: PrimitiveType, primitive_partner: P | None) -> T:
+    def primitive(self, primitive: PrimitiveType, primitive_partner: P | None, /) -> T:
         """Visit a primitive type with a partner."""
 
 
 class PrimitiveWithPartnerVisitor(SchemaWithPartnerVisitor[P, T]):
-    def primitive(self, primitive: PrimitiveType, primitive_partner: P | None) -> T:
+    def primitive(self, primitive: PrimitiveType, primitive_partner: P | None, /) -> T:
         """Visit a PrimitiveType."""
         if isinstance(primitive, BooleanType):
             return self.visit_boolean(primitive, primitive_partner)
-        elif isinstance(primitive, IntegerType):
+        if isinstance(primitive, IntegerType):
             return self.visit_integer(primitive, primitive_partner)
-        elif isinstance(primitive, LongType):
+        if isinstance(primitive, LongType):
             return self.visit_long(primitive, primitive_partner)
-        elif isinstance(primitive, FloatType):
+        if isinstance(primitive, FloatType):
             return self.visit_float(primitive, primitive_partner)
-        elif isinstance(primitive, DoubleType):
+        if isinstance(primitive, DoubleType):
             return self.visit_double(primitive, primitive_partner)
-        elif isinstance(primitive, DecimalType):
+        if isinstance(primitive, DecimalType):
             return self.visit_decimal(primitive, primitive_partner)
-        elif isinstance(primitive, DateType):
+        if isinstance(primitive, DateType):
             return self.visit_date(primitive, primitive_partner)
-        elif isinstance(primitive, TimeType):
+        if isinstance(primitive, TimeType):
             return self.visit_time(primitive, primitive_partner)
-        elif isinstance(primitive, TimestampType):
+        if isinstance(primitive, TimestampType):
             return self.visit_timestamp(primitive, primitive_partner)
-        elif isinstance(primitive, TimestampNanoType):
+        if isinstance(primitive, TimestampNanoType):
             return self.visit_timestamp_ns(primitive, primitive_partner)
-        elif isinstance(primitive, TimestamptzType):
+        if isinstance(primitive, TimestamptzType):
             return self.visit_timestamptz(primitive, primitive_partner)
-        elif isinstance(primitive, TimestamptzNanoType):
+        if isinstance(primitive, TimestamptzNanoType):
             return self.visit_timestamptz_ns(primitive, primitive_partner)
-        elif isinstance(primitive, StringType):
+        if isinstance(primitive, StringType):
             return self.visit_string(primitive, primitive_partner)
-        elif isinstance(primitive, UUIDType):
+        if isinstance(primitive, UUIDType):
             return self.visit_uuid(primitive, primitive_partner)
-        elif isinstance(primitive, FixedType):
+        if isinstance(primitive, FixedType):
             return self.visit_fixed(primitive, primitive_partner)
-        elif isinstance(primitive, BinaryType):
+        if isinstance(primitive, BinaryType):
             return self.visit_binary(primitive, primitive_partner)
-        elif isinstance(primitive, UnknownType):
+        if isinstance(primitive, UnknownType):
             return self.visit_unknown(primitive, primitive_partner)
-        elif isinstance(primitive, GeometryType):
+        if isinstance(primitive, GeometryType):
             return self.visit_geometry(primitive, primitive_partner)
-        elif isinstance(primitive, GeographyType):
+        if isinstance(primitive, GeographyType):
             return self.visit_geography(primitive, primitive_partner)
-        else:
-            raise ValueError(f"Type not recognized: {primitive}")
+        raise ValueError(f"Type not recognized: {primitive}")
 
     @abstractmethod
     def visit_boolean(self, boolean_type: BooleanType, partner: P | None) -> T:
@@ -664,25 +660,25 @@ class PrimitiveWithPartnerVisitor(SchemaWithPartnerVisitor[P, T]):
         """Visit a GeographyType."""
 
 
-class PartnerAccessor(Generic[P], ABC):
+class PartnerAccessor(ABC, Generic[P]):
     @abstractmethod
-    def schema_partner(self, partner: P | None) -> P | None:
+    def schema_partner(self, partner: P | None, /) -> P | None:
         """Return the equivalent of the schema as a struct."""
 
     @abstractmethod
-    def field_partner(self, partner_struct: P | None, field_id: int, field_name: str) -> P | None:
+    def field_partner(self, partner_struct: P | None, field_id: int, field_name: str, /) -> P | None:
         """Return the equivalent struct field by name or id in the partner struct."""
 
     @abstractmethod
-    def list_element_partner(self, partner_list: P | None) -> P | None:
+    def list_element_partner(self, partner_list: P | None, /) -> P | None:
         """Return the equivalent list element in the partner list."""
 
     @abstractmethod
-    def map_key_partner(self, partner_map: P | None) -> P | None:
+    def map_key_partner(self, partner_map: P | None, /) -> P | None:
         """Return the equivalent map key in the partner map."""
 
     @abstractmethod
-    def map_value_partner(self, partner_map: P | None) -> P | None:
+    def map_value_partner(self, partner_map: P | None, /) -> P | None:
         """Return the equivalent map value in the partner map."""
 
 
@@ -750,123 +746,122 @@ def _(primitive: PrimitiveType, partner: P, visitor: SchemaWithPartnerVisitor[P,
 
 
 class SchemaVisitorPerPrimitiveType(SchemaVisitor[T], ABC):
-    def primitive(self, primitive: PrimitiveType) -> T:
+    def primitive(self, primitive: PrimitiveType, /) -> T:
         """Visit a PrimitiveType."""
         if isinstance(primitive, FixedType):
             return self.visit_fixed(primitive)
-        elif isinstance(primitive, DecimalType):
+        if isinstance(primitive, DecimalType):
             return self.visit_decimal(primitive)
-        elif isinstance(primitive, BooleanType):
+        if isinstance(primitive, BooleanType):
             return self.visit_boolean(primitive)
-        elif isinstance(primitive, IntegerType):
+        if isinstance(primitive, IntegerType):
             return self.visit_integer(primitive)
-        elif isinstance(primitive, LongType):
+        if isinstance(primitive, LongType):
             return self.visit_long(primitive)
-        elif isinstance(primitive, FloatType):
+        if isinstance(primitive, FloatType):
             return self.visit_float(primitive)
-        elif isinstance(primitive, DoubleType):
+        if isinstance(primitive, DoubleType):
             return self.visit_double(primitive)
-        elif isinstance(primitive, DateType):
+        if isinstance(primitive, DateType):
             return self.visit_date(primitive)
-        elif isinstance(primitive, TimeType):
+        if isinstance(primitive, TimeType):
             return self.visit_time(primitive)
-        elif isinstance(primitive, TimestampType):
+        if isinstance(primitive, TimestampType):
             return self.visit_timestamp(primitive)
-        elif isinstance(primitive, TimestampNanoType):
+        if isinstance(primitive, TimestampNanoType):
             return self.visit_timestamp_ns(primitive)
-        elif isinstance(primitive, TimestamptzType):
+        if isinstance(primitive, TimestamptzType):
             return self.visit_timestamptz(primitive)
-        elif isinstance(primitive, TimestamptzNanoType):
+        if isinstance(primitive, TimestamptzNanoType):
             return self.visit_timestamptz_ns(primitive)
-        elif isinstance(primitive, StringType):
+        if isinstance(primitive, StringType):
             return self.visit_string(primitive)
-        elif isinstance(primitive, UUIDType):
+        if isinstance(primitive, UUIDType):
             return self.visit_uuid(primitive)
-        elif isinstance(primitive, BinaryType):
+        if isinstance(primitive, BinaryType):
             return self.visit_binary(primitive)
-        elif isinstance(primitive, UnknownType):
+        if isinstance(primitive, UnknownType):
             return self.visit_unknown(primitive)
-        elif isinstance(primitive, GeometryType):
+        if isinstance(primitive, GeometryType):
             return self.visit_geometry(primitive)
-        elif isinstance(primitive, GeographyType):
+        if isinstance(primitive, GeographyType):
             return self.visit_geography(primitive)
-        else:
-            raise ValueError(f"Type not recognized: {primitive}")
+        raise ValueError(f"Type not recognized: {primitive}")
 
     @abstractmethod
-    def visit_fixed(self, fixed_type: FixedType) -> T:
+    def visit_fixed(self, fixed_type: FixedType, /) -> T:
         """Visit a FixedType."""
 
     @abstractmethod
-    def visit_decimal(self, decimal_type: DecimalType) -> T:
+    def visit_decimal(self, decimal_type: DecimalType, /) -> T:
         """Visit a DecimalType."""
 
     @abstractmethod
-    def visit_boolean(self, boolean_type: BooleanType) -> T:
+    def visit_boolean(self, boolean_type: BooleanType, /) -> T:
         """Visit a BooleanType."""
 
     @abstractmethod
-    def visit_integer(self, integer_type: IntegerType) -> T:
+    def visit_integer(self, integer_type: IntegerType, /) -> T:
         """Visit a IntegerType."""
 
     @abstractmethod
-    def visit_long(self, long_type: LongType) -> T:
+    def visit_long(self, long_type: LongType, /) -> T:
         """Visit a LongType."""
 
     @abstractmethod
-    def visit_float(self, float_type: FloatType) -> T:
+    def visit_float(self, float_type: FloatType, /) -> T:
         """Visit a FloatType."""
 
     @abstractmethod
-    def visit_double(self, double_type: DoubleType) -> T:
+    def visit_double(self, double_type: DoubleType, /) -> T:
         """Visit a DoubleType."""
 
     @abstractmethod
-    def visit_date(self, date_type: DateType) -> T:
+    def visit_date(self, date_type: DateType, /) -> T:
         """Visit a DecimalType."""
 
     @abstractmethod
-    def visit_time(self, time_type: TimeType) -> T:
+    def visit_time(self, time_type: TimeType, /) -> T:
         """Visit a DecimalType."""
 
     @abstractmethod
-    def visit_timestamp(self, timestamp_type: TimestampType) -> T:
+    def visit_timestamp(self, timestamp_type: TimestampType, /) -> T:
         """Visit a TimestampType."""
 
     @abstractmethod
-    def visit_timestamp_ns(self, timestamp_type: TimestampNanoType) -> T:
+    def visit_timestamp_ns(self, timestamp_type: TimestampNanoType, /) -> T:
         """Visit a TimestampNanoType."""
 
     @abstractmethod
-    def visit_timestamptz(self, timestamptz_type: TimestamptzType) -> T:
+    def visit_timestamptz(self, timestamptz_type: TimestamptzType, /) -> T:
         """Visit a TimestamptzType."""
 
     @abstractmethod
-    def visit_timestamptz_ns(self, timestamptz_ns_type: TimestamptzNanoType) -> T:
+    def visit_timestamptz_ns(self, timestamptz_ns_type: TimestamptzNanoType, /) -> T:
         """Visit a TimestamptzNanoType."""
 
     @abstractmethod
-    def visit_string(self, string_type: StringType) -> T:
+    def visit_string(self, string_type: StringType, /) -> T:
         """Visit a StringType."""
 
     @abstractmethod
-    def visit_uuid(self, uuid_type: UUIDType) -> T:
+    def visit_uuid(self, uuid_type: UUIDType, /) -> T:
         """Visit a UUIDType."""
 
     @abstractmethod
-    def visit_binary(self, binary_type: BinaryType) -> T:
+    def visit_binary(self, binary_type: BinaryType, /) -> T:
         """Visit a BinaryType."""
 
     @abstractmethod
-    def visit_unknown(self, unknown_type: UnknownType) -> T:
+    def visit_unknown(self, unknown_type: UnknownType, /) -> T:
         """Visit a UnknownType."""
 
     @abstractmethod
-    def visit_geometry(self, geometry_type: GeometryType) -> T:
+    def visit_geometry(self, geometry_type: GeometryType, /) -> T:
         """Visit a GeometryType."""
 
     @abstractmethod
-    def visit_geography(self, geography_type: GeographyType) -> T:
+    def visit_geography(self, geography_type: GeographyType, /) -> T:
         """Visit a GeographyType."""
 
 
@@ -1124,11 +1119,21 @@ def _index_parents(schema_or_type: Schema | IcebergType) -> dict[int, int]:
     return visit(schema_or_type, _IndexParents())
 
 
+class _DuplicateFieldIdError(ValueError):
+    """Two fields in a schema share one field ID."""
+
+    def __init__(self, field_id: int, first_name: str, second_name: str) -> None:
+        super().__init__(f"Invalid schema, multiple fields for id {field_id}: {first_name} and {second_name}")
+        self.field_id = field_id
+        self.field_names = (first_name, second_name)
+
+
 class _IndexByName(SchemaVisitor[dict[str, int]]):
     """A schema visitor for generating a field name to field ID index."""
 
     def __init__(self) -> None:
         self._index: dict[str, int] = {}
+        self._id_to_name: dict[int, str] = {}
         self._short_name_to_id: dict[str, int] = {}
         self._combined_index: dict[str, int] = {}
         self._field_names: list[str] = []
@@ -1195,7 +1200,7 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
             field_id (int): The field ID.
 
         Raises:
-            ValueError: If the field name is already contained in the index.
+            ValueError: If the field name or field ID is already contained in the index.
         """
         full_name = name
 
@@ -1204,6 +1209,12 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
 
         if full_name in self._index:
             raise ValueError(f"Invalid schema, multiple fields for name {full_name}: {self._index[full_name]} and {field_id}")
+        # Field ID -1 marks fields that have not been assigned an ID yet, so it can repeat.
+        # A duplicate full name already raised above, so a repeated ID here is another field.
+        if field_id != -1:
+            if field_id in self._id_to_name:
+                raise _DuplicateFieldIdError(field_id, self._id_to_name[field_id], full_name)
+            self._id_to_name[field_id] = full_name
         self._index[full_name] = field_id
 
         if self._short_field_names:
@@ -1224,8 +1235,7 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
 
     def by_id(self) -> dict[int, str]:
         """Return an index of ID to full names."""
-        id_to_full_name = {value: key for key, value in self._index.items()}
-        return id_to_full_name
+        return {value: key for key, value in self._index.items()}
 
 
 def index_by_name(schema_or_type: Schema | IcebergType) -> dict[str, int]:
@@ -1237,12 +1247,16 @@ def index_by_name(schema_or_type: Schema | IcebergType) -> dict[str, int]:
     Returns:
         Dict[str, int]: An index of field names to field IDs.
     """
-    if len(schema_or_type.fields) > 0:
+    if isinstance(schema_or_type, (Schema, StructType)):
+        fields = schema_or_type.fields
+    else:
+        raise AttributeError(f"{type(schema_or_type).__name__} object has no attribute 'fields'")
+
+    if len(fields) > 0:
         indexer = _IndexByName()
         visit(schema_or_type, indexer)
         return indexer.by_name()
-    else:
-        return EMPTY_DICT
+    return EMPTY_DICT
 
 
 def index_name_by_id(schema_or_type: Schema | IcebergType) -> dict[int, str]:
@@ -1375,17 +1389,10 @@ class _SetFreshIDs(PreOrderSchemaVisitor[Any]):
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], IcebergType]]) -> StructType:
         new_ids = [self._get_and_increment(field.field_id) for field in struct.fields]
-        new_fields = []
-        for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True):
-            new_fields.append(
-                NestedField(
-                    field_id=field_id,
-                    name=field.name,
-                    field_type=field_type(),
-                    required=field.required,
-                    doc=field.doc,
-                )
-            )
+        new_fields = [
+            field.model_copy(update={"field_id": field_id, "field_type": field_type()})
+            for field_id, field, field_type in zip(new_ids, struct.fields, field_results, strict=True)
+        ]
         return StructType(*new_fields)
 
     def field(self, field: NestedField, field_result: Callable[[], IcebergType]) -> IcebergType:
@@ -1443,10 +1450,7 @@ def _valid_avro_name(name: str) -> bool:
     if not (first.isalpha() or first == "_"):
         return False
 
-    for character in name[1:]:
-        if not (character.isalnum() or character == "_"):
-            return False
-    return True
+    return all(character.isalnum() or character == "_" for character in name[1:])
 
 
 def _sanitize_name(name: str) -> str:
@@ -1468,7 +1472,7 @@ def _sanitize_name(name: str) -> str:
 def _sanitize_char(character: str) -> str:
     if character.isdigit():
         return "_" + character
-    return "_x" + hex(ord(character))[2:].upper()
+    return f"_x{ord(character):X}"
 
 
 def sanitize_column_names(schema: Schema) -> Schema:
@@ -1589,54 +1593,49 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
             if len(selected_fields) == len(fields) and same_type is True:
                 # Nothing has changed, and we can return the original struct
                 return struct
-            else:
-                return StructType(*selected_fields)
+            return StructType(*selected_fields)
         return None
 
     def field(self, field: NestedField, field_result: IcebergType | None) -> IcebergType | None:
         if field.field_id in self.selected:
             if self.select_full_types:
                 return field.field_type
-            elif field.field_type.is_struct:
+            if field.field_type.is_struct:
                 return self._project_selected_struct(field_result)
-            else:
-                if not field.field_type.is_primitive:
-                    raise ValueError(
-                        f"Cannot explicitly project List or Map types, "
-                        f"{field.field_id}:{field.name} of type {field.field_type} was selected"
-                    )
-                # Selected non-struct field
-                return field.field_type
-        elif field_result is not None:
+            if not field.field_type.is_primitive:
+                raise ValueError(
+                    f"Cannot explicitly project List or Map types, "
+                    f"{field.field_id}:{field.name} of type {field.field_type} was selected"
+                )
+            # Selected non-struct field
+            return field.field_type
+        if field_result is not None:
             # This field wasn't selected but a subfield was so include that
             return field_result
-        else:
-            return None
+        return None
 
     def list(self, list_type: ListType, element_result: IcebergType | None) -> IcebergType | None:
         if list_type.element_id in self.selected:
             if self.select_full_types:
                 return list_type
-            elif list_type.element_type and list_type.element_type.is_struct:
+            if list_type.element_type and list_type.element_type.is_struct:
                 projected_struct = self._project_selected_struct(element_result)
                 return self._project_list(list_type, projected_struct)
-            else:
-                if not list_type.element_type.is_primitive:
-                    raise ValueError(
-                        f"Cannot explicitly project List or Map types, "
-                        f"{list_type.element_id} of type {list_type.element_type} was selected"
-                    )
-                return list_type
-        elif element_result is not None:
+            if not list_type.element_type.is_primitive:
+                raise ValueError(
+                    f"Cannot explicitly project List or Map types, "
+                    f"{list_type.element_id} of type {list_type.element_type} was selected"
+                )
+            return list_type
+        if element_result is not None:
             return self._project_list(list_type, element_result)
-        else:
-            return None
+        return None
 
     def map(self, map_type: MapType, key_result: IcebergType | None, value_result: IcebergType | None) -> IcebergType | None:
         if map_type.value_id in self.selected:
             if self.select_full_types:
                 return map_type
-            elif map_type.value_type and map_type.value_type.is_struct:
+            if map_type.value_type and map_type.value_type.is_struct:
                 projected_struct = self._project_selected_struct(value_result)
                 return self._project_map(map_type, projected_struct)
             if not map_type.value_type.is_primitive:
@@ -1645,9 +1644,9 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
                     f"Map value {map_type.value_id} of type {map_type.value_type} was selected"
                 )
             return map_type
-        elif value_result is not None:
+        if value_result is not None:
             return self._project_map(map_type, value_result)
-        elif map_type.key_id in self.selected:
+        if map_type.key_id in self.selected:
             return map_type
         return None
 
@@ -1666,23 +1665,19 @@ class _PruneColumnsVisitor(SchemaVisitor[IcebergType | None]):
     def _project_list(list_type: ListType, element_result: IcebergType) -> ListType:
         if list_type.element_type == element_result:
             return list_type
-        else:
-            return ListType(
-                element_id=list_type.element_id, element_type=element_result, element_required=list_type.element_required
-            )
+        return ListType(element_id=list_type.element_id, element_type=element_result, element_required=list_type.element_required)
 
     @staticmethod
     def _project_map(map_type: MapType, value_result: IcebergType) -> MapType:
         if map_type.value_type == value_result:
             return map_type
-        else:
-            return MapType(
-                key_id=map_type.key_id,
-                value_id=map_type.value_id,
-                key_type=map_type.key_type,
-                value_type=value_result,
-                value_required=map_type.value_required,
-            )
+        return MapType(
+            key_id=map_type.key_id,
+            value_id=map_type.value_id,
+            key_type=map_type.key_type,
+            value_type=value_result,
+            value_required=map_type.value_required,
+        )
 
 
 @singledispatch
@@ -1698,8 +1693,7 @@ def promote(file_type: IcebergType, read_type: IcebergType) -> IcebergType:
     """
     if file_type == read_type:
         return file_type
-    else:
-        raise ResolveError(f"Cannot promote {file_type} to {read_type}")
+    raise ResolveError(f"Cannot promote {file_type} to {read_type}")
 
 
 @promote.register(IntegerType)
@@ -1707,8 +1701,7 @@ def _(file_type: IntegerType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, LongType):
         # Ints/Longs are binary compatible in Avro, so this is okay
         return read_type
-    else:
-        raise ResolveError(f"Cannot promote an int to {read_type}")
+    raise ResolveError(f"Cannot promote an int to {read_type}")
 
 
 @promote.register(FloatType)
@@ -1716,27 +1709,10 @@ def _(file_type: FloatType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, DoubleType):
         # A double type is wider
         return read_type
-    else:
-        raise ResolveError(f"Cannot promote an float to {read_type}")
+    raise ResolveError(f"Cannot promote an float to {read_type}")
 
 
-@promote.register(StringType)
-def _(file_type: StringType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, BinaryType):
-        # Not a valid promotion in the spec, but allowed on purpose: strings and binary are both stored as bytes, so one
-        # can be read as the other. See https://github.com/apache/iceberg/pull/5151. Schema updates use this rule too.
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an string to {read_type}")
-
-
-@promote.register(BinaryType)
-def _(file_type: BinaryType, read_type: IcebergType) -> IcebergType:
-    if isinstance(read_type, StringType):
-        # Not a valid promotion in the spec, but allowed on purpose, see string -> binary above
-        return read_type
-    else:
-        raise ResolveError(f"Cannot promote an binary to {read_type}")
+# String <-> binary has no handler: it is not a valid promotion in the spec.
 
 
 @promote.register(DecimalType)
@@ -1744,10 +1720,8 @@ def _(file_type: DecimalType, read_type: IcebergType) -> IcebergType:
     if isinstance(read_type, DecimalType):
         if file_type.precision <= read_type.precision and file_type.scale == read_type.scale:
             return read_type
-        else:
-            raise ResolveError(f"Cannot reduce precision from {file_type} to {read_type}")
-    else:
-        raise ResolveError(f"Cannot promote an decimal to {read_type}")
+        raise ResolveError(f"Cannot reduce precision from {file_type} to {read_type}")
+    raise ResolveError(f"Cannot promote an decimal to {read_type}")
 
 
 @promote.register(FixedType)
@@ -1757,8 +1731,7 @@ def _(file_type: FixedType, read_type: IcebergType) -> IcebergType:
         # Parquet UUIDs as fixed 16-byte binary. This keeps such columns readable as UUID, and lets update_column()
         # turn them into UUID.
         return read_type
-    else:
-        raise ResolveError(f"Cannot promote {file_type} to {read_type}")
+    raise ResolveError(f"Cannot promote {file_type} to {read_type}")
 
 
 @promote.register(UnknownType)
@@ -1766,8 +1739,7 @@ def _(file_type: UnknownType, read_type: IcebergType) -> IcebergType:
     # Per V3 Spec, "Unknown" can be promoted to any Primitive type
     if isinstance(read_type, PrimitiveType):
         return read_type
-    else:
-        raise ResolveError(f"Cannot promote {file_type} to {read_type}")
+    raise ResolveError(f"Cannot promote {file_type} to {read_type}")
 
 
 def _check_schema_compatible(requested_schema: Schema, provided_schema: Schema) -> None:
@@ -1811,52 +1783,47 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
             if lhs.required:
                 self.rich_table.add_row("❌", str(lhs), "Missing")
                 return False
-            else:
-                self.rich_table.add_row("✅", str(lhs), "Missing")
-                return True
+            self.rich_table.add_row("✅", str(lhs), "Missing")
+            return True
 
         if lhs.required and not rhs.required:
             self.rich_table.add_row("❌", str(lhs), str(rhs))
             return False
 
         # Check type compatibility
-        if lhs.field_type == rhs.field_type:
-            self.rich_table.add_row("✅", str(lhs), str(rhs))
-            return True
         # We only check that the parent node is also of the same type.
         # We check the type of the child nodes when we traverse them later.
-        elif any(
+        if lhs.field_type == rhs.field_type or any(
             (isinstance(lhs.field_type, container_type) and isinstance(rhs.field_type, container_type))
             for container_type in {StructType, MapType, ListType}
         ):
             self.rich_table.add_row("✅", str(lhs), str(rhs))
             return True
-        else:
-            try:
-                # If type can be promoted to the requested schema
-                # it is considered compatible
-                promote(rhs.field_type, lhs.field_type)
-                self.rich_table.add_row("✅", str(lhs), str(rhs))
-                return True
-            except ResolveError:
-                # UnknownType can only be promoted to Primitive types
-                if isinstance(rhs.field_type, UnknownType):
-                    if not isinstance(lhs.field_type, PrimitiveType):
-                        error_msg = (
-                            f"Null type (UnknownType) cannot be promoted to non-primitive type {lhs.field_type}. "
-                            "UnknownType can only be promoted to primitive types (string, int, boolean, etc.) "
-                            "in V3+ tables."
-                        )
-                    else:
-                        error_msg = (
-                            f"Null type (UnknownType) cannot be promoted to {lhs.field_type}. "
-                            "This may be due to table format version limitations "
-                            "(V1/V2 tables don't support UnknownType promotion)."
-                        )
-                    self.rich_table.add_row("❌", str(lhs), f"{str(rhs)} - {error_msg}")
+        try:
+            # If type can be promoted to the requested schema
+            # it is considered compatible
+            promote(rhs.field_type, lhs.field_type)
+            self.rich_table.add_row("✅", str(lhs), str(rhs))
+            return True
+        except ResolveError:
+            # UnknownType can only be promoted to Primitive types
+            if isinstance(rhs.field_type, UnknownType):
+                if not isinstance(lhs.field_type, PrimitiveType):
+                    error_msg = (
+                        f"Null type (UnknownType) cannot be promoted to non-primitive type {lhs.field_type}. "
+                        "UnknownType can only be promoted to primitive types (string, int, boolean, etc.) "
+                        "in V3+ tables."
+                    )
                 else:
-                    self.rich_table.add_row("❌", str(lhs), str(rhs))
-                return False
+                    error_msg = (
+                        f"Null type (UnknownType) cannot be promoted to {lhs.field_type}. "
+                        "This may be due to table format version limitations "
+                        "(V1/V2 tables don't support UnknownType promotion)."
+                    )
+                self.rich_table.add_row("❌", str(lhs), f"{rhs!s} - {error_msg}")
+            else:
+                self.rich_table.add_row("❌", str(lhs), str(rhs))
+            return False
 
     def schema(self, schema: Schema, struct_result: Callable[[], bool]) -> bool:
         if not (result := struct_result()):

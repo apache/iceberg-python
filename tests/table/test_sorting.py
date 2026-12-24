@@ -146,6 +146,19 @@ def test_deserialize_sort_field_str_direction() -> None:
         assert SortField.model_validate(payload) == expected
 
 
+def test_deserialize_sort_field_null_or_empty_defaults() -> None:
+    cases: tuple[tuple[dict[str, Any], SortDirection, NullOrder], ...] = (
+        ({"source-id": 19, "direction": "asc", "null-order": None}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+        ({"source-id": 19, "direction": "desc", "null-order": None}, SortDirection.DESC, NullOrder.NULLS_LAST),
+        ({"source-id": 19, "direction": None, "null-order": None}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+        ({"source-id": 19, "direction": "", "null-order": ""}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+    )
+    for payload, expected_direction, expected_null_order in cases:
+        field = SortField.model_validate(payload)
+        assert field.direction == expected_direction
+        assert field.null_order == expected_null_order
+
+
 def test_deserialize_sort_field_empty_source_ids_rejected() -> None:
     payload = '{"source-ids":[],"transform":"identity","direction":"asc","null-order":"nulls-first"}'
     with pytest.raises(Exception, match="Empty source-ids is not allowed"):
