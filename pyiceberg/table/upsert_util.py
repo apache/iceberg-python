@@ -45,8 +45,18 @@ def _match_key(col: str, value: Any) -> BooleanExpression:
     return EqualTo(col, value)
 
 
+def _select_keys(df: pa.Table, join_cols: list[str]) -> pa.Table:
+    """Select the join columns, with extension types such as ``arrow.uuid`` replaced by their storage types."""
+    keys = df.select(join_cols)
+    for index, field in enumerate(keys.schema):
+        # PyArrow has no group by or dictionary encode kernels for extension types
+        if isinstance(field.type, pa.BaseExtensionType):
+            keys = keys.set_column(index, field.name, keys.column(index).cast(field.type.storage_type))
+    return keys
+
+
 def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
-    unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
+    unique_keys = _select_keys(df, join_cols).group_by(join_cols).aggregate([])
     filters: list[BooleanExpression]
 
     if len(join_cols) == 1:
@@ -70,6 +80,7 @@ def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression
 
 def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str]) -> tuple[pa.Table, pa.Table]:
     """Replace the key columns by integer codes, so that a join matches null keys with each other."""
+    source, target = _select_keys(source, join_cols), _select_keys(target, join_cols)
     source_keys: dict[str, pa.Array] = {}
     target_keys: dict[str, pa.Array] = {}
     for col in join_cols:
@@ -82,7 +93,8 @@ def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str
 
 def has_duplicate_rows(df: pa.Table, join_cols: list[str]) -> bool:
     """Check for duplicate rows in a PyArrow table based on the join columns."""
-    return len(df.select(join_cols).group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
+    keys = _select_keys(df, join_cols)
+    return len(keys.group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
 
 
 def _values_differ(
