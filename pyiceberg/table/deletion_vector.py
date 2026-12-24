@@ -73,7 +73,7 @@ class DeletionVector:
             raise ValueError("Deletion vector must contain at least one position")
 
         # Materialize a list indexed by key, padding gaps with the empty bitmap (mirrors _deserialize_bitmap)
-        bitmaps: list[BitMap] = [bitmaps_by_key.get(key, EMPTY_BITMAP) for key in range(max(bitmaps_by_key) + 1)]
+        bitmaps: list[BitMap | FrozenBitMap] = [bitmaps_by_key.get(key, EMPTY_BITMAP) for key in range(max(bitmaps_by_key) + 1)]
         return cls(referenced_data_file, bitmaps)
 
     @staticmethod
@@ -115,7 +115,7 @@ class DeletionVector:
         return bitmaps
 
     @staticmethod
-    def _serialize_bitmap(bitmaps: list[BitMap]) -> bytes:
+    def _serialize_bitmap(bitmaps: list[BitMap | FrozenBitMap]) -> bytes:
         # Counterpart of _deserialize_bitmap: number of bitmaps (8 bytes, little-endian), then for each
         # non-empty bitmap in ascending key order its key (4 bytes, little-endian) and serialized payload.
         non_empty = [(key, bitmap) for key, bitmap in enumerate(bitmaps) if len(bitmap) > 0]
