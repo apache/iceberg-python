@@ -1875,7 +1875,7 @@ class RewriteManifests(_SnapshotProducer["RewriteManifests"]):
         self._manifest_predicate = predicate
         return self
 
-    def _validate_concurrency(self) -> None:
+    def _validate_concurrent_changes(self) -> None:
         """Skip validation; a retry replans against the refreshed branch head, so concurrent commits are kept."""
 
     def _deleted_entries(self) -> list[ManifestEntry]:
@@ -1884,7 +1884,7 @@ class RewriteManifests(_SnapshotProducer["RewriteManifests"]):
     def _target_size_bytes(self) -> int:
         from pyiceberg.table import TableProperties
 
-        return property_as_int(  # type: ignore
+        return property_as_int(
             self._transaction.table_metadata.properties,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES,
             TableProperties.MANIFEST_TARGET_SIZE_BYTES_DEFAULT,
