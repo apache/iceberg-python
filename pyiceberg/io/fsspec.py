@@ -355,21 +355,21 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     sas_tokens = {
         key.removeprefix(f"{ADLS_SAS_TOKEN}."): value for key, value in properties.items() if key.startswith(f"{ADLS_SAS_TOKEN}.")
     }
-    if hostname and "." in hostname:
-        if account_name is None:
-            account_name = hostname.split(".")[0]
-        if sas_token is None:
-            # Only use a SAS token of this account, and prefer the one for the exact host, like Java
-            hosts = [host for host in sas_tokens if host.split(".")[0] == account_name]
-            if hosts:
-                sas_token = sas_tokens[hostname if hostname in hosts else hosts[0]]
-    elif sas_tokens:
-        # A location such as abfss://container/path has no account, so use the first one with a SAS token
-        first_host, first_sas_token = next(iter(sas_tokens.items()))
-        if account_name is None:
-            account_name = first_host.split(".")[0]
-        if sas_token is None:
-            sas_token = first_sas_token
+    # A location such as abfss://container/path has no account host
+    location_host = hostname if hostname and "." in hostname else None
+    if account_name is None:
+        if location_host:
+            account_name = location_host.split(".")[0]
+        elif sas_tokens:
+            account_name = next(iter(sas_tokens)).split(".")[0]
+
+    if sas_token is None and sas_tokens:
+        # Prefer the token for the exact location host, like Java, and never use the token of another account
+        account_token = next((token for host, token in sas_tokens.items() if host.split(".")[0] == account_name), None)
+        if location_host:
+            sas_token = sas_tokens.get(location_host, account_token)
+        else:
+            sas_token = account_token or sas_tokens.get(properties.get(ADLS_ACCOUNT_HOST, ""))
 
     # Fallback: extract account_name from URI hostname (e.g. "account.dfs.core.windows.net" -> "account")
     if hostname and account_name is None:
