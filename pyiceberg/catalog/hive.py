@@ -823,11 +823,6 @@ class HiveCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exists: {table_name}") from e
 
     @override
-    def purge_table(self, identifier: str | Identifier) -> None:
-        # This requires to traverse the reachability set, and drop all the data files.
-        raise NotImplementedError("Not yet implemented")
-
-    @override
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
         """Rename a fully classified table name.
 

@@ -3372,9 +3372,8 @@ def does_support_purge_table(catalog: Catalog) -> bool:
 
     if isinstance(catalog, RestCatalog):
         return property_as_bool(catalog.properties, "supports_purge_table", True)
-    from pyiceberg.catalog.hive import HiveCatalog
 
-    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
+    return not isinstance(catalog, NoopCatalog)
 
 
 def does_support_atomic_concurrent_updates(catalog: Catalog) -> bool:
