@@ -22,7 +22,7 @@ import uuid
 import weakref
 from abc import abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cached_property
@@ -58,6 +58,7 @@ from pyiceberg.manifest import (
 )
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table.deletion_vector import _is_deletion_vector, _validate_deletion_vector_content
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.metadata import INITIAL_ROW_ID, TableMetadataV3
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -131,6 +132,10 @@ class CommitWindow:
         exists, another writer landed a snapshot concurrently, so the window is not empty.
         """
         return self.head is None or (self.base_id is not None and self.base_id == self.head.snapshot_id)
+
+
+def _manifest_content(content_file: DataFile) -> ManifestContent:
+    return ManifestContent.DATA if content_file.content == DataFileContent.DATA else ManifestContent.DELETES
 
 
 def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
@@ -224,12 +229,22 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return snapshot.snapshot_id if snapshot else None
 
     def append_data_file(self, data_file: DataFile) -> _SnapshotProducer[U]:
+        if data_file.content != DataFileContent.DATA:
+            raise ValueError(f"Not a data file: {data_file.file_path}")
         self._added_data_files.append(data_file)
         return self
 
     def delete_data_file(self, data_file: DataFile) -> _SnapshotProducer[U]:
         self._deleted_data_files.add(data_file)
         return self
+
+    def _added_files(self) -> list[DataFile]:
+        """Return the content files added by this snapshot."""
+        return self._added_data_files
+
+    def _removed_files(self) -> Iterable[DataFile]:
+        """Return the content files removed by this snapshot, for the summary."""
+        return self._deleted_data_files
 
     @abstractmethod
     def _deleted_entries(self) -> list[ManifestEntry]: ...
@@ -243,13 +258,13 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     def _manifests(self) -> list[ManifestFile]:
         def _write_added_manifest() -> list[ManifestFile]:
-            if self._added_data_files:
+            if added_files := self._added_files():
                 added_manifests = []
-                partition_groups: dict[int, list[DataFile]] = defaultdict(list)
-                for data_file in self._added_data_files:
-                    partition_groups[data_file.spec_id].append(data_file)
-                for spec_id, data_files in partition_groups.items():
-                    with self.new_manifest_writer(self.spec(spec_id)) as writer:
+                partition_groups: dict[tuple[int, ManifestContent], list[DataFile]] = defaultdict(list)
+                for data_file in added_files:
+                    partition_groups[(data_file.spec_id, _manifest_content(data_file))].append(data_file)
+                for (spec_id, content), data_files in partition_groups.items():
+                    with self.new_manifest_writer(self.spec(spec_id), content) as writer:
                         for data_file in data_files:
                             writer.add(
                                 ManifestEntry.from_args(
@@ -267,11 +282,12 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         def _write_delete_manifest() -> list[ManifestFile]:
             if len(deleted_entries) > 0:
                 deleted_manifests = []
-                partition_groups: dict[int, list[ManifestEntry]] = defaultdict(list)
+                partition_groups: dict[tuple[int, ManifestContent], list[ManifestEntry]] = defaultdict(list)
                 for deleted_entry in deleted_entries:
-                    partition_groups[deleted_entry.data_file.spec_id].append(deleted_entry)
-                for spec_id, entries in partition_groups.items():
-                    with self.new_manifest_writer(self.spec(spec_id)) as writer:
+                    data_file = deleted_entry.data_file
+                    partition_groups[(data_file.spec_id, _manifest_content(data_file))].append(deleted_entry)
+                for (spec_id, content), entries in partition_groups.items():
+                    with self.new_manifest_writer(self.spec(spec_id), content) as writer:
                         for entry in entries:
                             writer.add_entry(entry)
                     deleted_manifests.append(writer.to_manifest_file())
@@ -306,20 +322,19 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
         ssc = SnapshotSummaryCollector(partition_summary_limit=partition_summary_limit)
 
-        for data_file in self._added_data_files:
+        for data_file in self._added_files():
             ssc.add_file(
                 data_file=data_file,
                 partition_spec=specs[data_file.spec_id],
                 schema=schema,
             )
 
-        if len(self._deleted_data_files) > 0:
-            for data_file in self._deleted_data_files:
-                ssc.remove_file(
-                    data_file=data_file,
-                    partition_spec=specs[data_file.spec_id],
-                    schema=schema,
-                )
+        for data_file in self._removed_files():
+            ssc.remove_file(
+                data_file=data_file,
+                partition_spec=specs[data_file.spec_id],
+                schema=schema,
+            )
 
         previous_snapshot = (
             table_metadata.snapshot_by_id(self._parent_snapshot_id) if self._parent_snapshot_id is not None else None
@@ -415,7 +430,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     def spec(self, spec_id: int) -> PartitionSpec:
         return self._transaction.table_metadata.specs()[spec_id]
 
-    def new_manifest_writer(self, spec: PartitionSpec) -> ManifestWriter:
+    def new_manifest_writer(self, spec: PartitionSpec, content: ManifestContent = ManifestContent.DATA) -> ManifestWriter:
         return write_manifest(
             format_version=self._transaction.table_metadata.format_version,
             spec=spec,
@@ -423,6 +438,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             output_file=self.new_manifest_output(),
             snapshot_id=self._snapshot_id,
             avro_compression=self._compression,
+            content=content,
         )
 
     def new_manifest_output(self) -> OutputFile:
@@ -534,7 +550,16 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             )
 
         if self._deleted_data_files:
-            _validate_data_files_exist(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+            partition_set: dict[int, set[Record]] = defaultdict(set)
+            for data_file in self._deleted_data_files:
+                partition_set[data_file.spec_id].add(data_file.partition)
+            _validate_data_files_exist(
+                table,
+                catalog_head,
+                {data_file.file_path for data_file in self._deleted_data_files},
+                starting_snapshot_id,
+                partition_set=partition_set,
+            )
             _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
 
     def _conflicts_with_added_data_files(self) -> bool:
@@ -950,6 +975,282 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
             raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
 
 
+def _delete_file_key(delete_file: DataFile) -> tuple[str, int | None]:
+    # DVs of different data files can share a Puffin file
+    return delete_file.file_path, delete_file.content_offset
+
+
+class _RowDelta(_SnapshotProducer["_RowDelta"]):
+    """Adds and removes data files and deletion vectors in a single snapshot.
+
+    The operation is APPEND, DELETE, or OVERWRITE depending on the changes, following Java's BaseRowDelta.
+    """
+
+    _added_delete_files: list[DataFile]
+    _dvs_by_referenced_file: dict[str, DataFile]
+    _removed_delete_files: dict[tuple[str, int | None], DataFile]
+    _referenced_data_files: set[str]
+    _conflict_detection_filter: BooleanExpression | None
+    _validate_deletes: bool
+    _validate_new_data_files: bool
+    _validate_new_delete_files: bool
+
+    def __init__(
+        self,
+        transaction: Transaction,
+        io: FileIO,
+        commit_uuid: uuid.UUID | None = None,
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        super().__init__(Operation.OVERWRITE, transaction, io, commit_uuid, snapshot_properties, branch)
+        self._added_delete_files = []
+        self._dvs_by_referenced_file = {}
+        self._removed_delete_files = {}
+        self._referenced_data_files = set()
+        self._conflict_detection_filter = None
+        self._validate_deletes = False
+        self._validate_new_data_files = False
+        self._validate_new_delete_files = False
+
+    def add_rows(self, data_file: DataFile) -> _RowDelta:
+        self.append_data_file(data_file)
+        return self
+
+    def add_deletes(self, delete_file: DataFile) -> _RowDelta:
+        self._check_delete_file(delete_file)
+        referenced_data_file = delete_file.referenced_data_file
+        if referenced_data_file is None:
+            raise ValueError(f"Invalid deletion vector, referenced data file is missing: {delete_file.file_path}")
+        if referenced_data_file in self._dvs_by_referenced_file:
+            raise ValueError(f"Cannot add multiple deletion vectors for data file: {referenced_data_file}")
+        self._dvs_by_referenced_file[referenced_data_file] = delete_file
+        self._added_delete_files.append(delete_file)
+        return self
+
+    def remove_rows(self, data_file: DataFile) -> _RowDelta:
+        self.delete_data_file(data_file)
+        return self
+
+    def remove_deletes(self, delete_file: DataFile) -> _RowDelta:
+        self._removed_delete_files[_delete_file_key(delete_file)] = delete_file
+        return self
+
+    def validate_data_files_exist(self, data_file_paths: Iterable[str]) -> _RowDelta:
+        """Fail the commit if a concurrent operation removed one of the referenced data files."""
+        self._referenced_data_files.update(data_file_paths)
+        return self
+
+    def validate_deleted_files(self) -> _RowDelta:
+        """Fail the commit if a removed file is missing or a concurrent delete removed a referenced data file."""
+        self._validate_deletes = True
+        return self
+
+    def conflict_detection_filter(self, conflict_detection_filter: BooleanExpression, case_sensitive: bool = True) -> _RowDelta:
+        self._conflict_detection_filter = conflict_detection_filter
+        self._case_sensitive = case_sensitive
+        return self
+
+    def validate_no_conflicting_data_files(self) -> _RowDelta:
+        """Fail the commit if a concurrent operation added data files matching the conflict detection filter."""
+        self._validate_new_data_files = True
+        return self
+
+    def validate_no_conflicting_delete_files(self) -> _RowDelta:
+        """Fail the commit if a concurrent operation added delete files matching the conflict detection filter."""
+        self._validate_new_delete_files = True
+        return self
+
+    def _check_delete_file(self, delete_file: DataFile) -> None:
+        format_version = self._transaction.table_metadata.format_version
+        if format_version < 3:
+            raise ValueError(f"Writing delete files is only supported for v3 tables, got v{format_version}")
+        if delete_file.content == DataFileContent.EQUALITY_DELETES:
+            raise ValueError(f"Writing equality deletes is not supported: {delete_file.file_path}")
+        if not _is_deletion_vector(delete_file):
+            raise ValueError(f"Must use deletion vectors for position deletes in v{format_version}: {delete_file.file_path}")
+        _validate_deletion_vector_content(delete_file)
+        if delete_file.spec_id not in self._transaction.table_metadata.specs():
+            raise ValueError(f"Cannot find partition spec {delete_file.spec_id} for delete file: {delete_file.file_path}")
+
+    def _row_delta_operation(self) -> Operation:
+        adds_data_files = len(self._added_data_files) > 0
+        adds_delete_files = len(self._added_delete_files) > 0
+        if adds_data_files and not adds_delete_files and not self._deleted_data_files:
+            return Operation.APPEND
+        if adds_delete_files and not adds_data_files:
+            return Operation.DELETE
+        return Operation.OVERWRITE
+
+    def _commit(self) -> UpdatesAndRequirements:
+        if deleted_with_new_deletes := sorted(
+            data_file.file_path for data_file in self._deleted_data_files if data_file.file_path in self._referenced_data_files
+        ):
+            raise ValidationException(
+                f"Cannot delete data files {deleted_with_new_deletes} that are referenced by new delete files"
+            )
+        self._operation = self._row_delta_operation()
+        return super()._commit()
+
+    def _added_files(self) -> list[DataFile]:
+        return self._added_data_files + self._added_delete_files
+
+    def _removed_files(self) -> Iterable[DataFile]:
+        return [entry.data_file for entry in self._deleted_entries()]
+
+    def _build_delete_files_partition_predicate(self) -> None:
+        """Prune manifests by the partitions of the removed data files and DVs."""
+        partitions: dict[int, set[Record]] = defaultdict(set)
+        for content_file in itertools.chain(self._deleted_data_files, self._removed_delete_files.values()):
+            partitions[content_file.spec_id].add(content_file.partition)
+
+        for spec_id, partition_records in partitions.items():
+            self.partition_filters[spec_id] = Or(
+                self.partition_filters[spec_id],
+                self._transaction._build_partition_predicate(
+                    partition_records=partition_records,
+                    partition_fields=[field.name for field in self.spec(spec_id).fields],
+                ),
+            )
+
+    @cached_property
+    def _compute_changes(self) -> tuple[list[ManifestFile], list[ManifestEntry]]:
+        """Return the parent manifests to keep and the entries this snapshot removes.
+
+        Removes the requested data files and DVs, and the DVs of removed data files.
+        """
+        removed_data_paths = {data_file.file_path for data_file in self._deleted_data_files}
+        existing_manifests: list[ManifestFile] = []
+        deleted_entries: list[ManifestEntry] = []
+
+        def is_removed(entry: ManifestEntry) -> bool:
+            content_file = entry.data_file
+            if content_file.content == DataFileContent.DATA:
+                return content_file.file_path in removed_data_paths
+            return _delete_file_key(content_file) in self._removed_delete_files or (
+                _is_deletion_vector(content_file) and content_file.referenced_data_file in removed_data_paths
+            )
+
+        parent = (
+            self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+            if self._parent_snapshot_id is not None
+            else None
+        )
+        if parent is not None:
+            manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
+            for manifest in parent.manifests(io=self._io):
+                # deleted-only manifests are only kept by the snapshot that wrote them
+                if not (manifest.has_added_files() or manifest.has_existing_files()):
+                    continue
+                if manifest.content == ManifestContent.DATA:
+                    may_remove = bool(removed_data_paths)
+                else:
+                    # removed data files also remove their DVs
+                    may_remove = bool(self._removed_delete_files or removed_data_paths)
+                if not may_remove or not manifest_evaluators[manifest.partition_spec_id](manifest):
+                    existing_manifests.append(manifest)
+                    continue
+
+                kept_entries: list[ManifestEntry] = []
+                removed_entries: list[ManifestEntry] = []
+                for entry in manifest.fetch_manifest_entry(io=self._io, discard_deleted=True):
+                    (removed_entries if is_removed(entry) else kept_entries).append(entry)
+
+                if not removed_entries:
+                    existing_manifests.append(manifest)
+                    continue
+
+                deleted_entries.extend(
+                    ManifestEntry.from_args(
+                        status=ManifestEntryStatus.DELETED,
+                        snapshot_id=self._snapshot_id,
+                        sequence_number=entry.sequence_number,
+                        file_sequence_number=entry.file_sequence_number,
+                        data_file=entry.data_file,
+                    )
+                    for entry in removed_entries
+                )
+                if kept_entries:
+                    with self.new_manifest_writer(self.spec(manifest.partition_spec_id), manifest.content) as writer:
+                        for entry in kept_entries:
+                            writer.existing(entry)
+                    existing_manifests.append(writer.to_manifest_file())
+
+        if self._validate_deletes:
+            found_data_paths = set()
+            found_delete_keys = set()
+            for entry in deleted_entries:
+                if entry.data_file.content == DataFileContent.DATA:
+                    found_data_paths.add(entry.data_file.file_path)
+                else:
+                    found_delete_keys.add(_delete_file_key(entry.data_file))
+            missing = (removed_data_paths - found_data_paths) | {
+                file_path for file_path, _ in self._removed_delete_files.keys() - found_delete_keys
+            }
+            if missing:
+                raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
+
+        return existing_manifests, deleted_entries
+
+    def _existing_manifests(self) -> list[ManifestFile]:
+        return self._compute_changes[0]
+
+    def _deleted_entries(self) -> list[ManifestEntry]:
+        return self._compute_changes[1]
+
+    def _refresh_for_retry(self) -> None:
+        super()._refresh_for_retry()
+        # depends on _parent_snapshot_id, which changes on retry
+        self.__dict__.pop("_compute_changes", None)
+
+    def _validate_concurrent_changes(self) -> None:
+        """Validate concurrent changes like Java's BaseRowDelta.validate."""
+        from pyiceberg.table.update.validate import (
+            _validate_added_data_files,
+            _validate_added_dvs,
+            _validate_data_files_exist,
+            _validate_no_new_delete_files,
+            _validate_no_new_deletes_for_data_files,
+        )
+
+        if self._commit_window is None or self._commit_window.is_empty():
+            return
+
+        catalog_head = self._commit_window.head
+        if catalog_head is None:
+            return
+
+        table = self._transaction._table
+        starting_snapshot_id = self._commit_window.base_id
+        conflict_detection_filter = self._conflict_detection_filter
+
+        if self._referenced_data_files:
+            _validate_data_files_exist(
+                table,
+                catalog_head,
+                self._referenced_data_files,
+                starting_snapshot_id,
+                data_filter=conflict_detection_filter,
+                skip_deletes=not self._validate_deletes,
+                case_sensitive=self._case_sensitive,
+            )
+
+        if self._validate_new_data_files:
+            _validate_added_data_files(table, catalog_head, conflict_detection_filter, starting_snapshot_id, self._case_sensitive)
+
+        if self._validate_new_delete_files:
+            if self._deleted_data_files:
+                # ignores the conflict detection filter, which can only add conflicts
+                _validate_no_new_deletes_for_data_files(table, catalog_head, self._deleted_data_files, starting_snapshot_id)
+            _validate_no_new_delete_files(
+                table, catalog_head, conflict_detection_filter, None, starting_snapshot_id, self._case_sensitive
+            )
+
+        # DVs for data files added in this snapshot cannot conflict; ignores the conflict detection filter
+        added_data_paths = {data_file.file_path for data_file in self._added_data_files}
+        _validate_added_dvs(table, catalog_head, self._dvs_by_referenced_file.keys() - added_data_paths, starting_snapshot_id)
+
+
 class UpdateSnapshot:
     _transaction: Transaction
     _io: FileIO
@@ -1001,6 +1302,14 @@ class UpdateSnapshot:
     def delete(self) -> _DeleteFiles:
         return _DeleteFiles(
             operation=Operation.DELETE,
+            transaction=self._transaction,
+            io=self._io,
+            branch=self._branch,
+            snapshot_properties=self._snapshot_properties,
+        )
+
+    def row_delta(self) -> _RowDelta:
+        return _RowDelta(
             transaction=self._transaction,
             io=self._io,
             branch=self._branch,

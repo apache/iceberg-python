@@ -226,6 +226,12 @@ def _validate_deletion_vector_content(dv: "DataFile") -> tuple[int, int, str]:
     return content_offset, content_size_in_bytes, referenced_data_file
 
 
+def _is_deletion_vector(delete_file: "DataFile") -> bool:
+    from pyiceberg.manifest import DataFileContent, FileFormat
+
+    return delete_file.content == DataFileContent.POSITION_DELETES and delete_file.file_format == FileFormat.PUFFIN
+
+
 def _has_deletion_vector_content_reference(dv: "DataFile") -> bool:
     """Return whether any manifest content-reference field is present.
 

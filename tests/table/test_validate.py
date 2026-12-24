@@ -282,7 +282,8 @@ def test_validate_data_files_exist_raises_on_conflict_in_nan_partition(
         _validate_data_files_exist(
             table=table,
             starting_snapshot=newest_snapshot,
-            data_files={data_file()},
+            data_file_paths={data_file().file_path},
+            partition_set={0: {data_file().partition}},
             parent_snapshot_id=oldest_snapshot.snapshot_id,
         )
 

@@ -31,14 +31,16 @@ from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.exceptions import ValidationException
-from pyiceberg.expressions import AlwaysFalse
+from pyiceberg.expressions import AlwaysFalse, EqualTo
 from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestFile
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
-from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.deletion_vector import DeletionVector
+from pyiceberg.table.metadata import TableMetadataV3, new_table_metadata
+from pyiceberg.table.puffin import PuffinFile, PuffinWriter
 from pyiceberg.table.snapshots import (
     Operation,
     Snapshot,
@@ -58,6 +60,7 @@ from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BooleanType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
 )
@@ -1185,3 +1188,313 @@ def test_v3_delete_assigns_row_ids_to_rewritten_rows_only(empty_table_v3: Table,
     # the rewritten data file holds the 2 surviving rows; the old file's DELETED entry uses no row IDs
     assert (snapshot.first_row_id, snapshot.added_rows) == (3, 2)
     assert txn.table_metadata.next_row_id == 5
+
+
+def _create_v3_table(catalog: Catalog, name: str, rows: list[list[int]]) -> Table:
+    catalog.create_namespace_if_not_exists("default")
+    table = catalog.create_table(
+        f"default.{name}",
+        schema=Schema(NestedField(1, "x", LongType(), required=False)),
+        properties={"format-version": "3"},
+    )
+    for batch in rows:
+        table.append(pa.table({"x": pa.array(batch, type=pa.int64())}))
+    return table
+
+
+def _data_file(table: Table, first_value: int) -> DataFile:
+    return next(
+        task.file
+        for task in table.scan().plan_files()
+        if task.file.lower_bounds and int.from_bytes(task.file.lower_bounds[1], "little", signed=True) == first_value
+    )
+
+
+def _write_dvs(table: Table, positions_by_data_file: dict[str, list[int]]) -> list[DataFile]:
+    """Write one Puffin file holding a DV per data file."""
+    path = f"{table.location()}/data/{uuid.uuid4()}.puffin"
+    with PuffinWriter(table.io.new_output(path)) as writer:
+        for data_file_path, positions in positions_by_data_file.items():
+            writer.add_blob(DeletionVector.from_positions(data_file_path, positions).to_blob())
+
+    with table.io.new_input(path).open() as f:
+        puffin_bytes = f.read()
+    return [
+        DataFile.from_args(
+            _table_format_version=3,
+            content=DataFileContent.POSITION_DELETES,
+            file_path=path,
+            file_format=FileFormat.PUFFIN,
+            partition=Record(),
+            record_count=len(positions_by_data_file[blob.properties["referenced-data-file"]]),
+            file_size_in_bytes=len(puffin_bytes),
+            referenced_data_file=blob.properties["referenced-data-file"],
+            content_offset=blob.offset,
+            content_size_in_bytes=blob.length,
+            spec_id=0,
+        )
+        for blob in PuffinFile(puffin_bytes).footer.blobs
+    ]
+
+
+def _commit_row_delta(table: Table, **changes: list[DataFile]) -> None:
+    with table.transaction() as tx, tx.update_snapshot().row_delta() as row_delta:
+        for data_file in changes.get("add_rows", []):
+            row_delta.add_rows(data_file)
+        for delete_file in changes.get("add_deletes", []):
+            row_delta.add_deletes(delete_file)
+        for data_file in changes.get("remove_rows", []):
+            row_delta.remove_rows(data_file)
+        for delete_file in changes.get("remove_deletes", []):
+            row_delta.remove_deletes(delete_file)
+
+
+def test_row_delta_adds_deletion_vector(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_add_dv", [[10, 11, 12, 13]])
+    data_file = _data_file(table, 10)
+    (dv,) = _write_dvs(table, {data_file.file_path: [1, 3]})
+
+    _commit_row_delta(table, add_deletes=[dv])
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary.operation == Operation.DELETE
+    assert snapshot.summary["added-dvs"] == "1"
+    assert snapshot.summary["added-position-deletes"] == "2"
+    assert snapshot.summary["total-delete-files"] == "1"
+    assert [manifest.content for manifest in snapshot.manifests(table.io)] == [ManifestContent.DELETES, ManifestContent.DATA]
+    # DVs do not consume row IDs
+    assert snapshot.added_rows == 0
+    assert isinstance(table.metadata, TableMetadataV3)
+    assert table.metadata.next_row_id == 4
+    assert catalog.load_table("default.row_delta_add_dv").scan().to_arrow()["x"].to_pylist() == [10, 12]
+
+
+def test_row_delta_replaces_deletion_vector(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_replace_dv", [[10, 11, 12, 13]])
+    data_file = _data_file(table, 10)
+    (dv,) = _write_dvs(table, {data_file.file_path: [1]})
+    _commit_row_delta(table, add_deletes=[dv])
+    (merged_dv,) = _write_dvs(table, {data_file.file_path: [0, 1]})
+
+    _commit_row_delta(table, add_deletes=[merged_dv], remove_deletes=[dv])
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary["added-dvs"] == "1"
+    assert snapshot.summary["removed-dvs"] == "1"
+    assert snapshot.summary["total-delete-files"] == "1"
+    assert table.scan().to_arrow()["x"].to_pylist() == [12, 13]
+
+
+def test_row_delta_removes_dvs_of_removed_data_files(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_dangling_dv", [[10, 11], [20, 21]])
+    first, second = _data_file(table, 10), _data_file(table, 20)
+    dvs = _write_dvs(table, {first.file_path: [0], second.file_path: [1]})
+    _commit_row_delta(table, add_deletes=dvs)
+
+    _commit_row_delta(table, remove_rows=[first])
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary.operation == Operation.OVERWRITE
+    assert snapshot.summary["deleted-data-files"] == "1"
+    # the DV of the removed data file is dropped, the DV sharing its Puffin file is kept
+    assert snapshot.summary["removed-dvs"] == "1"
+    assert snapshot.summary["total-delete-files"] == "1"
+    assert table.scan().to_arrow()["x"].to_pylist() == [20]
+    assert [task.file.file_path for task in table.scan().plan_files()] == [second.file_path]
+
+
+def test_row_delta_removes_one_of_the_dvs_sharing_a_puffin_file(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_shared_puffin", [[10, 11], [20, 21]])
+    first, second = _data_file(table, 10), _data_file(table, 20)
+    first_dv, second_dv = _write_dvs(table, {first.file_path: [0], second.file_path: [0]})
+    _commit_row_delta(table, add_deletes=[first_dv, second_dv])
+
+    _commit_row_delta(table, remove_deletes=[first_dv])
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary["removed-dvs"] == "1"
+    assert snapshot.summary["total-delete-files"] == "1"
+    assert set(table.scan().to_arrow()["x"].to_pylist()) == {10, 11, 21}
+
+
+def test_row_delta_operation(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_operation", [[10, 11]])
+    new_rows = list(_dataframe_to_data_files(table.metadata, pa.table({"x": pa.array([30], type=pa.int64())}), table.io))
+    (dv,) = _write_dvs(table, {_data_file(table, 10).file_path: [0]})
+
+    for changes, operation in [
+        ({"add_rows": new_rows}, Operation.APPEND),
+        ({"add_deletes": [dv]}, Operation.DELETE),
+        ({"remove_rows": new_rows}, Operation.OVERWRITE),
+    ]:
+        _commit_row_delta(table, **changes)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        assert snapshot.summary.operation == operation
+
+    assert table.scan().to_arrow()["x"].to_pylist() == [11]
+
+
+def test_row_delta_rejects_unsupported_delete_files(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_rejects", [[10, 11]])
+    data_file = _data_file(table, 10)
+    (dv,) = _write_dvs(table, {data_file.file_path: [0]})
+
+    def copy_of(delete_file: DataFile, **overrides: Any) -> DataFile:
+        args = {field: getattr(delete_file, field) for field in ("file_path", "partition", "record_count", "file_size_in_bytes")}
+        args.update(
+            content=delete_file.content,
+            file_format=delete_file.file_format,
+            referenced_data_file=delete_file.referenced_data_file,
+            content_offset=delete_file.content_offset,
+            content_size_in_bytes=delete_file.content_size_in_bytes,
+            spec_id=delete_file.spec_id,
+        )
+        args.update(overrides)
+        return DataFile.from_args(_table_format_version=3, **args)
+
+    for delete_file, message in [
+        (copy_of(dv, content=DataFileContent.EQUALITY_DELETES), "Writing equality deletes is not supported"),
+        (copy_of(dv, file_format=FileFormat.PARQUET), "Must use deletion vectors for position deletes in v3"),
+        (copy_of(dv, content_offset=None), "content offset is missing"),
+        (copy_of(dv, spec_id=1), "Cannot find partition spec 1"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            table.transaction().update_snapshot().row_delta().add_deletes(delete_file)
+
+    with pytest.raises(ValueError, match="Cannot add multiple deletion vectors for data file"):
+        table.transaction().update_snapshot().row_delta().add_deletes(dv).add_deletes(copy_of(dv, content_offset=0))
+
+    with pytest.raises(ValueError, match="Not a data file"):
+        table.transaction().update_snapshot().row_delta().add_rows(dv)
+
+    catalog.create_table("default.row_delta_rejects_v2", schema=table.schema(), properties={"format-version": "2"})
+    with pytest.raises(ValueError, match="Writing delete files is only supported for v3 tables, got v2"):
+        catalog.load_table("default.row_delta_rejects_v2").transaction().update_snapshot().row_delta().add_deletes(dv)
+
+
+def test_row_delta_validate_deleted_files(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_validate_deleted", [[10, 11]])
+    (dv,) = _write_dvs(table, {_data_file(table, 10).file_path: [0]})
+
+    with (
+        pytest.raises(ValidationException, match=re.escape(f"Missing required files to delete: {dv.file_path}")),
+        table.transaction() as tx,
+        tx.update_snapshot().row_delta() as row_delta,
+    ):
+        row_delta.remove_deletes(dv).validate_deleted_files()
+
+
+def test_row_delta_rejects_removing_a_referenced_data_file(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_remove_referenced", [[10, 11]])
+    data_file = _data_file(table, 10)
+
+    with (
+        pytest.raises(ValidationException, match="that are referenced by new delete files"),
+        table.transaction() as tx,
+        tx.update_snapshot().row_delta() as row_delta,
+    ):
+        row_delta.remove_rows(data_file).validate_data_files_exist([data_file.file_path])
+
+
+def test_concurrent_row_delta_for_the_same_data_file_raises(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_concurrent_same_file", [[10, 11, 12]])
+    data_file = _data_file(table, 10)
+    (first_dv,) = _write_dvs(table, {data_file.file_path: [0]})
+    (second_dv,) = _write_dvs(table, {data_file.file_path: [1]})
+    concurrent = catalog.load_table("default.row_delta_concurrent_same_file")
+
+    _commit_row_delta(table, add_deletes=[first_dv])
+
+    with pytest.raises(ValidationException, match=re.escape(f"Found concurrently added DV for {data_file.file_path}")):
+        _commit_row_delta(concurrent, add_deletes=[second_dv])
+    assert catalog.load_table("default.row_delta_concurrent_same_file").scan().to_arrow()["x"].to_pylist() == [11, 12]
+
+
+def test_concurrent_row_delta_for_other_data_files_retries(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_concurrent_other_file", [[10, 11], [20, 21]])
+    first, second = _data_file(table, 10), _data_file(table, 20)
+    (first_dv,) = _write_dvs(table, {first.file_path: [0]})
+    (second_dv,) = _write_dvs(table, {second.file_path: [0]})
+    concurrent = catalog.load_table("default.row_delta_concurrent_other_file")
+
+    _commit_row_delta(table, add_deletes=[first_dv])
+    _commit_row_delta(concurrent, add_deletes=[second_dv])
+
+    refreshed = catalog.load_table("default.row_delta_concurrent_other_file")
+    assert set(refreshed.scan().to_arrow()["x"].to_pylist()) == {11, 21}
+    snapshot = refreshed.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary["total-delete-files"] == "2"
+
+
+def test_concurrent_row_delta_validates_referenced_data_files_exist(catalog: Catalog) -> None:
+    identifier = "default.row_delta_concurrent_removed_file"
+    table = _create_v3_table(catalog, "row_delta_concurrent_removed_file", [[10, 11]])
+
+    # an OVERWRITE snapshot removing the file always conflicts, a DELETE snapshot only when deleted files are validated
+    for copy_on_write, validate_deleted_files, conflicts in [(True, False, True), (False, True, True), (False, False, False)]:
+        data_file = _data_file(table, 10)
+        (dv,) = _write_dvs(table, {data_file.file_path: [0]})
+        concurrent = catalog.load_table(identifier)
+        tx = table.transaction()
+        row_delta = tx.update_snapshot().row_delta().add_deletes(dv).validate_data_files_exist([data_file.file_path])
+        if validate_deleted_files:
+            row_delta.validate_deleted_files()
+        if copy_on_write:
+            concurrent.delete("x == 11")
+        else:
+            concurrent.delete_files([data_file.file_path])
+        row_delta.commit()
+
+        if conflicts:
+            with pytest.raises(
+                ValidationException, match=re.escape(f"Data files were concurrently deleted: {[data_file.file_path]}")
+            ):
+                tx.commit_transaction()
+        else:
+            tx.commit_transaction()
+        table = catalog.load_table(identifier)
+        table.append(pa.table({"x": pa.array([10, 11], type=pa.int64())}))
+
+
+def test_concurrent_row_delta_validates_no_conflicting_data_files(catalog: Catalog) -> None:
+    table = _create_v3_table(catalog, "row_delta_concurrent_append", [[10, 11]])
+    (dv,) = _write_dvs(table, {_data_file(table, 10).file_path: [0]})
+    concurrent = catalog.load_table("default.row_delta_concurrent_append")
+    concurrent.append(pa.table({"x": pa.array([10], type=pa.int64())}))
+
+    with (
+        pytest.raises(ValidationException, match="Found conflicting files that can contain records matching"),
+        table.transaction() as tx,
+        tx.update_snapshot().row_delta() as row_delta,
+    ):
+        row_delta.add_deletes(dv).conflict_detection_filter(EqualTo("x", 10)).validate_no_conflicting_data_files()
+
+
+def test_concurrent_row_delta_validates_no_conflicting_delete_files(catalog: Catalog) -> None:
+    for name, remove_data_file, message in [
+        ("row_delta_concurrent_dv_filter", False, "Found new conflicting delete files that can apply to records matching"),
+        ("row_delta_concurrent_dv_removed_file", True, "Cannot commit, found new delete for replace data file"),
+    ]:
+        table = _create_v3_table(catalog, name, [[10, 11]])
+        data_file = _data_file(table, 10)
+        (dv,) = _write_dvs(table, {data_file.file_path: [0]})
+        new_rows = list(_dataframe_to_data_files(table.metadata, pa.table({"x": pa.array([30], type=pa.int64())}), table.io))
+        tx = table.transaction()
+        row_delta = (
+            tx.update_snapshot().row_delta().conflict_detection_filter(EqualTo("x", 10)).validate_no_conflicting_delete_files()
+        )
+        if remove_data_file:
+            row_delta.remove_rows(data_file)
+        else:
+            row_delta.add_rows(new_rows[0])
+        _commit_row_delta(catalog.load_table(f"default.{name}"), add_deletes=[dv])
+        row_delta.commit()
+
+        with pytest.raises(ValidationException, match=message):
+            tx.commit_transaction()
