@@ -42,9 +42,7 @@ SURFACES = ("primitive", "nested", "variant", "geospatial")
 
 # Cases that PyIceberg does not pass yet
 KNOWN_FAILURES = {
-    "primitive/decimal-9-2-spaced-params",
     "variant/variant",
-    "geospatial/geography-unknown-algorithm",
 }
 
 
