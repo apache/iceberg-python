@@ -1496,18 +1496,20 @@ def test_deepcopy_equal_to() -> None:
 
 def test_deepcopy_in() -> None:
     expr = In("x", [1, 2, 3])
-    copied = copy.deepcopy(expr)
-    assert copied == expr
-    assert copied is not expr
-    assert expr.model_copy(deep=True) == expr
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
 
 
 def test_deepcopy_not_in() -> None:
     expr = NotIn("x", ["a", "b"])
-    copied = copy.deepcopy(expr)
-    assert copied == expr
-    assert copied is not expr
-    assert expr.model_copy(deep=True) == expr
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
 
 
 def test_deepcopy_nested_in_and_not_in() -> None:
@@ -1523,7 +1525,7 @@ def test_deepcopy_nested_in_and_not_in() -> None:
 
 
 def test_deepcopy_config_holding_in() -> None:
-    # #3297: Ray deep-copies a config object that holds PyIceberg filters
+    # Ray deep-copies a config that holds PyIceberg filters (#3297)
     config = {"datasets": [{"row_filter": In("x", [1, 2])}]}
     copied = copy.deepcopy(config)
     assert copied == config
