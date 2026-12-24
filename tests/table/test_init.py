@@ -1622,10 +1622,11 @@ def test_rename_doc_default_on_list_element_and_map_value_fail(table_v2: Table) 
         UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False).update_column(
             "LST.ELEMENT", doc="a doc"
         )
-    staged = update().update_column("lst.element", field_type=LongType())
-    staged._updates[2] = NestedField(2, "zz", LongType(), required=False)
-    with pytest.raises(ValueError, match="Cannot update name, doc, or default of a list element"):
-        staged._apply()
+    for path, field_id, kind in [("lst.element", 2, "list element"), ("mp.value", 5, "map value")]:
+        staged = update().update_column(path, field_type=LongType())
+        staged._updates[field_id] = NestedField(field_id, "zz", LongType(), required=False)
+        with pytest.raises(ValueError, match=f"Cannot update name, doc, or default of a {kind}"):
+            staged._apply()
 
 
 def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
