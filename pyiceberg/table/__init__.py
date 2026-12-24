@@ -765,6 +765,7 @@ class Transaction:
         snapshot_properties: dict[str, str] = EMPTY_DICT,
         case_sensitive: bool = True,
         branch: str | None = MAIN_BRANCH,
+        _preserve_rows: Callable[[pa.Table], pa.Table] | None = None,
     ) -> None:
         """
         Shorthand for adding a table overwrite with a PyArrow table or RecordBatchReader to the transaction.
@@ -841,6 +842,7 @@ class Transaction:
                 snapshot_properties=snapshot_properties,
                 branch=branch,
                 _isolation_operation=Operation.OVERWRITE,
+                _preserve_rows=_preserve_rows,
             )
 
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
@@ -859,6 +861,7 @@ class Transaction:
         case_sensitive: bool = True,
         branch: str | None = MAIN_BRANCH,
         _isolation_operation: Operation | None = None,
+        _preserve_rows: Callable[[pa.Table], pa.Table] | None = None,
     ) -> None:
         """
         Shorthand for deleting record from a table.
@@ -886,7 +889,7 @@ class Transaction:
         with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete() as delete_snapshot:
             if _isolation_operation is not None:
                 delete_snapshot._isolation_operation = _isolation_operation
-            delete_snapshot.delete_by_predicate(delete_filter, case_sensitive)
+            delete_snapshot.delete_by_predicate(delete_filter, case_sensitive, preserve_existing_rows=_preserve_rows is not None)
 
         # Check if there are any files that require an actual rewrite of a data file
         if delete_snapshot.rewrites_needed is True:
@@ -925,7 +928,7 @@ class Transaction:
                     projected_schema=self.table_metadata.schema(),
                     row_filter=AlwaysTrue(),
                 ).to_table(tasks=[original_file])
-                filtered_df = df.filter(preserve_row_filter)
+                filtered_df = _preserve_rows(df) if _preserve_rows is not None else df.filter(preserve_row_filter)
 
                 # Only rewrite if there are records being deleted
                 if len(filtered_df) == 0:
@@ -1011,11 +1014,9 @@ class Transaction:
         """
         try:
             import pyarrow as pa
-            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
-        from pyiceberg.io.pyarrow import expression_to_pyarrow
         from pyiceberg.table import upsert_util
 
         if join_cols is None:
@@ -1053,29 +1054,30 @@ class Transaction:
             format_version=self.table_metadata.format_version,
         )
 
-        # get list of rows that exist so we don't have to load the entire target table
-        matched_predicate = upsert_util.create_match_filter(df, join_cols)
+        def scan_matching(row_filter: BooleanExpression) -> DataScan:
+            # Use Transaction.table_metadata so the scan includes uncommitted, but relevant, changes.
+            matching_scan = DataScan(
+                table_metadata=self.table_metadata,
+                io=self._table.io,
+                row_filter=row_filter,
+                case_sensitive=case_sensitive,
+            )
+            return matching_scan.use_ref(branch) if branch in self.table_metadata.refs else matching_scan
 
-        # We must use Transaction.table_metadata for the scan. This includes all uncommitted - but relevant - changes.
-
-        matched_iceberg_record_batches_scan = DataScan(
-            table_metadata=self.table_metadata,
-            io=self._table.io,
-            row_filter=matched_predicate,
-            case_sensitive=case_sensitive,
-        )
-
-        if branch in self.table_metadata.refs:
-            matched_iceberg_record_batches_scan = matched_iceberg_record_batches_scan.use_ref(branch)
-
-        matched_iceberg_record_batches = matched_iceberg_record_batches_scan.to_arrow_batch_reader()
+        # For a composite key the match filter can select more rows than the keys in the source table,
+        # the others are dropped per batch below.
+        matched_iceberg_record_batches = scan_matching(upsert_util.create_match_filter(df, join_cols)).to_arrow_batch_reader()
 
         batches_to_overwrite = []
-        overwrite_predicates = []
         rows_to_insert = df
 
         for batch in matched_iceberg_record_batches:
             rows = pa.Table.from_batches([batch])
+
+            if len(join_cols) > 1:
+                # Drop the rows whose key tuple is not in the source table, the flat match filter
+                # can select them for a composite key.
+                rows = upsert_util.select_keys(rows, df, join_cols)
 
             if when_matched_update_all:
                 # function get_rows_to_update is doing a check on non-key columns to see if any of the
@@ -1085,20 +1087,10 @@ class Transaction:
                 rows_to_update = upsert_util.get_rows_to_update(df, rows, join_cols)
 
                 if len(rows_to_update) > 0:
-                    # build the match predicate filter
-                    overwrite_mask_predicate = upsert_util.create_match_filter(rows_to_update, join_cols)
-
                     batches_to_overwrite.append(rows_to_update)
-                    overwrite_predicates.append(overwrite_mask_predicate)
 
             if when_not_matched_insert_all:
-                expr_match = upsert_util.create_match_filter(rows, join_cols)
-                expr_match_bound = bind(self.table_metadata.schema(), expr_match, case_sensitive=case_sensitive)
-                expr_match_arrow = expression_to_pyarrow(expr_match_bound)
-
-                # Filter rows per batch.
-                # a null match result means no match
-                rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
+                rows_to_insert = upsert_util.exclude_keys(rows_to_insert, rows, join_cols)
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1106,11 +1098,25 @@ class Transaction:
         if batches_to_overwrite:
             rows_to_update = pa.concat_tables(batches_to_overwrite)
             update_row_cnt = len(rows_to_update)
+            overwrite_filter = upsert_util.create_match_filter(rows_to_update, join_cols)
+
+            # For a composite key the flat overwrite filter can also match rows outside the
+            # updated keys. Keep those rows while the matching files are rewritten, so they
+            # stay in the OVERWRITE snapshot instead of being re-appended.
+            preserve_rows: Callable[[pa.Table], pa.Table] | None = None
+            if len(join_cols) > 1:
+
+                def _exclude_updated(df: pa.Table) -> pa.Table:
+                    return upsert_util.exclude_keys(df, rows_to_update, join_cols)
+
+                preserve_rows = _exclude_updated
+
             self.overwrite(
                 rows_to_update,
-                overwrite_filter=Or(*overwrite_predicates) if len(overwrite_predicates) > 1 else overwrite_predicates[0],
+                overwrite_filter=overwrite_filter,
                 branch=branch,
                 snapshot_properties=snapshot_properties,
+                _preserve_rows=preserve_rows,
             )
 
         if when_not_matched_insert_all:

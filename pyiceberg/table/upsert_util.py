@@ -14,18 +14,16 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import functools
 import math
-import operator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pyarrow as pa
 from pyarrow import compute as pc
 
 from pyiceberg.expressions import (
     AlwaysFalse,
+    And,
     BooleanExpression,
-    EqualTo,
     In,
     IsNaN,
     IsNull,
@@ -37,35 +35,29 @@ def _is_nan(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
-def _match_key(col: str, value: Any) -> BooleanExpression:
-    if value is None:
-        return IsNull(col)
-    if _is_nan(value):
-        return IsNaN(col)
-    return EqualTo(col, value)
-
-
-def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
-    unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
-    filters: list[BooleanExpression]
-
-    if len(join_cols) == 1:
-        values = unique_keys[0].to_pylist()
-        filters = [IsNull(join_cols[0])] if None in values else []
-        if any(_is_nan(v) for v in values):
-            filters.append(IsNaN(join_cols[0]))
-        if other_values := [v for v in values if v is not None and not _is_nan(v)]:
-            filters.append(In(join_cols[0], other_values))
-    else:
-        filters = [
-            functools.reduce(operator.and_, [_match_key(col, row[col]) for col in join_cols]) for row in unique_keys.to_pylist()
-        ]
+def _match_column(col: str, values: list[Any]) -> BooleanExpression:
+    filters: list[BooleanExpression] = [IsNull(col)] if None in values else []
+    if any(_is_nan(v) for v in values):
+        filters.append(IsNaN(col))
+    if other_values := [v for v in values if v is not None and not _is_nan(v)]:
+        filters.append(In(col, other_values))
 
     if len(filters) == 0:
         return AlwaysFalse()
     if len(filters) == 1:
         return filters[0]
     return Or(*filters)
+
+
+def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
+    """Return a flat filter that matches the keys in the table.
+
+    A composite key becomes one filter per key column. This can match rows whose key tuple is not
+    present, so callers that need an exact match must follow up with :func:`select_keys` or
+    :func:`exclude_keys`.
+    """
+    filters = [_match_column(col, df[col].unique().to_pylist()) for col in join_cols]
+    return filters[0] if len(filters) == 1 else And(*filters)
 
 
 def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str]) -> tuple[pa.Table, pa.Table]:
@@ -78,6 +70,32 @@ def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str
         source_keys[col] = codes.slice(0, len(source))
         target_keys[col] = codes.slice(len(source))
     return pa.table(source_keys), pa.table(target_keys)
+
+
+def _filter_by_keys(
+    table: pa.Table, keys: pa.Table, join_cols: list[str], join_type: Literal["left semi", "left anti"]
+) -> pa.Table:
+    index_column = "__iceberg_upsert_index"
+    if index_column in join_cols:
+        raise ValueError(f"{index_column} is reserved for joining DataFrames, and cannot be used as a column name")
+
+    # Cast the types only: a nullable key column can be compared with one that is not nullable
+    key_types = pa.schema([pa.field(col, table.schema.field(col).type) for col in join_cols])
+    table_keys, other_keys = _null_safe_join_keys(table.select(join_cols), keys.select(join_cols).cast(key_types), join_cols)
+    indexed = table_keys.append_column(index_column, pa.array(range(len(table)), type=pa.int64()))
+    remaining = indexed.join(other_keys, keys=join_cols, join_type=join_type)
+
+    return table.take(remaining.sort_by(index_column)[index_column])
+
+
+def select_keys(table: pa.Table, keys: pa.Table, join_cols: list[str]) -> pa.Table:
+    """Return the rows of the table whose key tuple is present in the given keys."""
+    return _filter_by_keys(table, keys, join_cols, "left semi")
+
+
+def exclude_keys(table: pa.Table, keys: pa.Table, join_cols: list[str]) -> pa.Table:
+    """Return the rows of the table whose key tuple is not present in the given keys."""
+    return _filter_by_keys(table, keys, join_cols, "left anti")
 
 
 def has_duplicate_rows(df: pa.Table, join_cols: list[str]) -> bool:
