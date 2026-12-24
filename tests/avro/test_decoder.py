@@ -299,4 +299,4 @@ def test_fallback_to_pure_python_decoder(cython_decoder: MagicMock) -> None:
 
     with pytest.warns(UserWarning, match="Falling back to pure Python Avro decoder, missing Cython implementation"):
         dec = new_decoder(b"")
-        assert isinstance(dec, StreamingBinaryDecoder)
+    assert isinstance(dec, StreamingBinaryDecoder)

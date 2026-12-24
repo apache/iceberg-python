@@ -209,6 +209,8 @@ select = [
     "PT001", # flake8-pytest-style (fixture parentheses)
     "PT003", # flake8-pytest-style (extraneous function scope)
     "PT022", # flake8-pytest-style (useless yield fixture)
+    "PT030", # flake8-pytest-style (pytest.warns match too broad)
+    "PT031", # flake8-pytest-style (pytest.warns single statement)
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
