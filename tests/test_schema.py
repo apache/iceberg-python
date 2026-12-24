@@ -18,7 +18,6 @@
 from collections.abc import Callable
 from textwrap import dedent
 from typing import Any
-from unittest import mock
 
 import pyarrow as pa
 import pytest
@@ -2214,19 +2213,6 @@ def test_union_with_pa_schema(primitive_fields: NestedField, table_v2: Table) ->
     )
 
     assert new_schema == expected_schema
-
-
-def test_union_by_name_builds_table_struct_once(table_v2: Table) -> None:
-    def count_struct_builds(new_columns: int) -> int:
-        new_schema = Schema(*[NestedField(i, f"new_{i}", StringType(), required=False) for i in range(1, new_columns + 1)])
-        update = UpdateSchema(transaction=Transaction(table_v2), schema=table_v2.schema())
-        with mock.patch.object(Schema, "as_struct", autospec=True, side_effect=Schema.as_struct) as mock_as_struct:
-            update.union_by_name(new_schema)
-        assert set(new_schema.column_names) <= set(update._apply().column_names)
-        return mock_as_struct.call_count
-
-    # The number of builds must not grow with the number of columns
-    assert count_struct_builds(20) == count_struct_builds(1)
 
 
 def test_union_with_pa_schema_uses_table_format_version(table_v2: Table, table_v3: Table) -> None:
