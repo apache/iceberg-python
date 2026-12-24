@@ -301,7 +301,23 @@ def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) ->
 )
 def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
-        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]})
+
+
+def test_schema_rejects_missing_required_keys() -> None:
+    for key, field_type in [
+        ("required", {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "int"}]}),
+        ("element-required", {"type": "list", "element-id": 2, "element": "int"}),
+        ("value-required", {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "int"}),
+        ("fields", {"type": "struct"}),
+    ]:
+        with pytest.raises(ValueError, match=f"Cannot parse missing field: {key}"):
+            Schema.model_validate(
+                {"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]}
+            )
+
+    with pytest.raises(ValueError, match="Cannot parse missing field: required"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": "int"}]})
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
