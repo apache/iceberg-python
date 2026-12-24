@@ -97,8 +97,7 @@ def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) 
         start_work_event.wait()
 
         # Call twice to ensure caching within the same thread
-        for _ in range(2):
-            fs_instances.append(fsspec_fileio.get_fs("file"))
+        fs_instances.extend(fsspec_fileio.get_fs("file") for _ in range(2))
 
     threads = [threading.Thread(target=get_fs, args=[start_work_event]) for start_work_event in start_work_events]
 
@@ -226,15 +225,15 @@ def test_fsspec_read_specified_bytes_for_file(fsspec_fileio: FsspecFileIO) -> No
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio.delete(input_file)
 
@@ -663,15 +662,15 @@ def test_fsspec_read_specified_bytes_for_file_adls(adls_fsspec_fileio: FsspecFil
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     adls_fsspec_fileio.delete(input_file)
 
@@ -845,6 +844,68 @@ def test_adls_account_name_extracted_from_uri_hostname() -> None:
             account_host=None,
             anon=None,
         )
+
+
+def test_fsspec_adls_accepts_java_connection_string_endpoint() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "connectionaccount"
+        assert client_kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+        assert client_kwargs["connection_string"] is None
+
+
+def test_fsspec_adls_connection_string_endpoint_without_scheme() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://connectionaccount.dfs.core.windows.net",
+        "https://connectionaccount.dfs.core.windows.net/devstoreaccount1",
+    ],
+)
+def test_fsspec_adls_connection_string_endpoint_rejects_unsupported_endpoints(endpoint: str) -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": endpoint,
+    }
+
+    with pytest.raises(ValueError, match="only supports https endpoints without a path"):
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+
+def test_fsspec_adls_connection_string_must_match_the_host() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_host"] is None
+        assert client_kwargs["connection_string"] is None
 
 
 def test_adls_account_name_resolved_per_location() -> None:
@@ -1045,15 +1106,15 @@ def test_fsspec_read_specified_bytes_for_file_gcs(fsspec_fileio_gcs: FsspecFileI
     input_file = fsspec_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio_gcs.delete(input_file)
 

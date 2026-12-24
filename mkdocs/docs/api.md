@@ -1530,10 +1530,12 @@ Manage snapshots with operations through the `Table` API:
 # To run a specific operation
 table.manage_snapshots().create_tag(snapshot_id, "tag123").commit()
 # To run multiple operations
-table.manage_snapshots()
+(
+    table.manage_snapshots()
     .create_tag(snapshot_id1, "tag123")
     .create_tag(snapshot_id2, "tag456")
     .commit()
+)
 # Operations are applied on commit.
 ```
 
@@ -1784,6 +1786,13 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+`older_than` keeps the snapshots that the retention policy of each branch keeps:
+
+- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
+- its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_max_snapshot_age_ms()`.
+
+`by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
+
 Expiring snapshots can leave partition specs and schemas that no remaining snapshot uses. Call `clean_expired_metadata()` to remove them as well. The current schema and the default partition spec are always kept:
 
 ```python
@@ -1913,7 +1922,7 @@ With the REST catalog, pass `referenced_by` when loading a table or view through
 table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
 ```
 
-Refreshing the returned table does not resend `referenced_by`; load it again instead.
+Calling `table.refresh()` resends the same `referenced_by` chain.
 
 ## Check if a view exists
 
@@ -1958,10 +1967,12 @@ Manage table statistics with operations through the `Table` API:
 # To run a specific operation
 table.update_statistics().set_statistics(statistics_file=statistics_file).commit()
 # To run multiple operations
-table.update_statistics()
-  .set_statistics(statistics_file1)
-  .remove_statistics(snapshot_id2)
-  .commit()
+(
+    table.update_statistics()
+    .set_statistics(statistics_file1)
+    .remove_statistics(snapshot_id2)
+    .commit()
+)
 # Operations are applied on commit.
 ```
 
@@ -2490,6 +2501,9 @@ import pyarrow as pa
 | `pa.bool_()`                       | `BooleanType`               |
 | `pa.int8()` / `pa.int16()` / `pa.int32()` | `IntegerType`        |
 | `pa.int64()`                       | `LongType`                  |
+| `pa.uint8()` / `pa.uint16()`       | `IntegerType`               |
+| `pa.uint32()`                      | `LongType` [[5]](#notes)    |
+| `pa.uint64()`                      | `LongType` [[5]](#notes)    |
 | `pa.float32()`                     | `FloatType`                 |
 | `pa.float64()`                     | `DoubleType`                |
 | `pa.decimal128(p, s)`              | `DecimalType(p, s)`         |
@@ -2521,3 +2535,5 @@ import pyarrow as pa
 [3] For nanosecond Iceberg timestamp types (`TimestampNanoType` and `TimestamptzNanoType`), writing in format version 3 is not yet implemented (see [GitHub issue #1551](https://github.com/apache/iceberg-python/issues/1551)).
 
 [4] The mappings are not fully symmetric. On read, PyArrow normalizes some families of types into a single Iceberg type, and on write PyIceberg emits a canonical PyArrow type: for example, `pa.int8()` and `pa.int16()` read as `IntegerType` and write back as `pa.int32()`, `pa.string()` reads as `StringType` and writes back as `pa.large_string()`, `pa.binary()` reads as `BinaryType` and writes back as `pa.large_binary()`, `pa.list_(...)` writes back as `pa.large_list(...)`, and `pa.timestamp("s")` / `pa.timestamp("ms")` read as `TimestampType` and write back as `pa.timestamp("us")`.
+
+[5] `pa.uint32()` maps to `LongType`, and `pa.uint64()` maps to `LongType` with a checked cast that raises on values above `2**63 - 1`.

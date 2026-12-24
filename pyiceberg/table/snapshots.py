@@ -231,8 +231,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return a key as it is a map."""
         if key.lower() == "operation":
             return self.operation
-        else:
-            return self._additional_properties.get(key)
+        return self._additional_properties.get(key)
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
@@ -306,8 +305,7 @@ class Snapshot(IcebergBaseModel):
         operation = f"{self.summary.operation}: " if self.summary else ""
         parent_id = f", parent_id={self.parent_snapshot_id}" if self.parent_snapshot_id else ""
         schema_id = f", schema_id={self.schema_id}" if self.schema_id is not None else ""
-        result_str = f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
-        return result_str
+        return f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
 
     def __repr__(self) -> str:
         """Return the string representation of the Snapshot class."""

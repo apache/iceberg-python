@@ -45,7 +45,9 @@ from pyiceberg.types import (
     BinaryType,
     DateType,
     DecimalType,
+    DoubleType,
     FixedType,
+    FloatType,
     IntegerType,
     LongType,
     NestedField,
@@ -224,6 +226,29 @@ def test_partition_from_path_identity() -> None:
     assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=123/00000-0.parquet", schema) == Record("hello", 123)
 
 
+def test_partition_from_path_empty_string() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="baz", field_type=IntegerType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="baz"),
+        spec_id=0,
+    )
+
+    # An empty string is a real partition value, distinct from __HIVE_DEFAULT_PARTITION__
+    assert spec._partition_from_path("s3://bucket/table/data/foo=/baz=123/00000-0.parquet", schema) == Record("", 123)
+    assert spec._partition_from_path(
+        "s3://bucket/table/data/foo=__HIVE_DEFAULT_PARTITION__/baz=123/00000-0.parquet", schema
+    ) == Record(None, 123)
+    # Round-trips with partition_to_path, which writes foo= for an empty string
+    path = spec.partition_to_path(Record("", 123), schema)
+    assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record("", 123)
+    # An empty value for a non-string field keeps the existing behaviour of inferring null
+    assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=/00000-0.parquet", schema) == Record("hello", None)
+
+
 def test_partition_from_path_unpartitioned() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     assert UNPARTITIONED_PARTITION_SPEC._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
@@ -369,6 +394,19 @@ def test_uuid_identity_partition_record_value_and_path() -> None:
         assert partition_record_value(spec.fields[0], raw, schema) == value, raw
     # The partition path holds the uuid string, as in Java
     assert spec.partition_to_path(Record(value), schema) == "u=00000000-0000-0000-0000-000000000001"
+
+
+def test_float_identity_partition_paths() -> None:
+    for source_type, value, expected in (
+        (FloatType(), 0.10000000149011612, "f=0.1"),
+        (DoubleType(), 1.0e7, "f=1.0E7"),
+        (FloatType(), 1.0e39, "f=Infinity"),
+        (FloatType(), -1.0e39, "f=-Infinity"),
+    ):
+        schema = Schema(NestedField(field_id=1, name="f", field_type=source_type, required=False))
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="f"))
+
+        assert spec.partition_to_path(Record(value), schema) == expected
 
 
 def test_timestamp_ns_identity_partition_path() -> None:

@@ -29,7 +29,13 @@ from google.oauth2 import service_account
 from typing_extensions import override
 
 from pyiceberg.catalog import WAREHOUSE_LOCATION, MetastoreCatalog, PropertiesUpdateSummary
-from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceError, NoSuchTableError, TableAlreadyExistsError
+from pyiceberg.exceptions import (
+    NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
+    NoSuchNamespaceError,
+    NoSuchTableError,
+    TableAlreadyExistsError,
+)
 from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
@@ -218,6 +224,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: If the BigQuery table with the name is not an Iceberg table, such as a view.
         """
         dataset_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
@@ -226,8 +233,11 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
                 dataset_ref=DatasetReference(project=self.project_id, dataset_id=dataset_name),
                 table_id=table_name,
             )
+            # BigQuery also deletes views and non-Iceberg tables, so check the table first.
+            if not self._is_iceberg_table(self.client.get_table(table_ref)):
+                raise NoSuchIcebergTableError(f"Table is not a valid Iceberg table: {dataset_name}.{table_name}")
             self.client.delete_table(table_ref)
-        except NoSuchTableError as e:
+        except NotFound as e:
             raise NoSuchTableError(f"Table does not exist: {dataset_name}.{table_name}") from e
 
     @override
@@ -260,8 +270,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             # The list_tables method returns an iterator of TableListItem
             bq_tables_iterator = self.client.list_tables(dataset=dataset_ref)
 
-            for bq_table_list_item in bq_tables_iterator:
-                iceberg_tables.append((database_name, bq_table_list_item.table_id))
+            iceberg_tables.extend((database_name, bq_table_list_item.table_id) for bq_table_list_item in bq_tables_iterator)
         except NotFound:
             raise NoSuchNamespaceError(f"Namespace (dataset) '{database_name}' not found.") from None
         return iceberg_tables
@@ -394,6 +403,16 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             default_storage_location_uri=self._get_default_warehouse_location_for_dataset(dataset_ref.dataset_id),
             parameters=metadata_parameters,
         )
+
+    @staticmethod
+    def _is_iceberg_table(table: BQTable) -> bool:
+        options = table.external_catalog_table_options
+        if options is None or not options.parameters:
+            return False
+        parameters = options.parameters
+        if METADATA_LOCATION_PROP not in parameters or TABLE_TYPE_PROP not in parameters:
+            return False
+        return str(parameters[TABLE_TYPE_PROP]).upper() == ICEBERG_TABLE_TYPE_VALUE
 
     def _convert_bigquery_table_to_iceberg_table(self, identifier: str | Identifier, table: BQTable) -> Table:
         dataset_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)

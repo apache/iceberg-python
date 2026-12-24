@@ -24,7 +24,7 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
@@ -63,7 +63,12 @@ from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.maintenance import MaintenanceTable
-from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
+from pyiceberg.table.metadata import (
+    INITIAL_SEQUENCE_NUMBER,
+    TableMetadata,
+    TableMetadataV2,
+    TableMetadataV3,
+)
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
@@ -578,7 +583,9 @@ class Transaction:
             format_version=self.table_metadata.format_version,
         )
 
-        return arrow_data.read_all() if read_into_memory else arrow_data
+        if read_into_memory and isinstance(arrow_data, pa.RecordBatchReader):
+            return arrow_data.read_all()
+        return arrow_data
 
     def append(
         self,
@@ -1505,6 +1512,7 @@ class Table:
     config: dict[str, str]
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
+    _referenced_by: tuple[Identifier, ...] | None
 
     def __init__(
         self,
@@ -1516,6 +1524,7 @@ class Table:
         config: dict[str, str] = EMPTY_DICT,
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
+        referenced_by: Sequence[Identifier] | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1525,6 +1534,7 @@ class Table:
         self.config = config
         self._kms_client = kms_client
         self.labels = labels if labels is not None else Labels()
+        self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
 
     @property
@@ -1577,7 +1587,12 @@ class Table:
         Returns:
             An updated instance of the same Iceberg table
         """
-        fresh = self.catalog.load_table(self._identifier)
+        from pyiceberg.catalog.rest import RestCatalog
+
+        if self._referenced_by and isinstance(self.catalog, RestCatalog):
+            fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
+        else:
+            fresh = self.catalog.load_table(self._identifier)
         self._check_uuid(self.metadata, fresh.metadata)
         self.metadata = fresh.metadata
         self.io = fresh.io
@@ -1753,7 +1768,9 @@ class Table:
 
     @property
     def last_sequence_number(self) -> int:
-        return self.metadata.last_sequence_number
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+            return self.metadata.last_sequence_number
+        return INITIAL_SEQUENCE_NUMBER
 
     def current_snapshot(self) -> Snapshot | None:
         """Get the current snapshot for this table, or None if there is no current snapshot."""
@@ -2120,8 +2137,7 @@ class Table:
         partition_str = f"partition by: [{', '.join(field.name for field in self.spec().fields if self.spec())}]"
         sort_order_str = f"sort order: [{', '.join(str(field) for field in self.sort_order().fields if self.sort_order())}]"
         snapshot_str = f"snapshot: {str(self.current_snapshot()) if self.current_snapshot() else 'null'}"
-        result_str = f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
-        return result_str
+        return f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
 
     def to_daft(self) -> daft.DataFrame:
         """Read a Daft DataFrame lazily from this Iceberg table.
@@ -2180,14 +2196,13 @@ class StaticTable(Table):
         content = lines[0] if lines else ""
         if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
-        elif content.isnumeric():
+        if content.isnumeric():
             # Like Java's HadoopTableOperations, the version's file may be gzip compressed, possibly with the legacy name
             candidates = [
                 f"{metadata_dir}/v{content}{suffix}" for suffix in (".metadata.json", ".gz.metadata.json", ".metadata.json.gz")
             ]
             return next((candidate for candidate in candidates if io.new_input(candidate).exists()), candidates[0])
-        else:
-            return f"{metadata_dir}/{content}.metadata.json"
+        return f"{metadata_dir}/{content}.metadata.json"
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
@@ -2313,7 +2328,15 @@ class BaseScan(ABC):
     def select(self, *field_names: str) -> Self:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        return self.update(selected_fields=tuple(set(self.selected_fields).intersection(set(field_names))))
+        if "*" in field_names:
+            # "*" keeps the current selection under the narrowing semantics of chained select
+            return self.update(selected_fields=self.selected_fields)
+
+        def key(name: str) -> str:
+            return name if self.case_sensitive else name.lower()
+
+        requested = {key(name) for name in field_names}
+        return self.update(selected_fields=tuple(name for name in dict.fromkeys(self.selected_fields) if key(name) in requested))
 
     def filter(self, expr: str | BooleanExpression) -> Self:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))

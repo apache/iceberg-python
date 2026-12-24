@@ -215,6 +215,26 @@ def test_double_to_float_infinity() -> None:
     assert literal(-math.inf).to(FloatType()) == FloatLiteral(-math.inf)
 
 
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "inf", "-inf"])
+def test_infinity_string_to_float(value: str) -> None:
+    assert literal(value).to(FloatType()) == FloatLiteral(float(value))
+
+
+def test_out_of_range_numeric_string_to_float() -> None:
+    assert literal("1e400").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e400").to(FloatType()) == FloatBelowMin()
+    # Exponents beyond what Decimal can parse are out of range too
+    assert literal("1e1000000000000000000").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e1000000000000000000").to(FloatType()) == FloatBelowMin()
+
+
+@pytest.mark.parametrize("literal_type", [FloatLiteral, DoubleLiteral])
+def test_infinite_literal_serialization(literal_type: type[FloatLiteral] | type[DoubleLiteral]) -> None:
+    assert literal_type(math.inf).model_dump_json() == '"Infinity"'
+    assert literal_type(-math.inf).model_dump_json() == '"-Infinity"'
+    assert literal_type(math.inf).model_dump() == math.inf
+
+
 def test_long_to_double_conversion() -> None:
     lit = literal(34).to(LongType())
     dbl_lit = lit.to(DoubleType())
@@ -424,11 +444,11 @@ def test_string_to_timestamp_literal() -> None:
     # Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
     timestamp_str = literal("2017-08-18T14:21")
     timestamp = timestamp_str.to(TimestampType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
     timestamp_str = literal("2017-08-18T14:21+00:00")
     timestamp = timestamp_str.to(TimestamptzType())
-    assert 1503066060000000 == timestamp.value
+    assert timestamp.value == 1503066060000000
 
 
 def test_timestamp_with_zone_without_zone_in_literal() -> None:
@@ -586,7 +606,7 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)
+    assert abs(decimal_lit.value.as_tuple().exponent) == 3
     assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 
@@ -1096,6 +1116,13 @@ def test_string_to_integer_large_scientific_notation_above_max() -> None:
 
 def test_string_to_long_large_scientific_notation_above_max() -> None:
     assert isinstance(literal("1e1000000").to(LongType()), LongAboveMax)
+
+
+def test_decimal_large_exponent_out_of_range() -> None:
+    assert isinstance(literal(Decimal("1E+1000000")).to(IntegerType()), IntAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(IntegerType()), IntBelowMin)
+    assert isinstance(literal(Decimal("1E+1000000")).to(LongType()), LongAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(LongType()), LongBelowMin)
 
 
 def test_decimal_to_long_above_max() -> None:

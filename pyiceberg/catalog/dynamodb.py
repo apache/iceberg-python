@@ -108,6 +108,10 @@ DYNAMODB_ROLE_ARN = "dynamodb.role-arn"
 DYNAMODB_ROLE_SESSION_NAME = "dynamodb.role-session-name"
 
 
+def _exception_message(exception: Any) -> str:
+    return getattr(exception, "message", str(exception))
+
+
 class DynamoDbCatalog(MetastoreCatalog):
     def __init__(self, name: str, client: Optional["DynamoDBClient"] = None, **properties: str):
         """Dynamodb catalog.
@@ -149,7 +153,7 @@ class DynamoDbCatalog(MetastoreCatalog):
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
         if self._dynamodb_table_exists():
-            return None
+            return
 
         try:
             self.dynamodb.create_table(
@@ -164,7 +168,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.LimitExceededException,
             self.dynamodb.exceptions.InternalServerError,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _dynamodb_table_exists(self) -> bool:
         try:
@@ -172,12 +176,11 @@ class DynamoDbCatalog(MetastoreCatalog):
         except self.dynamodb.exceptions.ResourceNotFoundException:
             return False
         except self.dynamodb.exceptions.InternalServerError as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
         if response["Table"]["TableStatus"] != ACTIVE:
             raise GenericDynamoDbError(f"DynamoDB table for catalog {self.dynamodb_table_name} is not {ACTIVE}")
-        else:
-            return True
+        return True
 
     @override
     def create_table(
@@ -472,7 +475,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.InternalServerError,
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
         table_identifiers = []
         for page in page_iterator:
@@ -518,7 +521,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.InternalServerError,
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
         database_identifiers = []
         for page in page_iterator:
@@ -663,8 +666,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             )
             if ITEM in response:
                 return response[ITEM]
-            else:
-                raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}")
+            raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}")
         except self.dynamodb.exceptions.ResourceNotFoundException as e:
             raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}") from e
         except (
@@ -672,7 +674,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.RequestLimitExceeded,
             self.dynamodb.exceptions.InternalServerError,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _put_dynamo_item(self, item: dict[str, Any], condition_expression: str) -> None:
         try:
@@ -687,7 +689,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ItemCollectionSizeLimitExceededException,
             self.dynamodb.exceptions.TransactionConflictException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _delete_dynamo_item(self, namespace: str, identifier: str, condition_expression: str) -> None:
         try:
@@ -715,7 +717,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ItemCollectionSizeLimitExceededException,
             self.dynamodb.exceptions.TransactionConflictException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _convert_dynamo_table_item_to_iceberg_table(self, dynamo_table_item: dict[str, Any]) -> Table:
         table_dict = _convert_dynamo_item_to_regular_dict(dynamo_table_item)

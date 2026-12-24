@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import contextlib
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -85,10 +86,8 @@ def scan_catalog() -> Catalog:
 
 def recreate_table(catalog: Catalog, identifier: str, **kwargs: Any) -> Table:
     """Drop table if exists and create a new one."""
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
     return catalog.create_table(identifier, **kwargs)
 
 

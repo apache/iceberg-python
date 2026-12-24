@@ -39,7 +39,7 @@ LIST_TEST_NUMBER = 2
 
 @pytest.fixture(name="dynamodb", scope="module")
 def fixture_dynamodb_client() -> boto3.client:
-    yield boto3.client("dynamodb")
+    return boto3.client("dynamodb")
 
 
 @pytest.fixture(name="test_catalog", scope="module")
@@ -260,14 +260,14 @@ def test_update_namespace_properties(test_catalog: Catalog, database_name: str) 
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
 
 
 def test_table_exists(test_catalog: Catalog, table_schema_nested: Schema, database_name: str, table_name: str) -> None:
