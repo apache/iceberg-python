@@ -1340,7 +1340,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
     unique_paths = table.column("file_path").unique()
     # Spark writes one delete file per data file by default (write.delete.granularity=file), skip the group-by
     if len(unique_paths) == 1:
-        return {unique_paths[0].as_py(): table.column("pos")}
+        return {cast(str, unique_paths.to_pylist()[0]): table.column("pos")}
 
     grouped = table.unify_dictionaries().group_by("file_path", use_threads=False).aggregate([("pos", "list")])
     return {
