@@ -310,7 +310,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             try:
                 # The client sends the etag of the table as `If-Match` to implement optimistic locking:
                 # BigQuery rejects the update if the table was changed after it was read above.
-                self.client.update_table(current_bq_table, ["external_catalog_table_options"])
+                # autodetect_schema makes BigQuery read the schema again from the new metadata, like Java does.
+                self.client.update_table(current_bq_table, ["external_catalog_table_options"], autodetect_schema=True)
             except PreconditionFailed as e:
                 raise CommitFailedException(
                     f"Cannot commit {dataset_name}.{table_name} because BigQuery detected a concurrent update to the table"

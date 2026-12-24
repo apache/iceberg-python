@@ -330,6 +330,7 @@ class FakeBigQueryClient:
     def __init__(self) -> None:
         self.tables: dict[str, dict[str, Any]] = {}
         self.updates: list[dict[str, Any]] = []
+        self.autodetect_schema: list[bool] = []
         self.etag = 0
 
     def _store(self, key: str, resource: dict[str, Any]) -> None:
@@ -354,13 +355,14 @@ class FakeBigQueryClient:
             raise NotFound("Not found: Table")
         return Table.from_api_repr(copy.deepcopy(self.tables[key]))
 
-    def update_table(self, table: Table, fields: list[str]) -> None:
+    def update_table(self, table: Table, fields: list[str], autodetect_schema: bool = False) -> None:
         key = str(table.reference)
         if key not in self.tables:
             raise NotFound("Not found: Table")
         if table.etag != self.tables[key]["etag"]:
             raise PreconditionFailed("Precondition check failed.")
         self.updates.append(table._build_resource(fields))
+        self.autodetect_schema.append(autodetect_schema)
         self._store(key, {**self.tables[key], **self.updates[-1]})
 
     def options(self, table_ref: TableReference) -> ExternalCatalogTableOptions:
@@ -496,6 +498,8 @@ def test_commit_table_schema_and_properties(
     # Only the options of the table are sent to BigQuery.
     assert len(fake_client.updates) == 1
     assert fake_client.updates[0].keys() == {"externalCatalogTableOptions"}
+    # BigQuery must detect the schema again, otherwise it keeps the old schema without "qux".
+    assert fake_client.autodetect_schema == [True]
 
 
 def test_commit_table_without_changes(
@@ -551,10 +555,10 @@ def test_commit_table_concurrent_update(
     table = local_catalog.create_table(identifier, table_schema_simple)
     update_table = fake_client.update_table
 
-    def concurrent_update_first(bq_table: Table, fields: list[str]) -> None:
+    def concurrent_update_first(bq_table: Table, fields: list[str], autodetect_schema: bool = False) -> None:
         # Another writer changes the table after this commit has read it.
-        update_table(fake_client.get_table(table_ref), fields)
-        update_table(bq_table, fields)
+        update_table(fake_client.get_table(table_ref), fields, autodetect_schema)
+        update_table(bq_table, fields, autodetect_schema)
 
     mocker.patch.object(fake_client, "update_table", side_effect=concurrent_update_first)
 
