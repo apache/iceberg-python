@@ -455,15 +455,6 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         return parameters
 
-    def _default_storage_location(self, location: str | None, dataset_ref: DatasetReference) -> str | None:
-        if location:
-            return location
-        dataset = self.client.get_dataset(dataset_ref)
-        if dataset and dataset.external_catalog_dataset_options:
-            return dataset.external_catalog_dataset_options.default_storage_location_uri
-
-        raise ValueError("Could not find default storage location")
-
     def _get_default_warehouse_location_for_dataset(self, database_name: str) -> str:
         if warehouse_path := self.properties.get(WAREHOUSE_LOCATION):
             warehouse_path = warehouse_path.rstrip("/")
