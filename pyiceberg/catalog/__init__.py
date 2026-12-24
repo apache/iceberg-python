@@ -1083,7 +1083,8 @@ class MetastoreCatalog(Catalog, ABC):
 
         # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
         if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
-            delete_data_files(io, manifests_to_delete)
+            # Snapshots share manifests, so read each manifest once
+            delete_data_files(io, list(dict.fromkeys(manifests_to_delete)))
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
