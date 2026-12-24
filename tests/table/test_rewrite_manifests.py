@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +30,11 @@ from pyiceberg.table.snapshots import Operation
 
 
 @pytest.fixture
-def catalog(tmp_path: Path) -> Catalog:
+def catalog(tmp_path: Path) -> Generator[Catalog, None, None]:
     catalog = InMemoryCatalog("test.rewrite_manifests", warehouse=f"file://{tmp_path}")
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 def _arrow_table(offset: int = 0) -> pa.Table:
