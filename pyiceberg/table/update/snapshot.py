@@ -674,6 +674,9 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                 return True, False
             if inclusive_metrics_evaluator(data_file) == ROWS_MIGHT_NOT_MATCH:
                 return False, False
+            if self.spec(spec_id).is_unpartitioned():
+                # Without a partition the residual is the predicate itself, which the bounds could not decide
+                return False, True
             # The column bounds cannot decide, for example because they are truncated. Like Java's ManifestFilterManager,
             # let the partition of the file decide what it can, and evaluate the metrics on the rest of the predicate.
             if not partition_evaluators[spec_id](data_file.partition):

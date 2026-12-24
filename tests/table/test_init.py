@@ -41,6 +41,7 @@ from pyiceberg.expressions import (
     In,
     IsNaN,
     IsNull,
+    StartsWith,
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
@@ -115,6 +116,7 @@ from pyiceberg.transforms import (
     BucketTransform,
     DayTransform,
     IdentityTransform,
+    TruncateTransform,
     VoidTransform,
 )
 from pyiceberg.typedef import Record
@@ -3943,6 +3945,32 @@ def test_delete_drops_files_whose_partition_decides_the_filter(catalog: Catalog)
     assert delete(And(EqualTo("tenant_id", tenant_b), EqualTo("kind", "x"))) == (Operation.DELETE, rows[2:])
     # The bounds of kind cannot prove the rest, so the file is rewritten
     assert delete(And(EqualTo("tenant_id", tenant_c), EqualTo("kind", "x"))) == (Operation.OVERWRITE, rows[3:])
+
+
+def test_delete_uses_the_residual_of_a_truncate_partition(catalog: Catalog) -> None:
+    """Drop a file whose truncate partition proves the filter, and rewrite a file whose partition cannot prove it."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "tenant_id", StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(24), name="tenant_id_trunc"))
+    table = catalog.create_table("default.delete_truncate_residual", schema=schema, partition_spec=spec)
+
+    # Two tenants share the first partition and its file, the third is alone in the second
+    prefix_a, prefix_b = "00000000-0000-4000-8000-", "11111111-1111-4111-8111-"
+    tenants = [f"{prefix_a}00000000000a", f"{prefix_a}00000000000b", f"{prefix_b}00000000000a"]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant} for tenant in tenants], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[str]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        return snapshot.summary.operation, sorted(table.scan().to_arrow()["tenant_id"].to_pylist())
+
+    # The partition proves a prefix as long as its width, which column bounds never prove
+    assert delete(StartsWith("tenant_id", prefix_b)) == (Operation.DELETE, tenants[:2])
+    # The partition cannot prove an equality and neither can the truncated bounds, so the file is rewritten
+    assert delete(EqualTo("tenant_id", tenants[0])) == (Operation.OVERWRITE, tenants[1:2])
 
 
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
