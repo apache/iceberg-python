@@ -46,7 +46,7 @@ export PYICEBERG_CATALOG__DEFAULT__S3__SECRET_ACCESS_KEY=password
 
 The environment variable picked up by Iceberg starts with `PYICEBERG_` and then follows the yaml structure below, where a double underscore `__` represents a nested field, and the underscore `_` is converted into a dash `-`.
 
-For example, `PYICEBERG_CATALOG__DEFAULT__S3__ACCESS_KEY_ID`, sets `s3.access-key-id` on the `default` catalog.
+For example, `PYICEBERG_CATALOG__DEFAULT__S3__ACCESS_KEY_ID`, sets `s3.access-key-id` on the `default` catalog. A catalog whose name has an underscore is configured the same way: `PYICEBERG_CATALOG__MY_CATALOG__URI` sets `uri` on `my_catalog`, unless the configuration file defines a catalog `my-catalog`.
 
 ## Manifest Caching
 
@@ -88,7 +88,8 @@ Iceberg tables support table properties to configure table behavior.
 | `write.parquet.dict-size-bytes`          | Size in bytes                      | 2MB                        | Set the dictionary page size limit per row group                                                                                                     |
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
-| `write.avro.compression-codec`           | `{gzip,zstd,snappy}`               | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
+| `write.manifest.compression-codec`       | `{uncompressed,gzip,zstd,snappy}`  | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
+| `write.avro.compression-codec`           | `{uncompressed,gzip,zstd,snappy}`  |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
 | `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
 | `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
 | `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
@@ -234,23 +235,24 @@ If COS rejects the default integrity checksums, set the environment variables de
 
 <!-- markdown-link-check-disable -->
 
-| Key                          | Example                                                                                     | Description                                                                                                                                                                                                                                                                           |
-|------------------------------|---------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| adls.connection-string       | AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqF...;BlobEndpoint=<http://localhost/> | A [connection string](https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string). This could be used to use FileIO with any adls-compatible object storage service that has a different endpoint (like [azurite](https://github.com/azure/azurite)). |
-| adls.account-name            | devstoreaccount1                                                                            | The account that you want to connect to                                                                                                                                                                                                                                               |
-| adls.account-key             | Eby8vdM02xNOcqF...                                                                          | The key to authentication against the account.                                                                                                                                                                                                                                        |
-| adls.auth.shared-key.account.name | devstoreaccount1                                                                       | Java-compatible alias for `adls.account-name`, used when `adls.account-name` is not set.                                                                                                                                                                                               |
-| adls.auth.shared-key.account.key  | Eby8vdM02xNOcqF...                                                                     | Java-compatible alias for `adls.account-key`, used when `adls.account-key` is not set.                                                                                                                                                                                                 |
-| adls.sas-token               | NuHOuuzdQN7VRM%2FOpOeqBlawRCA845IY05h9eu1Yte4%3D                                            | The shared access signature                                                                                                                                                                                                                                                           |
-| adls.tenant-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The tenant-id                                                                                                                                                                                                                                                                         |
-| adls.client-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The client-id                                                                                                                                                                                                                                                                         |
-| adls.client-secret           | oCA3R6P\*ka#oa1Sms2J74z...                                                                  | The client-secret                                                                                                                                                                                                                                                                     |
-| adls.account-host            | accountname1.blob.core.windows.net                                                          | The storage account host. See [AzureBlobFileSystem](https://github.com/fsspec/adlfs/blob/adb9c53b74a0d420625b86dd00fbe615b43201d2/adlfs/spec.py#L125) for reference                                                                                                                   |
-| adls.blob-storage-authority  | .blob.core.windows.net                                                                      | The hostname[:port] of the Blob Service. Defaults to `.blob.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                          |
-| adls.dfs-storage-authority   | .dfs.core.windows.net                                                                       | The hostname[:port] of the Data Lake Gen 2 Service. Defaults to `.dfs.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                |
-| adls.blob-storage-scheme     | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                                      |
-| adls.dfs-storage-scheme      | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                                          |
-| adls.token                   | eyJ0eXAiOiJKV1QiLCJhbGci...                                                                 | Static access token for authenticating with ADLS. Used for OAuth2 flows.                                                                                                                                                                       |
+| Key                               | Example                                                                                     | Description                                                                                                                                                                                                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| adls.connection-string            | AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqF...;BlobEndpoint=<http://localhost/> | A [connection string](https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string). This could be used to use FileIO with any adls-compatible object storage service that has a different endpoint (like [azurite](https://github.com/azure/azurite)).                      |
+| `adls.connection-string.<host>`   | <https://account.dfs.core.windows.net>                                                      | The endpoint for the given host, matching Java. The key is the location host, for example `account.dfs.core.windows.net`. Only `https` endpoints without a path are supported, and `adls.connection-string` takes precedence when both are set.                                                            |
+| adls.account-name                 | devstoreaccount1                                                                            | The account that you want to connect to                                                                                                                                                                                                                                                                    |
+| adls.account-key                  | Eby8vdM02xNOcqF...                                                                          | The key to authentication against the account.                                                                                                                                                                                                                                                             |
+| adls.auth.shared-key.account.name | devstoreaccount1                                                                            | Java-compatible alias for `adls.account-name`, used when `adls.account-name` is not set.                                                                                                                                                                                                                   |
+| adls.auth.shared-key.account.key  | Eby8vdM02xNOcqF...                                                                          | Java-compatible alias for `adls.account-key`, used when `adls.account-key` is not set.                                                                                                                                                                                                                     |
+| adls.sas-token                    | NuHOuuzdQN7VRM%2FOpOeqBlawRCA845IY05h9eu1Yte4%3D                                            | The shared access signature                                                                                                                                                                                                                                                                                |
+| adls.tenant-id                    | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The tenant-id                                                                                                                                                                                                                                                                                              |
+| adls.client-id                    | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The client-id                                                                                                                                                                                                                                                                                              |
+| adls.client-secret                | oCA3R6P\*ka#oa1Sms2J74z...                                                                  | The client-secret                                                                                                                                                                                                                                                                                          |
+| adls.account-host                 | accountname1.blob.core.windows.net                                                          | The storage account host. See [AzureBlobFileSystem](https://github.com/fsspec/adlfs/blob/adb9c53b74a0d420625b86dd00fbe615b43201d2/adlfs/spec.py#L125) for reference                                                                                                                                        |
+| adls.blob-storage-authority       | .blob.core.windows.net                                                                      | The hostname[:port] of the Blob Service. Defaults to `.blob.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference           |
+| adls.dfs-storage-authority        | .dfs.core.windows.net                                                                       | The hostname[:port] of the Data Lake Gen 2 Service. Defaults to `.dfs.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference |
+| adls.blob-storage-scheme          | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                           |
+| adls.dfs-storage-scheme           | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                           |
+| adls.token                        | eyJ0eXAiOiJKV1QiLCJhbGci...                                                                 | Static access token for authenticating with ADLS. Used for OAuth2 flows.                                                                                                                                                                                                                                   |
 
 <!-- markdown-link-check-enable-->
 
@@ -310,10 +312,25 @@ Tencent Cloud Object Storage (COS) is S3-compatible and can be used with PyIcebe
 
 <!-- markdown-link-check-disable -->
 
-| Key         | Example                  | Description                                               |
-| ----------- | ------------------------ | --------------------------------------------------------- |
-| hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                   |
-| hf.token    | hf_xxx                   | The Hugging Face token to access HF Datasets repositories |
+PyIceberg uses [`HfFileSystem`](https://huggingface.co/docs/huggingface_hub/guides/hf_file_system) (install with `pip install "pyiceberg[hf]"`) for `hf://` URIs, supporting both Hugging Face Datasets (`hf://datasets/<owner>/<dataset>/...`) and [Storage Buckets](https://huggingface.co/docs/hub/storage-buckets) (`hf://buckets/<owner>/<bucket>/...`).
+
+| Key         | Example                  | Description                                                                                                       |
+| ----------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| hf.endpoint | <https://huggingface.co> | Configure the endpoint for Hugging Face                                                                           |
+| hf.token    | hf_xxx                   | Hugging Face access token for repositories and Storage Buckets (optional if `HF_TOKEN` or `hf auth login` is set) |
+
+For example, to use a Storage Bucket as an Iceberg warehouse with a local SQLite catalog, install both extras with `pip install "pyiceberg[hf,sql-sqlite]"`:
+
+```py
+from pyiceberg.catalog import load_catalog
+
+catalog = load_catalog(
+    "default",
+    type="sql",
+    uri="sqlite:///catalog.db",
+    warehouse="hf://buckets/username/my-bucket/warehouse",
+)
+```
 
 <!-- markdown-link-check-enable-->
 
@@ -379,10 +396,22 @@ instead be written to: (note the absence of `category=orders`)
 s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
 ```
 
+#### Data Path Outside the Table Location
+
+When `write.data.path` is outside the table location, for example a bucket shared by several tables, the names of the
+table location's parent directory and of the table location follow the hash, as in the Java implementation, so that
+the files of each table stay under their own prefix. For example, a table located at `s3://bucket/ns/table`, partitioned
+over a string column `category`, with `write.data.path` set to `s3://data-bucket`, might have a data file with location:
+(note `ns/table` after the binary directories)
+
+```txt
+s3://data-bucket/0101/0110/1001/10110010/ns/table/category=orders/00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
+```
+
 ### Loading a Custom Location Provider
 
 Similar to FileIO, a custom `LocationProvider` may be provided for a table by concretely subclassing the abstract base
-class [`LocationProvider`](../reference/pyiceberg/table/locations/#pyiceberg.table.locations.LocationProvider).
+class [`LocationProvider`](reference/pyiceberg/table/locations.md#pyiceberg.table.locations.LocationProvider).
 
 The table property `write.py-location-provider.impl` should be set to the fully-qualified name of the custom
 `LocationProvider` (i.e. `mymodule.MyLocationProvider`). Recall that a `LocationProvider` is configured per-table,
@@ -471,12 +500,14 @@ catalog:
 | rest.client.retry-backoff-factor        | 1.0      | Backoff factor between retry attempts. Must be non-negative. See [`urllib3` Retry docs](https://urllib3.readthedocs.io/en/latest/reference/urllib3.util.html#urllib3.util.Retry) for the formula. |
 
 `requests` cannot split the connection and socket timeouts, so the two values are summed and applied
-as a single request timeout (floored to whole seconds). Retries are applied to idempotent methods
+as a single request timeout. Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
 `502`, `503`, `504`. Other failures are not retried.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
-`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry.
+`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry. Retries of a
+keyed request stop once the next attempt would land after the advertised lifetime, since the server may no
+longer recognize the key.
 
 #### Headers in REST Catalog
 
@@ -746,7 +777,7 @@ catalog:
 
 ### SQL Catalog
 
-The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
+The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. The `strict_mode` (or `jdbc.strict-mode`) property is optional and defaults to False, matching Java's `JdbcCatalog`. If it is set to True, creating or registering a table or view fails when its namespace does not exist. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
 
 For PostgreSQL:
 
@@ -815,7 +846,7 @@ catalog:
 | hive.kerberos-authentication | true    | Using authentication via Kerberos    |
 | hive.kerberos-service-name   | hive    | Kerberos service name (default hive) |
 | hive.kerberos-service-host   | hive-host | Kerberos service host (default URI host) |
-| ugi                 | t-1234:secret                    | Hadoop UGI for Hive client.                                                                        |
+| ugi                 | alice:staff                      | Hive user followed by optional colon-separated group names.                                        |
 
 Hive 3 and newer need no extra configuration. When using a Hive 2.x metastore, set the compatibility flag:
 
@@ -960,6 +991,33 @@ catalog:
     The properties `profile_name`, `region_name`, `aws_access_key_id`, `aws_secret_access_key`, and `aws_session_token` were deprecated and removed in 0.8.0
 
 <!-- prettier-ignore-end -->
+
+### BigQuery Metastore Catalog
+
+To use BigQuery Metastore as the catalog, install the extra with `pip install "pyiceberg[bigquery]"` and set the catalog `type` to `bigquery`:
+
+```yaml
+legacy-current-snapshot-id: true
+
+catalog:
+  default:
+    type: bigquery
+    gcp.bigquery.project-id: my-project
+    gcp.bigquery.location: US
+    warehouse: gs://my-bucket/warehouse  # Required to create namespaces
+```
+
+BigQuery requires `current-snapshot-id` to be present in the table metadata, so the catalog refuses to start unless `legacy-current-snapshot-id` is enabled. See [Backward Compatibility](configuration.md#backward-compatibility) for how to set it.
+
+| Key                           | Example                            | Description                                                                                               |
+| ----------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| gcp.bigquery.project-id       | my-project                         | The Google Cloud project that holds the BigQuery datasets. Required                                       |
+| gcp.bigquery.location         | US                                 | The BigQuery location to use                                                                              |
+| gcp.bigquery.credential-file  | /path/to/service-account.json      | Path to a service account key file                                                                        |
+| gcp.bigquery.credentials-info | '{"type": "service_account", ...}' | The contents of a service account key, as a JSON string. Quote it in YAML so it isn't parsed as a mapping |
+
+<!-- markdown-link-check-disable-next-line -->
+Set at most one of `gcp.bigquery.credential-file` and `gcp.bigquery.credentials-info`. If neither is set, the client uses [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials). When a table is created without a location, it is placed under `{warehouse}/{namespace}/{table}`.
 
 ### Custom Catalog Implementations
 

@@ -25,7 +25,7 @@ from uuid import UUID
 from pydantic import Field, model_validator
 
 from pyiceberg.catalog.rest.response import ErrorResponseMessage
-from pyiceberg.expressions import BooleanExpression, SerializableBooleanExpression
+from pyiceberg.expressions import BooleanExpression
 from pyiceberg.manifest import FileFormat
 from pyiceberg.typedef import IcebergBaseModel, NullableList
 
@@ -74,7 +74,7 @@ class RESTContentFile(IcebergBaseModel):
     """Base model for data and delete files from REST API."""
 
     spec_id: int = Field(alias="spec-id")
-    partition: list[PrimitiveTypeValue] = Field(default_factory=list)
+    partition: list[PrimitiveTypeValue | None] = Field(default_factory=list)
     content: Literal["data", "position-deletes", "equality-deletes"]
     file_path: str = Field(alias="file-path")
     file_format: FileFormat = Field(alias="file-format")
@@ -190,7 +190,7 @@ class PlanTableScanRequest(IcebergBaseModel):
 
     snapshot_id: int | None = Field(alias="snapshot-id", default=None)
     select: list[str] | None = Field(default=None)
-    filter: SerializableBooleanExpression | None = Field(default=None)
+    filter: BooleanExpression | None = Field(default=None)
     case_sensitive: bool = Field(alias="case-sensitive", default=True)
     use_snapshot_schema: bool = Field(alias="use-snapshot-schema", default=False)
     start_snapshot_id: int | None = Field(alias="start-snapshot-id", default=None)

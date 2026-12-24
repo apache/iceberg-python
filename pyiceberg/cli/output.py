@@ -162,11 +162,10 @@ class ConsoleOutput(Output):
     def files(self, table: Table, history: bool) -> None:
         if history:
             snapshots = table.metadata.snapshots
+        elif snapshot := table.current_snapshot():
+            snapshots = [snapshot]
         else:
-            if snapshot := table.current_snapshot():
-                snapshots = [snapshot]
-            else:
-                snapshots = []
+            snapshots = []
 
         snapshot_tree = Tree(f"Snapshots: {'.'.join(table.name())}")
         io = table.io
@@ -208,14 +207,14 @@ class ConsoleOutput(Output):
     def version(self, version: str) -> None:
         self._console().print(version)
 
-    def describe_refs(self, ref_details: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
+    def describe_refs(self, refs: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
         refs_table = RichTable(title="Snapshot Refs")
         refs_table.add_column("Ref")
         refs_table.add_column("Type")
         refs_table.add_column("Max ref age ms")
         refs_table.add_column("Min snapshots to keep")
         refs_table.add_column("Max snapshot age ms")
-        for name, type, ref_detail in ref_details:
+        for name, type, ref_detail in refs:
             refs_table.add_row(
                 name, type, ref_detail["max_ref_age_ms"], ref_detail["min_snapshots_to_keep"], ref_detail["max_snapshot_age_ms"]
             )
@@ -266,7 +265,33 @@ class JsonOutput(Output):
         print(schema.model_dump_json())
 
     def files(self, table: Table, history: bool) -> None:
-        pass
+        if history:
+            snapshots = table.metadata.snapshots
+        else:
+            snapshots = [current_snapshot] if (current_snapshot := table.current_snapshot()) else []
+
+        io = table.io
+        encryption_manager = table.encryption_manager
+        self._out(
+            [
+                {
+                    "snapshot_id": snapshot.snapshot_id,
+                    "schema_id": snapshot.schema_id,
+                    "manifest_list": snapshot.manifest_list,
+                    "manifests": [
+                        {
+                            "manifest_path": manifest.manifest_path,
+                            "data_files": [
+                                manifest_entry.data_file.file_path
+                                for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False)
+                            ],
+                        }
+                        for manifest in snapshot.manifests(io, encryption_manager)
+                    ],
+                }
+                for snapshot in snapshots
+            ]
+        )
 
     def spec(self, spec: PartitionSpec) -> None:
         print(spec.model_dump_json())

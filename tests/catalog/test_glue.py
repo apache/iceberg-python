@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import boto3
@@ -23,7 +24,10 @@ import pytest
 from botocore.credentials import AssumeRoleCredentialFetcher
 from moto import mock_aws
 
-from pyiceberg.catalog import _get_aws_session_with_assumed_role
+if TYPE_CHECKING:
+    from mypy_boto3_glue.client import GlueClient
+
+from pyiceberg.catalog import _get_aws_session_with_assumed_role, load_catalog
 from pyiceberg.catalog.glue import GLUE_CONNECTION_S3_TABLES, GlueCatalog
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
@@ -62,7 +66,7 @@ def _patch_moto_for_s3tables(monkeypatch: pytest.MonkeyPatch) -> None:
     # Patch 1: Make GetDatabase return FederatedDatabase from the stored input.
     _original_db_as_dict = FakeDatabase.as_dict
 
-    def _db_as_dict_with_federated(self):  # type: ignore
+    def _db_as_dict_with_federated(self: FakeDatabase) -> dict[str, Any]:
         result = _original_db_as_dict(self)
         if federated := self.input.get("FederatedDatabase"):
             result["FederatedDatabase"] = federated
@@ -75,7 +79,14 @@ def _patch_moto_for_s3tables(monkeypatch: pytest.MonkeyPatch) -> None:
     # warehouse location.
     _original_table_init = FakeTable.__init__
 
-    def _table_init_with_location(self, database_name, table_name, table_input, *args, **kwargs):  # type: ignore
+    def _table_init_with_location(
+        self: FakeTable,
+        database_name: str,
+        table_name: str,
+        table_input: dict[str, Any],
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         if table_input.get("Parameters", {}).get("format") == "ICEBERG" and "StorageDescriptor" not in table_input:
             table_input = {
                 **table_input,
@@ -529,6 +540,29 @@ def test_rename_non_iceberg_table(
 
 
 @mock_aws
+def test_create_table_transaction_non_iceberg_table(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={
+            "Name": table_name,
+            "TableType": "EXTERNAL_TABLE",
+            "Parameters": {"table_type": "noniceberg"},
+        },
+    )
+    with pytest.raises(TableAlreadyExistsError):
+        test_catalog.create_table_transaction((database_name, table_name), table_schema_nested)
+
+
+@mock_aws
 def test_list_tables(
     _bucket_initialize: None,
     moto_endpoint_url: str,
@@ -863,14 +897,14 @@ def test_update_namespace_properties(
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
     assert _glue.get_database(Name=database_name)["Database"]["Description"] == "updated test description"
     test_catalog.drop_namespace(database_name)
 
@@ -884,7 +918,9 @@ def test_load_empty_namespace_properties(_bucket_initialize: None, moto_endpoint
 
 
 @mock_aws
-def test_load_default_namespace_properties(_glue, _bucket_initialize: None, moto_endpoint_url: str, database_name: str) -> None:  # type: ignore
+def test_load_default_namespace_properties(
+    _glue: "GlueClient", _bucket_initialize: None, moto_endpoint_url: str, database_name: str
+) -> None:
     # simulate creating database with default settings through AWS Glue Web Console
     _glue.create_database(DatabaseInput={"Name": database_name})
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url})
@@ -1321,6 +1357,69 @@ def test_commit_table_keeps_glue_column_comments(
 
 
 @mock_aws
+def test_commit_table_keeps_glue_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    catalog_name = "glue"
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog(
+        catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested)
+
+    glue_table = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    _glue.update_table(
+        DatabaseName=database_name,
+        TableInput={
+            "Name": table_name,
+            "TableType": glue_table["TableType"],
+            "Parameters": glue_table["Parameters"],
+            "StorageDescriptor": glue_table["StorageDescriptor"],
+            "Description": "description set in Glue",
+        },
+    )
+
+    table.transaction().set_properties(test_a="test_a").commit_transaction()
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    assert table_info.get("Description") == "description set in Glue"
+
+
+@mock_aws
+def test_commit_table_clears_removed_glue_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    catalog_name = "glue"
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog(
+        catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(
+        identifier=identifier, schema=table_schema_nested, properties={"Description": "description from properties"}
+    )
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    assert table_info.get("Description") == "description from properties"
+
+    table.transaction().remove_properties("Description").commit_transaction()
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
+    assert table_info.get("Description") is None
+
+
+@mock_aws
 def test_commit_table_properties_do_not_overwrite_reserved_parameters(
     _glue: boto3.client,
     _bucket_initialize: None,
@@ -1379,6 +1478,27 @@ def test_commit_append_table_snapshot_properties(
     assert test_catalog._parse_metadata_version(table.metadata_location) == 1
     assert summary is not None
     assert summary["snapshot_prop_a"] == "test_prop_a"
+
+
+@mock_aws
+def test_commit_table_without_get_database_permission(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier=identifier, schema=table_schema_simple)
+    df = pa.Table.from_pylist([{"foo": "foo_val", "bar": 1, "baz": False}], schema=schema_to_pyarrow(table_schema_simple))
+
+    # A writer that may call GetTable and UpdateTable, but not GetDatabase
+    access_denied = test_catalog.glue.exceptions.AccessDeniedException(
+        {"Error": {"Code": "AccessDeniedException", "Message": "Not authorized to perform: glue:GetDatabase"}}, "GetDatabase"
+    )
+    with mock.patch.object(test_catalog.glue, "get_database", side_effect=access_denied) as get_database:
+        test_catalog.load_table(identifier).append(df)
+
+    get_database.assert_not_called()
+    assert test_catalog.load_table(identifier).scan().to_arrow() == df
 
 
 @mock_aws
@@ -1506,6 +1626,30 @@ def test_register_table_with_given_location(
 
 
 @mock_aws
+def test_register_table_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_nested: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(
+        identifier=identifier, schema=table_schema_nested, properties={"comment": "test_description", "test_a": "test_a"}
+    )
+    test_catalog.drop_table(identifier)
+
+    test_catalog.register_table(identifier, table.metadata_location)
+
+    table_info = _glue.get_table(DatabaseName=database_name, Name=table_name)
+    assert table_info["Table"]["Description"] == "test_description"
+    assert "test_a" not in table_info["Table"]["Parameters"]
+
+
+@mock_aws
 def test_glue_endpoint_override(_bucket_initialize: None, moto_endpoint_url: str, database_name: str) -> None:
     catalog_name = "glue"
     test_endpoint = "https://test-endpoint"
@@ -1515,6 +1659,44 @@ def test_glue_endpoint_override(_bucket_initialize: None, moto_endpoint_url: str
         **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}", "glue.endpoint": test_endpoint},
     )
     assert test_catalog.glue.meta.endpoint_url == test_endpoint
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    "properties, total_max_attempts",
+    [
+        # Properties read from .pyiceberg.yaml or environment variables are strings
+        ({"glue.max-retries": "5"}, 6),
+        ({"glue.max-retries": "0"}, 1),
+        ({"glue.max-retries": 5}, 6),
+        ({}, 11),
+    ],
+)
+def test_glue_max_retries(properties: dict[str, Any], total_max_attempts: int) -> None:
+    test_catalog = GlueCatalog("glue", **{"glue.region": "us-east-1", **properties})
+    assert test_catalog.glue.meta.config.retries == {"mode": "standard", "total_max_attempts": total_max_attempts}
+
+
+@mock_aws
+def test_glue_max_retries_must_be_integer() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse table property glue\.max-retries to an integer: 4\.0"):
+        GlueCatalog("glue", **{"glue.region": "us-east-1", "glue.max-retries": "4.0"})
+
+
+@mock_aws
+def test_glue_max_retries_from_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyiceberg.utils.config import Config
+
+    monkeypatch.setenv("PYICEBERG_CATALOG__PRODUCTION__TYPE", "glue")
+    monkeypatch.setenv("PYICEBERG_CATALOG__PRODUCTION__GLUE__REGION", "us-east-1")
+    monkeypatch.setenv("PYICEBERG_CATALOG__PRODUCTION__GLUE__MAX_RETRIES", "5")
+    with mock.patch.object(Config, "_from_configuration_files", return_value=None):
+        config = Config()
+        _ = config.config
+    monkeypatch.setattr("pyiceberg.catalog.get_env_config", lambda: config)
+    test_catalog = load_catalog("production")
+    assert isinstance(test_catalog, GlueCatalog)
+    assert test_catalog.glue.meta.config.retries == {"mode": "standard", "total_max_attempts": 6}
 
 
 @mock_aws

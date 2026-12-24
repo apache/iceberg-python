@@ -18,7 +18,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 
 from pyiceberg.exceptions import ValidationException
-from pyiceberg.expressions import BooleanExpression
+from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.expressions.visitors import ROWS_CANNOT_MATCH, _InclusiveMetricsEvaluator
 from pyiceberg.manifest import (
     INITIAL_SEQUENCE_NUMBER,
@@ -200,10 +200,17 @@ def _validate_deleted_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
-    if any(conflicting_entries):
-        conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries}
-        raise ValidationException(f"Deleted data files were found matching the filter for snapshots {conflicting_snapshots}!")
+    conflicting_paths = sorted(
+        {
+            entry.data_file.file_path
+            for entry in _deleted_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
+        }
+    )
+    if conflicting_paths:
+        raise ValidationException(
+            "Found conflicting deleted files that can contain records matching "
+            f"{data_filter or AlwaysTrue()}: {conflicting_paths}"
+        )
 
 
 def _validate_data_files_exist(
@@ -342,10 +349,16 @@ def _validate_added_data_files(
         case_sensitive: Whether the data filter binds column names case-sensitively
 
     """
-    conflicting_entries = _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
-    if any(conflicting_entries):
-        conflicting_snapshots = {entry.snapshot_id for entry in conflicting_entries if entry.snapshot_id is not None}
-        raise ValidationException(f"Added data files were found matching the filter for snapshots {conflicting_snapshots}!")
+    conflicting_paths = sorted(
+        {
+            entry.data_file.file_path
+            for entry in _added_data_files(table, starting_snapshot, data_filter, None, parent_snapshot_id, case_sensitive)
+        }
+    )
+    if conflicting_paths:
+        raise ValidationException(
+            f"Found conflicting files that can contain records matching {data_filter or AlwaysTrue()}: {conflicting_paths}"
+        )
 
 
 def _validate_no_new_delete_files(
