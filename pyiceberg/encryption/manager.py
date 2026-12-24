@@ -29,7 +29,7 @@ from collections.abc import Iterable
 from pyiceberg.encryption.ciphers import AesGcmCipher, AesKeySize, SecureKey
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.kms import KeyManagementClient
-from pyiceberg.table.metadata import EncryptedKey, TableMetadata
+from pyiceberg.table.metadata import EncryptedKey, TableMetadata, TableMetadataV3
 from pyiceberg.utils.properties import property_as_int
 
 KEK_CREATED_AT_PROPERTY = "KEY_TIMESTAMP"
@@ -73,6 +73,9 @@ class EncryptionManager:
 
         if kms_client is None:
             raise ValueError(f"Table has {TableProperties.ENCRYPTION_KEY_ID} set but no key management client was provided")
+
+        if not isinstance(metadata, TableMetadataV3):
+            raise ValueError("Encryption keys are only supported in format version 3")
 
         return cls(kms_client, table_key_id, metadata.encryption_keys, _data_key_size(metadata))
 

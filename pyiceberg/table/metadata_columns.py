@@ -64,11 +64,14 @@ def split_selected_fields(
     schema_names: list[str] = []
     metadata_fields: list[NestedField] = []
     for name in selected_fields:
-        if name != "*" and not _has_field(schema, name, case_sensitive):
-            if (field := _find_metadata_column(name, case_sensitive)) is not None:
-                if field not in metadata_fields:
-                    metadata_fields.append(field)
-                continue
+        if (
+            name != "*"
+            and not _has_field(schema, name, case_sensitive)
+            and (field := _find_metadata_column(name, case_sensitive)) is not None
+        ):
+            if field not in metadata_fields:
+                metadata_fields.append(field)
+            continue
         schema_names.append(name)
     return tuple(schema_names), tuple(metadata_fields)
 

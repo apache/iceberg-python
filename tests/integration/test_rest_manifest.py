@@ -39,26 +39,25 @@ from pyiceberg.utils.lazydict import LazyDict
 def todict(obj: Any, spec_keys: list[str]) -> Any:
     if type(obj) is Record:
         return {key: obj[pos] for key, pos in zip(spec_keys, range(len(obj)), strict=True)}
-    if isinstance(obj, dict) or isinstance(obj, LazyDict):
+    if isinstance(obj, (dict, LazyDict)):
         data = []
         for k, v in obj.items():
             data.append({"key": k, "value": v})
         return data
-    elif isinstance(obj, Enum):
+    if isinstance(obj, Enum):
         return obj.value
-    elif hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
+    if hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
         return [todict(v, spec_keys) for v in obj]
-    elif hasattr(obj, "__dict__"):
+    if hasattr(obj, "__dict__"):
         return {
             key: todict(value, spec_keys)
             for key, value in inspect.getmembers(obj)
             if not callable(value) and not key.startswith("_")
         }
-    else:
-        return obj
+    return obj
 
 
-@pytest.fixture()
+@pytest.fixture
 def catalog() -> Catalog:
     return load_catalog(
         "local",
@@ -72,7 +71,7 @@ def catalog() -> Catalog:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def table_test_all_types(catalog: Catalog) -> Table:
     return catalog.load_table("default.test_all_types")
 

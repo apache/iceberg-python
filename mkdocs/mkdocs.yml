@@ -19,6 +19,7 @@ site_name: PyIceberg
 site_url: https://py.iceberg.apache.org/
 repo_url: "https://github.com/apache/iceberg-python"
 repo_name: "apache/iceberg-python"
+exclude_docs: SUMMARY.md
 
 plugins:
   - gen-files:

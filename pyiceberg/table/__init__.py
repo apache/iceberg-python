@@ -24,12 +24,12 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -63,7 +63,12 @@ from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.maintenance import MaintenanceTable
-from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
+from pyiceberg.table.metadata import (
+    INITIAL_SEQUENCE_NUMBER,
+    TableMetadata,
+    TableMetadataV2,
+    TableMetadataV3,
+)
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
@@ -181,6 +186,12 @@ class TableProperties:
     PARQUET_BLOOM_FILTER_MAX_BYTES_DEFAULT = 1024 * 1024
 
     PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX = "write.parquet.bloom-filter-enabled.column"
+    PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX = "write.parquet.bloom-filter-fpp.column"
+    PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX = "write.parquet.bloom-filter-ndv.column"
+    PARQUET_COLUMN_STATS_ENABLED_PREFIX = "write.parquet.stats-enabled.column"
+    PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX = "write.parquet.compression-codec.column"
+    PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX = "write.parquet.compression-level.column"
+    PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX = "write.parquet.dict-encoding-enabled.column"
 
     WRITE_TARGET_FILE_SIZE_BYTES = "write.target-file-size-bytes"
     WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT = 512 * 1024 * 1024  # 512 MB
@@ -188,10 +199,27 @@ class TableProperties:
     WRITE_AVRO_COMPRESSION = "write.avro.compression-codec"
     WRITE_AVRO_COMPRESSION_DEFAULT = "gzip"
 
+    MANIFEST_COMPRESSION = "write.manifest.compression-codec"
+    MANIFEST_COMPRESSION_DEFAULT = "gzip"
+
     DEFAULT_WRITE_METRICS_MODE = "write.metadata.metrics.default"
     DEFAULT_WRITE_METRICS_MODE_DEFAULT = "truncate(16)"
 
     METRICS_MODE_COLUMN_CONF_PREFIX = "write.metadata.metrics.column"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS = "write.metadata.metrics.max-inferred-column-defaults"
+    METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT = 100
+
+    # Prefixes of the properties keyed by column name, renamed or removed when the column is renamed or dropped
+    COLUMN_PROPERTY_PREFIXES = (
+        METRICS_MODE_COLUMN_CONF_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_FPP_PREFIX,
+        PARQUET_BLOOM_FILTER_COLUMN_NDV_PREFIX,
+        PARQUET_COLUMN_STATS_ENABLED_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_CODEC_PREFIX,
+        PARQUET_COLUMN_COMPRESSION_LEVEL_PREFIX,
+        PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX,
+    )
 
     WRITE_PARTITION_SUMMARY_LIMIT = "write.summary.partition-limit"
     WRITE_PARTITION_SUMMARY_LIMIT_DEFAULT = 0
@@ -240,6 +268,9 @@ class TableProperties:
 
     METADATA_DELETE_AFTER_COMMIT_ENABLED = "write.metadata.delete-after-commit.enabled"
     METADATA_DELETE_AFTER_COMMIT_ENABLED_DEFAULT = False
+
+    GC_ENABLED = "gc.enabled"
+    GC_ENABLED_DEFAULT = True
 
     MAX_SNAPSHOT_AGE_MS = "history.expire.max-snapshot-age-ms"
     MAX_SNAPSHOT_AGE_MS_DEFAULT = 5 * 24 * 60 * 60 * 1000  # 5 days
@@ -290,7 +321,7 @@ class Transaction:
             return self._table.metadata
         return update_table_metadata(self._table.metadata, self._updates)
 
-    def __enter__(self) -> Transaction:
+    def __enter__(self) -> Self:
         """Start a transaction to update the table."""
         return self
 
@@ -327,7 +358,7 @@ class Transaction:
         existing_requirements = {_requirement_key(requirement) for requirement in self._requirements}
         for new_requirement in requirements:
             if _requirement_key(new_requirement) not in existing_requirements:
-                self._requirements = self._requirements + (new_requirement,)
+                self._requirements = (*self._requirements, new_requirement)
 
         return self
 
@@ -552,7 +583,9 @@ class Transaction:
             format_version=self.table_metadata.format_version,
         )
 
-        return arrow_data.read_all() if read_into_memory else arrow_data
+        if read_into_memory and isinstance(arrow_data, pa.RecordBatchReader):
+            return arrow_data.read_all()
+        return arrow_data
 
     def append(
         self,
@@ -820,8 +853,6 @@ class Transaction:
             case_sensitive: A bool determine if the provided `delete_filter` is case-sensitive
             branch: Branch Reference to run the delete operation
         """
-        from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
-
         if (
             self.table_metadata.properties.get(TableProperties.DELETE_MODE, TableProperties.DELETE_MODE_DEFAULT)
             == TableProperties.DELETE_MODE_MERGE_ON_READ
@@ -838,6 +869,8 @@ class Transaction:
 
         # Check if there are any files that require an actual rewrite of a data file
         if delete_snapshot.rewrites_needed is True:
+            from pyiceberg.io.pyarrow import ArrowScan, _dataframe_to_data_files, _expression_to_complementary_pyarrow
+
             bound_delete_filter = bind(self.table_metadata.schema(), delete_filter, case_sensitive)
             preserve_row_filter = _expression_to_complementary_pyarrow(bound_delete_filter, self.table_metadata.schema())
 
@@ -956,7 +989,8 @@ class Transaction:
             An UpsertResult class (contains details of rows updated and inserted)
         """
         try:
-            import pyarrow as pa  # noqa: F401
+            import pyarrow as pa
+            import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
@@ -974,6 +1008,13 @@ class Transaction:
 
         if len(join_cols) == 0:
             raise ValueError("Join columns could not be found, please set identifier-field-ids or pass in explicitly.")
+
+        if not case_sensitive:
+            # The join columns select columns of the dataframe, which carry the names of the table schema
+            schema = self.table_metadata.schema()
+            join_cols = [
+                schema.find_column_name(schema.find_field(col, case_sensitive=False).field_id) or col for col in join_cols
+            ]
 
         if not when_matched_update_all and not when_not_matched_insert_all:
             raise ValueError("no upsert options selected...exiting")
@@ -1035,7 +1076,8 @@ class Transaction:
                 expr_match_arrow = expression_to_pyarrow(expr_match_bound)
 
                 # Filter rows per batch.
-                rows_to_insert = rows_to_insert.filter(~expr_match_arrow)
+                # a null match result means no match
+                rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1057,8 +1099,8 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_referenced_data_files(self, file_paths: list[str], branch: str | None = MAIN_BRANCH) -> list[str]:
-        """Return file_paths already referenced by data files in the current snapshot."""
+    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
+        """Return the live data files in a branch whose paths are in `file_paths`."""
         snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
@@ -1077,7 +1119,7 @@ class Transaction:
                 [(io, manifest, path_filter, lambda _: True) for manifest in data_manifests],
             )
         )
-        return [entry.data_file.file_path for entry in entries]
+        return [entry.data_file for entry in entries]
 
     def add_files(
         self,
@@ -1096,25 +1138,27 @@ class Transaction:
             FileNotFoundError: If the file does not exist.
             ValueError: Raises a ValueError given file_paths contains duplicate files
             ValueError: Raises a ValueError given file_paths already referenced by table
+            ValueError: Raises a ValueError given a file whose columns cannot be resolved unambiguously or are incompatible
+                with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("File paths must be unique")
 
         if check_duplicate_files:
-            referenced_files = self._find_referenced_data_files(file_paths, branch)
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
         if self.table_metadata.name_mapping() is None:
             self.set_properties(
-                **{TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
+                {TableProperties.DEFAULT_NAME_MAPPING: self.table_metadata.schema().name_mapping.model_dump_json()}
             )
         with self._append_snapshot_producer(snapshot_properties, branch=branch) as append_files:
             if check_duplicate_files:
 
                 def validate_duplicate_files() -> None:
-                    referenced_files = self._find_referenced_data_files(file_paths, branch)
+                    referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
                     if referenced_files:
                         raise ValidationException(
                             f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}"
@@ -1126,6 +1170,41 @@ class Transaction:
             )
             for data_file in data_files:
                 append_files.append_data_file(data_file)
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Remove data files from the table transaction.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        if not file_paths:
+            return
+
+        if len(file_paths) != len(set(file_paths)):
+            raise ValueError("File paths must be unique")
+
+        if branch is not None and branch not in self.table_metadata.refs:
+            raise ValueError(f"Branch does not exist: {branch}")
+
+        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
+
+        missing = set(file_paths) - data_files.keys()
+        if missing:
+            raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
+
+        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(set(data_files.values())):
+            pass
 
     def update_spec(self) -> UpdateSpec:
         """Create a new UpdateSpec to update the partitioning of the table.
@@ -1169,28 +1248,26 @@ class Transaction:
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
-                    properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT
-                ),
+                property_as_int(properties, TableProperties.COMMIT_NUM_RETRIES, TableProperties.COMMIT_NUM_RETRIES_DEFAULT),
             )
             # All retry properties are clamped to non-negative values: a negative wait
             # would raise ValueError from time.sleep mid-retry and mask the original
             # CommitFailedException.
             min_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MIN_RETRY_WAIT_MS, TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             max_wait_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_MAX_RETRY_WAIT_MS, TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT
                 ),
             )
             total_timeout_ms: int = max(
                 0,
-                property_as_int(  # type: ignore  # The default is set with non-None value.
+                property_as_int(
                     properties, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS, TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT
                 ),
             )
@@ -1435,6 +1512,7 @@ class Table:
     config: dict[str, str]
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
+    _referenced_by: tuple[Identifier, ...] | None
 
     def __init__(
         self,
@@ -1446,6 +1524,7 @@ class Table:
         config: dict[str, str] = EMPTY_DICT,
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
+        referenced_by: Sequence[Identifier] | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1455,6 +1534,7 @@ class Table:
         self.config = config
         self._kms_client = kms_client
         self.labels = labels if labels is not None else Labels()
+        self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
 
     @property
@@ -1507,7 +1587,12 @@ class Table:
         Returns:
             An updated instance of the same Iceberg table
         """
-        fresh = self.catalog.load_table(self._identifier)
+        from pyiceberg.catalog.rest import RestCatalog
+
+        if self._referenced_by and isinstance(self.catalog, RestCatalog):
+            fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
+        else:
+            fresh = self.catalog.load_table(self._identifier)
         self._check_uuid(self.metadata, fresh.metadata)
         self.metadata = fresh.metadata
         self.io = fresh.io
@@ -1683,7 +1768,9 @@ class Table:
 
     @property
     def last_sequence_number(self) -> int:
-        return self.metadata.last_sequence_number
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+            return self.metadata.last_sequence_number
+        return INITIAL_SEQUENCE_NUMBER
 
     def current_snapshot(self) -> Snapshot | None:
         """Get the current snapshot for this table, or None if there is no current snapshot."""
@@ -1971,6 +2058,7 @@ class Table:
 
         Raises:
             FileNotFoundError: If the file does not exist.
+            ValueError: If the columns of a file cannot be resolved unambiguously or are incompatible with the table schema.
         """
         with self.transaction() as tx:
             tx.add_files(
@@ -1979,6 +2067,26 @@ class Table:
                 check_duplicate_files=check_duplicate_files,
                 branch=branch,
             )
+
+    def delete_files(
+        self,
+        file_paths: list[str],
+        snapshot_properties: dict[str, str] = EMPTY_DICT,
+        branch: str | None = MAIN_BRANCH,
+    ) -> None:
+        """Shorthand API for removing data files from the table.
+
+        Args:
+            file_paths: The full paths of the data files to remove.
+            snapshot_properties: Custom properties to be added to the snapshot summary.
+            branch: Branch Reference to run the delete operation.
+
+        Raises:
+            ValueError: If a path is duplicated.
+            ValidationException: If a path is not referenced by the table.
+        """
+        with self.transaction() as tx:
+            tx.delete_files(file_paths=file_paths, snapshot_properties=snapshot_properties, branch=branch)
 
     def update_spec(self, case_sensitive: bool = True) -> UpdateSpec:
         return UpdateSpec(Transaction(self, autocommit=True), case_sensitive=case_sensitive)
@@ -2014,7 +2122,7 @@ class Table:
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Table class."""
         return (
             self.name() == other.name() and self.metadata == other.metadata and self.metadata_location == other.metadata_location
@@ -2029,8 +2137,7 @@ class Table:
         partition_str = f"partition by: [{', '.join(field.name for field in self.spec().fields if self.spec())}]"
         sort_order_str = f"sort order: [{', '.join(str(field) for field in self.sort_order().fields if self.sort_order())}]"
         snapshot_str = f"snapshot: {str(self.current_snapshot()) if self.current_snapshot() else 'null'}"
-        result_str = f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
-        return result_str
+        return f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
 
     def to_daft(self) -> daft.DataFrame:
         """Read a Daft DataFrame lazily from this Iceberg table.
@@ -2083,18 +2190,23 @@ class StaticTable(Table):
         file = io.new_input(version_hint_location)
 
         with file.open() as stream:
-            content = stream.read().decode("utf-8")
+            # Like Java's HadoopTableOperations, only the first line counts, so a trailing newline is fine
+            lines = stream.read().decode("utf-8").splitlines()
 
-        if content.endswith(".metadata.json"):
+        content = lines[0] if lines else ""
+        if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
-        elif content.isnumeric():
-            return f"{metadata_dir}/v{content}.metadata.json"
-        else:
-            return f"{metadata_dir}/{content}.metadata.json"
+        if content.isnumeric():
+            # Like Java's HadoopTableOperations, the version's file may be gzip compressed, possibly with the legacy name
+            candidates = [
+                f"{metadata_dir}/v{content}{suffix}" for suffix in (".metadata.json", ".gz.metadata.json", ".metadata.json.gz")
+            ]
+            return next((candidate for candidate in candidates if io.new_input(candidate).exists()), candidates[0])
+        return f"{metadata_dir}/{content}.metadata.json"
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
-        if not metadata_location.endswith(".metadata.json"):
+        if not metadata_location.endswith((".metadata.json", ".metadata.json.gz")):
             metadata_location = StaticTable._metadata_location_from_version_hint(metadata_location, properties)
 
         io = load_file_io(properties=properties, location=metadata_location)
@@ -2162,9 +2274,6 @@ def _parse_row_filter(expr: str | BooleanExpression) -> BooleanExpression:
     return parser.parse(expr) if isinstance(expr, str) else expr
 
 
-A = TypeVar("A", bound="BaseScan", covariant=True)
-
-
 class BaseScan(ABC):
     """A base class for all table scans."""
 
@@ -2194,6 +2303,8 @@ class BaseScan(ABC):
         self.selected_fields = selected_fields
         self.case_sensitive = case_sensitive
         self.options = options
+        if limit is not None and limit < 0:
+            raise ValueError(f"Limit must be non-negative, got: {limit}")
         self.limit = limit
         self.encryption_manager = encryption_manager
 
@@ -2203,7 +2314,7 @@ class BaseScan(ABC):
     @abstractmethod
     def to_arrow(self) -> pa.Table: ...
 
-    def update(self: A, **overrides: Any) -> A:
+    def update(self, **overrides: Any) -> Self:
         """Create a copy of this table scan with updated fields."""
         from inspect import signature
 
@@ -2214,15 +2325,23 @@ class BaseScan(ABC):
 
         return type(self)(**{**kwargs, **overrides})
 
-    def select(self: A, *field_names: str) -> A:
+    def select(self, *field_names: str) -> Self:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        return self.update(selected_fields=tuple(set(self.selected_fields).intersection(set(field_names))))
+        if "*" in field_names:
+            # "*" keeps the current selection under the narrowing semantics of chained select
+            return self.update(selected_fields=self.selected_fields)
 
-    def filter(self: A, expr: str | BooleanExpression) -> A:
+        def key(name: str) -> str:
+            return name if self.case_sensitive else name.lower()
+
+        requested = {key(name) for name in field_names}
+        return self.update(selected_fields=tuple(name for name in dict.fromkeys(self.selected_fields) if key(name) in requested))
+
+    def filter(self, expr: str | BooleanExpression) -> Self:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))
 
-    def with_case_sensitive(self: A, case_sensitive: bool = True) -> A:
+    def with_case_sensitive(self, case_sensitive: bool = True) -> Self:
         return self.update(case_sensitive=case_sensitive)
 
     def to_pandas(self, **kwargs: Any) -> pd.DataFrame:
@@ -2269,9 +2388,6 @@ class BaseScan(ABC):
             result = result.to_frame()
 
         return result
-
-
-S = TypeVar("S", bound="TableScan", covariant=True)
 
 
 class TableScan(BaseScan):
@@ -2334,7 +2450,7 @@ class TableScan(BaseScan):
 
         return project_schema(current_schema, self.selected_fields, self.case_sensitive, self.table_metadata.format_version)
 
-    def use_ref(self: S, name: str) -> S:
+    def use_ref(self, name: str) -> Self:
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
@@ -2537,7 +2653,7 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
                     field.with_type(first_batch.schema.field(field.name).type) if field.name in dict_col_set else field
                     for field in target_schema
                 ],
-                metadata=target_schema.metadata,
+                metadata=cast(dict[bytes | str, bytes | str] | None, target_schema.metadata),
             )
 
     return pa.RecordBatchReader.from_batches(target_schema, batches).cast(target_schema)
@@ -2588,11 +2704,15 @@ class DataScan(TableScan):
 
         # Metadata columns are not in the table schema, so the server cannot resolve them
         schema_fields, _ = split_selected_fields(self.table_metadata.schema(), self.selected_fields, self.case_sensitive)
+        has_row_filter = self.row_filter != ALWAYS_TRUE
         request = PlanTableScanRequest(
             snapshot_id=self.snapshot_id,
             select=list(schema_fields) if schema_fields != ("*",) else None,
-            filter=self.row_filter if self.row_filter != ALWAYS_TRUE else None,
+            filter=self.row_filter if has_row_filter else None,
             case_sensitive=self.case_sensitive,
+            # A server may plan only enough files to hold the limit. A row filter can remove rows from those
+            # files, so send the limit only when the scan has no row filter.
+            min_rows_requested=self.limit if not has_row_filter else None,
         )
 
         result = self.catalog._plan_scan_result(self.table_identifier, request)
@@ -2677,14 +2797,15 @@ class DataScan(TableScan):
         return reader.__arrow_c_stream__(requested_schema)
 
     def count(self) -> int:
-        from pyiceberg.io.pyarrow import ArrowScan
-
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
         # every task is a FileScanTask
         tasks = self.plan_files()
 
         for task in tasks:
+            if self.limit is not None and res >= self.limit:
+                break
+
             # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
             # partition value and task.delete_files represents that positional delete haven't been merged yet
             # hence those files have to read as a pyarrow table applying the filter and deletes
@@ -2692,19 +2813,19 @@ class DataScan(TableScan):
                 # Every File has a metadata stat that stores the file record count
                 res += task.file.record_count
             else:
+                from pyiceberg.io.pyarrow import ArrowScan
+
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
                     projected_schema=self.projection(),
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
+                    limit=None if self.limit is None else self.limit - res,
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
-        return res
-
-
-IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)
+        return res if self.limit is None else min(res, self.limit)
 
 
 class IncrementalAppendScan(BaseScan):
@@ -2771,15 +2892,15 @@ class IncrementalAppendScan(BaseScan):
         self.from_snapshot_inclusive = from_snapshot_inclusive
         self.to_snapshot_id = to_snapshot_id
 
-    def from_snapshot_id_exclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_exclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (exclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=False)
 
-    def from_snapshot_id_inclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_inclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (inclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=True)
 
-    def to_snapshot_id_inclusive(self: IAS, to_snapshot_id: int) -> IAS:
+    def to_snapshot_id_inclusive(self, to_snapshot_id: int) -> Self:
         """Return a copy of this scan that ends (inclusively) at the given snapshot ID."""
         return self.update(to_snapshot_id=to_snapshot_id)
 

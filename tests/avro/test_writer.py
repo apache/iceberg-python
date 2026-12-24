@@ -64,6 +64,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
+from pyiceberg.utils.lazydict import LazyDict
 
 
 def zigzag_encode(datum: int) -> bytes:
@@ -180,6 +181,48 @@ def test_write_struct_with_dict() -> None:
             zigzag_encode(2),
             zigzag_encode(3),
             zigzag_encode(4),
+            b"\x00",
+        ]
+    )
+
+
+def test_write_struct_with_int_bytes_and_empty_maps() -> None:
+    schema = StructType(
+        NestedField(1, "counts", MapType(2, IntegerType(), 3, LongType()), required=True),
+        NestedField(4, "bounds", MapType(5, IntegerType(), 6, BinaryType()), required=True),
+        NestedField(7, "empty_counts", MapType(8, IntegerType(), 9, LongType()), required=True),
+        NestedField(10, "empty_bounds", MapType(11, IntegerType(), 12, BinaryType()), required=True),
+        NestedField(13, "labels", MapType(14, StringType(), 15, StringType()), required=True),
+    )
+    lazy_counts: LazyDict[int, int] = LazyDict([(1, 100, 2, 200)])
+    bounds = {1: b"\x01\x02", 2: b""}
+    labels = {"k": "v"}
+
+    output = io.BytesIO()
+    construct_writer(schema).write(BinaryEncoder(output), Record(lazy_counts, bounds, {}, {}, labels))
+
+    assert output.getvalue() == b"".join(
+        [
+            zigzag_encode(2),
+            zigzag_encode(1),
+            zigzag_encode(100),
+            zigzag_encode(2),
+            zigzag_encode(200),
+            b"\x00",
+            zigzag_encode(2),
+            zigzag_encode(1),
+            zigzag_encode(2),
+            b"\x01\x02",
+            zigzag_encode(2),
+            zigzag_encode(0),
+            b"\x00",
+            b"\x00",
+            b"\x00",
+            zigzag_encode(1),
+            zigzag_encode(1),
+            b"k",
+            zigzag_encode(1),
+            b"v",
             b"\x00",
         ]
     )
