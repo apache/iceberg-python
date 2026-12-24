@@ -25,6 +25,7 @@ from typing import assert_type
 
 import pytest
 
+import pyiceberg.expressions.parser as parser
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -1491,6 +1492,42 @@ def test_deepcopy_equal_to() -> None:
     copied = copy.deepcopy(expr)
     assert copied == expr
     assert copied is not expr
+
+
+def test_deepcopy_in() -> None:
+    expr = In("x", [1, 2, 3])
+    copied = copy.deepcopy(expr)
+    assert copied == expr
+    assert copied is not expr
+    assert expr.model_copy(deep=True) == expr
+
+
+def test_deepcopy_not_in() -> None:
+    expr = NotIn("x", ["a", "b"])
+    copied = copy.deepcopy(expr)
+    assert copied == expr
+    assert copied is not expr
+    assert expr.model_copy(deep=True) == expr
+
+
+def test_deepcopy_nested_in_and_not_in() -> None:
+    for expr in (
+        And(In("a", [1, 2]), EqualTo("b", 3)),
+        Or(EqualTo("a", 1), NotIn("b", [2, 3])),
+        Not(In("a", [1, 2])),
+        parser.parse("a in (1, 2) and b not in ('x', 'y')"),
+    ):
+        copied = copy.deepcopy(expr)
+        assert copied == expr
+        assert copied is not expr
+
+
+def test_deepcopy_config_holding_in() -> None:
+    # #3297: Ray deep-copies a config object that holds PyIceberg filters
+    config = {"datasets": [{"row_filter": In("x", [1, 2])}]}
+    copied = copy.deepcopy(config)
+    assert copied == config
+    assert copied["datasets"][0]["row_filter"] is not config["datasets"][0]["row_filter"]
 
 
 def test_deepcopy_always_true() -> None:
