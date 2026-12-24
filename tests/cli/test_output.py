@@ -126,7 +126,10 @@ def test_describe_refs_does_not_truncate_long_values(capsys: pytest.CaptureFixtu
     assert "…" not in output
 
     # Long values are folded over multiple lines, join the lines of each column again
-    rows = [line.split("│")[1:-1] for line in output.splitlines() if line.startswith("│")]
+    lines = output.splitlines()
+    # Skip the header, its separator is drawn differently on legacy Windows terminals
+    header_end = next(i for i, line in enumerate(lines) if line.startswith(("┡", "├")))
+    rows = [line.split("│")[1:-1] for line in lines[header_end + 1 :] if line.startswith("│")]
     columns = ["".join(cell.strip() for cell in column) for column in zip(*rows, strict=True)]
     assert columns == [ref_name, "branch", max_ref_age_ms, "1", "432000000"]
 

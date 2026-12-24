@@ -206,11 +206,8 @@ class ConsoleOutput(Output):
 
     def describe_refs(self, refs: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
         refs_table = RichTable(title="Snapshot Refs")
-        refs_table.add_column("Ref", overflow="fold")
-        refs_table.add_column("Type", overflow="fold")
-        refs_table.add_column("Max ref age ms", overflow="fold")
-        refs_table.add_column("Min snapshots to keep", overflow="fold")
-        refs_table.add_column("Max snapshot age ms", overflow="fold")
+        for header in ("Ref", "Type", "Max ref age ms", "Min snapshots to keep", "Max snapshot age ms"):
+            refs_table.add_column(header, overflow="fold")
         for name, type, ref_detail in refs:
             refs_table.add_row(
                 name, type, ref_detail["max_ref_age_ms"], ref_detail["min_snapshots_to_keep"], ref_detail["max_snapshot_age_ms"]
