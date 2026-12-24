@@ -1338,6 +1338,7 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
         raise ValueError(f"Delete file format not supported: {data_file.file_format}")
 
     unique_paths = table.column("file_path").unique()
+    # Spark writes one delete file per data file by default (write.delete.granularity=file), skip the group-by
     if len(unique_paths) == 1:
         return {unique_paths[0].as_py(): table.column("pos")}
 

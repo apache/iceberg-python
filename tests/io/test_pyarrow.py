@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -2737,7 +2738,8 @@ def deletes_file(tmp_path: str, request: pytest.FixtureRequest) -> str:
         example_task = request.getfixturevalue("example_task")
         import pyarrow.parquet as pq
 
-        write_func = pq.write_table
+        # one row per row group, so the file path column is read in several chunks
+        write_func = partial(pq.write_table, row_group_size=1)
         file_ext = "parquet"
     else:  # orc
         example_task = request.getfixturevalue("example_task_orc")
@@ -2772,8 +2774,7 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
-@pytest.mark.parametrize("file_format", [FileFormat.PARQUET, FileFormat.ORC])
-def test_read_deletes_groups_positions_by_file_path(tmp_path: Path, file_format: FileFormat) -> None:
+def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
     positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
     table = pa.table(
         {
@@ -2781,31 +2782,14 @@ def test_read_deletes_groups_positions_by_file_path(tmp_path: Path, file_format:
             "pos": [position for positions in positions_per_file.values() for position in positions],
         }
     )
-    delete_file_path = tmp_path / ("deletes.parquet" if file_format == FileFormat.PARQUET else "deletes.orc")
-    if file_format == FileFormat.PARQUET:
-        pq.write_table(table, delete_file_path, row_group_size=3)
-    else:
-        orc.write_table(table, delete_file_path)
+    pq.write_table(table, tmp_path / "deletes.parquet", row_group_size=3)
+    orc.write_table(table, tmp_path / "deletes.orc")
 
-    deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=str(delete_file_path), file_format=file_format))
+    for file_format in [FileFormat.PARQUET, FileFormat.ORC]:
+        delete_file_path = str(tmp_path / f"deletes.{file_format.value.lower()}")
+        deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=delete_file_path, file_format=file_format))
 
-    assert deletes == {path: pa.chunked_array([positions]) for path, positions in positions_per_file.items()}
-
-
-@pytest.mark.parametrize("file_format", [FileFormat.PARQUET, FileFormat.ORC])
-def test_read_deletes_single_file_path(tmp_path: Path, file_format: FileFormat) -> None:
-    file_path = "s3://bucket/data/file.parquet"
-    positions = list(range(10))
-    table = pa.table({"file_path": [file_path] * len(positions), "pos": positions})
-    delete_file_path = tmp_path / ("deletes.parquet" if file_format == FileFormat.PARQUET else "deletes.orc")
-    if file_format == FileFormat.PARQUET:
-        pq.write_table(table, delete_file_path, row_group_size=3)
-    else:
-        orc.write_table(table, delete_file_path)
-
-    deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=str(delete_file_path), file_format=file_format))
-
-    assert deletes == {file_path: pa.chunked_array([positions])}
+        assert deletes == {path: pa.chunked_array([positions]) for path, positions in positions_per_file.items()}
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
