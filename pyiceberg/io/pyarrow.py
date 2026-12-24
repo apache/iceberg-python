@@ -2932,7 +2932,6 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
 
     def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
         struct_result()
-        return
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], None]]) -> None:
         for field in struct.fields:
@@ -2944,17 +2943,14 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             if not self._should_continue():
                 break
             field_result()
-        return
 
     def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
         field_result()
-        return
 
     def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
             self.field_ids.add(list_type.element_id)
         element_result()
-        return
 
     def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
@@ -2963,7 +2959,6 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             self.field_ids.add(map_type.value_id)
         key_result()
         value_result()
-        return
 
     def primitive(self, primitive: PrimitiveType) -> None:
         return None
