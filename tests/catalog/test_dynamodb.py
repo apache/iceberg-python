@@ -36,6 +36,7 @@ from pyiceberg.catalog.dynamodb import (
     _add_property_prefix,
 )
 from pyiceberg.exceptions import (
+    GenericDynamoDbError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIcebergTableError,
@@ -470,6 +471,17 @@ def test_list_namespaces(_bucket_initialize: None, database_list: list[str]) -> 
     loaded_database_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in loaded_database_list
+
+
+@mock_aws
+def test_list_errors_are_wrapped(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.dynamodb.delete_table(TableName=DYNAMODB_TABLE_NAME_DEFAULT)
+
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_tables(database_name)
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_namespaces()
 
 
 @mock_aws
