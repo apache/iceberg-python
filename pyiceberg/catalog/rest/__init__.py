@@ -1546,6 +1546,7 @@ class RestCatalog(Catalog):
         properties: Properties = EMPTY_DICT,
     ) -> View:
         self._check_endpoint(Capability.V1_CREATE_VIEW)
+        view_version.validate_representations()
         iceberg_schema = self._convert_schema_if_needed(schema)
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
 
