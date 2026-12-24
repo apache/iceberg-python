@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -31,10 +32,8 @@ if TYPE_CHECKING:
 @pytest.mark.integration
 def test_spark_reads_table_after_rewrite_manifests(session_catalog: Catalog, spark: "SparkSession") -> None:
     identifier = "default.test_rewrite_manifests_interop"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     table = session_catalog.create_table(identifier, schema=pa.schema([pa.field("id", pa.int64())]))
     for i in range(3):
