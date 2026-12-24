@@ -178,13 +178,35 @@ def test_read_avro_file_with_plain_null_fields() -> None:
                 },
                 "field-id": 3,
             },
-            {"name": "opt_string", "type": ["null", "string"], "default": None, "field-id": 6},
-            {"name": "req_long", "type": "long", "field-id": 7},
+            {"name": "string_map", "type": {"type": "map", "values": "null", "key-id": 7, "value-id": 8}, "field-id": 6},
+            {
+                "name": "string_map_obj",
+                "type": {"type": "map", "values": {"type": "null"}, "key-id": 10, "value-id": 11},
+                "field-id": 9,
+            },
+            {"name": "opt_string", "type": ["null", "string"], "default": None, "field-id": 12},
+            {"name": "req_long", "type": "long", "field-id": 13},
         ],
     }
     rows = [
-        {"unknown": None, "unknown_obj": None, "unknown_map": [{"key": 1, "value": None}], "opt_string": "a", "req_long": 1},
-        {"unknown": None, "unknown_obj": None, "unknown_map": [], "opt_string": None, "req_long": 2},
+        {
+            "unknown": None,
+            "unknown_obj": None,
+            "unknown_map": [{"key": 1, "value": None}],
+            "string_map": {"a": None},
+            "string_map_obj": {"b": None},
+            "opt_string": "a",
+            "req_long": 1,
+        },
+        {
+            "unknown": None,
+            "unknown_obj": None,
+            "unknown_map": [],
+            "string_map": {},
+            "string_map_obj": {},
+            "opt_string": None,
+            "req_long": 2,
+        },
     ]
 
     with TemporaryDirectory() as tmpdir:
@@ -205,11 +227,26 @@ def test_read_avro_file_with_plain_null_fields() -> None:
                     field_type=MapType(4, IntegerType(), 5, UnknownType(), value_required=False),
                     required=True,
                 ),
-                NestedField(field_id=6, name="opt_string", field_type=StringType(), required=False),
-                NestedField(field_id=7, name="req_long", field_type=LongType(), required=True),
+                NestedField(
+                    field_id=6,
+                    name="string_map",
+                    field_type=MapType(7, StringType(), 8, UnknownType(), value_required=False),
+                    required=True,
+                ),
+                NestedField(
+                    field_id=9,
+                    name="string_map_obj",
+                    field_type=MapType(10, StringType(), 11, UnknownType(), value_required=False),
+                    required=True,
+                ),
+                NestedField(field_id=12, name="opt_string", field_type=StringType(), required=False),
+                NestedField(field_id=13, name="req_long", field_type=LongType(), required=True),
             )
             # The fields after a plain null are read in place
-            assert list(avro_reader) == [Record(None, None, {1: None}, "a", 1), Record(None, None, {}, None, 2)]
+            assert list(avro_reader) == [
+                Record(None, None, {1: None}, {"a": None}, {"b": None}, "a", 1),
+                Record(None, None, {}, {}, {}, None, 2),
+            ]
 
         # PyIceberg writes an optional unknown field as ["null", "null"], which has a union branch
         null_union_file = tmpdir + "/null_union.avro"

@@ -86,7 +86,7 @@ AvroType = str | Any
 class AvroSchemaConversion:
     def __init__(self) -> None:
         # Fields written as a plain "null": optional, but without a union branch in the file
-        self.null_field_ids: set[int] = set()
+        self.null_field_ids: frozenset[int] = frozenset()
 
     def avro_to_iceberg(self, avro_schema: dict[str, Any]) -> Schema:
         """Convert an Apache Avro into an Apache Iceberg schema equivalent.
@@ -133,7 +133,7 @@ class AvroSchemaConversion:
         Returns:
             Equivalent Iceberg schema.
         """
-        self.null_field_ids = set()
+        self.null_field_ids = frozenset()
         return Schema(*[self._convert_field(field) for field in avro_schema["fields"]], schema_id=1)
 
     def iceberg_to_avro(self, schema: Schema, schema_name: str | None = None) -> AvroType:
@@ -240,7 +240,7 @@ class AvroSchemaConversion:
         field_type = self._convert_schema(plain_type)
         if required and isinstance(field_type, UnknownType):
             # A plain null is optional, as in Java's AvroSchemaUtil.isOptional
-            self.null_field_ids.add(field[FIELD_ID_PROP])
+            self.null_field_ids |= {field[FIELD_ID_PROP]}
             required = False
 
         return NestedField(
@@ -344,14 +344,14 @@ class AvroSchemaConversion:
 
         Returns: A MapType.
         """
-        value_type, value_required = self._resolve_union(map_type["values"])
+        value = self._convert_field({"name": "value", "type": map_type["values"], FIELD_ID_PROP: map_type["value-id"]})
         return MapType(
             key_id=map_type["key-id"],
             # Avro only supports string keys
             key_type=StringType(),
             value_id=map_type["value-id"],
-            value_type=self._convert_schema(value_type),
-            value_required=value_required,
+            value_type=value.field_type,
+            value_required=value.required,
         )
 
     def _convert_logical_type(self, avro_logical_type: dict[str, Any]) -> IcebergType:

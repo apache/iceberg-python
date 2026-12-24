@@ -112,18 +112,21 @@ STRUCT_ROOT = -1
 
 
 def construct_reader(
-    file_schema: Schema | IcebergType, read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT
+    file_schema: Schema | IcebergType,
+    read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT,
+    null_field_ids: frozenset[int] = frozenset(),
 ) -> Reader:
     """Construct a reader from a file schema.
 
     Args:
         file_schema (Schema | IcebergType): The schema of the Avro file.
         read_types (Dict[int, Callable[..., StructProtocol]]): Constructors for structs for certain field-ids
+        null_field_ids (FrozenSet[int]): Fields written as a plain null (AvroSchemaConversion.null_field_ids).
 
     Raises:
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
-    return resolve_reader(file_schema, file_schema, read_types)
+    return resolve_reader(file_schema, file_schema, read_types, null_field_ids=null_field_ids)
 
 
 def construct_writer(file_schema: Schema | IcebergType) -> Writer:
@@ -251,7 +254,7 @@ def resolve_reader(
         read_schema (Schema | IcebergType): The requested read schema which is equal, subset or superset of the file schema.
         read_types (Dict[int, Callable[..., StructProtocol]]): A dict of types to use for struct data.
         read_enums (Dict[int, Callable[..., Enum]]): A dict of fields that have to be converted to an enum.
-        null_field_ids (FrozenSet[int]): Optional fields that the file writes as a plain null, without a union branch.
+        null_field_ids (FrozenSet[int]): Fields written as a plain null (AvroSchemaConversion.null_field_ids).
 
     Raises:
         NotImplementedError: If attempting to resolve an unrecognized object type.

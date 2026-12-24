@@ -44,7 +44,7 @@ from pyiceberg.avro.reader import (
     UnknownReader,
     UUIDReader,
 )
-from pyiceberg.avro.resolver import construct_reader
+from pyiceberg.avro.resolver import construct_reader, resolve_reader
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import MANIFEST_ENTRY_SCHEMAS, DataFile, ManifestEntry
 from pyiceberg.schema import Schema
@@ -71,6 +71,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
+from pyiceberg.utils.schema_conversion import AvroSchemaConversion
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
 
@@ -425,3 +426,27 @@ def test_read_integer_key_maps(decoder_class: Callable[[bytes], BinaryDecoder]) 
                 result = construct_reader(map_type).read(decoder_class(output.getvalue()))
 
                 assert dict(result) == values
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_plain_null_field_with_converted_schema(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    avro_schema = {
+        "type": "record",
+        "name": "plain_null_record",
+        "fields": [
+            {"name": "unknown", "type": "null", "default": None, "field-id": 1},
+            {"name": "opt_string", "type": ["null", "string"], "default": None, "field-id": 2},
+            {"name": "req_long", "type": "long", "field-id": 3},
+        ],
+    }
+    output = BytesIO()
+    schemaless_writer(output, avro_schema, {"unknown": None, "opt_string": "abc", "req_long": 42})
+
+    conversion = AvroSchemaConversion()
+    schema = conversion.avro_to_iceberg(avro_schema)
+    # The converted schema cannot tell a plain null from a null union, so the readers take the conversion's ids
+    for reader in (
+        construct_reader(schema, null_field_ids=conversion.null_field_ids),
+        resolve_reader(schema, schema, null_field_ids=conversion.null_field_ids),
+    ):
+        assert reader.read(decoder_class(output.getvalue())) == Record(None, "abc", 42)
