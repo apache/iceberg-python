@@ -301,7 +301,31 @@ def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) ->
 )
 def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
-        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]})
+
+
+def test_schema_rejects_missing_required_keys() -> None:
+    for key, field_type in [
+        ("required", {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "int"}]}),
+        ("element-required", {"type": "list", "element-id": 2, "element": "int"}),
+        ("value-required", {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "int"}),
+        ("fields", {"type": "struct"}),
+    ]:
+        with pytest.raises(ValueError, match=f"Cannot parse missing field: {key}"):
+            Schema.model_validate(
+                {"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]}
+            )
+
+    with pytest.raises(ValueError, match="Cannot parse missing field: required"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": "int"}]})
+
+
+def test_schema_roundtrip_by_name() -> None:
+    schema = Schema(
+        NestedField(1, "list", ListType(2, IntegerType(), element_required=True), required=False),
+        NestedField(3, "map", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=True),
+    )
+    assert Schema.model_validate(schema.model_dump(by_alias=False)) == schema
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
@@ -570,11 +594,20 @@ def test_deserialization_decimal() -> None:
     assert decimal.scale == 19
 
 
+def test_deserialization_decimal_optional_whitespace() -> None:
+    # Readers accept optional whitespace around parameters and the separator.
+    for decimal_str in ["decimal(9,2)", "decimal(9, 2)", "decimal( 9, 2 )", "decimal( 9 , 2 )", "decimal(9 ,2)"]:
+        assert DecimalType.model_validate_json(f'"{decimal_str}"') == DecimalType(9, 2)
+
+
 def test_deserialization_decimal_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _ = DecimalType.model_validate_json('"decimal(abc, def)"')
 
     assert "Could not parse decimal(abc, def) into a DecimalType" in str(exc_info.value)
+
+    with pytest.raises(ValidationError, match="Could not parse decimal\\(9, 2\\)foo into a DecimalType"):
+        DecimalType.model_validate_json('"decimal(9, 2)foo"')
 
 
 def test_str_decimal() -> None:
@@ -703,6 +736,19 @@ def test_nested_field_integer_default_range() -> None:
         for key in ["initial-default", "write-default"]:
             for invalid in [min_value - 1, max_value + 1, "1", True, 1.0]:
                 with pytest.raises(ValueError, match=f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}"):
+                    NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
+
+
+def test_nested_field_floating_default_rejects_non_finite() -> None:
+    for field_type, invalid_values in [
+        (FloatType(), [1e39, 10**400, float("inf"), float("-inf"), float("nan")]),
+        (DoubleType(), [10**400, float("inf"), float("-inf"), float("nan")]),
+    ]:
+        for key in ["initial-default", "write-default"]:
+            for invalid in invalid_values:
+                with pytest.raises(
+                    ValueError, match=re.escape(f"Cannot deserialize value, value is not a valid {field_type}: {invalid!r}")
+                ):
                     NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": str(field_type), key: invalid}))
 
 
@@ -1060,6 +1106,10 @@ def test_geography_type_deserialization() -> None:
         assert GeographyType.model_validate_json(json.dumps(f"geography(EPSG:4326, {algorithm})")) == GeographyType(
             "EPSG:4326", algorithm
         )
+    for raw in (["EPSG:4326", "KARNEY"], {"crs": "EPSG:4326", "algorithm": "Karney"}):
+        geography = GeographyType.model_validate(raw)
+        assert geography == GeographyType("EPSG:4326", "karney")
+        assert str(geography) == "geography(EPSG:4326, karney)"
 
 
 def test_geography_type_deserialization_failure() -> None:
@@ -1076,6 +1126,17 @@ def test_geography_type_deserialization_failure() -> None:
     ):
         with pytest.raises(ValidationError, match="Could not parse"):
             GeographyType.model_validate_json(json.dumps(value))
+
+
+def test_geography_type_deserialization_invalid_algorithm() -> None:
+    for value in ("geography(OGC:CRS84, bogus)", "geography(OGC:CRS84, planar)"):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate_json(json.dumps(value))
+    for raw in (["OGC:CRS84", "bogus"], {"crs": "OGC:CRS84", "algorithm": "planar"}):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate(raw)
+    with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+        GeographyType("OGC:CRS84", "bogus")
 
 
 def test_geography_type_singleton() -> None:
@@ -1132,6 +1193,29 @@ def test_nested_field_geography_with_params_as_string() -> None:
     assert isinstance(field.field_type, GeographyType)
     assert field.field_type.crs == "EPSG:4326"
     assert field.field_type.algorithm == "karney"
+
+
+@pytest.mark.parametrize("key", ["initial-default", "write-default"])
+@pytest.mark.parametrize(
+    "field_type, default",
+    [
+        (UnknownType(), "a"),
+        (GeometryType(), "POINT (30 10)"),
+        (GeometryType("EPSG:4326"), b"\x01\x01"),
+        (GeographyType(), "POINT (30 10)"),
+        (GeographyType("EPSG:4326", "karney"), b"\x01\x01"),
+    ],
+    ids=str,
+)
+def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes, key: str) -> None:
+    error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
+    # Both as constructed in Python and as loaded from JSON, where the type is a string
+    for type_value in (field_type, str(field_type)):
+        field = {"id": 1, "name": "field", "type": type_value, "required": False}
+        with pytest.raises(ValueError, match=error):
+            NestedField.model_validate({**field, key: default})
+
+        assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
 
 
 def test_decimal_precision_validation() -> None:

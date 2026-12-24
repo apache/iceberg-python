@@ -18,16 +18,30 @@ import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
 
 from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.noop import NoopCatalog
+from pyiceberg.exceptions import ValidationException
+from pyiceberg.io import load_file_io
 from pyiceberg.table import CommitTableResponse, Table
+from pyiceberg.table.metadata import TableMetadataV2
+from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
+
+DAY_MS = 24 * 60 * 60 * 1000
+
+
+def test_expire_snapshots_gc_disabled(table_v2: Table) -> None:
+    table_v2.metadata = table_v2.metadata.model_copy(update={"properties": {"gc.enabled": "false"}})
+    with pytest.raises(ValidationException, match="Cannot expire snapshots: GC is disabled"):
+        table_v2.maintenance.expire_snapshots()
 
 
 @pytest.mark.parametrize("expiration", ["by_id", "older_than"])
@@ -67,8 +81,8 @@ def test_expiration_retains_history_after_gap(catalog: Catalog, expiration: str)
 
 def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
     """Test that a HEAD (branch) snapshot cannot be expired."""
-    HEAD_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    head_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
 
     # Mock the catalog's commit_table method
     table_v2.catalog = MagicMock()
@@ -76,51 +90,51 @@ def test_cannot_expire_protected_head_snapshot(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type="branch"),
-                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=head_snapshot, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="tag"),
             }
         }
     )
     # Assert fixture data
-    assert any(ref.snapshot_id == HEAD_SNAPSHOT for ref in table_v2.metadata.refs.values())
+    assert any(ref.snapshot_id == head_snapshot for ref in table_v2.metadata.refs.values())
 
     # Attempt to expire the HEAD snapshot and expect a ValueError
-    with pytest.raises(ValueError, match=f"Snapshot with ID {HEAD_SNAPSHOT} is protected and cannot be expired."):
-        table_v2.maintenance.expire_snapshots().by_id(HEAD_SNAPSHOT).commit()
+    with pytest.raises(ValueError, match=f"Snapshot with ID {head_snapshot} is protected and cannot be expired."):
+        table_v2.maintenance.expire_snapshots().by_id(head_snapshot).commit()
 
     table_v2.catalog.commit_table.assert_not_called()
 
 
 def test_cannot_expire_tagged_snapshot(table_v2: Table) -> None:
     """Test that a tagged snapshot cannot be expired."""
-    TAGGED_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    tagged_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
 
     table_v2.catalog = MagicMock()
     # Simulate refs protecting TAGGED_SNAPSHOT as a tag
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "tag1": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
-                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=tagged_snapshot, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="branch"),
             }
         }
     )
-    assert any(ref.snapshot_id == TAGGED_SNAPSHOT for ref in table_v2.metadata.refs.values())
+    assert any(ref.snapshot_id == tagged_snapshot for ref in table_v2.metadata.refs.values())
 
-    with pytest.raises(ValueError, match=f"Snapshot with ID {TAGGED_SNAPSHOT} is protected and cannot be expired."):
-        table_v2.maintenance.expire_snapshots().by_id(TAGGED_SNAPSHOT).commit()
+    with pytest.raises(ValueError, match=f"Snapshot with ID {tagged_snapshot} is protected and cannot be expired."):
+        table_v2.maintenance.expire_snapshots().by_id(tagged_snapshot).commit()
 
     table_v2.catalog.commit_table.assert_not_called()
 
 
 def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     """Test that an unprotected snapshot can be expired."""
-    EXPIRE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(keep_snapshot)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -131,54 +145,55 @@ def test_expire_unprotected_snapshot(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
-                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="tag"),
             }
         }
     )
 
     # Assert fixture data
-    assert all(ref.snapshot_id != EXPIRE_SNAPSHOT for ref in table_v2.metadata.refs.values())
+    assert all(ref.snapshot_id != expire_snapshot for ref in table_v2.metadata.refs.values())
 
     # Expire the snapshot
-    table_v2.maintenance.expire_snapshots().by_id(EXPIRE_SNAPSHOT).commit()
+    table_v2.maintenance.expire_snapshots().by_id(expire_snapshot).commit()
 
     table_v2.catalog.commit_table.assert_called_once()
     remaining_snapshots = table_v2.metadata.snapshots
-    assert EXPIRE_SNAPSHOT not in remaining_snapshots
+    assert expire_snapshot not in remaining_snapshots
     assert len(table_v2.metadata.snapshots) == 1
 
 
 def test_expire_nonexistent_snapshot_raises(table_v2: Table) -> None:
     """Test that trying to expire a non-existent snapshot raises an error."""
-    NONEXISTENT_SNAPSHOT = 9999999999999999999
+    nonexistent_snapshot = 9999999999999999999
 
     table_v2.catalog = MagicMock()
     table_v2.metadata = table_v2.metadata.model_copy(update={"refs": {}})
 
-    with pytest.raises(ValueError, match=f"Snapshot with ID {NONEXISTENT_SNAPSHOT} does not exist."):
-        table_v2.maintenance.expire_snapshots().by_id(NONEXISTENT_SNAPSHOT).commit()
+    with pytest.raises(ValueError, match=f"Snapshot with ID {nonexistent_snapshot} does not exist."):
+        table_v2.maintenance.expire_snapshots().by_id(nonexistent_snapshot).commit()
 
     table_v2.catalog.commit_table.assert_not_called()
 
 
 def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
     # Setup: two snapshots; both are old, but one is head/tag protected
-    HEAD_SNAPSHOT = 3051729675574597004
-    TAGGED_SNAPSHOT = 3055729675574597004
+    head_snapshot = 3051729675574597004
+    tagged_snapshot = 3055729675574597004
 
     # Add snapshots to metadata for timestamp/protected test
     from types import SimpleNamespace
 
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
+            "current_snapshot_id": head_snapshot,
             "refs": {
-                "main": MagicMock(snapshot_id=HEAD_SNAPSHOT, snapshot_ref_type="branch"),
-                "mytag": MagicMock(snapshot_id=TAGGED_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": SnapshotRef(snapshot_id=head_snapshot, snapshot_ref_type=SnapshotRefType.BRANCH),
+                "mytag": SnapshotRef(snapshot_id=tagged_snapshot, snapshot_ref_type=SnapshotRefType.TAG),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=HEAD_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
-                SimpleNamespace(snapshot_id=TAGGED_SNAPSHOT, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=head_snapshot, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
+                SimpleNamespace(snapshot_id=tagged_snapshot, timestamp_ms=1, parent_snapshot_id=None, sequence_number=0),
             ],
         }
     )
@@ -201,11 +216,11 @@ def test_expire_snapshots_by_timestamp_skips_protected(table_v2: Table) -> None:
 
     # Both protected snapshots should remain
     remaining_ids = {s.snapshot_id for s in table_v2.metadata.snapshots}
-    assert HEAD_SNAPSHOT in remaining_ids
-    assert TAGGED_SNAPSHOT in remaining_ids
+    assert head_snapshot in remaining_ids
+    assert tagged_snapshot in remaining_ids
 
     # No snapshots should have been expired (commit_table called, but with empty snapshot_ids)
-    args, kwargs = table_v2.catalog.commit_table.call_args
+    args, _ = table_v2.catalog.commit_table.call_args
     updates = args[2] if len(args) > 2 else ()
     # Find RemoveSnapshotsUpdate in updates
     remove_update = next((u for u in updates if getattr(u, "action", None) == "remove-snapshots"), None)
@@ -217,12 +232,12 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
     """Test that older_than reads a naive datetime, as datetime.now() returns it, in the local time zone."""
     if not hasattr(time, "tzset"):
         pytest.skip("time.tzset is not available on Windows")
-    EXPIRE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
     expire_snapshot_ms = 1515100955770
 
     table_v2.metadata = table_v2.metadata.model_copy(
-        update={"refs": {"main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch")}}
+        update={"refs": {"main": SnapshotRef(snapshot_id=keep_snapshot, snapshot_ref_type=SnapshotRefType.BRANCH)}}
     )
 
     # A zone east of UTC, so reading local time as UTC moves the cutoff nine hours earlier
@@ -232,7 +247,7 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
         local_snapshot_time = datetime.fromtimestamp(expire_snapshot_ms / 1000)
         for cutoff, expected in (
             (local_snapshot_time - timedelta(minutes=1), set()),
-            (local_snapshot_time + timedelta(minutes=1), {EXPIRE_SNAPSHOT}),
+            (local_snapshot_time + timedelta(minutes=1), {expire_snapshot}),
         ):
             expire = table_v2.maintenance.expire_snapshots().older_than(cutoff)
             assert expire._snapshot_ids_to_expire == expected
@@ -241,14 +256,96 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
         time.tzset()
 
 
+def _table_with_history(
+    example_table_metadata_v2: dict[str, Any], refs: dict[str, dict[str, Any]], properties: dict[str, str]
+) -> Table:
+    """Create a table where main is 1 <- 2 <- 3 <- 4, snapshot 5 is a child of 2, and snapshot N was taken 5.5 - N days ago."""
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    parents = {1: None, 2: 1, 3: 2, 4: 3, 5: 2}
+    snapshots = [
+        {
+            "snapshot-id": snapshot_id,
+            **({"parent-snapshot-id": parent_id} if parent_id is not None else {}),
+            "timestamp-ms": now_ms - (5 - snapshot_id) * DAY_MS - DAY_MS // 2,
+            "sequence-number": snapshot_id,
+            "summary": {"operation": "append"},
+            "manifest-list": f"s3://a/b/{snapshot_id}.avro",
+        }
+        for snapshot_id, parent_id in parents.items()
+    ]
+    metadata = TableMetadataV2(
+        **{
+            **example_table_metadata_v2,
+            "current-snapshot-id": 4,
+            "last-sequence-number": 5,
+            "snapshots": snapshots,
+            "snapshot-log": [],
+            "refs": {"main": {"snapshot-id": 4, "type": "branch"}, **refs},
+            "properties": properties,
+        }
+    )
+    return Table(
+        identifier=("database", "table"),
+        metadata=metadata,
+        metadata_location=f"{metadata.location}/uuid.metadata.json",
+        io=load_file_io(),
+        catalog=NoopCatalog("noop"),
+    )
+
+
+@pytest.mark.parametrize(
+    "refs, properties, expected",
+    [
+        # Without a policy, only the head of main is kept
+        ({}, {}, {1, 2, 3, 5}),
+        # A branch keeps its min-snapshots-to-keep most recent ancestors
+        ({"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 3}}, {}, {1, 5}),
+        # and its ancestors newer than its max-snapshot-age-ms, here 3 days, even if older than the cutoff
+        ({"main": {"snapshot-id": 4, "type": "branch", "max-snapshot-age-ms": 3 * DAY_MS}}, {}, {1, 2, 5}),
+        # A branch without min-snapshots-to-keep keeps the number in the table property
+        ({}, {"history.expire.min-snapshots-to-keep": "2"}, {1, 2, 5}),
+        # which applies to every branch, here keeping 5 and 2 for branch b
+        ({"b": {"snapshot-id": 5, "type": "branch"}}, {"history.expire.min-snapshots-to-keep": "2"}, {1}),
+        # The branch's own setting takes precedence over the table property
+        (
+            {"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 1}},
+            {"history.expire.min-snapshots-to-keep": "3"},
+            {1, 2, 3, 5},
+        ),
+        # Each branch keeps its own ancestors
+        ({"b": {"snapshot-id": 5, "type": "branch", "min-snapshots-to-keep": 2}}, {}, {1, 3}),
+        # A tag keeps only its own snapshot
+        ({"t": {"snapshot-id": 2, "type": "tag"}}, {"history.expire.min-snapshots-to-keep": "2"}, {1, 5}),
+    ],
+)
+def test_expire_snapshots_older_than_keeps_branch_retention(
+    example_table_metadata_v2: dict[str, Any], refs: dict[str, dict[str, Any]], properties: dict[str, str], expected: set[int]
+) -> None:
+    table = _table_with_history(example_table_metadata_v2, refs, properties)
+
+    expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC))
+
+    assert expire._snapshot_ids_to_expire == expected
+
+
+def test_expire_snapshots_older_than_keeps_snapshots_newer_than_cutoff(example_table_metadata_v2: dict[str, Any]) -> None:
+    """A max-snapshot-age-ms shorter than the cutoff does not make older_than expire the snapshots newer than its cutoff."""
+    refs = {"main": {"snapshot-id": 4, "type": "branch", "max-snapshot-age-ms": DAY_MS // 4}}
+    table = _table_with_history(example_table_metadata_v2, refs, {})
+
+    expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC) - timedelta(days=3))
+
+    assert expire._snapshot_ids_to_expire == {1, 2}
+
+
 def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     """Test that multiple unprotected snapshots can be expired by IDs."""
-    EXPIRE_SNAPSHOT_1 = 3051729675574597004
-    EXPIRE_SNAPSHOT_2 = 3051729675574597005
-    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot_1 = 3051729675574597004
+    expire_snapshot_2 = 3051729675574597005
+    keep_snapshot = 3055729675574597004
 
     mock_response = CommitTableResponse(
-        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)]}),
+        metadata=table_v2.metadata.model_copy(update={"snapshots": [table_v2.metadata.snapshot_by_id(keep_snapshot)]}),
         metadata_location="mock://metadata/location",
         uuid=uuid4(),
     )
@@ -259,8 +356,8 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
-                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="tag"),
             }
         }
     )
@@ -271,35 +368,35 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
-                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=keep_snapshot, snapshot_ref_type="tag"),
             },
             "snapshots": [
-                SimpleNamespace(snapshot_id=EXPIRE_SNAPSHOT_1, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=EXPIRE_SNAPSHOT_2, timestamp_ms=1, parent_snapshot_id=None),
-                SimpleNamespace(snapshot_id=KEEP_SNAPSHOT, timestamp_ms=2, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=expire_snapshot_1, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=expire_snapshot_2, timestamp_ms=1, parent_snapshot_id=None),
+                SimpleNamespace(snapshot_id=keep_snapshot, timestamp_ms=2, parent_snapshot_id=None),
             ],
         }
     )
 
     # Assert fixture data
-    assert all(ref.snapshot_id not in (EXPIRE_SNAPSHOT_1, EXPIRE_SNAPSHOT_2) for ref in table_v2.metadata.refs.values())
+    assert all(ref.snapshot_id not in (expire_snapshot_1, expire_snapshot_2) for ref in table_v2.metadata.refs.values())
 
     # Expire the snapshots
-    table_v2.maintenance.expire_snapshots().by_ids([EXPIRE_SNAPSHOT_1, EXPIRE_SNAPSHOT_2]).commit()
+    table_v2.maintenance.expire_snapshots().by_ids([expire_snapshot_1, expire_snapshot_2]).commit()
 
     table_v2.catalog.commit_table.assert_called_once()
     remaining_snapshots = table_v2.metadata.snapshots
-    assert EXPIRE_SNAPSHOT_1 not in remaining_snapshots
-    assert EXPIRE_SNAPSHOT_2 not in remaining_snapshots
+    assert expire_snapshot_1 not in remaining_snapshots
+    assert expire_snapshot_2 not in remaining_snapshots
     assert len(table_v2.metadata.snapshots) == 1
 
 
 def test_thread_safety_fix() -> None:
     """Test that ExpireSnapshots instances have isolated state."""
     # Create two ExpireSnapshots instances
-    expire1 = ExpireSnapshots(Mock())
-    expire2 = ExpireSnapshots(Mock())
+    expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
+    expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
 
     # Verify they have separate snapshot sets (this was the bug!)
     # Before fix: both would have the same id (shared class attribute)
@@ -322,12 +419,12 @@ def test_concurrent_operations() -> None:
     results: dict[str, set[int]] = {"expire1_snapshots": set(), "expire2_snapshots": set()}
 
     def worker1() -> None:
-        expire1 = ExpireSnapshots(Mock())
+        expire1 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire1._snapshot_ids_to_expire.update([1001, 1002, 1003])
         results["expire1_snapshots"] = expire1._snapshot_ids_to_expire.copy()
 
     def worker2() -> None:
-        expire2 = ExpireSnapshots(Mock())
+        expire2 = ExpireSnapshots(Mock(table_metadata=Mock(properties={})))
         expire2._snapshot_ids_to_expire.update([2001, 2002, 2003])
         results["expire2_snapshots"] = expire2._snapshot_ids_to_expire.copy()
 
@@ -359,36 +456,36 @@ def test_update_remove_snapshots_with_statistics(table_v2_with_statistics: Table
     """
     # The table has 2 snapshots with IDs: 3051729675574597004 and 3055729675574597004
     # Both snapshots have statistics associated with them
-    REMOVE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    remove_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
 
     # Verify fixture assumptions
     assert len(table_v2_with_statistics.metadata.snapshots) == 2
     assert len(table_v2_with_statistics.metadata.statistics) == 2
-    assert any(stat.snapshot_id == REMOVE_SNAPSHOT for stat in table_v2_with_statistics.metadata.statistics), (
+    assert any(stat.snapshot_id == remove_snapshot for stat in table_v2_with_statistics.metadata.statistics), (
         "Snapshot to remove should have statistics"
     )
 
     # This should trigger RemoveStatisticsUpdate instantiation for the removed snapshot
-    update = RemoveSnapshotsUpdate(snapshot_ids=[REMOVE_SNAPSHOT])
+    update = RemoveSnapshotsUpdate(snapshot_ids=[remove_snapshot])
     new_metadata = update_table_metadata(table_v2_with_statistics.metadata, (update,))
 
     # Verify the snapshot was removed
     assert len(new_metadata.snapshots) == 1
-    assert new_metadata.snapshots[0].snapshot_id == KEEP_SNAPSHOT
+    assert new_metadata.snapshots[0].snapshot_id == keep_snapshot
 
     # Verify the statistics for the removed snapshot were also removed
     assert len(new_metadata.statistics) == 1
-    assert new_metadata.statistics[0].snapshot_id == KEEP_SNAPSHOT
-    assert not any(stat.snapshot_id == REMOVE_SNAPSHOT for stat in new_metadata.statistics), (
+    assert new_metadata.statistics[0].snapshot_id == keep_snapshot
+    assert not any(stat.snapshot_id == remove_snapshot for stat in new_metadata.statistics), (
         "Statistics for removed snapshot should be gone"
     )
 
 
 def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> None:
     """Removing a snapshot also removes its partition statistics, as Iceberg Java does."""
-    REMOVE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    remove_snapshot = 3051729675574597004
+    keep_snapshot = 3055729675574597004
 
     metadata = update_table_metadata(
         table_v2.metadata,
@@ -400,12 +497,12 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
                     file_size_in_bytes=124,
                 )
             )
-            for snapshot_id in (REMOVE_SNAPSHOT, KEEP_SNAPSHOT)
+            for snapshot_id in (remove_snapshot, keep_snapshot)
         ),
     )
     assert len(metadata.partition_statistics) == 2
 
-    new_metadata = update_table_metadata(metadata, (RemoveSnapshotsUpdate(snapshot_ids=[REMOVE_SNAPSHOT]),))
+    new_metadata = update_table_metadata(metadata, (RemoveSnapshotsUpdate(snapshot_ids=[remove_snapshot]),))
 
-    assert [snapshot.snapshot_id for snapshot in new_metadata.snapshots] == [KEEP_SNAPSHOT]
-    assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [KEEP_SNAPSHOT]
+    assert [snapshot.snapshot_id for snapshot in new_metadata.snapshots] == [keep_snapshot]
+    assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [keep_snapshot]
