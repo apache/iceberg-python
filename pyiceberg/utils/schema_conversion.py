@@ -84,6 +84,10 @@ AvroType = str | Any
 
 
 class AvroSchemaConversion:
+    def __init__(self) -> None:
+        # Fields written as a plain "null": optional, but without a union branch in the file
+        self.null_field_ids: set[int] = set()
+
     def avro_to_iceberg(self, avro_schema: dict[str, Any]) -> Schema:
         """Convert an Apache Avro into an Apache Iceberg schema equivalent.
 
@@ -129,6 +133,7 @@ class AvroSchemaConversion:
         Returns:
             Equivalent Iceberg schema.
         """
+        self.null_field_ids = set()
         return Schema(*[self._convert_field(field) for field in avro_schema["fields"]], schema_id=1)
 
     def iceberg_to_avro(self, schema: Schema, schema_name: str | None = None) -> AvroType:
@@ -232,11 +237,16 @@ class AvroSchemaConversion:
             raise ValueError(f"Cannot convert field, missing {FIELD_ID_PROP}: {field}")
 
         plain_type, required = self._resolve_union(field["type"])
+        field_type = self._convert_schema(plain_type)
+        if required and isinstance(field_type, UnknownType):
+            # A plain null is optional, as in Java's AvroSchemaUtil.isOptional
+            self.null_field_ids.add(field[FIELD_ID_PROP])
+            required = False
 
         return NestedField(
             field_id=field[FIELD_ID_PROP],
             name=field["name"],
-            field_type=self._convert_schema(plain_type),
+            field_type=field_type,
             required=required,
             doc=field.get("doc"),
         )

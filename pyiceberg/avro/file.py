@@ -73,8 +73,10 @@ _SCHEMA_KEY = "avro.schema"
 
 
 @lru_cache(maxsize=32)
-def _avro_schema_string_to_iceberg(avro_schema_string: str) -> Schema:
-    return AvroSchemaConversion().avro_to_iceberg(json.loads(avro_schema_string))
+def _avro_schema_string_to_iceberg(avro_schema_string: str) -> tuple[Schema, frozenset[int]]:
+    conversion = AvroSchemaConversion()
+    schema = conversion.avro_to_iceberg(json.loads(avro_schema_string))
+    return schema, frozenset(conversion.null_field_ids)
 
 
 class AvroFileHeader(Record):
@@ -104,6 +106,13 @@ class AvroFileHeader(Record):
         return KNOWN_CODECS[codec_name]  # type: ignore
 
     def get_schema(self) -> Schema:
+        return self._converted_schema()[0]
+
+    def null_field_ids(self) -> frozenset[int]:
+        """Return the ids of the fields written as a plain null, which have no union branch."""
+        return self._converted_schema()[1]
+
+    def _converted_schema(self) -> tuple[Schema, frozenset[int]]:
         if _SCHEMA_KEY in self.meta:
             return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
         raise ValueError("No schema found in Avro file headers")
@@ -183,7 +192,9 @@ class AvroFile(Generic[D]):
         if not self.read_schema:
             self.read_schema = self.schema
 
-        self.reader = resolve_reader(self.schema, self.read_schema, self.read_types, self.read_enums)
+        self.reader = resolve_reader(
+            self.schema, self.read_schema, self.read_types, self.read_enums, self.header.null_field_ids()
+        )
 
         return self
 
