@@ -23,7 +23,7 @@ import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from types import TracebackType
@@ -357,14 +357,14 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
+def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -> None:
     """Delete data files linked to given manifests.
 
     Log warnings if failing to delete any file.
 
     Args:
         io: The FileIO used to delete the object.
-        manifests_to_delete: A list of manifest contains paths of data files to be deleted.
+        manifests_to_delete: The manifests that contain the paths of data files to be deleted.
     """
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
@@ -1073,9 +1073,9 @@ class MetastoreCatalog(Catalog, ABC):
         io = load_file_io(self.properties, table.metadata_location)
         metadata = table.metadata
         manifest_lists_to_delete = set()
-        manifests_to_delete: list[ManifestFile] = []
+        manifests_to_delete: set[ManifestFile] = set()
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            manifests_to_delete.update(snapshot.manifests(io, encryption_manager))
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
@@ -1083,8 +1083,7 @@ class MetastoreCatalog(Catalog, ABC):
 
         # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
         if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
-            # Snapshots share manifests, so read each manifest once
-            delete_data_files(io, list(dict.fromkeys(manifests_to_delete)))
+            delete_data_files(io, manifests_to_delete)
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)

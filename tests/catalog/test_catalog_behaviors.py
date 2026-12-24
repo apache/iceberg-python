@@ -733,6 +733,7 @@ def test_purge_table_reads_shared_manifests_once(
             pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple))
         )
     data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert len(data_file_paths) == 3
     # Every append keeps the manifests of the earlier snapshots
     assert [len(snapshot.manifests(table.io)) for snapshot in table.metadata.snapshots] == [1, 2, 3]
 
@@ -740,7 +741,6 @@ def test_purge_table_reads_shared_manifests_once(
     with mock.patch.object(ManifestFile, "fetch_manifest_entry", autospec=True, side_effect=read_manifest) as mock_read:
         catalog.purge_table(test_table_identifier)
 
-    assert len(data_file_paths) == 3
     assert mock_read.call_count == 3
     assert not any(table.io.new_input(path).exists() for path in data_file_paths)
 
