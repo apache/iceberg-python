@@ -991,14 +991,24 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     Args:
         schema: Optional Iceberg schema to resolve full field paths for nested fields.
                 If not provided, only the field name will be used (not dotted path).
+        nan_safe: Replace IsNaN, NotEqualTo and NotIn on a float or double term with true, so the result matches
+                  every row the expression matches. Parquet statistics exclude NaN, so pyarrow would otherwise prune
+                  a row group that holds NaN rows matching them. Apply rewrite_not first, since NOT would negate the true.
     """
 
     _schema: Schema | None
     _downcast_ns_types: dict[int, pa.DataType]
+    _nan_safe: bool
 
-    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT):
+    def __init__(
+        self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT, nan_safe: bool = False
+    ):
         self._schema = schema
         self._downcast_ns_types = downcast_ns_types
+        self._nan_safe = nan_safe
+
+    def _nan_sensitive(self, term: BoundTerm) -> bool:
+        return self._nan_safe and isinstance(term.ref().field.field_type, (FloatType, DoubleType))
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -1048,12 +1058,16 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return self._get_field(term).isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
         return ~self._get_field(term).isin(pyarrow_literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         ref = pc.field(self._get_field_name(term))
         return cast(pc.Expression, pc.is_nan(ref))
 
@@ -1071,6 +1085,8 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
+        if self._nan_sensitive(term):
+            return pc.scalar(True)
         return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
@@ -2050,7 +2066,8 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
-        filters_uuid = False
+        # The part of the filter that the scanner may push down to Arrow
+        scanner_filter = None
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so integer to long, float to double, and decimal precision promotions compare in the table's type.
@@ -2059,23 +2076,32 @@ def _task_to_record_batches(
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            pyarrow_filter = expression_to_pyarrow(
-                rewrite_not(file_row_filter),
-                file_schema,
-                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
-            )
+            bound_file_filter = rewrite_not(file_row_filter)
+            downcast_ns_types = _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT
+            pyarrow_filter = expression_to_pyarrow(bound_file_filter, file_schema, downcast_ns_types)
             # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
             filters_uuid = any(
                 isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
             )
+            if not filters_uuid:
+                # Parquet statistics exclude NaN, so pyarrow can prune a row group that holds NaN rows matching
+                # a NaN-sensitive predicate (https://github.com/apache/arrow/issues/51491). Only the parts of the
+                # filter that cannot drop such rows are pushed down.
+                nan_safe_filter = boolean_expression_visit(
+                    bound_file_filter, _ConvertToArrowExpression(file_schema, downcast_ns_types, nan_safe=True)
+                )
+                scanner_filter = pyarrow_filter if nan_safe_filter.equals(pyarrow_filter) else nan_safe_filter
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
 
-        # Row IDs are derived from the position of each row in the file, so rows must not be filtered before they are counted
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_uuid
+        if positional_deletes or row_id_index is not None:
+            # Positional deletes and row IDs depend on each row's position in the file, so nothing is pushed down
+            scanner_filter = None
+        # Set when the scanner does not apply the whole filter, so each batch is filtered after the read
+        filter_after_read = scanner_filter is not pyarrow_filter
         last_updated_index = next(
             (
                 index
@@ -2088,10 +2114,8 @@ def _task_to_record_batches(
         fragment_scanner = ds.Scanner.from_fragment(
             fragment=fragment,
             schema=physical_schema,
-            # This will push down the query to Arrow.
-            # But in case there are positional deletes or row IDs, rows must be counted before filtering,
-            # and a filter on a UUID column can only run on the rows that were read
-            filter=pyarrow_filter if not filter_after_read else None,
+            # Push down the part of the filter that is safe to apply in Arrow; the rest is applied after the read
+            filter=scanner_filter,
             columns=[col.name for col in file_project_schema.columns],
         )
 

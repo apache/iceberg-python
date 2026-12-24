@@ -36,6 +36,7 @@ from uuid import uuid4
 
 import pyarrow
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
@@ -73,12 +74,14 @@ from pyiceberg.expressions import (
     GreaterThan,
     GreaterThanOrEqual,
     In,
+    IsNaN,
     IsNull,
     LessThan,
     LessThanOrEqual,
     Not,
     NotEqualTo,
     NotIn,
+    NotNaN,
     NotNull,
     Or,
     StartsWith,
@@ -101,6 +104,7 @@ from pyiceberg.io.pyarrow import (
     PyArrowFileIO,
     StatsAggregator,
     _check_pyarrow_schema_compatible,
+    _ConvertToArrowExpression,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -6168,6 +6172,138 @@ def test_task_to_record_batches_filter_after_positional_deletes_empty_result(tmp
     )
 
     assert result_batches == []
+
+
+def test_task_to_record_batches_keeps_nan_rows_for_nan_sensitive_filters(tmpdir: str) -> None:
+    """Regression test: pyarrow must not prune a row group that holds NaN rows matching the filter.
+
+    Parquet statistics exclude NaN, so the row group [NaN, 5.0, 5.0] reports min == max == 5.0.
+    pyarrow prunes such a row group for IsNaN, NotEqualTo and NotIn, which drops the NaN row.
+    NotNaN is a control.
+    """
+    from pyiceberg.expressions.visitors import bind
+
+    for arrow_type, iceberg_type in [(pa.float32(), FloatType()), (pa.float64(), DoubleType())]:
+        arrow_schema = pa.schema(
+            (
+                pa.field("id", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+                pa.field("x", arrow_type, nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+            )
+        )
+        arrow_table = pa.table(
+            {"id": pa.array([0, 1, 2], type=pa.int32()), "x": pa.array([float("nan"), 5.0, 5.0], type=arrow_type)},
+            schema=arrow_schema,
+        )
+        data_file = _write_table_to_data_file(
+            f"{tmpdir}/nan_row_group_equal_bounds_{iceberg_type}.parquet", arrow_schema, arrow_table
+        )
+
+        table_schema = Schema(
+            NestedField(1, "id", IntegerType(), required=False),
+            NestedField(2, "x", iceberg_type, required=False),
+        )
+        projected_schema = Schema(NestedField(1, "id", IntegerType(), required=False))
+
+        cases: list[tuple[BooleanExpression, list[int]]] = [
+            (IsNaN("x"), [0]),
+            (NotEqualTo("x", 5.0), [0]),
+            (NotIn("x", {5.0, 6.0}), [0]),
+            (And(IsNaN("x"), EqualTo("id", 0)), [0]),
+            (Or(IsNaN("x"), EqualTo("id", 7)), [0]),
+            (NotNaN("x"), [1, 2]),
+            (Not(NotNaN("x")), [0]),
+            (Not(EqualTo("x", 5.0)), [0]),
+        ]
+        for row_filter, expected_ids in cases:
+            # The filter column is not selected, so the filter must still see it after the read.
+            result_batches = list(
+                _task_to_record_batches(
+                    PyArrowFileIO(),
+                    FileScanTask(data_file),
+                    bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                    projected_schema=projected_schema,
+                    table_schema=table_schema,
+                    projected_field_ids={1, 2},
+                    positional_deletes=None,
+                    case_sensitive=True,
+                )
+            )
+            actual_ids = [value for batch in result_batches for value in batch.column(0).to_pylist()]
+            assert actual_ids == expected_ids, f"{iceberg_type}: {row_filter}"
+
+
+@pytest.mark.parametrize(
+    "row_filter, expected_scanner_filter",
+    [
+        # The NaN-sensitive predicate becomes true, so the id predicate can still prune row groups
+        (And(IsNaN("x"), EqualTo("id", 0)), "(true and (id == 0))"),
+        (IsNaN("x"), "true"),
+        # A filter without NaN-sensitive predicates is pushed down unchanged
+        (EqualTo("id", 0), "(id == 0)"),
+    ],
+)
+def test_task_to_record_batches_pushes_down_nan_safe_filter(
+    tmpdir: str, row_filter: BooleanExpression, expected_scanner_filter: str
+) -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        (
+            pa.field("id", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("x", pa.float64(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        )
+    )
+    arrow_table = pa.table(
+        {"id": pa.array([0, 1, 2], type=pa.int32()), "x": pa.array([float("nan"), 5.0, 5.0], type=pa.float64())},
+        schema=arrow_schema,
+    )
+    data_file = _write_table_to_data_file(f"{tmpdir}/nan_safe_pushdown.parquet", arrow_schema, arrow_table)
+    table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
+
+    with patch("pyarrow.dataset.Scanner", wraps=ds.Scanner) as scanner:
+        list(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1, 2},
+                positional_deletes=None,
+                case_sensitive=True,
+            )
+        )
+
+    assert str(scanner.from_fragment.call_args.kwargs["filter"]) == expected_scanner_filter
+
+
+def test_convert_to_arrow_expression_nan_safe_replaces_nan_sensitive_predicates() -> None:
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.expressions.visitors import visit as boolean_expression_visit
+
+    table_schema = Schema(NestedField(1, "id", IntegerType(), required=False), NestedField(2, "x", DoubleType(), required=False))
+
+    def convert(expr: BooleanExpression, nan_safe: bool) -> pc.Expression:
+        bound = bind(table_schema, expr, case_sensitive=True)
+        return boolean_expression_visit(bound, _ConvertToArrowExpression(table_schema, nan_safe=nan_safe))
+
+    # IsNaN, NotEqualTo and NotIn on a float column become true only when nan_safe is set
+    assert convert(IsNaN("x"), nan_safe=True).equals(pc.scalar(True))
+    assert convert(NotEqualTo("x", 5.0), nan_safe=True).equals(pc.scalar(True))
+    assert convert(NotIn("x", {5.0, 6.0}), nan_safe=True).equals(pc.scalar(True))
+    assert convert(IsNaN("x"), nan_safe=False).equals(pc.is_nan(pc.field("x")))
+    # Other predicates, and the same predicates on an integer column, convert the same way with or without nan_safe
+    assert convert(EqualTo("x", 5.0), nan_safe=True).equals(convert(EqualTo("x", 5.0), nan_safe=False))
+    assert convert(NotNaN("x"), nan_safe=True).equals(convert(NotNaN("x"), nan_safe=False))
+    assert convert(NotEqualTo("id", 0), nan_safe=True).equals(convert(NotEqualTo("id", 0), nan_safe=False))
+    assert convert(NotIn("id", {1, 2}), nan_safe=True).equals(convert(NotIn("id", {1, 2}), nan_safe=False))
+    # And and Or keep their structure, so the id predicates of both branches can still prune row groups
+    assert convert(And(IsNaN("x"), EqualTo("id", 0)), nan_safe=True).equals(
+        pc.scalar(True) & convert(EqualTo("id", 0), nan_safe=False)
+    )
+    assert convert(Or(IsNaN("x"), EqualTo("id", 8)), nan_safe=True).equals(
+        pc.scalar(True) | convert(EqualTo("id", 8), nan_safe=False)
+    )
 
 
 @pytest.mark.parametrize(
