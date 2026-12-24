@@ -320,6 +320,14 @@ def test_schema_rejects_missing_required_keys() -> None:
         Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": "int"}]})
 
 
+def test_schema_roundtrip_by_name() -> None:
+    schema = Schema(
+        NestedField(1, "list", ListType(2, IntegerType(), element_required=True), required=False),
+        NestedField(3, "map", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=True),
+    )
+    assert Schema.model_validate(schema.model_dump(by_alias=False)) == schema
+
+
 def test_nested_field_complex_type_as_str_unsupported() -> None:
     unsupported_types = ["list", "map", "struct"]
     for type_str in unsupported_types:

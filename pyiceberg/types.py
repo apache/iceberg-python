@@ -96,7 +96,7 @@ def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
 
 def _check_present(v: dict[str, Any], key: str) -> None:
     # The constructors fill in defaults, so a missing key is only visible on the raw input
-    if key not in v:
+    if key not in v and key.replace("-", "_") not in v:
         raise ValueError(f"Cannot parse missing field: {key}")
 
 
