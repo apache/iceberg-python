@@ -611,12 +611,11 @@ def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
 class _IdempotencyKeyLifetimeRetry(Retry):
     """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
-    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a
-    keyed POST is safe to replay, apart from 429 and 503 with Retry-After. The REST spec also
-    says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since the
-    server may have forgotten the key and
-    apply the mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`.
-    Connect errors still retry, since the request never reached the server.
+    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
+    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
+    since the request never reached the server.
     """
 
     def _is_method_retryable(self, method: str) -> bool:
@@ -645,14 +644,10 @@ class _IdempotencyKeyLifetimeRetry(Retry):
         return new_retry
 
     def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
-        ctx = _RETRY_CONTEXT.get()
-        if method.upper() == "POST" and ctx is not None and not ctx.has_idempotency_key:
-            # Mirror Java's ExponentialHttpRequestRetryStrategy: an unkeyed POST still
-            # retries on 429, or on 503 when a Retry-After header is present, since the
-            # server has said the request was not processed. Other statuses do not retry.
-            return bool(self.total) and (status_code == 429 or (status_code == 503 and has_retry_after))
         if super().is_retry(method, status_code, has_retry_after=has_retry_after):
             return True
+        # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
+        # still retry on 429, or on 503 when a Retry-After header is present.
         return bool(self.total) and (status_code == 429 or (status_code == 503 and has_retry_after))
 
     def _max_sleep(self, response: BaseHTTPResponse | None) -> float:

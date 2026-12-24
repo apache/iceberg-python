@@ -36,7 +36,7 @@ import pytest
 from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
-from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError, HTTPError
 from requests_mock import Mocker
 
 import pyiceberg
@@ -2910,6 +2910,7 @@ def _local_rest_server_503_then_200(
     token_failures: int = 0,
     token_failure_status: int = 503,
     token_retry_after: str | None = None,
+    drop_connection: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Stand up a loopback HTTP server that returns failures before 200 for `/v1/namespaces` and `/oauth/tokens`.
 
@@ -2955,6 +2956,9 @@ def _local_rest_server_503_then_200(
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
+                    if drop_connection:
+                        self.close_connection = True
+                        return
                     self._respond(failure_status, b"", {"Retry-After": retry_after} if retry_after is not None else {})
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
@@ -3194,6 +3198,25 @@ def test_session_does_not_retry_unkeyed_post() -> None:
         )
         response = catalog._session.post(f"http://127.0.0.1:{server['port']}/v1/namespaces", json={})
         assert response.status_code == 503
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
+
+
+def test_session_does_not_retry_unkeyed_post_on_read_error() -> None:
+    # Same as above, but the server drops the connection instead of responding.
+    # The request may have been processed, so it must not be sent again.
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", drop_connection=True) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ConnectionError):
+            catalog._session.post(f"http://127.0.0.1:{server['port']}/v1/namespaces", json={})
         assert server["namespace_calls"] == 1
         assert server["idempotency_keys"] == [None]
 

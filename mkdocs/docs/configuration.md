@@ -494,10 +494,9 @@ only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP statu
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
 `Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for
-each retry. A `POST` without the key is not retried, except on `429`, or on `503` with a
-`Retry-After` header. Retries of a
-keyed request stop once the next attempt would land after the advertised lifetime, since the server may no
-longer recognize the key.
+each retry. A `POST` without the key is not retried, except on `429`, or on `503` with a `Retry-After` header.
+Retries of a keyed request stop once the next attempt would land after the advertised lifetime, since the
+server may no longer recognize the key.
 
 #### Headers in REST Catalog
 
