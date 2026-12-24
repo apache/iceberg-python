@@ -162,11 +162,10 @@ class ConsoleOutput(Output):
     def files(self, table: Table, history: bool) -> None:
         if history:
             snapshots = table.metadata.snapshots
+        elif snapshot := table.current_snapshot():
+            snapshots = [snapshot]
         else:
-            if snapshot := table.current_snapshot():
-                snapshots = [snapshot]
-            else:
-                snapshots = []
+            snapshots = []
 
         snapshot_tree = Tree(f"Snapshots: {'.'.join(table.name())}")
         io = table.io

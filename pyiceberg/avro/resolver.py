@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=arguments-renamed,unused-argument
+import builtins
 from collections.abc import Callable
 from enum import Enum
 
@@ -143,7 +144,7 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
     def schema(self, schema: Schema, struct_result: Writer) -> Writer:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[Writer]) -> Writer:
+    def struct(self, struct: StructType, field_results: builtins.list[Writer]) -> Writer:
         return StructWriter(tuple((pos, result) for pos, result in enumerate(field_results)))
 
     def field(self, field: NestedField, field_result: Writer) -> Writer:
@@ -279,7 +280,7 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
     def schema(self, file_schema: Schema, record_schema: IcebergType | None, result: Writer) -> Writer:
         return result
 
-    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: list[Writer]) -> Writer:
+    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: builtins.list[Writer]) -> Writer:
         if not isinstance(record_struct, StructType):
             raise ResolveError(f"File/write schema are not aligned for struct, got {record_struct}")
 
@@ -311,10 +312,9 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         return MapWriter(key_writer, value_writer if file_map_type.value_required else OptionWriter(value_writer))
 
     def primitive(self, file_primitive: PrimitiveType, record_primitive: IcebergType | None) -> Writer:
-        if record_primitive is not None:
-            # ensure that the type can be projected to the expected
-            if file_primitive != record_primitive:
-                promote(record_primitive, file_primitive)
+        # ensure that the type can be projected to the expected
+        if record_primitive is not None and file_primitive != record_primitive:
+            promote(record_primitive, file_primitive)
 
         return super().primitive(file_primitive, file_primitive)
 
@@ -379,10 +379,10 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
 
 
 class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
-    __slots__ = ("read_types", "read_enums", "context")
+    __slots__ = ("context", "read_enums", "read_types")
     read_types: dict[int, Callable[..., StructProtocol]]
     read_enums: dict[int, Callable[..., Enum]]
-    context: list[int]
+    context: builtins.list[int]
 
     def __init__(
         self,
@@ -402,7 +402,7 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
     def after_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.pop()
 
-    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: list[Reader]) -> Reader:
+    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: builtins.list[Reader]) -> Reader:
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 

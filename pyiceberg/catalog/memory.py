@@ -19,7 +19,7 @@ from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import StaticPool
 
 from pyiceberg.catalog import URI
-from pyiceberg.catalog.sql import DEFAULT_ECHO_VALUE, DEFAULT_POOL_PRE_PING_VALUE, SqlCatalog
+from pyiceberg.catalog.sql import DEFAULT_ECHO_VALUE, DEFAULT_POOL_PRE_PING_VALUE, STRICT_MODE, STRICT_MODE_JAVA, SqlCatalog
 from pyiceberg.types import strtobool
 
 
@@ -43,4 +43,6 @@ class InMemoryCatalog(SqlCatalog):
                 poolclass=StaticPool,
                 connect_args={"check_same_thread": False},
             )
+        if STRICT_MODE not in kwargs and STRICT_MODE_JAVA not in kwargs:
+            kwargs[STRICT_MODE] = "true"
         super().__init__(name=name, engine=engine, warehouse=warehouse, **kwargs)

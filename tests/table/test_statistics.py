@@ -73,6 +73,14 @@ def _partition_statistics_file(snapshot_id: int, statistics_path: str) -> Partit
     return PartitionStatisticsFile(snapshot_id=snapshot_id, statistics_path=statistics_path, file_size_in_bytes=124)
 
 
+def test_statistics_file_with_unknown_blob_type() -> None:
+    statistics_file_json = """{"snapshot-id":123,"statistics-path":"s3://bucket/statistics.puffin","file-size-in-bytes":345,"file-footer-size-in-bytes":456,"blob-metadata":[{"type":"engine-specific-v1","snapshot-id":567,"sequence-number":22,"fields":[]}]}"""
+    statistics_file = StatisticsFile.model_validate_json(statistics_file_json)
+
+    assert statistics_file.blob_metadata[0].type == "engine-specific-v1"
+    assert statistics_file.model_dump_json() == statistics_file_json
+
+
 def test_update_partition_statistics(catalog: Catalog) -> None:
     table, snapshot_id_1, snapshot_id_2 = _create_table_with_two_snapshots(catalog)
     stats_1 = _partition_statistics_file(snapshot_id_1, "s3://bucket/partition-stats-1.parquet")

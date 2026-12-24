@@ -36,6 +36,7 @@ from pyiceberg.catalog.dynamodb import (
     _add_property_prefix,
 )
 from pyiceberg.exceptions import (
+    GenericDynamoDbError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIcebergTableError,
@@ -473,6 +474,17 @@ def test_list_namespaces(_bucket_initialize: None, database_list: list[str]) -> 
 
 
 @mock_aws
+def test_list_errors_are_wrapped(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.dynamodb.delete_table(TableName=DYNAMODB_TABLE_NAME_DEFAULT)
+
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_tables(database_name)
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_namespaces()
+
+
+@mock_aws
 def test_create_namespace_no_properties(_bucket_initialize: None, database_name: str) -> None:
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     test_catalog.create_namespace(namespace=database_name)
@@ -584,14 +596,14 @@ def test_update_namespace_properties(_bucket_initialize: None, database_name: st
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
     test_catalog.drop_namespace(database_name)
 
 
