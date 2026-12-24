@@ -17,12 +17,14 @@
 
 import base64
 import importlib
+import inspect
 import logging
 import threading
 import time
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Any, ClassVar
+from types import UnionType
+from typing import Any, ClassVar, Union, get_args, get_origin
 
 from requests import HTTPError, PreparedRequest, Session
 from requests.auth import AuthBase
@@ -435,7 +437,37 @@ class AuthManagerFactory:
             except Exception as err:
                 raise ValueError(f"Could not load AuthManager class for '{class_or_name}'") from err
 
-        return manager_cls(**config)
+        try:
+            params = inspect.signature(manager_cls, eval_str=True).parameters
+        except NameError:  # annotations that only resolve under TYPE_CHECKING are left unconverted
+            params = inspect.signature(manager_cls).parameters
+        return manager_cls(
+            **{
+                name: _coerce_option(name, value, params[name].annotation if name in params else None)
+                for name, value in config.items()
+            }
+        )
+
+
+def _coerce_option(name: str, value: Any, annotation: Any) -> Any:
+    """Convert a string option, such as one set by an environment variable, to its annotated type."""
+    if not isinstance(value, str):
+        return value
+    types = get_args(annotation) if get_origin(annotation) in (Union, UnionType) else (annotation,)
+    try:
+        if bool in types and value.lower() in ("true", "false"):
+            return value.lower() == "true"
+        if str in types:
+            return value
+        if int in types:
+            return int(value)
+        if float in types:
+            return float(value)
+        if list[str] in types:
+            return [item.strip() for item in value.split(",")]
+    except ValueError as e:
+        raise ValueError(f"Invalid value for auth option {name}: {value}") from e
+    return value
 
 
 AuthManagerFactory.register("noop", NoopAuthManager)

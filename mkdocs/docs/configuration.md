@@ -630,11 +630,21 @@ auth:
     property2: value2
 ```
 
+Environment variables, which set the same properties in flattened form:
+
+```sh
+export PYICEBERG_CATALOG__DEFAULT__AUTH__TYPE=oauth2
+export PYICEBERG_CATALOG__DEFAULT__AUTH__OAUTH2__CLIENT_ID=my-client-id
+export PYICEBERG_CATALOG__DEFAULT__AUTH__OAUTH2__CLIENT_SECRET=my-client-secret
+export PYICEBERG_CATALOG__DEFAULT__AUTH__OAUTH2__TOKEN_URL=https://auth.example.com/oauth/token
+```
+
 ###### Notes
 
 - If `auth.type` is `custom`, you **must** specify `auth.impl` with the full class path to your custom AuthManager.
 - If `auth.type` is not `custom`, specifying `auth.impl` is not allowed.
 - The configuration block under each type (e.g., `basic`, `oauth2`, `custom`) is passed as keyword arguments to the corresponding AuthManager.
+- String values are converted to the type the AuthManager expects, such as integers and booleans; lists are comma-separated.
 
 <!-- markdown-link-check-enable-->
 
