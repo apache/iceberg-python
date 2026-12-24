@@ -922,6 +922,41 @@ def test_adls_account_name_resolved_per_location() -> None:
     assert account_names == ["accountone", "accounttwo"]
 
 
+def test_adls_sas_token_resolved_per_location() -> None:
+    """Each location must use the SAS token of its own account, and never the token of another account."""
+    host_one = "accountone.dfs.core.windows.net"
+    host_two = "accounttwo.dfs.core.windows.net"
+    both_tokens = {f"adls.sas-token.{host_one}": "token-one", f"adls.sas-token.{host_two}": "token-two"}
+
+    cases: list[tuple[Properties, str, str, str | None]] = [
+        (both_tokens, f"abfss://data@{host_one}/a.parquet", "accountone", "token-one"),
+        (both_tokens, f"abfss://data@{host_two}/b.parquet", "accounttwo", "token-two"),
+        # The blob endpoint and a key without the host suffix belong to the same account
+        (both_tokens, "wasbs://data@accounttwo.blob.core.windows.net/b.parquet", "accounttwo", "token-two"),
+        ({"adls.sas-token.accounttwo": "token-two"}, f"abfss://data@{host_two}/b.parquet", "accounttwo", "token-two"),
+        # Without a token for the account of the location, the token of another account is not used
+        ({f"adls.sas-token.{host_one}": "token-one"}, f"abfss://data@{host_two}/b.parquet", "accounttwo", None),
+        # The token of the exact host is preferred
+        (
+            {"adls.sas-token.accounttwo.blob.core.windows.net": "token-blob", **both_tokens},
+            f"abfss://data@{host_two}/b.parquet",
+            "accounttwo",
+            "token-two",
+        ),
+        # An explicit account takes precedence over the location, and gets its own token
+        ({"adls.account-name": "accountone", **both_tokens}, f"abfss://data@{host_two}/b.parquet", "accountone", "token-one"),
+        # The token that is not tied to an account takes precedence
+        ({"adls.sas-token": "token", **both_tokens}, f"abfss://data@{host_two}/b.parquet", "accounttwo", "token"),
+    ]
+
+    for properties, location, expected_account, expected_token in cases:
+        with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+            FsspecFileIO(properties=properties).new_input(location=location)
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert (client_kwargs["account_name"], client_kwargs["sas_token"]) == (expected_account, expected_token), location
+
+
 def test_adls_does_not_mutate_properties() -> None:
     """Resolving an account or SAS token from a location must not write it back into the shared properties."""
     original_properties: Properties = {
