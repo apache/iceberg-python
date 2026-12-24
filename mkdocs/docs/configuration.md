@@ -431,6 +431,25 @@ Alternatively, you can also directly set the catalog implementation:
 | type            | rest                         | Type of catalog, one of `rest`, `sql`, `hive`, `glue`, `dymamodb`. Default to `rest`             |
 | py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded |
 
+### Catalog Caching
+
+Loaded tables can be cached to reduce calls to the catalog. A cached table is only updated by commits and refreshes made through that instance, so changes made by other writers are not visible until the entry expires or `table.refresh()` is called.
+
+| Key                          | Example | Default | Description                                                                                          |
+| ---------------------------- | ------- | ------- | ---------------------------------------------------------------------------------------------------- |
+| cache-enabled                | true    | false   | Wraps the catalog with a `CachingCatalog` that caches loaded tables                                  |
+| cache.case-sensitive         | false   | true    | Whether table identifiers are case sensitive when looking up the cache                               |
+| cache.expiration-interval-ms | 60000   | 30000   | Time after the last access when a cached table expires. `0` disables the cache, `-1` never expires it |
+
+An existing catalog can also be wrapped directly:
+
+```python
+from pyiceberg.catalog import load_catalog
+from pyiceberg.catalog.caching import CachingCatalog
+
+catalog = CachingCatalog(load_catalog("default"), expiration_interval_ms=60_000)
+```
+
 ### REST Catalog
 
 ```yaml

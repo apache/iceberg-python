@@ -72,7 +72,7 @@ from pyiceberg.typedef import (
     TableVersion,
 )
 from pyiceberg.utils.config import Config, get_env_config, merge_config
-from pyiceberg.utils.properties import property_as_bool
+from pyiceberg.utils.properties import property_as_bool, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -316,7 +316,7 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
         if catalog := _import_catalog(name, cast(str, catalog_impl), cast(dict[str, str], conf)):
             logger.info("Loaded Catalog: %s", catalog_impl)
-            return catalog
+            return _wrap_with_cache(catalog, cast(dict[str, str], conf))
         raise ValueError(f"Could not initialize Catalog: {catalog_impl}")
 
     catalog_type = None
@@ -327,9 +327,31 @@ def load_catalog(name: str | None = None, **properties: str | None) -> Catalog:
 
     if catalog_type:
         _check_required_catalog_properties(name, catalog_type, conf)
-        return AVAILABLE_CATALOGS[catalog_type](name, cast(dict[str, str], conf))
+        return _wrap_with_cache(AVAILABLE_CATALOGS[catalog_type](name, cast(dict[str, str], conf)), cast(dict[str, str], conf))
 
     raise ValueError(f"Could not initialize catalog with the following properties: {properties}")
+
+
+def _wrap_with_cache(catalog: Catalog, conf: Properties) -> Catalog:
+    from pyiceberg.catalog.caching import (
+        CACHE_CASE_SENSITIVE,
+        CACHE_CASE_SENSITIVE_DEFAULT,
+        CACHE_ENABLED,
+        CACHE_ENABLED_DEFAULT,
+        CACHE_EXPIRATION_INTERVAL_MS,
+        CACHE_EXPIRATION_INTERVAL_MS_DEFAULT,
+        CachingCatalog,
+    )
+
+    expiration_interval_ms = property_as_int(conf, CACHE_EXPIRATION_INTERVAL_MS, CACHE_EXPIRATION_INTERVAL_MS_DEFAULT)
+    # An expiration interval of 0 disables the cache
+    if not property_as_bool(conf, CACHE_ENABLED, CACHE_ENABLED_DEFAULT) or expiration_interval_ms == 0:
+        return catalog
+    return CachingCatalog(
+        catalog,
+        case_sensitive=property_as_bool(conf, CACHE_CASE_SENSITIVE, CACHE_CASE_SENSITIVE_DEFAULT),
+        expiration_interval_ms=expiration_interval_ms,
+    )
 
 
 def list_catalogs() -> list[str]:
