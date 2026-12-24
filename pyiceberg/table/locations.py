@@ -162,10 +162,13 @@ class ObjectStoreLocationProvider(LocationProvider):
     @staticmethod
     def _compute_path_context(table_location: str) -> str:
         """Return the names of the table location's parent directory and of the table location, such as `db/table`."""
-        location = table_location.rstrip("/")
-        parsed = urlparse(location)
-        # With a scheme, only the path counts, so neither the scheme nor a bucket or host gets into the context
-        path = parsed.path if parsed.scheme else location
+        path = table_location.rstrip("/")
+        # With a scheme, only the path counts, so neither the scheme nor a bucket or host gets into the context.
+        # The path from urlparse would end at the first "#" or "?", which are valid in a location.
+        if scheme := urlparse(path).scheme:
+            path = path[len(scheme) + 1 :]
+            if path.startswith("//"):
+                path = path[2:].partition("/")[2]
         return "/".join([segment for segment in path.split("/") if segment][-2:])
 
     @staticmethod

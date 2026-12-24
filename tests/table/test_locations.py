@@ -194,6 +194,11 @@ def test_object_location_provider_shared_write_data_path(
         ("file:///tbl", "tbl"),
         ("file:/warehouse/db/tbl", "db/tbl"),
         ("hdfs://namenode:8020/warehouse/db/tbl/", "db/tbl"),
+        # "#" and "?" are part of the path, not the start of a fragment or a query
+        ("s3://warehouse/db/tbl#a", "db/tbl#a"),
+        ("s3://warehouse/db#x/tbl", "db#x/tbl"),
+        ("s3://warehouse/db/tbl?a", "db/tbl?a"),
+        ("file:/warehouse/db?x/tbl", "db?x/tbl"),
     ],
 )
 def test_object_location_provider_path_context(table_location: str, context: str) -> None:
