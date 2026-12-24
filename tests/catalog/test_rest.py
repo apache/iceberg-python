@@ -1757,6 +1757,49 @@ def test_load_table_referenced_by(rest_mock: Mocker, example_table_metadata_with
         catalog.load_table(("fokko", "table"), referenced_by=["view"])
 
 
+def test_refresh_table_resends_referenced_by(
+    rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
+) -> None:
+    updated_metadata = {
+        **example_table_metadata_with_snapshot_v1_rest_json,
+        "metadata-location": "s3://warehouse/database/table/metadata/00002.metadata.json",
+    }
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/fokko/tables/table",
+        [
+            {"json": example_table_metadata_with_snapshot_v1_rest_json, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+            {"json": example_table_metadata_with_snapshot_v1_rest_json, "status_code": 200},
+            {"json": updated_metadata, "status_code": 200},
+        ],
+        request_headers=TEST_HEADERS,
+    )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{SNAPSHOT_LOADING_MODE: "refs"})
+    chain: list[str | Identifier] = ["outer_ns.outer_view", ("prod", "analytics", "inner,view")]
+    expected_query = "snapshots=refs&referenced-by=outer_ns%1Fouter_view,prod%1Fanalytics%1Finner%2Cview"
+
+    table = catalog.load_table(("fokko", "table"), referenced_by=chain)
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+
+    # Mutating the caller's list after load_table must not affect subsequent refreshes
+    chain.append("extra_ns.extra_view")
+
+    table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+    assert table.metadata_location == "s3://warehouse/database/table/metadata/00002.metadata.json"
+
+    # A second refresh still resends the chain
+    table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == expected_query
+
+    # Tables loaded without referenced_by (or with an empty chain) do not send referenced-by on refresh
+    plain_table = catalog.load_table(("fokko", "table"), referenced_by=[])
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+    plain_table.refresh()
+    assert urlsplit(rest_mock.last_request.url).query == "snapshots=refs"
+
+
 def test_load_table_honor_access_delegation(
     rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]
 ) -> None:
@@ -2859,19 +2902,26 @@ def test_session_with_socket_timeout_only(rest_mock: Mocker) -> None:
 
 @contextmanager
 def _local_rest_server_503_then_200(
-    num_failures: int, idempotency_key_lifetime: str | None = None, retry_after: str | None = None
+    num_failures: int = 0,
+    idempotency_key_lifetime: str | None = None,
+    retry_after: str | None = None,
+    *,
+    failure_status: int = 503,
+    token_failures: int = 0,
+    token_failure_status: int = 503,
+    token_retry_after: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stand up a loopback HTTP server that returns `num_failures` 503s for `/v1/namespaces` then a 200.
+    """Stand up a loopback HTTP server that returns failures before 200 for `/v1/namespaces` and `/oauth/tokens`.
 
     Used in place of `requests_mock`, which replaces the HTTPAdapter and would bypass the retry logic.
 
-    Yields a dict with `port`, `namespace_calls` and `idempotency_keys` keys, updated in-place as requests arrive.
+    Yields a dict with `port`, `namespace_calls`, `idempotency_keys`, `token_calls`, and `user_agents` keys.
     """
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    state: dict[str, Any] = {"namespace_calls": 0, "idempotency_keys": []}
+    state: dict[str, Any] = {"namespace_calls": 0, "idempotency_keys": [], "token_calls": 0, "user_agents": []}
     config: dict[str, Any] = {
         "defaults": {},
         "overrides": {},
@@ -2880,11 +2930,22 @@ def _local_rest_server_503_then_200(
     if idempotency_key_lifetime is not None:
         config["idempotency-key-lifetime"] = idempotency_key_lifetime
     config_body = json.dumps(config).encode()
+    token_body = json.dumps({"access_token": "retried_token", "expires_in": 3600}).encode()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            self.do_GET()
+            path = urlsplit(self.path).path
+            if path.endswith("/oauth/tokens"):
+                state["token_calls"] += 1
+                state["user_agents"].append(self.headers.get("User-Agent"))
+                if state["token_calls"] <= token_failures:
+                    headers = {"Retry-After": token_retry_after} if token_retry_after is not None else {}
+                    self._respond(token_failure_status, b"", headers)
+                else:
+                    self._respond(200, token_body)
+            else:
+                self.do_GET()
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
@@ -2894,7 +2955,7 @@ def _local_rest_server_503_then_200(
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
-                    self._respond(503, b"", {"Retry-After": retry_after} if retry_after is not None else {})
+                    self._respond(failure_status, b"", {"Retry-After": retry_after} if retry_after is not None else {})
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
             else:
@@ -3151,6 +3212,40 @@ def test_session_retries_keyed_post_with_malformed_key_lifetime(caplog: pytest.L
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
     assert "Ignoring malformed idempotency-key lifetime: not-a-duration" in caplog.text
+
+
+def test_session_retries_unkeyed_post_on_429_and_503_with_retry_after() -> None:
+    for failure_status, retry_after in ((429, None), (503, "0")):
+        with _local_rest_server_503_then_200(num_failures=1, failure_status=failure_status, retry_after=retry_after) as server:
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    REST_CLIENT_MAX_RETRIES: "1",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            catalog.create_namespace("foo")
+            assert server["namespace_calls"] == 2
+            assert server["idempotency_keys"] == [None, None]
+
+
+def test_session_does_not_retry_unkeyed_post_on_503_without_retry_after() -> None:
+    with _local_rest_server_503_then_200(num_failures=1) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ServiceUnavailableError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
 
 
 def test_parse_idempotency_key_lifetime() -> None:

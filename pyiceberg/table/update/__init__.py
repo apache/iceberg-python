@@ -22,19 +22,20 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from functools import singledispatch
 from types import TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import Field, field_validator, model_serializer, model_validator
+from pydantic import Field, computed_field, model_serializer
 
 from pyiceberg.exceptions import CommitFailedException
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec
+from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, validate_partition_name
 from pyiceberg.schema import Schema
 from pyiceberg.table.metadata import (
-    INITIAL_ROW_ID,
     SUPPORTED_TABLE_FORMAT_VERSION,
     EncryptedKey,
     TableMetadata,
     TableMetadataUtil,
+    TableMetadataV2,
+    TableMetadataV3,
     _check_properties_format_version_compatibility,
 )
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -51,10 +52,7 @@ from pyiceberg.table.statistics import (
 )
 from pyiceberg.typedef import (
     IcebergBaseModel,
-    Properties,
-)
-from pyiceberg.types import (
-    transform_dict_value_to_str,
+    StringProperties,
 )
 from pyiceberg.utils.datetime import datetime_to_millis
 from pyiceberg.utils.properties import property_as_int
@@ -168,11 +166,7 @@ class SetLocationUpdate(IcebergBaseModel):
 
 class SetPropertiesUpdate(IcebergBaseModel):
     action: Literal["set-properties"] = Field(default="set-properties")
-    updates: dict[str, str]
-
-    @field_validator("updates", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    updates: StringProperties
 
 
 class RemovePropertiesUpdate(IcebergBaseModel):
@@ -183,26 +177,15 @@ class RemovePropertiesUpdate(IcebergBaseModel):
 class SetStatisticsUpdate(IcebergBaseModel):
     action: Literal["set-statistics"] = Field(default="set-statistics")
     statistics: StatisticsFile
-    snapshot_id: int | None = Field(
-        None,
+
+    @computed_field(  # type: ignore[prop-decorator]
         alias="snapshot-id",
         description="snapshot-id is **DEPRECATED for REMOVAL** since it contains redundant information. "
         "Use `statistics.snapshot-id` field instead.",
     )
-
-    @model_validator(mode="before")
-    def validate_snapshot_id(cls, data: dict[str, Any]) -> dict[str, Any]:
-        stats = data["statistics"]
-        if isinstance(stats, StatisticsFile):
-            snapshot_id = stats.snapshot_id
-        elif isinstance(stats, dict):
-            snapshot_id = cast(int, stats.get("snapshot-id"))
-        else:
-            snapshot_id = None
-
-        data["snapshot_id"] = snapshot_id
-
-        return data
+    @property
+    def snapshot_id(self) -> int:
+        return self.statistics.snapshot_id
 
 
 class RemoveStatisticsUpdate(IcebergBaseModel):
@@ -432,6 +415,13 @@ def _(update: AddSchemaUpdate, base_metadata: TableMetadata, context: _TableMeta
     return base_metadata.model_copy(update=metadata_updates)
 
 
+def _check_partition_names(spec: PartitionSpec, schema: Schema) -> None:
+    partition_names: set[str] = set()
+    for field in spec.fields:
+        validate_partition_name(field.name, field.transform, field.source_id, schema, partition_names)
+        partition_names.add(field.name)
+
+
 @_apply_table_update.register(SetCurrentSchemaUpdate)
 def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     new_schema_id = update.schema_id
@@ -447,6 +437,10 @@ def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _Ta
     schema = base_metadata.schema_by_id(new_schema_id)
     if schema is None:
         raise ValueError(f"Schema with id {new_schema_id} does not exist")
+
+    # As in Java, the partition specs are bound to the new schema, which checks their field names against it
+    for spec in base_metadata.partition_specs:
+        _check_partition_names(spec, schema)
 
     context.add_update(update)
     return base_metadata.model_copy(update={"current_schema_id": new_schema_id})
@@ -465,7 +459,9 @@ def _(update: AddPartitionSpecUpdate, base_metadata: TableMetadata, context: _Ta
         context.add_update(update)
         return base_metadata
 
-    update.spec.check_compatible(base_metadata.schema())
+    schema = base_metadata.schema()
+    update.spec.check_compatible(schema)
+    _check_partition_names(update.spec, schema)
 
     metadata_updates: dict[str, Any] = {
         "partition_specs": [*base_metadata.partition_specs, update.spec],
@@ -513,6 +509,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         raise ValueError(f"Snapshot with id {update.snapshot.snapshot_id} already exists")
     if (
         base_metadata.format_version >= 2
+        and isinstance(base_metadata, (TableMetadataV2, TableMetadataV3))
         and update.snapshot.sequence_number is not None
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
         and update.snapshot.parent_snapshot_id is not None
@@ -537,8 +534,8 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         raise ValueError("Cannot add snapshot without first row id")
     elif (
         base_metadata.format_version >= 3
+        and isinstance(base_metadata, TableMetadataV3)
         and update.snapshot.first_row_id is not None
-        and base_metadata.next_row_id is not None
         and update.snapshot.first_row_id < base_metadata.next_row_id
     ):
         raise ValueError(
@@ -553,10 +550,10 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         "snapshots": [*base_metadata.snapshots, update.snapshot],
     }
 
-    if base_metadata.format_version >= 3:
+    if base_metadata.format_version >= 3 and isinstance(base_metadata, TableMetadataV3):
         if update.snapshot.added_rows is None:
             raise ValueError("Cannot add snapshot without added rows")
-        metadata_updates["next_row_id"] = (base_metadata.next_row_id or INITIAL_ROW_ID) + update.snapshot.added_rows
+        metadata_updates["next_row_id"] = base_metadata.next_row_id + update.snapshot.added_rows
 
     return base_metadata.model_copy(update=metadata_updates)
 
@@ -795,6 +792,8 @@ def _(
 def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     if base_metadata.format_version < 3:
         raise ValueError(f"Encryption keys are not supported in format version {base_metadata.format_version}")
+    if not isinstance(base_metadata, TableMetadataV3):
+        raise ValueError("Encryption keys are only supported in format version 3")
 
     if any(key.key_id == update.encryption_key.key_id for key in base_metadata.encryption_keys):
         return base_metadata
@@ -807,6 +806,8 @@ def _(update: AddEncryptionKeyUpdate, base_metadata: TableMetadata, context: _Ta
 def _(update: RemoveEncryptionKeyUpdate, base_metadata: TableMetadata, context: _TableMetadataUpdateContext) -> TableMetadata:
     if base_metadata.format_version < 3:
         raise ValueError(f"Encryption keys are not supported in format version {base_metadata.format_version}")
+    if not isinstance(base_metadata, TableMetadataV3):
+        raise ValueError("Encryption keys are only supported in format version 3")
 
     encryption_keys = [key for key in base_metadata.encryption_keys if key.key_id != update.key_id]
     if len(encryption_keys) == len(base_metadata.encryption_keys):

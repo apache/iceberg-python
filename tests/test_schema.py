@@ -388,6 +388,11 @@ def test_schema_index_by_name_visitor(table_schema_nested: Schema) -> None:
     }
 
 
+def test_index_by_name_rejects_non_struct_type() -> None:
+    with pytest.raises(AttributeError, match="ListType object has no attribute 'fields'"):
+        index_by_name(ListType(element_id=1, element_type=StringType(), element_required=True))
+
+
 def test_schema_find_column_name(table_schema_nested: Schema) -> None:
     """Test finding a column name using its field ID"""
     assert table_schema_nested.find_column_name(1) == "foo"

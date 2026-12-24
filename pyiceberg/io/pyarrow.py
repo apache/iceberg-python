@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from functools import lru_cache, singledispatch
+from importlib import import_module
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -155,6 +156,7 @@ from pyiceberg.schema import (
     _check_schema_compatible,
     _DuplicateFieldIdError,
     build_position_accessors,
+    index_by_id,
     pre_order_visit,
     promote,
     prune_columns,
@@ -168,7 +170,7 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
-from pyiceberg.transforms import IdentityTransform, TruncateTransform
+from pyiceberg.transforms import IdentityTransform, TruncateTransform, VoidTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
 from pyiceberg.types import (
     DEFAULT_GEOMETRY_CRS,
@@ -992,9 +994,11 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     """
 
     _schema: Schema | None
+    _downcast_ns_types: dict[int, pa.DataType]
 
-    def __init__(self, schema: Schema | None = None):
+    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT):
         self._schema = schema
+        self._downcast_ns_types = downcast_ns_types
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -1011,8 +1015,20 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return term.ref().field.name
 
     def _get_field(self, term: BoundTerm) -> pc.Expression:
-        """Get the field, cast to the table's type when the file holds a narrower promoted type."""
+        """Get the field holding the values the scan returns.
+
+        A nanosecond file column that the scan downcasts to microseconds is compared after the same downcast, so a
+        filter matches the value the scan returns rather than the nanoseconds in the file. A file that holds a narrower
+        promoted type is then cast to the table's type.
+        """
         field_ref = pc.field(self._get_field_name(term))
+        downcast = self._downcast_ns_types.get(term.ref().field.field_id)
+        if downcast is not None:
+            if pa.types.is_timestamp(downcast):
+                field_ref = _floor_ns_timestamp_to_us(field_ref, downcast)
+            else:
+                # A time of day is never negative, so the plain cast rounds down as the projection does
+                field_ref = field_ref.cast(downcast, safe=False)
         table_type = term.ref().field.field_type
         if isinstance(table_type, UUIDType):
             return field_ref.cast(_UUID_STORAGE_TYPE)
@@ -1187,18 +1203,44 @@ class _NaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
         boolean_expression_visit(expr, self)
 
 
-def expression_to_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
+def expression_to_pyarrow(
+    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
+) -> pc.Expression:
     """Convert an Iceberg boolean expression to a PyArrow expression.
 
     Args:
         expr: The Iceberg boolean expression to convert.
         schema: Optional Iceberg schema to resolve full field paths for nested fields.
                 If provided, nested struct fields will use dotted paths (e.g., "parent.child").
+        downcast_ns_types: Optional microsecond Arrow types by field ID for nanosecond timestamp and time file columns
+                that the scan downcasts. Comparisons on these fields use the downcast values.
 
     Returns:
         A PyArrow compute expression.
     """
-    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema))
+    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema, downcast_ns_types))
+
+
+def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[int, pa.DataType]:
+    """Return the microsecond Arrow type, by field ID, of each nanosecond timestamp or time file column the scan downcasts."""
+    downcast: dict[int, pa.DataType] = {}
+    for field_id, field in index_by_id(file_schema).items():
+        if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
+            continue
+        name = file_schema.find_column_name(field_id)
+        if name is None:
+            continue
+        arrow_type: pa.DataType = pa.struct(list(physical_schema))
+        for part in name.split("."):
+            if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
+                break
+            arrow_type = arrow_type.field(part).type
+        else:
+            if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.timestamp("us", tz=arrow_type.tz)
+            elif pa.types.is_time64(arrow_type) and arrow_type.unit == "ns":
+                downcast[field_id] = pa.time64("us")
+    return downcast
 
 
 def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema | None = None) -> pc.Expression:
@@ -1246,9 +1288,10 @@ def _check_encryption_supported(data_file: DataFile) -> None:
 
 def _parquet_decryption_properties(key_metadata: bytes) -> pq.FileDecryptionProperties:
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_decryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        helper_name = "create_decryption_properties"
+        create_decryption_properties = getattr(encryption, helper_name)
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to read encrypted Parquet files, found {pyarrow.__version__}") from e
 
     metadata = StandardKeyMetadata.from_bytes(key_metadata)
@@ -1260,9 +1303,10 @@ def _parquet_encryption_properties(key_metadata: StandardKeyMetadata | None) -> 
         return None
 
     try:
-        # pyarrow-stubs 20.x does not declare these pyarrow >= 25.0.0 helpers yet
-        from pyarrow.parquet.encryption import create_encryption_properties  # ty: ignore[missing-module-member]
-    except ImportError as e:
+        encryption = import_module("pyarrow.parquet.encryption")
+        helper_name = "create_encryption_properties"
+        create_encryption_properties = getattr(encryption, helper_name)
+    except (ImportError, AttributeError) as e:
         raise ImportError(f"pyarrow >= 25.0.0 required to write encrypted Parquet files, found {pyarrow.__version__}") from e
 
     # Java does not store the AAD prefix in the file, readers take it from key metadata
@@ -1851,10 +1895,11 @@ class _ConvertToSmallTypes(PyArrowSchemaVisitor[Any]):
 
 
 # The result type depends on the kind of node that is visited
-class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
-    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary.
+class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
+    """Rebuild an Arrow schema or type, replacing each primitive type with what ``primitive`` returns.
 
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
+    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding, except that
+    dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
     """
 
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
@@ -1882,6 +1927,10 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
             keys_sorted=map_type.keys_sorted,
         )
 
+
+class _ConvertViewTypes(_ConvertPrimitiveTypes):
+    """Replace string_view and binary_view, including nested occurrences, with large_string and large_binary."""
+
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if pa.types.is_string_view(primitive):
             return pa.large_string()
@@ -1891,17 +1940,20 @@ class _ConvertViewTypes(PyArrowSchemaVisitor[Any]):
 
 
 def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
-    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type."""
+    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type.
+
+    Indices narrower than 32 bits are widened to int32. A partition or a Parquet row group can combine the dictionaries
+    of several chunks, whose union the narrower type may not address, and PyArrow reads the file back with the index
+    type it stores.
+    """
     if isinstance(original, pa.DictionaryType):
-        return pa.dictionary(original.index_type, cast(Any, result), ordered=original.ordered)
+        index_type = pa.int32() if original.index_type.bit_width < 32 else original.index_type
+        return pa.dictionary(index_type, cast(Any, result), ordered=original.ordered)
     return result
 
 
-class _ConvertToStorageTypes(_ConvertViewTypes):
-    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types.
-
-    Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding.
-    """
+class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
+    """Replace extension types such as ``arrow.uuid``, including nested occurrences, with their storage types."""
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if isinstance(primitive, pa.BaseExtensionType):
@@ -2007,7 +2059,11 @@ def _task_to_record_batches(
             )
             # Rewrite NOT into the complementary predicates, as the manifest and metrics evaluators do, so a row
             # matches the same predicate that decided whether its file was read
-            pyarrow_filter = expression_to_pyarrow(rewrite_not(file_row_filter), file_schema)
+            pyarrow_filter = expression_to_pyarrow(
+                rewrite_not(file_row_filter),
+                file_schema,
+                _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
+            )
             # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
             filters_uuid = any(
                 isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
@@ -2352,6 +2408,33 @@ def _to_requested_schema(
     return pa.RecordBatch.from_struct_array(struct_array)
 
 
+_NsTimestamps = TypeVar("_NsTimestamps", pa.Array, pc.Expression)
+
+
+def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampType) -> _NsTimestamps:
+    """Downcast nanosecond timestamps to microseconds, rounding down as Java reads INT96 timestamps.
+
+    A plain unsafe cast truncates toward zero, which moves a value before 1970 with a sub-microsecond
+    part one microsecond later, e.g. 1969-12-31T23:59:59.999999999 to 1970-01-01T00:00:00. Accepts an
+    array, for the projection, or an expression, for a row filter, so both see the same values.
+    """
+    # Divide the epoch nanoseconds rather than use floor_temporal, which cannot parse some UTC aliases such as "Z".
+    nanos = values.cast(pa.int64())
+    if isinstance(nanos, pc.Expression):
+        quotient = pc.divide(nanos, 1000)  # truncates toward zero
+        product = cast(pc.Expression, pc.multiply(quotient, 1000))
+        remainder = cast(pc.Expression, pc.subtract(nanos, product))
+        correction = cast(pc.Expression, pc.less(remainder, pa.scalar(0))).cast(pa.int64())
+        return cast(_NsTimestamps, pc.subtract(quotient, correction).cast(target_type))
+
+    nanos_array = cast(pa.Int64Array, nanos)
+    quotient_array = pc.divide(nanos_array, 1000)  # truncates toward zero
+    product_array = cast(pa.Int64Array, pc.multiply(quotient_array, 1000))
+    remainder_array = cast(pa.Int64Array, pc.subtract(nanos_array, product_array))
+    correction_array = cast(pa.Int64Array, pc.less(remainder_array, pa.scalar(0)).cast(pa.int64()))
+    return cast(_NsTimestamps, pc.subtract(quotient_array, correction_array).cast(target_type))
+
+
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):
     _file_schema: Schema
     _include_field_ids: bool
@@ -2397,7 +2480,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         if target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
@@ -2410,7 +2493,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     ):
                         # Downcasting of nanoseconds to microseconds
                         if target_type.unit == "us" and values.type.unit == "ns" and self._downcast_ns_timestamp_to_us:
-                            return values.cast(target_type, safe=False)
+                            return _floor_ns_timestamp_to_us(values, target_type)
                         if target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
@@ -3296,8 +3379,7 @@ def data_file_statistics_from_parquet_metadata(
             statistics = column.statistics
             if statistics is not None:
                 try:
-                    # pyarrow-stubs 20.x does not declare Statistics.has_null_count
-                    has_null_count: bool = statistics.has_null_count  # ty: ignore[missing-attribute]
+                    has_null_count = bool(getattr(statistics, "has_null_count", False))
                     if has_null_count and statistics.null_count is not None:
                         null_value_counts[field_id] = null_value_counts.get(field_id, 0) + statistics.null_count
                     else:
@@ -3331,6 +3413,16 @@ def data_file_statistics_from_parquet_metadata(
                             if statistics.max_raw is not None
                             else None
                         )
+                    elif isinstance(
+                        stats_col.iceberg_type,
+                        (DateType, TimeType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType),
+                    ):
+                        # Read the stored days or time units: Python's date and datetime only hold years 1 to 9999.
+                        # TIMESTAMP(MILLIS) files from add_files get their bounds in micros, the unit a scan returns.
+                        scale = 1_000 if json.loads(statistics.logical_type.to_json()).get("timeUnit") == "milliseconds" else 1
+                        min_raw, max_raw = statistics.min_raw, statistics.max_raw
+                        col_aggs[field_id].update_min(min_raw * scale if min_raw is not None else None)
+                        col_aggs[field_id].update_max(max_raw * scale if max_raw is not None else None)
                     else:
                         col_aggs[field_id].update_min(statistics.min)
                         col_aggs[field_id].update_max(statistics.max)
@@ -3822,8 +3914,9 @@ def _dataframe_to_data_files(
     # Cast view types to large_string and large_binary. PyArrow cannot yet
     # filter on view types or combine them with the string and binary columns
     # of other data files, so a table written with them could not be scanned
-    # with a filter or deleted from. This cast can be removed once PyArrow
-    # supports both.
+    # with a filter or deleted from. The view types can be kept once PyArrow
+    # supports both. The cast also widens dictionary indices narrower than
+    # 32 bits, see _keep_dictionary.
     arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
     if arrow_schema != df.schema:
         df = df.cast(arrow_schema)
@@ -3912,6 +4005,10 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
         partition_fields.append(name)
 
     for partition, name in zip(spec.fields, partition_fields, strict=True):
+        if isinstance(partition.transform, VoidTransform):
+            # Always null, and the source column may have been dropped from the schema
+            arrow_table = arrow_table.append_column(name, pa.nulls(len(arrow_table)))
+            continue
         source_field = schema.find_field(partition.source_id)
         field_array = _get_field_from_arrow_table(arrow_table, _field_path(schema, partition.source_id))
         partition_array = partition.transform.pyarrow_transform(source_field.field_type)(cast(pa.Array, field_array))

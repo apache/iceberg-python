@@ -24,7 +24,7 @@ from abc import abstractmethod
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import cached_property
 from typing import TYPE_CHECKING, Generic
 
@@ -59,6 +59,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.metadata import INITIAL_ROW_ID, TableMetadataV3
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -356,6 +357,11 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         manifest_list_file_path = self._location_provider().new_metadata_location(file_name)
         self._written_manifest_lists.append(manifest_list_file_path)
 
+        first_row_id: int | None = None
+
+        if isinstance(self._transaction.table_metadata, TableMetadataV3):
+            first_row_id = self._transaction.table_metadata.next_row_id or INITIAL_ROW_ID
+
         with write_manifest_list(
             format_version=self._transaction.table_metadata.format_version,
             output_file=self._io.new_output(manifest_list_file_path),
@@ -363,13 +369,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             parent_snapshot_id=self._parent_snapshot_id,
             sequence_number=next_sequence_number,
             avro_compression=self._compression,
+            first_row_id=first_row_id,
         ) as writer:
             writer.add_manifests(new_manifests)
-
-        first_row_id: int | None = None
-
-        if self._transaction.table_metadata.format_version >= 3:
-            first_row_id = self._transaction.table_metadata.next_row_id
 
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,
@@ -849,6 +851,13 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
         manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
         if snapshot := self._transaction.table_metadata.snapshot_by_name(name=self._target_branch):
             for manifest_file in snapshot.manifests(io=self._io):
+                if not (
+                    manifest_file.has_added_files()
+                    or manifest_file.has_existing_files()
+                    or manifest_file.added_snapshot_id == self._snapshot_id
+                ):
+                    continue
+
                 # Manifest does not contain rows that match the files to delete partitions
                 if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                     existing_files.append(manifest_file)
@@ -905,6 +914,8 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
             manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
 
             def _get_entries(manifest: ManifestFile) -> list[ManifestEntry]:
+                if not (manifest.has_added_files() or manifest.has_existing_files()):
+                    return []
                 if not manifest_evaluators[manifest.partition_spec_id](manifest):
                     return []
 
@@ -1875,6 +1886,11 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         """
         Expire all unprotected snapshots with a timestamp older than a given value.
 
+        The snapshots that a branch's retention policy keeps are not expired: the most recent
+        ancestors of each branch, up to its min-snapshots-to-keep, and its ancestors newer than its
+        max-snapshot-age-ms. A branch without these settings keeps the number of snapshots in the table
+        property history.expire.min-snapshots-to-keep, and its ancestors newer than dt.
+
         Args:
             dt (datetime): Only snapshots with datetime < this value will be expired.
                 A naive datetime is read as local time, like datetime.now() returns it.
@@ -1886,7 +1902,44 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         if dt.tzinfo is None:
             dt = dt.astimezone()
         expire_from = datetime_to_millis(dt)
+        retained_ids = self._get_branch_retained_snapshot_ids(expire_from)
         for snapshot in self._transaction.table_metadata.snapshots:
-            if snapshot.timestamp_ms < expire_from and snapshot.snapshot_id not in protected_ids:
+            if (
+                snapshot.timestamp_ms < expire_from
+                and snapshot.snapshot_id not in protected_ids
+                and snapshot.snapshot_id not in retained_ids
+            ):
                 self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
         return self
+
+    def _get_branch_retained_snapshot_ids(self, expire_older_than_ms: int) -> set[int]:
+        """Get the IDs of the snapshots that the retention policies of the branches keep.
+
+        Args:
+            expire_older_than_ms (int): The cutoff for a branch without its own max-snapshot-age-ms.
+
+        Returns:
+            Set of the IDs of the ancestors of each branch that its retention policy keeps.
+        """
+        from pyiceberg.table import TableProperties
+
+        metadata = self._transaction.table_metadata
+        default_min_snapshots_to_keep = property_as_int(
+            metadata.properties, TableProperties.MIN_SNAPSHOTS_TO_KEEP, TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT
+        )
+        now_ms = datetime_to_millis(datetime.now(UTC))
+        retained_ids: set[int] = set()
+        for ref in metadata.refs.values():
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+                continue
+            older_than_ms = now_ms - ref.max_snapshot_age_ms if ref.max_snapshot_age_ms is not None else expire_older_than_ms
+            min_snapshots_to_keep = (
+                ref.min_snapshots_to_keep if ref.min_snapshots_to_keep is not None else default_min_snapshots_to_keep
+            )
+            branch_retained_ids: set[int] = set()
+            for ancestor in ancestors_of(metadata.snapshot_by_id(ref.snapshot_id), metadata):
+                if len(branch_retained_ids) >= min_snapshots_to_keep and ancestor.timestamp_ms < older_than_ms:
+                    break
+                branch_retained_ids.add(ancestor.snapshot_id)
+            retained_ids |= branch_retained_ids
+        return retained_ids

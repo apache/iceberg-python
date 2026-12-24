@@ -135,7 +135,15 @@ from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
-from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
+from pyiceberg.transforms import (
+    BucketTransform,
+    HourTransform,
+    IdentityTransform,
+    Transform,
+    TruncateTransform,
+    VoidTransform,
+    YearTransform,
+)
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
@@ -4300,6 +4308,59 @@ def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalo
         assert result.to_pylist() == [Decimal("-3.50")]
 
 
+def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Python's date and datetime only hold years 1 to 9999, while the bounds are day and time unit counts
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "d", DateType(), required=False),
+        NestedField(2, "ts", TimestampType(), required=False),
+        NestedField(3, "tstz", TimestamptzType(), required=False),
+    )
+    table = catalog.create_table("default.temporal_bounds", schema=schema)
+    # 0000-12-31 and 10000-01-01, and 0001-01-01T00:00:00+01:00, which is in year 0 in UTC
+    days = [-719_163, 2_932_897]
+    micros = [-62_135_596_800_000_001, 253_402_300_800_000_000]
+    utc_micros = [-62_135_600_400_000_000, 253_402_300_800_000_000]
+    table.append(
+        pa.table(
+            {
+                "d": pa.array(days, pa.int32()).cast(pa.date32()),
+                "ts": pa.array(micros, pa.int64()).cast(pa.timestamp("us")),
+                "tstz": pa.array(utc_micros, pa.int64()).cast(pa.timestamp("us", tz="UTC")),
+            }
+        )
+    )
+    # add_files takes TIMESTAMP(MILLIS) files, whose bounds are scaled to micros
+    file_loc = f"{tmp_path}/millis.parquet"
+    millis = [micros[0] // 1_000, 7]
+    pq.write_table(
+        pa.table(
+            {"d": pa.array(days, pa.int32()).cast(pa.date32()), "ts": pa.array(millis, pa.int64()).cast(pa.timestamp("ms"))}
+        ),
+        file_loc,
+    )
+    table.add_files([file_loc])
+
+    table = catalog.load_table("default.temporal_bounds")
+    data_files = {task.file.file_path: task.file for task in table.scan().plan_files()}
+    added_file = data_files.pop(file_loc)
+    (appended_file,) = data_files.values()
+    assert appended_file.lower_bounds == {
+        1: to_bytes(DateType(), days[0]),
+        2: to_bytes(TimestampType(), micros[0]),
+        3: to_bytes(TimestamptzType(), utc_micros[0]),
+    }
+    assert appended_file.upper_bounds == {
+        1: to_bytes(DateType(), days[1]),
+        2: to_bytes(TimestampType(), micros[1]),
+        3: to_bytes(TimestamptzType(), utc_micros[1]),
+    }
+    assert added_file.lower_bounds == {1: to_bytes(DateType(), days[0]), 2: to_bytes(TimestampType(), millis[0] * 1_000)}
+    assert added_file.upper_bounds == {1: to_bytes(DateType(), days[1]), 2: to_bytes(TimestampType(), millis[1] * 1_000)}
+    result = table.scan(row_filter="ts >= '1970-01-01T00:00:00.007'").to_arrow()
+    assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
+
+
 def test_partition_for_demo() -> None:
     test_pa_schema = pa.schema([("year", pa.int64()), ("n_legs", pa.int64()), ("animal", pa.string())])
     test_schema = Schema(
@@ -4721,6 +4782,73 @@ def test_append_view_types_to_unpartitioned_table(catalog: InMemoryCatalog) -> N
         assert sorted(table.scan(row_filter=EqualTo("payload", b"a")).to_arrow()["id"].to_pylist()) == [1, 2], name
         table.delete("region == 'us'")
         assert table.scan().to_arrow()["id"].to_pylist() == [3], name
+
+
+def test_convert_view_types_widens_small_dictionary_indices() -> None:
+    small_indices = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+    wide_indices = (pa.int32(), pa.int64(), pa.uint32(), pa.uint64())
+    schema = pa.schema(
+        [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in small_indices + wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int8(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int16(), pa.string())))]
+    )
+
+    assert visit_pyarrow(schema, _ConvertViewTypes()) == pa.schema(
+        [pa.field(str(index), pa.dictionary(pa.int32(), pa.string(), ordered=True)) for index in small_indices]
+        + [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int32(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int32(), pa.string())))]
+    )
+
+
+@pytest.mark.parametrize("categories", [[range(100)], [range(100), range(100, 200)]], ids=["one_batch", "two_batches"])
+@pytest.mark.parametrize("write", ["table", "reader", "partitioned"])
+def test_append_categoricals_with_different_categories(catalog: InMemoryCatalog, write: str, categories: list[range]) -> None:
+    import pandas as pd
+
+    schema = Schema(
+        NestedField(id=1, name="region", field_type=StringType(), required=False),
+        NestedField(id=2, name="city", field_type=StringType(), required=False),
+        NestedField(id=3, name="info", field_type=StructType(NestedField(4, "city", StringType())), required=False),
+    )
+    spec = PartitionSpec()
+    if write == "partitioned":
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="region"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=schema, partition_spec=spec)
+
+    # pandas gives each categorical int8 indices into its own categories. Two batches have 200 values in total, more
+    # than int8 indices can address once the partition split or the Parquet writer combines their dictionaries.
+    batches = []
+    for ids in categories:
+        city = pa.array(pd.Categorical([f"city-{i:03d}" for i in ids]))
+        info = pa.StructArray.from_arrays([city], names=["city"])
+        batches.append(pa.table({"region": ["north"] * len(city), "city": city, "info": info}))
+    arrow_table = pa.concat_tables(batches)
+    table.append(arrow_table.to_reader() if write == "reader" else arrow_table)
+
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["city"]) == arrow_table.to_pylist()
+
+
+def test_delete_rewrites_file_with_a_dictionary_per_row_group(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+    import pandas as pd
+
+    # A file written from pandas chunk by chunk has an int8 dictionary per row group, so it reads back. The delete
+    # rewrites the other 199 values as one row group with one dictionary.
+    cities = [f"city-{i:03d}" for i in range(200)]
+    file_path = str(tmp_path / "cities.parquet")
+    chunks = [pa.table({"city": pa.array(pd.Categorical(chunk))}) for chunk in (cities[:100], cities[100:])]
+    with pq.ParquetWriter(file_path, chunks[0].schema) as writer:
+        for chunk_table in chunks:
+            writer.write_table(chunk_table)
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=Schema(NestedField(1, "city", StringType())))
+    table.add_files([file_path])
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities
+
+    table.delete("city = 'city-000'")
+
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities[1:]
 
 
 def test_append_to_table_bucketed_by_time(catalog: InMemoryCatalog) -> None:
@@ -5326,6 +5454,26 @@ def test__to_requested_schema_timestamps_without_downcast_raises_exception(
     assert "Unsupported schema projection from timestamp[ns] to timestamp[us]" in str(exc_info.value)
 
 
+def test__to_requested_schema_timestamp_ns_downcast_floors() -> None:
+    """Nanosecond timestamps round down to microseconds, also before 1970, as Java reads INT96 timestamps."""
+    # -1 ns is 1969-12-31T23:59:59.999999999, -1001 ns is 23:59:59.999998999
+    nanos = [-1, -1000, -1001, 1718454600123456789, None]
+    expected = [-1, -1, -2, 1718454600123456, None]
+    for iceberg_type, arrow_tz in ((TimestampType(), None), (TimestamptzType(), "UTC")):
+        requested_schema = Schema(NestedField(1, "ts", iceberg_type, required=False))
+        batch = pa.RecordBatch.from_arrays(
+            [pa.array(nanos, type=pa.timestamp("ns", arrow_tz))],
+            schema=pa.schema([pa.field("ts", pa.timestamp("ns", arrow_tz))]),
+        )
+
+        result = _to_requested_schema(
+            requested_schema, requested_schema, batch, downcast_ns_timestamp_to_us=True, include_field_ids=False
+        )
+
+        assert result.schema[0].type == pa.timestamp("us", arrow_tz)
+        assert result.column(0).cast(pa.int64()).to_pylist() == expected, iceberg_type
+
+
 def test__to_requested_schema_time_ns_downcast() -> None:
     """Test that a time64[ns] column is downcast to time64[us] on write when the flag is set."""
     requested_schema = Schema(NestedField(1, "time_field", TimeType(), required=False))
@@ -5783,6 +5931,119 @@ def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str)
         )
 
     assert _expected_batch("ns" if format_version > 2 else "us").equals(actual_result)
+
+
+@pytest.mark.parametrize("int96", [True, False])
+def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str, int96: bool) -> None:
+    """A row filter on a nanosecond column compares the microseconds the scan returns, not the file's nanoseconds."""
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        (
+            pa.field("ts", pa.timestamp("ns", "UTC"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "s",
+                pa.struct(
+                    [pa.field("ts", pa.timestamp("ns", "UTC"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]
+                ),
+                nullable=True,
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        )
+    )
+    # 2024-01-01T00:00:00Z, 2024-06-15T12:30:00.123456789Z, which the scan returns as 12:30:00.123456, and
+    # 1969-12-31T23:59:59.999999999Z, which it rounds down to 23:59:59.999999
+    nanos = [1704067200000000000, 1718454600123456789, -1]
+    arrow_table = pa.table(
+        [
+            pa.array(nanos, pa.timestamp("ns", "UTC")),
+            pa.array([{"ts": v} for v in nanos], arrow_schema.field("s").type),
+        ],
+        schema=arrow_schema,
+    )
+    filepath = f"{tmpdir}/ns.parquet"
+    # INT96 carries no time zone, so PyArrow reads these columns back as naive timestamp[ns]; INT64 keeps the UTC zone
+    pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=int96)
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=filepath,
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=len(arrow_table),
+        file_size_in_bytes=os.path.getsize(filepath),
+    )
+    table_schema = Schema(
+        NestedField(1, "ts", TimestamptzType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "ts", TimestamptzType(), required=False)), required=False),
+    )
+
+    first, shown, before_1970 = 1704067200000000, 1718454600123456, -1
+    cases = [
+        (EqualTo("ts", shown), [shown]),
+        (NotEqualTo("ts", shown), [first, before_1970]),
+        (GreaterThan("ts", shown), []),
+        (GreaterThanOrEqual("ts", shown), [shown]),
+        (LessThan("ts", shown), [first, before_1970]),
+        (LessThanOrEqual("ts", shown), [first, shown, before_1970]),
+        # Two literals each, since a single-literal set binds to EqualTo or NotEqualTo
+        (In("ts", {shown, before_1970}), [shown, before_1970]),
+        (NotIn("ts", {shown, before_1970}), [first]),
+        (EqualTo("ts", before_1970), [before_1970]),
+        (GreaterThanOrEqual("ts", 0), [first, shown]),
+        (EqualTo("s.ts", shown), [shown]),
+        (GreaterThan("s.ts", shown), []),
+    ]
+    for row_filter, expected in cases:
+        # Positional deletes move the filter out of the scanner and after the read.
+        for positional_deletes in (None, [pa.chunked_array([pa.array([], type=pa.int64())])]):
+            batches = list(
+                _task_to_record_batches(
+                    PyArrowFileIO(),
+                    FileScanTask(data_file),
+                    bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                    projected_schema=table_schema,
+                    table_schema=table_schema,
+                    projected_field_ids={1, 3},
+                    positional_deletes=positional_deletes,
+                    case_sensitive=True,
+                    format_version=2,
+                )
+            )
+            actual = [v for batch in batches for v in batch.column("ts").cast(pa.int64()).to_pylist()]
+            assert actual == expected, f"{row_filter} with positional_deletes={positional_deletes is not None}"
+
+
+def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) -> None:
+    """A row filter on a time64[ns] column compares the microseconds the scan returns, not the file's nanoseconds."""
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema((pa.field("t", pa.time64("ns"), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),))
+    # 1500 ns and 2000 ns, which the scan returns as 1 µs and 2 µs
+    arrow_table = pa.table([pa.array([1500, 2000], type=pa.time64("ns"))], schema=arrow_schema)
+    data_file = _write_table_to_data_file(f"{tmpdir}/time_ns.parquet", arrow_schema, arrow_table)
+    table_schema = Schema(NestedField(1, "t", TimeType(), required=False))
+
+    for row_filter, expected in [
+        (EqualTo("t", 1), [1]),
+        (GreaterThan("t", 1), [2]),
+        (LessThanOrEqual("t", 1), [1]),
+        (In("t", {2}), [2]),
+    ]:
+        batches = list(
+            _task_to_record_batches(
+                PyArrowFileIO(),
+                FileScanTask(data_file),
+                bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+                projected_schema=table_schema,
+                table_schema=table_schema,
+                projected_field_ids={1},
+                positional_deletes=None,
+                case_sensitive=True,
+                format_version=2,
+            )
+        )
+        actual = [v for batch in batches for v in batch.column("t").cast(pa.int64()).to_pylist()]
+        assert actual == expected, row_filter
 
 
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:
@@ -7973,6 +8234,37 @@ def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCata
     result_sorted = result.sort_by("name")
     assert result_sorted["name"].to_pylist() == ["Alice", "Bob", "Charlie", "David"]
     assert result_sorted["new_column"].to_pylist() == [None, None, "new1", "new2"]
+
+
+@pytest.mark.parametrize("other_partition", [False, True])
+def test_write_after_dropping_removed_partition_column(catalog: InMemoryCatalog, other_partition: bool) -> None:
+    catalog.create_namespace("default")
+    data = pa.table({"id": pa.array([1, 2], pa.int64()), "region": ["eu", "us"], "kind": ["a", "b"]})
+    table = catalog.create_table(
+        "default.dropped_partition_column", data.schema, properties={TableProperties.FORMAT_VERSION: "1"}
+    )
+    with table.update_spec() as update:
+        update.add_field("region", IdentityTransform())
+        if other_partition:
+            update.add_field("kind", IdentityTransform())
+    table.append(data)
+
+    # In a V1 table, a removed partition field stays in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    assert table.spec().fields[0].transform == VoidTransform()
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    new_data = pa.table({"id": pa.array([3, 4], pa.int64()), "kind": ["a", "b"]})
+    table.append(new_data)
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [1, 2, 3, 4]
+    new_files = [file for file in table.inspect.files().to_pylist() if file["spec_id"] == table.spec().spec_id]
+    assert new_files
+    assert all(file["partition"]["region"] is None for file in new_files)
+
+    table.overwrite(pa.table({"id": pa.array([5], pa.int64()), "kind": ["a"]}), overwrite_filter="id <= 3")
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [4, 5]
 
 
 def test_to_arrow_batch_reader_preserves_dictionary_columns(tmpdir: str) -> None:
