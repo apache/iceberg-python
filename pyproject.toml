@@ -221,6 +221,8 @@ select = [
     "RUF", # ruff-specific
     "G004", # flake8-logging-format (f-string)
     "PT014", # flake8-pytest-style (duplicate parametrize cases)
+    "PLR1711", # pylint (useless return)
+    "PLR1714", # pylint (repeated equality comparison)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
