@@ -1567,6 +1567,69 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_rename_doc_default_on_list_element_and_map_value_fail(table_v2: Table) -> None:
+    """A list element and a map value have no name, doc, or default, so those changes raise instead of dropping."""
+    schema = Schema(
+        NestedField(1, "lst", ListType(2, IntegerType(), element_required=False), required=False),
+        NestedField(3, "mp", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=False),
+        NestedField(
+            6,
+            "pts",
+            ListType(7, StructType(NestedField(8, "x", IntegerType(), required=False)), element_required=False),
+            required=False,
+        ),
+    )
+
+    def update(**kwargs: Any) -> UpdateSchema:
+        return UpdateSchema(transaction=table_v2.transaction(), schema=schema, **kwargs)
+
+    for path, kind in [("lst.element", "list element"), ("mp.value", "map value")]:
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update().rename_column(path, "renamed")
+        with pytest.raises(ValueError, match=f"Cannot set doc for a {kind}"):
+            update().update_column(path, doc="a doc")
+        with pytest.raises(ValueError, match=f"Cannot set a default value for a {kind}"):
+            update().set_default_value(path, 5)
+        # allow_incompatible_changes does not bypass these, same as map keys
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update(allow_incompatible_changes=True).rename_column(path, "renamed")
+
+    # A doc combined with a type change raises before anything is staged
+    combined = update()
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        combined.update_column("lst.element", field_type=LongType(), doc="a doc")
+    assert combined._apply() == schema
+
+    # Type and required changes on element and value still apply
+    promoted = update().update_column("lst.element", field_type=LongType())._apply()
+    assert promoted.find_field("lst").field_type == ListType(2, LongType(), element_required=False)
+    required = update(allow_incompatible_changes=True).update_column(("mp", "value"), required=True)._apply()
+    assert required.find_field("mp").field_type == MapType(4, StringType(), 5, IntegerType(), value_required=True)
+
+    # No-ops stay allowed
+    assert update().rename_column("lst.element", "element")._apply() == schema
+    assert update().set_default_value("mp.value", None)._apply() == schema
+
+    # A struct field inside an element keeps its name, doc, and default
+    renamed = update().rename_column("pts.element.x", "z")._apply()
+    assert renamed.find_field("pts.element.z").field_id == 8
+    documented = update().update_column("pts.element.x", doc="the x")._apply()
+    assert documented.find_field("pts.element.x").doc == "the x"
+    defaulted = update().set_default_value("pts.element.x", 5)._apply()
+    assert defaulted.find_field("pts.element.x").write_default == 5
+
+    # Case-insensitive paths raise too, and so does the apply-time backstop
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False).update_column(
+            "LST.ELEMENT", doc="a doc"
+        )
+    for path, field_id, kind in [("lst.element", 2, "list element"), ("mp.value", 5, "map value")]:
+        staged = update().update_column(path, field_type=LongType())
+        staged._updates[field_id] = NestedField(field_id, "zz", LongType(), required=False)
+        with pytest.raises(ValueError, match=f"Cannot update name, doc, or default of a {kind}"):
+            staged._apply()
+
+
 def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
     """The requirement check compares against the pending update, not the original column."""
     update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
