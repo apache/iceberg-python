@@ -181,10 +181,12 @@ class AvroFile(Generic[D]):
         self.header = self._read_header()
         self.schema = self.header.get_schema()
         # The read schema can depend on the file header, e.g. on the partition spec of a manifest
-        read_schema = self.read_schema(self.header, self.schema) if callable(self.read_schema) else self.read_schema
-        self.read_schema = read_schema or self.schema
+        read_schema = self.read_schema
+        if not isinstance(read_schema, Schema):
+            read_schema = read_schema(self.header, self.schema) if read_schema else self.schema
+        self.read_schema = read_schema
 
-        self.reader = resolve_reader(self.schema, self.read_schema, self.read_types, self.read_enums)
+        self.reader = resolve_reader(self.schema, read_schema, self.read_types, self.read_enums)
 
         return self
 
