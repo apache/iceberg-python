@@ -17,6 +17,7 @@
 # pylint:disable=eval-used
 
 import datetime
+import math
 import uuid
 from decimal import Decimal
 from typing import (
@@ -45,6 +46,9 @@ from pyiceberg.expressions.literals import (
     StringLiteral,
     TimeLiteral,
     TimestampLiteral,
+    TimestampNanoLiteral,
+    TimestamptzLiteral,
+    TimestamptzNanoLiteral,
     literal,
 )
 from pyiceberg.types import (
@@ -59,7 +63,9 @@ from pyiceberg.types import (
     LongType,
     PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -148,7 +154,7 @@ def test_integer_to_double_conversion() -> None:
 def test_integer_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(IntegerType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_integer_to_date_conversion() -> None:
@@ -204,6 +210,31 @@ def test_long_to_float_outside_bound() -> None:
     assert below_min_lit == FloatBelowMin()
 
 
+def test_double_to_float_infinity() -> None:
+    assert literal(math.inf).to(FloatType()) == FloatLiteral(math.inf)
+    assert literal(-math.inf).to(FloatType()) == FloatLiteral(-math.inf)
+
+
+@pytest.mark.parametrize("value", ["Infinity", "-Infinity", "inf", "-inf"])
+def test_infinity_string_to_float(value: str) -> None:
+    assert literal(value).to(FloatType()) == FloatLiteral(float(value))
+
+
+def test_out_of_range_numeric_string_to_float() -> None:
+    assert literal("1e400").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e400").to(FloatType()) == FloatBelowMin()
+    # Exponents beyond what Decimal can parse are out of range too
+    assert literal("1e1000000000000000000").to(FloatType()) == FloatAboveMax()
+    assert literal("-1e1000000000000000000").to(FloatType()) == FloatBelowMin()
+
+
+@pytest.mark.parametrize("literal_type", [FloatLiteral, DoubleLiteral])
+def test_infinite_literal_serialization(literal_type: type[FloatLiteral] | type[DoubleLiteral]) -> None:
+    assert literal_type(math.inf).model_dump_json() == '"Infinity"'
+    assert literal_type(-math.inf).model_dump_json() == '"-Infinity"'
+    assert literal_type(math.inf).model_dump() == math.inf
+
+
 def test_long_to_double_conversion() -> None:
     lit = literal(34).to(LongType())
     dbl_lit = lit.to(DoubleType())
@@ -232,7 +263,7 @@ def test_long_to_timestamp() -> None:
 def test_long_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34).to(LongType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_float_to_double() -> None:
@@ -248,14 +279,14 @@ def test_float_to_double() -> None:
 def test_float_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(FloatType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
 def test_double_to_float_within_bound() -> None:
     lit = literal(34.56).to(DoubleType())
     float_lit = lit.to(FloatType())
 
-    assert lit.value == float_lit.value
+    assert float_lit.value == 34.560001373291016
 
 
 def test_double_to_float_outside_bound() -> None:
@@ -274,13 +305,24 @@ def test_double_to_float_outside_bound() -> None:
 def test_double_to_decimal_conversion(decimal_type: DecimalType, decimal_value: str) -> None:
     lit = literal(34.56).to(DoubleType())
 
-    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()  # type: ignore
+    assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
-@pytest.mark.parametrize("literal_class", [FloatLiteral, DoubleLiteral])
 @pytest.mark.parametrize(
-    "value, decimal_value",
-    [(2.675, "2.68"), (1.005, "1.01"), (-2.675, "-2.68"), (0.125, "0.13"), (2.674, "2.67")],
+    "literal_class, value, decimal_value",
+    [
+        (DoubleLiteral, 2.675, "2.68"),
+        (DoubleLiteral, 1.005, "1.01"),
+        (DoubleLiteral, -2.675, "-2.68"),
+        (DoubleLiteral, 0.125, "0.13"),
+        (DoubleLiteral, 2.674, "2.67"),
+        # FloatLiteral narrows to float32 first (2.675f is 2.674999952...), like Java's BigDecimal.valueOf(Float)
+        (FloatLiteral, 2.675, "2.67"),
+        (FloatLiteral, 1.005, "1.00"),
+        (FloatLiteral, -2.675, "-2.67"),
+        (FloatLiteral, 0.125, "0.13"),
+        (FloatLiteral, 2.674, "2.67"),
+    ],
 )
 def test_float_and_double_to_decimal_round_half_up_on_shortest_repr(
     literal_class: type[FloatLiteral] | type[DoubleLiteral], value: float, decimal_value: str
@@ -304,6 +346,16 @@ def test_double_to_decimal_conversion_with_infinity() -> None:
     with pytest.raises(ValueError) as e:
         _ = lit.to(DecimalType(9, 2))
     assert "Could not convert inf into a decimal(9, 2), value is not finite" in str(e.value)
+
+
+def test_float_to_decimal_conversion_beyond_default_context_precision() -> None:
+    # The default decimal context keeps 28 digits, fewer than a decimal(38, s) value can have
+    for value, decimal_type, expected in [
+        (2.0**87, DecimalType(38, 2), "154742504910672530000000000.00"),
+        (0.5, DecimalType(38, 30), "0.500000000000000000000000000000"),
+    ]:
+        for lit in (FloatLiteral(value), DoubleLiteral(value)):
+            assert lit.to(decimal_type).value.as_tuple() == Decimal(expected).as_tuple(), (lit, decimal_type)
 
 
 def test_decimal_to_decimal_conversion() -> None:
@@ -389,12 +441,136 @@ def test_string_to_timestamp_literal() -> None:
     avro_val = 1503091261919234
     assert avro_val == timestamp.value
 
+    # Seconds are optional, as in Java's ISO_LOCAL_DATE_TIME
+    timestamp_str = literal("2017-08-18T14:21")
+    timestamp = timestamp_str.to(TimestampType())
+    assert timestamp.value == 1503066060000000
+
+    timestamp_str = literal("2017-08-18T14:21+00:00")
+    timestamp = timestamp_str.to(TimestamptzType())
+    assert timestamp.value == 1503066060000000
+
 
 def test_timestamp_with_zone_without_zone_in_literal() -> None:
     timestamp_str = literal("2017-08-18T14:21:01.919234")
     with pytest.raises(ValueError) as e:
         _ = timestamp_str.to(timestamp_str.to(TimestamptzType()))
     assert "Missing zone offset: 2017-08-18T14:21:01.919234 (must be ISO-8601)" in str(e.value)
+
+
+def test_timestamptz_literal() -> None:
+    micros = 1503066061919234
+    utc = datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)
+    for tstz in [
+        literal("2017-08-18T14:21:01.919234+00:00").to(TimestamptzType()),
+        literal("2017-08-18T07:21:01.919234-07:00").to(TimestamptzType()),
+        literal(micros).to(TimestamptzType()),
+        TimestampLiteral(micros).to(TimestamptzType()),
+        literal(utc),
+    ]:
+        assert isinstance(tstz, TimestamptzLiteral)
+        assert tstz.value == micros
+        assert tstz.model_dump_json() == '"2017-08-18T14:21:01.919234+00:00"'
+
+    tstz = TimestamptzLiteral(micros)
+    assert tstz.to(TimestamptzType()) is tstz
+    assert type(tstz.to(TimestampType())) is TimestampLiteral
+    assert tstz.to(TimestampType()).value == micros
+    assert tstz.to(DateType()) == literal(datetime.date(2017, 8, 18))
+    assert isinstance(tstz.increment(), TimestamptzLiteral)
+    assert tstz.increment().value == micros + 1
+    assert isinstance(tstz.decrement(), TimestamptzLiteral)
+    assert tstz.decrement().value == micros - 1
+
+    assert type(literal(utc.replace(tzinfo=None))) is TimestampLiteral
+
+
+@pytest.mark.parametrize(
+    "lit, literal_class, expected_json",
+    [
+        (
+            literal("2017-08-18T14:21:01.919234567").to(TimestampNanoType()),
+            TimestampNanoLiteral,
+            '"2017-08-18T14:21:01.919234567"',
+        ),
+        (
+            literal("2017-08-18T07:21:01.919234567-07:00").to(TimestamptzNanoType()),
+            TimestamptzNanoLiteral,
+            '"2017-08-18T14:21:01.919234567+00:00"',
+        ),
+    ],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_timestamp_nano_literal(lit: Literal[int], literal_class: type[Literal[int]], expected_json: str) -> None:
+    nanos = 1503066061919234567
+    assert type(lit) is literal_class
+    assert lit.value == nanos
+    assert lit.model_dump_json() == expected_json
+
+    assert type(lit.to(TimestampNanoType())) is TimestampNanoLiteral
+    assert type(lit.to(TimestamptzNanoType())) is TimestamptzNanoLiteral
+    assert lit.to(TimestampNanoType()).value == lit.to(TimestamptzNanoType()).value == nanos
+    assert type(lit.to(TimestampType())) is TimestampLiteral
+    assert type(lit.to(TimestamptzType())) is TimestamptzLiteral
+    assert lit.to(TimestampType()).value == lit.to(TimestamptzType()).value == 1503066061919234
+    assert lit.to(DateType()) == literal(datetime.date(2017, 8, 18))
+    assert type(lit.increment()) is type(lit.decrement()) is literal_class
+    assert (lit.decrement().value, lit.increment().value) == (nanos - 1, nanos + 1)
+
+
+def test_timestamp_nano_literal_before_epoch_rounds_down() -> None:
+    assert TimestampNanoLiteral(-1).to(TimestampType()).value == -1
+    assert TimestampNanoLiteral(-1).to(DateType()).value == -1
+
+
+@pytest.mark.parametrize(
+    "lit",
+    [
+        # A long is assumed to be in microseconds, like for timestamp
+        literal(1503066061919234),
+        TimestampLiteral(1503066061919234),
+        TimestamptzLiteral(1503066061919234),
+        literal(datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)),
+    ],
+    ids=["long", "timestamp", "timestamptz", "datetime"],
+)
+@pytest.mark.parametrize(
+    "target_type, literal_class",
+    [(TimestampNanoType(), TimestampNanoLiteral), (TimestamptzNanoType(), TimestamptzNanoLiteral)],
+    ids=["timestamp_ns", "timestamptz_ns"],
+)
+def test_micros_to_timestamp_nano_literal(
+    lit: Literal[int], target_type: PrimitiveType, literal_class: type[Literal[int]]
+) -> None:
+    converted = lit.to(target_type)
+    assert type(converted) is literal_class
+    assert converted.value == 1503066061919234000
+
+
+def test_timestamp_nano_literal_out_of_range() -> None:
+    assert literal("2262-04-11T23:47:16.854775807").to(TimestampNanoType()).value == LongType.max
+    assert literal("1677-09-21T00:12:43.145224192").to(TimestampNanoType()).value == LongType.min
+
+    for lit in (
+        literal("2262-04-11T23:47:16.854775808"),
+        literal("1677-09-21T00:12:43.145224191"),
+        literal(datetime.datetime(2300, 1, 1)),
+        literal(LongType.max),
+    ):
+        with pytest.raises(ValueError, match="into a nanosecond timestamp, value is out of range"):
+            lit.to(TimestampNanoType())
+    with pytest.raises(ValueError, match="into a nanosecond timestamp, value is out of range"):
+        literal("2300-01-01T00:00:00+00:00").to(TimestamptzNanoType())
+
+    # The limit does not apply to microseconds
+    assert literal("2300-01-01T00:00:00").to(TimestampType()).value == 10413792000000000
+
+
+def test_timestamp_nano_literal_zone_mismatch() -> None:
+    with pytest.raises(ValueError, match="Missing zone offset"):
+        literal("2017-08-18T14:21:01.919234567").to(TimestamptzNanoType())
+    with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+        literal("2017-08-18T14:21:01.919234567+00:00").to(TimestampNanoType())
 
 
 def test_invalid_timestamp_in_literal() -> None:
@@ -430,8 +606,8 @@ def test_string_to_decimal_literal() -> None:
     decimal_str = literal("34.560")
     decimal_lit = decimal_str.to(DecimalType(9, 3))
 
-    assert 3 == abs(decimal_lit.value.as_tuple().exponent)  # type: ignore
-    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()  # type: ignore
+    assert abs(decimal_lit.value.as_tuple().exponent) == 3
+    assert Decimal("34.560").as_tuple() == decimal_lit.value.as_tuple()
 
 
 def test_string_to_boolean_literal() -> None:
@@ -490,7 +666,7 @@ def test_python_date_conversion() -> None:
         (literal(3400000000), LongType()),
         (literal(34.11), FloatType()),
         (literal(3.5028235e38), DoubleType()),
-        (literal(Decimal(34.55).quantize(Decimal("0.01"))), DecimalType(9, 2)),
+        (literal(Decimal("34.55").quantize(Decimal("0.01"))), DecimalType(9, 2)),
         (literal("2017-08-18"), DateType()),
         (literal("14:21:01.919"), TimeType()),
         (literal("2017-08-18T14:21:01.919"), TimestampType()),
@@ -942,6 +1118,13 @@ def test_string_to_long_large_scientific_notation_above_max() -> None:
     assert isinstance(literal("1e1000000").to(LongType()), LongAboveMax)
 
 
+def test_decimal_large_exponent_out_of_range() -> None:
+    assert isinstance(literal(Decimal("1E+1000000")).to(IntegerType()), IntAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(IntegerType()), IntBelowMin)
+    assert isinstance(literal(Decimal("1E+1000000")).to(LongType()), LongAboveMax)
+    assert isinstance(literal(Decimal("-1E+1000000")).to(LongType()), LongBelowMin)
+
+
 def test_decimal_to_long_above_max() -> None:
     assert isinstance(DecimalLiteral(Decimal(LongType.max + 1)).to(LongType()), LongAboveMax)
 
@@ -1111,8 +1294,11 @@ def test_to_json() -> None:
     assert literal(bytes([0x01, 0x02, 0x03])).model_dump_json() == '"010203"'
     assert literal(Decimal("19.25")).model_dump_json() == '"19.25"'
     assert literal(datetime.date.fromisoformat("2022-03-28")).model_dump_json() == '"2022-03-28"'
+    assert literal(datetime.time.fromisoformat("10:15:30.123456")).model_dump_json() == '"10:15:30.123456"'
+    assert literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000")).model_dump_json() == '"1970-11-22T00:00:00"'
     assert (
-        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json() == '"1970-11-22T00:00:00"'
+        literal(datetime.datetime.fromisoformat("1970-11-22T00:00:00.000000+00:00")).model_dump_json()
+        == '"1970-11-22T00:00:00+00:00"'
     )
 
 

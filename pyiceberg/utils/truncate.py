@@ -22,14 +22,18 @@ def truncate_upper_bound_text_string(value: str, trunc_length: int | None) -> st
         chars = [*result]
 
         for i in range(-1, -len(result) - 1, -1):
-            try:
-                to_inc = ord(chars[i])
-                # will raise exception if the highest unicode code is reached
-                _next = chr(to_inc + 1)
-                chars[i] = _next
-                return "".join(chars)
-            except ValueError:
-                pass
+            to_inc = ord(chars[i])
+            if to_inc == 0x10FFFF:
+                # no code point above this exists, try incrementing the previous one
+                continue
+            if to_inc == 0xD7FF:
+                # the successor is the lone surrogate U+D800, which is not a Unicode scalar
+                # value; the next scalar is U+E000, like Java's UnicodeUtil
+                chars[i] = "\ue000"
+            else:
+                chars[i] = chr(to_inc + 1)
+            # drop the code points after the incremented position, like Java's setLength
+            return "".join(chars[: len(chars) + i + 1])
         return None  # didn't find a valid upper bound
     return result
 
@@ -37,11 +41,12 @@ def truncate_upper_bound_text_string(value: str, trunc_length: int | None) -> st
 def truncate_upper_bound_binary_string(value: bytes, trunc_length: int | None) -> bytes | None:
     result = value[:trunc_length]
     if result != value:
-        _bytes = [*result]
-        for i in range(-1, -len(result) - 1, -1):
+        _bytes = bytearray(result)
+        for i in range(len(_bytes) - 1, -1, -1):
             if _bytes[i] < 255:
                 _bytes[i] += 1
-                return b"".join([i.to_bytes(1, byteorder="little") for i in _bytes])
+                # drop the bytes after the incremented position, like Java's BinaryUtil.truncateBinaryMax
+                return bytes(_bytes[: i + 1])
         return None
 
     return result

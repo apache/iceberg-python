@@ -24,13 +24,13 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
-from math import isfinite, isnan
-from typing import Any, Generic
+from math import isfinite, isinf, isnan
+from typing import Any, Generic, cast
 from uuid import UUID
 
-from pydantic import Field, model_serializer
+from pydantic import Field, SerializationInfo, model_serializer
 
 from pyiceberg.typedef import IcebergRootModel, L
 from pyiceberg.types import (
@@ -45,7 +45,9 @@ from pyiceberg.types import (
     IntegerType,
     LongType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -56,11 +58,20 @@ from pyiceberg.utils.datetime import (
     datetime_to_micros,
     days_to_date,
     micros_to_days,
+    micros_to_nanos,
+    micros_to_time,
     micros_to_timestamp,
+    micros_to_timestamptz,
+    nanos_to_days,
+    nanos_to_micros,
     time_str_to_micros,
     time_to_micros,
     timestamp_to_micros,
+    timestamp_to_nanos,
     timestamptz_to_micros,
+    timestamptz_to_nanos,
+    to_human_timestamp_ns,
+    to_human_timestamptz_ns,
 )
 from pyiceberg.utils.decimal import decimal_to_unscaled, unscaled_to_decimal
 from pyiceberg.utils.singleton import Singleton
@@ -75,19 +86,25 @@ def _parse_numeric_string(value: str) -> Decimal:
     return number
 
 
-def _to_integral(value: Decimal, type_var: IcebergType) -> int:
-    """Convert a Decimal to an int, rejecting values with a fractional part instead of rounding them."""
+def _check_integral(value: Decimal, type_var: IcebergType) -> None:
+    """Reject values with a fractional part instead of rounding them."""
     if value != value.to_integral_value():
         raise ValueError(f"Could not convert {value} into a {type_var}, value has a fractional part")
-    return int(value)
 
 
-class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
+def _check_nanos_range(nanos: int, source: int | str) -> int:
+    """Reject nanoseconds that do not fit in a long, like Math.multiplyExact in Java."""
+    if not LongType.min <= nanos <= LongType.max:
+        raise ValueError(f"Could not convert {source} into a nanosecond timestamp, value is out of range")
+    return nanos
+
+
+class Literal(IcebergRootModel[L], ABC, Generic[L]):  # type: ignore
     """Literal which has a value and can be converted between types."""
 
     root: L = Field()
 
-    def __init__(self, value: L, value_type: type[L], /, **data):  # type: ignore
+    def __init__(self, value: L, value_type: type[L], /, **data: Any) -> None:
         if value is None:
             raise TypeError("Invalid literal value: None")
 
@@ -103,7 +120,7 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
 
     @singledispatchmethod
     @abstractmethod
-    def to(self, type_var: IcebergType) -> Literal[L]: ...  # pragma: no cover
+    def to(self, type_var: IcebergType) -> Literal[Any]: ...  # pragma: no cover
 
     def __repr__(self) -> str:
         """Return the string representation of the Literal class."""
@@ -117,13 +134,13 @@ class Literal(IcebergRootModel[L], Generic[L], ABC):  # type: ignore
         """Return a hashed representation of the Literal class."""
         return hash(self.value)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Literal class."""
         if not isinstance(other, Literal):
             return False
         return self.value == other.value
 
-    def __ne__(self, other: Any) -> bool:
+    def __ne__(self, other: object) -> bool:
         """Return the inequality of two instances of the Literal class."""
         return not self.__eq__(other)
 
@@ -156,28 +173,33 @@ def literal(value: L) -> Literal[L]:
         >>> literal(123)
         LongLiteral(123)
     """
+    result: Literal[Any]
     if isinstance(value, float):
-        return DoubleLiteral(value)
+        result = DoubleLiteral(value)
     elif isinstance(value, bool):
-        return BooleanLiteral(value)
+        result = BooleanLiteral(value)
     elif isinstance(value, int):
-        return LongLiteral(value)
+        result = LongLiteral(value)
     elif isinstance(value, str):
-        return StringLiteral(value)
+        result = StringLiteral(value)
     elif isinstance(value, UUID):
-        return UUIDLiteral(value)
+        result = UUIDLiteral(value)
     elif isinstance(value, bytes):
-        return BinaryLiteral(value)
+        result = BinaryLiteral(value)
     elif isinstance(value, Decimal):
-        return DecimalLiteral(value)
+        result = DecimalLiteral(value)
     elif isinstance(value, datetime):
-        return TimestampLiteral(datetime_to_micros(value))
+        if value.tzinfo is not None:
+            result = TimestamptzLiteral(datetime_to_micros(value))
+        else:
+            result = TimestampLiteral(datetime_to_micros(value))
     elif isinstance(value, date):
-        return DateLiteral(date_to_days(value))
+        result = DateLiteral(date_to_days(value))
     elif isinstance(value, time):
-        return TimeLiteral(time_to_micros(value))
+        result = TimeLiteral(time_to_micros(value))
     else:
-        raise TypeError(f"Invalid literal value: {repr(value)}")
+        raise TypeError(f"Invalid literal value: {value!r}")
+    return cast(Literal[L], result)
 
 
 class AboveMax(Literal[L]):
@@ -315,16 +337,15 @@ class LongLiteral(Literal[int]):
     def _(self, _: LongType) -> Literal[int]:
         if LongType.max < self.value:
             return LongAboveMax()
-        elif LongType.min > self.value:
+        if LongType.min > self.value:
             return LongBelowMin()
-        else:
-            return self
+        return self
 
     @to.register(IntegerType)
     def _(self, _: IntegerType) -> Literal[int]:
         if IntegerType.max < self.value:
             return IntAboveMax()
-        elif IntegerType.min > self.value:
+        if IntegerType.min > self.value:
             return IntBelowMin()
         return self
 
@@ -332,7 +353,7 @@ class LongLiteral(Literal[int]):
     def _(self, _: FloatType) -> Literal[float]:
         if FloatType.max < self.value:
             return FloatAboveMax()
-        elif self.value < FloatType.min:
+        if self.value < FloatType.min:
             return FloatBelowMin()
         return FloatLiteral(float(self.value))
 
@@ -344,7 +365,7 @@ class LongLiteral(Literal[int]):
     def _(self, _: DateType) -> Literal[int]:
         if IntegerType.max < self.value:
             return IntAboveMax()
-        elif IntegerType.min > self.value:
+        if IntegerType.min > self.value:
             return IntBelowMin()
         return DateLiteral(self.value)
 
@@ -358,47 +379,75 @@ class LongLiteral(Literal[int]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(self.value)
+        return TimestamptzLiteral(self.value)
+
+    @to.register(TimestampNanoType)
+    @to.register(TimestamptzNanoType)
+    def _(self, type_var: TimestampNanoType | TimestamptzNanoType) -> Literal[int]:
+        # Assume micros, to match the timestamp case above
+        return TimestampLiteral(self.value).to(type_var)
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
         unscaled = Decimal(self.value)
         if type_var.scale == 0:
             return DecimalLiteral(unscaled)
-        else:
-            sign, digits, _ = unscaled.as_tuple()
-            zeros = (0,) * type_var.scale
-            return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
+        sign, digits, _ = unscaled.as_tuple()
+        zeros = (0,) * type_var.scale
+        return DecimalLiteral(Decimal((sign, digits + zeros, -type_var.scale)))
+
+
+def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
+    if not isfinite(value):
+        raise ValueError(f"Could not convert {value} into a {type_var}, value is not finite")
+    # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
+    shortest = Decimal(str(value))
+    # Quantize needs a context precision that covers every digit of the result, which can exceed the default 28 digits
+    with localcontext(prec=max(getcontext().prec, shortest.adjusted() + type_var.scale + 2)):
+        return shortest.quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP)
+
+
+def _serialize_float(value: float, info: SerializationInfo) -> float | str:
+    # JSON has no infinity, so write it as a string like Java does
+    if info.mode == "json" and isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
 
 
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
+        if isinstance(value, float):
+            # Narrow to float32 like Java, so the value matches float32 bounds and partition values
+            value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
-        self._value32 = struct.unpack("<f", struct.pack("<f", value))[0]
 
-    def __eq__(self, other: Any) -> bool:
+    @model_serializer
+    def ser_model(self, info: SerializationInfo) -> float | str:
+        return _serialize_float(self.root, info)
+
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        return self._value32 == other
+        return self.value == other
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
-        return self._value32 < other
+        return self.value < other
 
     def __gt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than another instance."""
-        return self._value32 > other
+        return self.value > other
 
     def __le__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than or equal to another instance."""
-        return self._value32 <= other
+        return self.value <= other
 
     def __ge__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than or equal to another instance."""
-        return self._value32 >= other
+        return self.value >= other
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
-        return hash(self._value32)
+        return hash(self.value)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -414,15 +463,16 @@ class FloatLiteral(Literal[float]):
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
-        return DecimalLiteral(Decimal(str(self.value)).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return DecimalLiteral(_float_to_decimal(self.value, type_var))
 
 
 class DoubleLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         super().__init__(value, float)
+
+    @model_serializer
+    def ser_model(self, info: SerializationInfo) -> float | str:
+        return _serialize_float(self.root, info)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -434,18 +484,17 @@ class DoubleLiteral(Literal[float]):
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
+        if isinf(self.value):
+            return FloatLiteral(self.value)
         if FloatType.max < self.value:
             return FloatAboveMax()
-        elif FloatType.min > self.value:
+        if FloatType.min > self.value:
             return FloatBelowMin()
         return FloatLiteral(self.value)
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
-        if not isfinite(self.value):
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, value is not finite")
-        # Use the shortest repr of the float, like BigDecimal.valueOf in Java, so 2.675 rounds to 2.68
-        return DecimalLiteral(Decimal(str(self.value)).quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP))
+        return DecimalLiteral(_float_to_decimal(self.value, type_var))
 
 
 class DateLiteral(Literal[int]):
@@ -475,6 +524,10 @@ class TimeLiteral(Literal[int]):
     def __init__(self, value: int) -> None:
         super().__init__(value, int)
 
+    @model_serializer
+    def ser_model(self) -> str:
+        return micros_to_time(self.root).isoformat()
+
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
         raise TypeError(f"Cannot convert TimeLiteral into {type_var}")
@@ -493,10 +546,10 @@ class TimestampLiteral(Literal[int]):
         return micros_to_timestamp(self.root).isoformat()
 
     def increment(self) -> Literal[int]:
-        return TimestampLiteral(self.value + 1)
+        return type(self)(self.value + 1)
 
     def decrement(self) -> Literal[int]:
-        return TimestampLiteral(self.value - 1)
+        return type(self)(self.value - 1)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -508,11 +561,122 @@ class TimestampLiteral(Literal[int]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return self
+        return TimestamptzLiteral(self.value)
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
 
     @to.register(DateType)
     def _(self, _: DateType) -> Literal[int]:
         return DateLiteral(micros_to_days(self.value))
+
+
+class TimestamptzLiteral(TimestampLiteral):
+    """Timestamp literal for a timestamptz value, serialized with the +00:00 offset that the spec requires."""
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return micros_to_timestamptz(self.root).isoformat()
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestamptzLiteral into {type_var}")
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(self.value)
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
+        return self
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(micros_to_nanos(self.value), self.value))
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(micros_to_days(self.value))
+
+
+class TimestampNanoLiteral(Literal[int]):
+    def __init__(self, value: int) -> None:
+        super().__init__(value, int)
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return to_human_timestamp_ns(self.root)
+
+    def increment(self) -> Literal[int]:
+        return type(self)(self.value + 1)
+
+    def decrement(self) -> Literal[int]:
+        return type(self)(self.value - 1)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestampNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return self
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(self.value)
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(nanos_to_micros(self.value))
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
+        return TimestamptzLiteral(nanos_to_micros(self.value))
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(nanos_to_days(self.value))
+
+
+class TimestamptzNanoLiteral(TimestampNanoLiteral):
+    """Nanosecond timestamp literal for a timestamptz_ns value, serialized with the +00:00 offset that the spec requires."""
+
+    @model_serializer
+    def ser_model(self) -> str:
+        return to_human_timestamptz_ns(self.root)
+
+    @singledispatchmethod
+    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+        raise TypeError(f"Cannot convert TimestamptzNanoLiteral into {type_var}")
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(self.value)
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return self
+
+    @to.register(TimestampType)
+    def _(self, _: TimestampType) -> Literal[int]:
+        return TimestampLiteral(nanos_to_micros(self.value))
+
+    @to.register(TimestamptzType)
+    def _(self, _: TimestamptzType) -> Literal[int]:
+        return TimestamptzLiteral(nanos_to_micros(self.value))
+
+    @to.register(DateType)
+    def _(self, _: DateType) -> Literal[int]:
+        return DateLiteral(nanos_to_days(self.value))
 
 
 class DecimalLiteral(Literal[Decimal]):
@@ -543,33 +707,31 @@ class DecimalLiteral(Literal[Decimal]):
 
     @to.register(IntegerType)
     def _(self, type_var: IntegerType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > IntegerType.max:
+        _check_integral(self.value, type_var)
+        # Compare as Decimal so a large exponent such as 1E+1000000 is not expanded into an int
+        if self.value > IntegerType.max:
             return IntAboveMax()
-        elif value_int < IntegerType.min:
+        if self.value < IntegerType.min:
             return IntBelowMin()
-        else:
-            return LongLiteral(value_int)
+        return LongLiteral(int(self.value))
 
     @to.register(LongType)
     def _(self, type_var: LongType) -> Literal[int]:
-        value_int = _to_integral(self.value, type_var)
-        if value_int > LongType.max:
+        _check_integral(self.value, type_var)
+        if self.value > LongType.max:
             return LongAboveMax()
-        elif value_int < LongType.min:
+        if self.value < LongType.min:
             return LongBelowMin()
-        else:
-            return LongLiteral(value_int)
+        return LongLiteral(int(self.value))
 
     @to.register(FloatType)
     def _(self, _: FloatType) -> Literal[float]:
         value_float = float(self.value)
         if value_float > FloatType.max:
             return FloatAboveMax()
-        elif value_float < FloatType.min:
+        if value_float < FloatType.min:
             return FloatBelowMin()
-        else:
-            return FloatLiteral(value_float)
+        return FloatLiteral(value_float)
 
     @to.register(DoubleType)
     def _(self, _: DoubleLiteral) -> Literal[float]:
@@ -595,13 +757,13 @@ class StringLiteral(Literal[str]):
             # Check the fractional part before the range check, mirroring
             # DecimalLiteral: a fractional value is not representable at all,
             # so it raises instead of returning AboveMax/BelowMin
-            value_int = _to_integral(number, type_var)
+            _check_integral(number, type_var)
 
-            if IntegerType.max < value_int:
+            if IntegerType.max < number:
                 return IntAboveMax()
-            elif IntegerType.min > value_int:
+            if IntegerType.min > number:
                 return IntBelowMin()
-            return LongLiteral(value_int)
+            return LongLiteral(int(number))
         except (ArithmeticError, OverflowError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -609,13 +771,12 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: LongType) -> Literal[int]:
         try:
             long_value = _parse_numeric_string(self.value)
-            value_long = _to_integral(long_value, type_var)
-            if LongType.max < value_long:
+            _check_integral(long_value, type_var)
+            if LongType.max < long_value:
                 return LongAboveMax()
-            elif LongType.min > value_long:
+            if LongType.min > long_value:
                 return LongBelowMin()
-            else:
-                return LongLiteral(value_long)
+            return LongLiteral(int(long_value))
         except (ArithmeticError, OverflowError, TypeError, ValueError) as e:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from e
 
@@ -639,7 +800,15 @@ class StringLiteral(Literal[str]):
 
     @to.register(TimestamptzType)
     def _(self, _: TimestamptzType) -> Literal[int]:
-        return TimestampLiteral(timestamptz_to_micros(self.value))
+        return TimestamptzLiteral(timestamptz_to_micros(self.value))
+
+    @to.register(TimestampNanoType)
+    def _(self, _: TimestampNanoType) -> Literal[int]:
+        return TimestampNanoLiteral(_check_nanos_range(timestamp_to_nanos(self.value), self.value))
+
+    @to.register(TimestamptzNanoType)
+    def _(self, _: TimestamptzNanoType) -> Literal[int]:
+        return TimestamptzNanoLiteral(_check_nanos_range(timestamptz_to_nanos(self.value), self.value))
 
     @to.register(UUIDType)
     def _(self, _: UUIDType) -> Literal[UUID]:
@@ -651,24 +820,25 @@ class StringLiteral(Literal[str]):
         scale = -int(dec.as_tuple().exponent)
         if type_var.scale == scale:
             return DecimalLiteral(dec)
-        else:
-            raise ValueError(f"Could not convert {self.value} into a {type_var}, scales differ {type_var.scale} <> {scale}")
+        raise ValueError(f"Could not convert {self.value} into a {type_var}, scales differ {type_var.scale} <> {scale}")
 
     @to.register(BooleanType)
     def _(self, type_var: BooleanType) -> Literal[bool]:
         value_upper = self.value.upper()
         if value_upper in ["TRUE", "FALSE"]:
             return BooleanLiteral(value_upper == "TRUE")
-        else:
-            raise ValueError(f"Could not convert {self.value} into a {type_var}")
+        raise ValueError(f"Could not convert {self.value} into a {type_var}")
 
     @to.register(FloatType)
     def _(self, type_var: FloatType) -> Literal[float]:
         try:
             number = float(self.value)
+            # An explicit infinity is a float value, unlike a number too large for a float such as 1e400
+            if isinf(number) and self.value.strip().lstrip("+-").lower() in ("inf", "infinity"):
+                return FloatLiteral(number)
             if FloatType.max < number:
                 return FloatAboveMax()
-            elif FloatType.min > number:
+            if FloatType.min > number:
                 return FloatBelowMin()
             return FloatLiteral(number)
         except ValueError as e:
@@ -684,7 +854,7 @@ class StringLiteral(Literal[str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the StringLiteral class."""
-        return f"literal({repr(self.value)})"
+        return f"literal({self.value!r})"
 
 
 class UUIDLiteral(Literal[UUID]):
@@ -707,10 +877,7 @@ class UUIDLiteral(Literal[UUID]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(type_var) == UUID_BYTES_LENGTH:
             return FixedLiteral(self.value.bytes)
-        else:
-            raise TypeError(
-                f"Cannot convert UUIDLiteral into {type_var}, different length: {len(type_var)} <> {UUID_BYTES_LENGTH}"
-            )
+        raise TypeError(f"Cannot convert UUIDLiteral into {type_var}, different length: {len(type_var)} <> {UUID_BYTES_LENGTH}")
 
     @to.register(BinaryType)
     def _(self, _: BinaryType) -> Literal[bytes]:
@@ -733,10 +900,9 @@ class FixedLiteral(Literal[bytes]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(self.value) == len(type_var):
             return self
-        else:
-            raise ValueError(
-                f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {len(type_var)}"
-            )
+        raise ValueError(
+            f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {len(type_var)}"
+        )
 
     @to.register(BinaryType)
     def _(self, _: BinaryType) -> Literal[bytes]:
@@ -746,10 +912,9 @@ class FixedLiteral(Literal[bytes]):
     def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
             return UUIDLiteral(UUID(bytes=self.value))
-        else:
-            raise TypeError(
-                f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {UUID_BYTES_LENGTH}"
-            )
+        raise TypeError(
+            f"Could not convert {self.value!r} into a {type_var}, lengths differ {len(self.value)} <> {UUID_BYTES_LENGTH}"
+        )
 
 
 class BinaryLiteral(Literal[bytes]):
@@ -772,16 +937,12 @@ class BinaryLiteral(Literal[bytes]):
     def _(self, type_var: FixedType) -> Literal[bytes]:
         if len(type_var) == len(self.value):
             return FixedLiteral(self.value)
-        else:
-            raise TypeError(
-                f"Cannot convert BinaryLiteral into {type_var}, different length: {len(type_var)} <> {len(self.value)}"
-            )
+        raise TypeError(f"Cannot convert BinaryLiteral into {type_var}, different length: {len(type_var)} <> {len(self.value)}")
 
     @to.register(UUIDType)
     def _(self, type_var: UUIDType) -> Literal[UUID]:
         if len(self.value) == UUID_BYTES_LENGTH:
             return UUIDLiteral(UUID(bytes=self.value))
-        else:
-            raise TypeError(
-                f"Cannot convert BinaryLiteral into {type_var}, different length: {UUID_BYTES_LENGTH} <> {len(self.value)}"
-            )
+        raise TypeError(
+            f"Cannot convert BinaryLiteral into {type_var}, different length: {UUID_BYTES_LENGTH} <> {len(self.value)}"
+        )

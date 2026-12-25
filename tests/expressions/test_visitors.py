@@ -16,13 +16,18 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 
+import datetime as dt
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from threading import Event
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from pyiceberg.conversions import to_bytes
+from pyiceberg.exceptions import ResolveError
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -66,6 +71,7 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.literals import Literal, literal
 from pyiceberg.expressions.visitors import (
+    IN_PREDICATE_LIMIT,
     MAX_DNF_TERMS,
     BindVisitor,
     BooleanExpressionVisitor,
@@ -74,6 +80,7 @@ from pyiceberg.expressions.visitors import (
     _ManifestEvalVisitor,
     expression_evaluator,
     expression_to_plain_format,
+    resolve_missing_columns,
     rewrite_not,
     rewrite_to_dnf,
     translate_column_names,
@@ -81,18 +88,26 @@ from pyiceberg.expressions.visitors import (
     visit_bound_predicate,
 )
 from pyiceberg.manifest import ManifestFile, PartitionFieldSummary
-from pyiceberg.schema import Accessor, Schema
+from pyiceberg.schema import Accessor, Schema, promote
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
+    DateType,
+    DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IcebergType,
     IntegerType,
+    LongType,
     NestedField,
     PrimitiveType,
     StringType,
+    TimestampType,
+    TimestamptzType,
+    TimeType,
+    UUIDType,
 )
 
 
@@ -265,17 +280,17 @@ def test_bind_visitor_already_bound(table_schema_simple: Schema) -> None:
     )
     with pytest.raises(TypeError) as exc_info:
         visit(bound, visitor=BindVisitor(schema=table_schema_simple, case_sensitive=True))
-    assert (
+    assert str(exc_info.value) == (
         "Found already bound predicate: BoundEqualTo(term=BoundReference("
         "field=NestedField(field_id=1, name='foo', field_type=StringType(), required=False), "
         "accessor=Accessor(position=0,inner=None)), literal=literal('hello'))"
-    ) == str(exc_info.value)
+    )
 
 
 def test_visit_bound_visitor_unknown_predicate() -> None:
     with pytest.raises(TypeError) as exc_info:
         visit_bound_predicate({"something"}, FooBoundBooleanExpressionVisitor())  # type: ignore
-    assert "Unknown predicate: {'something'}" == str(exc_info.value)
+    assert str(exc_info.value) == "Unknown predicate: {'something'}"
 
 
 def test_always_true_expression_binding(table_schema_simple: Schema) -> None:
@@ -826,7 +841,9 @@ def test_bound_boolean_expression_visitor_not_starts_with() -> None:
 def _to_byte_buffer(field_type: IcebergType, val: Any) -> bytes:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
-    return to_bytes(field_type, val)
+    result = to_bytes(field_type, val)
+    assert result is not None
+    return result
 
 
 def _to_manifest_file(*partitions: PartitionFieldSummary) -> ManifestFile:
@@ -1360,6 +1377,69 @@ def test_integer_in(schema: Schema, manifest: ManifestFile) -> None:
     )
 
 
+def test_integer_in_above_limit(schema: Schema, manifest: ManifestFile) -> None:
+    below_lower = range(INT_MIN_VALUE - IN_PREDICATE_LIMIT - 1, INT_MIN_VALUE)
+    assert not _ManifestEvalVisitor(schema, In(Reference("id"), below_lower), case_sensitive=True).eval(manifest), (
+        "Should not read: id below lower bound (max 29 < 30)"
+    )
+
+    above_upper = range(INT_MAX_VALUE + 1, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 2)
+    assert not _ManifestEvalVisitor(schema, In(Reference("id"), above_upper), case_sensitive=True).eval(manifest), (
+        "Should not read: id above upper bound (min 80 > 79)"
+    )
+
+    equal_lower = range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE + 1)
+    assert _ManifestEvalVisitor(schema, In(Reference("id"), equal_lower), case_sensitive=True).eval(manifest), (
+        "Should read: id equal to lower bound (max 30 == 30)"
+    )
+
+    equal_upper = range(INT_MAX_VALUE, INT_MAX_VALUE + IN_PREDICATE_LIMIT + 1)
+    assert _ManifestEvalVisitor(schema, In(Reference("id"), equal_upper), case_sensitive=True).eval(manifest), (
+        "Should read: id equal to upper bound (min 79 == 79)"
+    )
+
+    straddle = range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MAX_VALUE + 2)
+    assert _ManifestEvalVisitor(schema, In(Reference("id"), straddle), case_sensitive=True).eval(manifest), (
+        "Should read: id range overlaps bounds"
+    )
+
+    outside_both = [*range(INT_MIN_VALUE - IN_PREDICATE_LIMIT, INT_MIN_VALUE), INT_MAX_VALUE + 1]
+    assert not _ManifestEvalVisitor(schema, In(Reference("id"), outside_both), case_sensitive=True).eval(manifest), (
+        "Should not read: no id between lower and upper bounds"
+    )
+
+
+def test_manifest_eval_in_reuses_sorted_literals_and_handles_missing_upper_bound(schema: Schema) -> None:
+    def _id_manifest(lower: int | None, upper: int | None) -> ManifestFile:
+        return _to_manifest_file(
+            PartitionFieldSummary.from_args(
+                contains_null=False,
+                contains_nan=False,
+                lower_bound=to_bytes(IntegerType(), lower) if lower is not None else None,
+                upper_bound=to_bytes(IntegerType(), upper) if upper is not None else None,
+            )
+        )
+
+    with patch("pyiceberg.expressions.visitors.sorted", wraps=sorted, create=True) as mock_sorted:
+        evaluator = _ManifestEvalVisitor(
+            schema,
+            Or(In(Reference("id"), {10, 50, 90}), In(Reference("id"), {200, 300})),
+            case_sensitive=True,
+        )
+        assert mock_sorted.call_count == 2, "Each In predicate should be sorted once at evaluator init"
+
+        assert not evaluator.eval(_id_manifest(0, 9)), "All literals above upper bound"
+        assert evaluator.eval(_id_manifest(10, 20)), "Matches lower bound"
+        assert not evaluator.eval(_id_manifest(11, 49)), "Literals straddle bounds with no overlap"
+        assert evaluator.eval(_id_manifest(40, 60)), "Matches interior literal"
+        assert evaluator.eval(_id_manifest(250, 300)), "Matches second In branch in Or"
+        assert not evaluator.eval(_id_manifest(301, 400)), "All literals below lower bound"
+        assert evaluator.eval(_id_manifest(90, None)), "Missing upper bound with literal >= lower bound"
+        assert not evaluator.eval(_id_manifest(301, None)), "Missing upper bound with all literals < lower bound"
+
+        assert mock_sorted.call_count == 2, "Cached sorted literals should be reused across eval() calls"
+
+
 def test_integer_not_in(schema: Schema, manifest: ManifestFile) -> None:
     assert _ManifestEvalVisitor(
         schema, NotIn(Reference("id"), (INT_MIN_VALUE - 25, INT_MIN_VALUE - 24)), case_sensitive=True
@@ -1850,6 +1930,45 @@ def test_translate_column_names_missing_column_match_explicit_null() -> None:
     assert translated_expr == AlwaysTrue()
 
 
+def test_translate_column_names_missing_column_with_temporal_initial_default() -> None:
+    """Test translate_column_names compares temporal initial_default values in the form the bound literal uses."""
+    file_schema = Schema(NestedField(field_id=1, name="existing_col", field_type=StringType(), required=False), schema_id=1)
+    cases = [
+        (DateType(), dt.date(2020, 1, 1), dt.date(2019, 12, 31), dt.date(2020, 1, 2)),
+        (TimeType(), dt.time(7, 15, 30), dt.time(7, 15, 29), dt.time(7, 15, 31)),
+        (TimestampType(), dt.datetime(2020, 1, 1, 12, 30), dt.datetime(2020, 1, 1, 12, 29), dt.datetime(2020, 1, 1, 12, 31)),
+        (
+            TimestamptzType(),
+            dt.datetime(2020, 1, 1, 12, 30, tzinfo=dt.UTC),
+            dt.datetime(2020, 1, 1, 12, 29, tzinfo=dt.UTC),
+            dt.datetime(2020, 1, 1, 12, 31, tzinfo=dt.UTC),
+        ),
+    ]
+    for field_type, default, earlier, later in cases:
+        original_schema = Schema(
+            NestedField(field_id=2, name="missing_col", field_type=field_type, required=False, initial_default=default),
+            schema_id=1,
+        )
+        for unbound_expr, expected in [
+            (EqualTo("missing_col", default), AlwaysTrue()),
+            (EqualTo("missing_col", later), AlwaysFalse()),
+            (NotEqualTo("missing_col", default), AlwaysFalse()),
+            (In("missing_col", {earlier, default}), AlwaysTrue()),
+            (GreaterThan("missing_col", earlier), AlwaysTrue()),
+        ]:
+            bound_expr = visit(unbound_expr, visitor=BindVisitor(schema=original_schema, case_sensitive=True))
+            assert translate_column_names(bound_expr, file_schema, case_sensitive=True) == expected, (field_type, unbound_expr)
+
+        # A missing optional column without a default is null, and the conversion must leave it alone
+        null_schema = Schema(NestedField(2, "missing_col", field_type, required=False))
+        for unbound_expr, expected in [
+            (IsNull("missing_col"), AlwaysTrue()),
+            (EqualTo("missing_col", default), AlwaysFalse()),
+        ]:
+            bound_expr = visit(unbound_expr, visitor=BindVisitor(schema=null_schema, case_sensitive=True))
+            assert translate_column_names(bound_expr, file_schema) == expected, (field_type, unbound_expr)
+
+
 def test_translate_column_names_missing_column_with_initial_default() -> None:
     """Test translate_column_names when missing column's initial_default matches expression."""
     # Original schema
@@ -1899,6 +2018,27 @@ def test_translate_column_names_missing_column_with_initial_default_mismatch() -
 
     # Should evaluate to AlwaysFalse because initial_default value (10) doesn't match literal (42)
     assert translated_expr == AlwaysFalse()
+
+
+def test_translate_column_names_missing_float_column_with_initial_default() -> None:
+    """Test translate_column_names when a missing float column's initial_default is not exact in float32."""
+    original_schema = Schema(
+        NestedField(field_id=2, name="missing_col", field_type=FloatType(), required=False, initial_default=0.1),
+        schema_id=1,
+    )
+
+    unbound_expr = EqualTo("missing_col", 0.1)
+    bound_expr = visit(unbound_expr, visitor=BindVisitor(schema=original_schema, case_sensitive=True))
+
+    file_schema = Schema(
+        NestedField(field_id=1, name="other_col", field_type=StringType(), required=False),
+        schema_id=1,
+    )
+
+    translated_expr = translate_column_names(bound_expr, file_schema, case_sensitive=True)
+
+    # Both the literal and the initial_default are rounded to float32, so they match
+    assert translated_expr == AlwaysTrue()
 
 
 def test_translate_column_names_missing_column_with_projected_field_matches() -> None:
@@ -1982,3 +2122,107 @@ def test_translate_column_names_missing_column_projected_field_ignores_initial_d
 
     # Should evaluate to AlwaysFalse since projected field value doesn't match the expression literal
     assert translated_expr == AlwaysFalse()
+
+
+def test_resolve_missing_columns_keeps_present_predicates_bound_to_table_types() -> None:
+    """Predicates on columns present in the file keep the table's types, so literals are not narrowed after promotion."""
+    table_schema = Schema(
+        NestedField(field_id=1, name="f", field_type=DoubleType(), required=False),
+        NestedField(field_id=2, name="missing_col", field_type=IntegerType(), required=False),
+        schema_id=1,
+    )
+    file_schema = Schema(NestedField(field_id=1, name="f", field_type=FloatType(), required=False))
+
+    bound_expr = visit(GreaterThan("f", 0.1), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundGreaterThan)
+    assert resolved.term.ref().field.field_type == DoubleType()
+    assert resolved.literal.value == 0.1
+
+    # A predicate on a column missing from the file resolves to a constant next to a predicate that stays bound
+    bound_expr = visit(
+        And(GreaterThan("f", 0.1), EqualTo("missing_col", 42)), visitor=BindVisitor(schema=table_schema, case_sensitive=True)
+    )
+    assert resolve_missing_columns(bound_expr, file_schema) == AlwaysFalse()
+
+    bound_expr = visit(
+        And(GreaterThan("f", 0.1), IsNull("missing_col")), visitor=BindVisitor(schema=table_schema, case_sensitive=True)
+    )
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+    assert resolved == bound_expr.left
+    assert isinstance(resolved, BoundGreaterThan)
+
+
+def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
+    """A predicate on a column promoted from integer to long keeps a literal outside the integer range."""
+    table_schema = Schema(NestedField(field_id=1, name="v", field_type=LongType(), required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="v", field_type=IntegerType(), required=False))
+
+    bound_expr = visit(LessThan("v", IntegerType.max + 1), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundLessThan)
+    assert resolved.term.ref().field.field_type == LongType()
+    assert resolved.literal.value == IntegerType.max + 1
+
+
+@pytest.mark.parametrize(
+    "file_type, table_type, value",
+    [
+        (StringType(), BinaryType(), b"abc"),
+        (BinaryType(), StringType(), "abc"),
+    ],
+)
+def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
+    file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
+) -> None:
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
+    file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
+
+    bound_expr = visit(EqualTo("s", value), visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+    resolved = resolve_missing_columns(bound_expr, file_schema)
+
+    assert isinstance(resolved, BoundEqualTo)
+    assert resolved.term.ref().field.field_type == table_type
+    assert resolved.literal.value == value
+
+
+def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
+    """Every type change that promote() allows resolves a predicate against a file written before the change."""
+    values: dict[PrimitiveType, Any] = {
+        BooleanType(): True,
+        IntegerType(): 5,
+        LongType(): 5,
+        FloatType(): 1.5,
+        DoubleType(): 1.5,
+        DecimalType(9, 2): Decimal("1.50"),
+        DecimalType(18, 2): Decimal("1.50"),
+        DateType(): dt.date(2024, 1, 2),
+        TimeType(): dt.time(1, 2, 3),
+        TimestampType(): dt.datetime(2024, 1, 2, 3, 4, 5),
+        TimestamptzType(): dt.datetime(2024, 1, 2, 3, 4, 5, tzinfo=dt.UTC),
+        StringType(): "abc",
+        BinaryType(): b"abc",
+        FixedType(3): b"abc",
+        FixedType(16): b"0123456789abcdef",
+        UUIDType(): uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    }
+    changes = []
+    for file_type in values:
+        for table_type, value in values.items():
+            if file_type == table_type:
+                continue
+            try:
+                promote(file_type, table_type)
+            except ResolveError:
+                continue
+            changes.append((file_type, table_type))
+            table_schema = Schema(NestedField(field_id=1, name="c", field_type=table_type, required=False), schema_id=1)
+            file_schema = Schema(NestedField(field_id=1, name="c", field_type=file_type, required=False))
+            for predicate in (EqualTo("c", value), NotEqualTo("c", value), LessThan("c", value), In("c", [value])):
+                bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+                resolve_missing_columns(bound_expr, file_schema)
+
+    assert (IntegerType(), LongType()) in changes
