@@ -79,7 +79,7 @@ Iceberg tables support table properties to configure table behavior.
 
 | Key                                      | Options                            | Default                    | Description                                                                                                                                          |
 |------------------------------------------|------------------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy}`  | zstd                       | Sets the Parquet compression codec.                                                                                                                  |
+| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy,lz4,brotli}` | zstd                       | Sets the Parquet compression codec. PyArrow writes `LZ4_RAW` when `lz4` is selected.                                                                 |
 | `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg                                                                           |
 | `write.parquet.row-group-limit`          | Number of rows                     | 1048576                    | The upper bound of the number of entries within a single row group                                                                                   |
 | `write.parquet.page-size-bytes`          | Size in bytes                      | 1MB                        | Set a target threshold for the approximate encoded size of data pages within a column chunk                                                          |
@@ -269,6 +269,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 | gcs.consistency             | md5                 | Configure the check method when writing files. Must be one of 'none', 'size', or 'md5'                                                                                                                                                              |
 | gcs.cache-timeout           | 60                  | Configure the cache expiration time in seconds for object metadata cache                                                                                                                                                                            |
 | gcs.requester-pays          | False               | Configure whether to use requester-pays requests                                                                                                                                                                                                    |
+| gcs.user-project            | my-billing-project  | Configure the user project billed for requester-pays requests, used when `gcs.requester-pays` is not set explicitly.                                                                                                                                |
 | gcs.session-kwargs          | {}                  | Configure a dict of parameters to pass on to aiohttp.ClientSession; can contain, for example, proxy settings.                                                                                                                                       |
 | gcs.service.host            | <http://0.0.0.0:4443> | Configure an alternative endpoint for the GCS FileIO to access (format protocol://host:port) If not given, defaults to the value of environment variable "STORAGE_EMULATOR_HOST"; if that is not set either, will use the standard Google endpoint. |
 | gcs.default-bucket-location | US                  | Configure the default location where buckets are created, like 'US' or 'EUROPE-WEST3'.                                                                                                                                                              |
@@ -502,8 +503,8 @@ catalog:
 `requests` cannot split the connection and socket timeouts, so the two values are summed and applied
 as a single request timeout. Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
-`502`, `503`, `504`. Other failures are not retried, except that a request carrying an `Idempotency-Key`
-also retries on `408`.
+`502`, `503`, `504`. Idempotent methods and requests carrying an `Idempotency-Key` also retry on
+`408`; a `POST` without the key does not.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
 `Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for

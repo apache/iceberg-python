@@ -40,7 +40,7 @@ from requests.exceptions import ConnectionError, HTTPError
 from requests_mock import Mocker
 
 import pyiceberg
-from pyiceberg.catalog import PropertiesUpdateSummary, load_catalog
+from pyiceberg.catalog import TOKEN, PropertiesUpdateSummary, load_catalog
 from pyiceberg.catalog.rest import (
     DEFAULT_ENDPOINTS,
     EMPTY_BODY_SHA256,
@@ -76,6 +76,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     OAuthError,
+    RESTError,
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
@@ -1620,6 +1621,25 @@ def test_update_namespace_properties_200(rest_mock: Mocker) -> None:
     assert response == PropertiesUpdateSummary(removed=[], updated=["prop"], missing=["abc"])
 
 
+@pytest.mark.parametrize(
+    "response_json",
+    [
+        {"removed": ["a", "b"], "updated": []},
+        {"removed": ["a", "b"], "updated": [], "missing": None},
+    ],
+)
+def test_update_namespace_properties_200_without_missing(rest_mock: Mocker, response_json: dict[str, Any]) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/properties",
+        json=response_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    response = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).update_namespace_properties(("fokko",), {"a", "b"})
+
+    assert response == PropertiesUpdateSummary(removed=["a", "b"], updated=[], missing=[])
+
+
 def test_namespace_exists_200(rest_mock: Mocker) -> None:
     rest_mock.head(
         f"{TEST_URI}v1/namespaces/fokko",
@@ -3124,25 +3144,75 @@ def test_session_retries_keyed_post_on_408_with_the_same_key() -> None:
         assert server["idempotency_keys"] == [key, key]
 
 
-def test_session_does_not_retry_unkeyed_request_on_408() -> None:
-    # 408 is in the status forcelist, but only a request carrying an Idempotency-Key may retry it.
-    # A GET is an allowed method and a POST joins the allowed methods when a lifetime is advertised,
-    # so neither may retry a 408 without the key.
-    for method, lifetime in (("get", None), ("post", "PT30M")):
-        with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408) as server:
-            catalog = RestCatalog(
-                "rest",
-                **{
-                    "uri": f"http://127.0.0.1:{server['port']}/",
-                    "token": TEST_TOKEN,
-                    REST_CLIENT_MAX_RETRIES: "3",
-                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
-                },
-            )
-            response = getattr(catalog._session, method)(f"http://127.0.0.1:{server['port']}/v1/namespaces")
-            assert response.status_code == 408, method
-            assert server["namespace_calls"] == 1, method
-            assert server["idempotency_keys"] == [None], method
+@pytest.mark.parametrize(
+    "method,lifetime,expected_status,expected_calls",
+    [
+        # Java parity: an unkeyed idempotent method retries on 408.
+        ("get", None, 200, 2),
+        ("get", "PT30M", 200, 2),
+        # An unkeyed POST is not safe to replay, even when a lifetime puts POST in the allowed methods.
+        ("post", "PT30M", 408, 1),
+    ],
+)
+def test_session_retries_unkeyed_408_only_for_idempotent_methods(
+    method: str, lifetime: str | None, expected_status: int, expected_calls: int
+) -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        response = getattr(catalog._session, method)(f"http://127.0.0.1:{server['port']}/v1/namespaces")
+        assert response.status_code == expected_status
+        assert server["namespace_calls"] == expected_calls
+        assert server["idempotency_keys"] == [None] * expected_calls
+
+
+def test_session_retries_keyed_post_on_408_without_advertised_lifetime() -> None:
+    # No lifetime advertised, so POST is not in the allowed methods and the catalog does not
+    # send a key itself. A request that carries one still retries on 408, with the same key.
+    with _local_rest_server_503_then_200(num_failures=1, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        response = catalog._session.post(
+            f"http://127.0.0.1:{server['port']}/v1/namespaces", json={}, headers={IDEMPOTENCY_KEY_HEADER: "test-key"}
+        )
+        assert response.status_code == 200
+        assert server["namespace_calls"] == 2
+        assert server["idempotency_keys"] == ["test-key", "test-key"]
+
+
+@pytest.mark.parametrize("lifetime,retry_after", [("PT0S", None), ("-PT5M", None), ("PT30S", "60")])
+def test_session_does_not_retry_keyed_post_on_408_past_the_key_lifetime(lifetime: str, retry_after: str | None) -> None:
+    # Zero or negative lifetime disables keyed retries; a Retry-After past the lifetime does too.
+    with _local_rest_server_503_then_200(
+        num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408, retry_after=retry_after
+    ) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(RESTError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"][0] is not None
 
 
 def test_session_does_not_retry_keyed_post_past_the_key_lifetime() -> None:
@@ -3698,6 +3768,36 @@ def test_table_identifier_in_commit_table_request(
         rest_mock.last_request.text
         == """{"identifier":{"namespace":["namespace"],"name":"table_name"},"requirements":[],"updates":[]}"""
     )
+
+
+def test_commit_table_does_not_mutate_session_headers(rest_mock: Mocker, example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata_location = "s3://some_bucket/metadata.json"
+    table_token = "table-scoped-token"
+    rest_mock.post(
+        url=f"{TEST_URI}v1/namespaces/namespace/tables/table_name",
+        json={
+            "metadata": example_table_metadata_v2,
+            "metadata-location": metadata_location,
+        },
+        status_code=200,
+    )
+    catalog = RestCatalog("catalog_name", uri=TEST_URI, token=TEST_TOKEN)
+    session_auth = catalog._session.headers.get("Authorization")
+    table = Table(
+        identifier=("namespace", "table_name"),
+        metadata=None,  # type: ignore
+        metadata_location=metadata_location,
+        io=None,  # type: ignore
+        catalog=catalog,
+        config={TOKEN: table_token},
+    )
+
+    catalog.commit_table(table, (), ())
+
+    assert catalog._session.headers.get("Authorization") == session_auth
+    # The catalog AuthManager still authenticates the commit. The table token
+    # must not replace it.
+    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
 
 
 def test_commit_table_error_mapping(rest_mock: Mocker) -> None:

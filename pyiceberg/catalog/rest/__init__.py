@@ -532,7 +532,12 @@ class NamespaceResponse(IcebergBaseModel):
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
     removed: list[str] = Field()
     updated: list[str] = Field()
-    missing: list[str] = Field()
+    # optional and nullable in the REST spec; servers may omit it when nothing is missing
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("missing", mode="before")
+    def missing_null_to_empty(cls, missing: list[str] | None) -> list[str]:
+        return missing if missing is not None else []
 
 
 class ListTableResponseEntry(IcebergBaseModel):
@@ -612,10 +617,11 @@ class _IdempotencyKeyLifetimeRetry(Retry):
     """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
     POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
-    safe to replay, apart from 429 and 503 with Retry-After. A 408 is retried only for a keyed request. The REST
-    spec also says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since the server may
-    have forgotten the key and apply the mutation again. Mirrors the Java client's
-    `ExponentialHttpRequestRetryStrategy`. Connect errors still retry, since the request never reached the server.
+    safe to replay, apart from 429 and 503 with Retry-After. A 408 is retried for a keyed request or an
+    idempotent method, but not an unkeyed POST. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still
+    retry, since the request never reached the server.
     """
 
     def _is_method_retryable(self, method: str) -> bool:
@@ -645,11 +651,12 @@ class _IdempotencyKeyLifetimeRetry(Retry):
 
     def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
         if status_code == 408:
-            # 408 is in the status forcelist, but only a keyed request may retry it, matching the
-            # Java client. This also covers a keyed POST when no lifetime was advertised, so POST
-            # is not in the allowed methods.
+            # 408 is in the status forcelist. Like Java's isSafeToRetry, retry it for an idempotent
+            # method or a keyed request, but not an unkeyed POST. This also covers a keyed POST
+            # when no lifetime was advertised, so POST is not in the allowed methods.
             ctx = _RETRY_CONTEXT.get()
-            return bool(self.total) and ctx is not None and ctx.has_idempotency_key
+            keyed = ctx is not None and ctx.has_idempotency_key
+            return bool(self.total) and (method.upper() in _CONNECTION_RETRY_ALLOWED_METHODS or keyed)
         if super().is_retry(method, status_code, has_retry_after=has_retry_after):
             return True
         # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
@@ -1977,14 +1984,17 @@ class RestCatalog(Catalog):
         table_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
         table_request = CommitTableRequest(identifier=table_identifier, requirements=requirements, updates=updates)
 
-        headers = self._session.headers
+        headers = self._mutation_headers()
+        # A table token is request-local only. Session.auth still wins, so this
+        # does not replace basic, google, or custom AuthManagers. A table-scoped
+        # session, matching Java's OAuth2Manager.tableSession, is a follow-up.
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
-            headers={**headers, **self._mutation_headers()},
+            headers=headers,
         )
         try:
             response.raise_for_status()
