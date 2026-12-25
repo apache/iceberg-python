@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import TYPE_CHECKING
 
@@ -89,12 +89,16 @@ class PuffinFile:
         return {dv.referenced_data_file: dv.to_vector() for dv in deletion_vectors_from_puffin_file(self)}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PuffinBlob:
-    """A blob to write into a Puffin file: its metadata and serialized payload."""
+    """A blob to write into a Puffin file; its offset and length are set when the file is written."""
 
-    metadata: PuffinBlobMetadata
+    type: str
+    fields: list[int]
+    snapshot_id: int
+    sequence_number: int
     payload: bytes
+    properties: dict[str, str] = field(default_factory=dict)
 
 
 class PuffinWriter:
@@ -137,8 +141,17 @@ class PuffinWriter:
 
             blobs_metadata: list[PuffinBlobMetadata] = []
             for blob in self._blobs:
-                # offset and length are placeholders on the blob's metadata until the file is assembled here
-                blobs_metadata.append(blob.metadata.model_copy(update={"offset": out.tell(), "length": len(blob.payload)}))
+                blobs_metadata.append(
+                    PuffinBlobMetadata(
+                        type=blob.type,
+                        fields=blob.fields,
+                        snapshot_id=blob.snapshot_id,
+                        sequence_number=blob.sequence_number,
+                        offset=out.tell(),
+                        length=len(blob.payload),
+                        properties=blob.properties,
+                    )
+                )
                 out.write(blob.payload)
 
             footer = Footer(blobs=blobs_metadata, properties={"created-by": self._created_by})

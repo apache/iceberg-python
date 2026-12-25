@@ -163,7 +163,7 @@ def test_puffin_writer_writes_magic_bytes_and_offsets(tmp_path: Path) -> None:
     assert puffin_bytes[-4:] == MAGIC_BYTES
 
     blob = PuffinFile(puffin_bytes).footer.blobs[0]
-    # PuffinWriter fills in the placeholder offset and length while assembling the file
+    # PuffinWriter records where each blob landed in the file
     assert blob.offset > 0
     assert blob.length > 0
 

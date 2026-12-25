@@ -25,7 +25,7 @@ from pyroaring import BitMap, FrozenBitMap
 
 from pyiceberg.encryption.io import EncryptedInputFile
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
-from pyiceberg.table.puffin import PuffinBlob, PuffinBlobMetadata, PuffinFile
+from pyiceberg.table.puffin import PuffinBlob, PuffinFile
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -153,22 +153,18 @@ class DeletionVector:
         # deletion-vector-v1 blob layout: combined length of magic and vector (4 bytes, big-endian),
         # the DV magic bytes, the serialized vector, and a CRC-32 checksum of magic + vector (4 bytes, big-endian)
         blob_content = DELETION_VECTOR_MAGIC + vector_payload
-        payload = len(blob_content).to_bytes(4, "big") + blob_content + zlib.crc32(blob_content).to_bytes(4, "big")
+        payload = _DV_BLOB_LENGTH.pack(len(blob_content)) + blob_content + _DV_BLOB_CRC.pack(zlib.crc32(blob_content))
 
         cardinality = sum(len(bitmap) for bitmap in self._bitmaps)
-        metadata = PuffinBlobMetadata(
+        return PuffinBlob(
             type="deletion-vector-v1",
             fields=[ROW_POSITION_FIELD_ID],
             # -1 means the snapshot id and sequence number are inherited at commit time
             snapshot_id=-1,
             sequence_number=-1,
-            # offset and length are placeholders; PuffinWriter fills them in when assembling the file
-            offset=0,
-            length=0,
+            payload=payload,
             properties={PROPERTY_REFERENCED_DATA_FILE: self.referenced_data_file, "cardinality": str(cardinality)},
-            compression_codec=None,
         )
-        return PuffinBlob(metadata=metadata, payload=payload)
 
 
 def _deserialize_dv_blob(blob: bytes, record_count: int | None = None) -> list[BitMap | FrozenBitMap]:

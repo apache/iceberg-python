@@ -259,21 +259,18 @@ def test_map_high_vals() -> None:
         _ = DeletionVector._deserialize_bitmap(puffin)
 
 
-@pytest.mark.parametrize(
-    "positions",
-    [
+def test_serialize_bitmap_round_trips() -> None:
+    for positions in [
         [1, 2, 3],
         [0],
         [3, 1, 2, 1, 3],  # unordered with duplicates
         [0, 1, 5, (1 << 32) + 7, (2 << 32) + 4],  # spread across multiple bitmap keys
-    ],
-)
-def test_serialize_bitmap_round_trips(positions: list[int]) -> None:
-    dv = DeletionVector.from_positions("file.parquet", positions)
+    ]:
+        dv = DeletionVector.from_positions("file.parquet", positions)
 
-    serialized = DeletionVector._serialize_bitmap(dv._bitmaps)
-    assert DeletionVector._serialize_bitmap(DeletionVector._deserialize_bitmap(serialized)) == serialized
-    assert dv.to_vector().to_pylist() == sorted(set(positions))
+        serialized = DeletionVector._serialize_bitmap(dv._bitmaps)
+        assert DeletionVector._serialize_bitmap(DeletionVector._deserialize_bitmap(serialized)) == serialized, positions
+        assert dv.to_vector().to_pylist() == sorted(set(positions)), positions
 
 
 def test_from_positions_rejects_negative() -> None:
@@ -305,18 +302,15 @@ def test_from_positions_rejects_empty() -> None:
 def test_to_blob_metadata() -> None:
     blob = DeletionVector.from_positions("s3://bucket/file.parquet", [1, 2, 3, 3]).to_blob()
 
-    assert blob.metadata.type == "deletion-vector-v1"
-    assert blob.metadata.fields == [ROW_POSITION_FIELD_ID]
-    assert blob.metadata.properties[PROPERTY_REFERENCED_DATA_FILE] == "s3://bucket/file.parquet"
+    assert blob.type == "deletion-vector-v1"
+    assert blob.fields == [ROW_POSITION_FIELD_ID]
+    assert blob.properties[PROPERTY_REFERENCED_DATA_FILE] == "s3://bucket/file.parquet"
     # duplicates collapse, so cardinality counts distinct positions
-    assert blob.metadata.properties["cardinality"] == "3"
-    # offset and length are placeholders until PuffinWriter assembles the file
-    assert blob.metadata.offset == 0
-    assert blob.metadata.length == 0
+    assert blob.properties["cardinality"] == "3"
     # -1 marks the snapshot id and sequence number as inherited at commit time, matching Java's
     # BaseDVFileWriter.toBlob
-    assert blob.metadata.snapshot_id == -1
-    assert blob.metadata.sequence_number == -1
+    assert blob.snapshot_id == -1
+    assert blob.sequence_number == -1
 
 
 def test_to_blob_payload_layout() -> None:
@@ -331,8 +325,6 @@ def test_to_blob_payload_layout() -> None:
     assert len(blob.payload) == 4 + length_prefix + 4
     assert DeletionVector._deserialize_bitmap(vector) == DeletionVector.from_positions("file.parquet", [1, 2, 3])._bitmaps
 
-    # The reader tolerates a wrong checksum and wrong magic bytes, so assert the trailer here
-    # instead of relying on the round-trip above to catch a change in what the CRC covers.
     assert int.from_bytes(blob.payload[-4:], "big") == zlib.crc32(DELETION_VECTOR_MAGIC + vector)
 
     # Vector framing: number of non-empty bitmaps (8B little-endian) then the first key (4B
