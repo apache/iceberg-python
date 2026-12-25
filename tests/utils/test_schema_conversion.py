@@ -416,3 +416,94 @@ def test_iceberg_to_avro_manifest(avro_schema_manifest_entry: dict[str, Any]) ->
     iceberg_schema = AvroSchemaConversion().avro_to_iceberg(avro_schema_manifest_entry)
     avro_result = AvroSchemaConversion().iceberg_to_avro(iceberg_schema, schema_name="manifest_entry")
     assert avro_schema_manifest_entry == avro_result
+
+
+def test_iceberg_to_avro_nested_list_and_map_ids() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=1,
+            name="nested_list",
+            field_type=ListType(
+                element_id=2,
+                element_type=ListType(element_id=3, element_type=IntegerType(), element_required=True),
+                element_required=True,
+            ),
+            required=True,
+        ),
+        NestedField(
+            field_id=4,
+            name="nested_map",
+            field_type=MapType(
+                key_id=5,
+                key_type=IntegerType(),
+                value_id=6,
+                value_type=MapType(key_id=7, key_type=IntegerType(), value_id=8, value_type=StringType(), value_required=True),
+                value_required=True,
+            ),
+            required=True,
+        ),
+        NestedField(
+            field_id=9,
+            name="list_of_struct",
+            field_type=ListType(
+                element_id=10,
+                element_type=StructType(
+                    NestedField(
+                        field_id=11,
+                        name="inner",
+                        field_type=ListType(element_id=12, element_type=IntegerType(), element_required=True),
+                        required=True,
+                    )
+                ),
+                element_required=True,
+            ),
+            required=True,
+        ),
+    )
+
+    avro_result = AvroSchemaConversion().iceberg_to_avro(schema)
+    fields = {field["name"]: field["type"] for field in avro_result["fields"]}
+
+    assert fields["nested_list"]["element-id"] == 2
+    assert fields["nested_list"]["items"]["element-id"] == 3
+
+    outer_map_record = fields["nested_map"]["items"]
+    assert outer_map_record["name"] == "k5_v6"
+    assert [field["field-id"] for field in outer_map_record["fields"]] == [5, 6]
+    inner_map_record = outer_map_record["fields"][1]["type"]["items"]
+    assert inner_map_record["name"] == "k7_v8"
+    assert [field["field-id"] for field in inner_map_record["fields"]] == [7, 8]
+
+    assert fields["list_of_struct"]["element-id"] == 10
+    assert fields["list_of_struct"]["items"]["name"] == "r10"
+    assert fields["list_of_struct"]["items"]["fields"][0]["type"]["element-id"] == 12
+
+    assert AvroSchemaConversion().avro_to_iceberg(avro_result) == schema
+
+
+def test_iceberg_to_avro_cross_nested_ids() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=1,
+            name="x",
+            field_type=ListType(
+                element_id=2,
+                element_type=MapType(
+                    key_id=3,
+                    key_type=IntegerType(),
+                    value_id=4,
+                    value_type=ListType(element_id=5, element_type=IntegerType(), element_required=True),
+                    value_required=True,
+                ),
+                element_required=True,
+            ),
+            required=True,
+        )
+    )
+    avro_result = AvroSchemaConversion().iceberg_to_avro(schema)
+    outer = avro_result["fields"][0]["type"]
+    assert outer["element-id"] == 2
+    map_record = outer["items"]["items"]
+    assert map_record["name"] == "k3_v4"
+    assert map_record["fields"][1]["type"]["element-id"] == 5
+    assert AvroSchemaConversion().avro_to_iceberg(avro_result) == schema
