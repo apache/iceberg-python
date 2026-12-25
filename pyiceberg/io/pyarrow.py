@@ -2001,6 +2001,20 @@ def _get_column_projection_values(
     return projected_missing_fields
 
 
+def _has_min_max_statistics(fragment: ds.Fragment, column_name: str | None) -> bool:
+    """Return whether a row group of the Parquet file has a min and max value for the column."""
+    if not isinstance(fragment, ds.ParquetFileFragment):
+        return False
+
+    metadata = fragment.metadata
+    column_index = next((pos for pos in range(metadata.num_columns) if metadata.schema.column(pos).path == column_name), None)
+    if column_index is None:
+        return False
+
+    all_statistics = (metadata.row_group(pos).column(column_index).statistics for pos in range(metadata.num_row_groups))
+    return any(statistics is not None and statistics.has_min_max for statistics in all_statistics)
+
+
 def _task_to_record_batches(
     io: FileIO,
     task: FileScanTask,
@@ -2051,7 +2065,7 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
-        filters_uuid = False
+        filters_extension_statistics = False
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so integer to long, float to double, and decimal precision promotions compare in the table's type.
@@ -2065,9 +2079,15 @@ def _task_to_record_batches(
                 file_schema,
                 _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
             )
-            # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
-            filters_uuid = any(
-                isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
+            # Arrow cannot compare the Parquet statistics of an arrow.uuid or geoarrow.wkb column, so a filter on it cannot
+            # be pushed down. Columns with the GEOMETRY or GEOGRAPHY logical type have no such statistics.
+            filters_extension_statistics = any(
+                isinstance(field_type := file_schema.find_type(field_id), UUIDType)
+                or (
+                    isinstance(field_type, (GeometryType, GeographyType))
+                    and _has_min_max_statistics(fragment, file_schema.find_column_name(field_id))
+                )
+                for field_id in extract_field_ids(file_row_filter)
             )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
@@ -2076,7 +2096,7 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_uuid
+        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_extension_statistics
         last_updated_index = next(
             (
                 index
@@ -2091,7 +2111,7 @@ def _task_to_record_batches(
             schema=physical_schema,
             # This will push down the query to Arrow.
             # But in case there are positional deletes or row IDs, rows must be counted before filtering,
-            # and a filter on a UUID column can only run on the rows that were read
+            # and a filter on extension type statistics can only run on the rows that were read
             filter=pyarrow_filter if not filter_after_read else None,
             columns=[col.name for col in file_project_schema.columns],
         )
