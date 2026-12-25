@@ -14,12 +14,16 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+from typing import TYPE_CHECKING
 from unittest import mock
 
 import boto3
 import pyarrow as pa
 import pytest
 from moto import mock_aws
+
+if TYPE_CHECKING:
+    from mypy_boto3_dynamodb.client import DynamoDBClient
 
 from pyiceberg.catalog import METADATA_LOCATION, TABLE_TYPE, _get_aws_session_with_assumed_role
 from pyiceberg.catalog.dynamodb import (
@@ -32,6 +36,7 @@ from pyiceberg.catalog.dynamodb import (
     _add_property_prefix,
 )
 from pyiceberg.exceptions import (
+    GenericDynamoDbError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIcebergTableError,
@@ -50,7 +55,7 @@ from tests.conftest import (
 
 
 @mock_aws
-def test_create_dynamodb_catalog_with_table_name(_dynamodb, _bucket_initialize: None) -> None:  # type: ignore
+def test_create_dynamodb_catalog_with_table_name(_dynamodb: "DynamoDBClient", _bucket_initialize: None) -> None:
     DynamoDbCatalog("test_ddb_catalog")
     response = _dynamodb.describe_table(TableName=DYNAMODB_TABLE_NAME_DEFAULT)
     assert response["Table"]["TableName"] == DYNAMODB_TABLE_NAME_DEFAULT
@@ -61,6 +66,19 @@ def test_create_dynamodb_catalog_with_table_name(_dynamodb, _bucket_initialize: 
     response = _dynamodb.describe_table(TableName=custom_table_name)
     assert response["Table"]["TableName"] == custom_table_name
     assert response["Table"]["TableStatus"] == ACTIVE
+
+    java_table_name = "java_table_name"
+    DynamoDbCatalog("test_ddb_catalog", client=None, **{"dynamodb.table-name": java_table_name})
+    response = _dynamodb.describe_table(TableName=java_table_name)
+    assert response["Table"]["TableName"] == java_table_name
+    assert response["Table"]["TableStatus"] == ACTIVE
+
+    native_table_name = "native_table_name"
+    DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"table-name": native_table_name, "dynamodb.table-name": "ignored_table_name"}
+    )
+    response = _dynamodb.describe_table(TableName=native_table_name)
+    assert response["Table"]["TableName"] == native_table_name
 
 
 @mock_aws
@@ -213,6 +231,26 @@ def test_create_table_if_not_exists_duplicated_table(
     table1 = test_catalog.create_table(identifier, table_schema_nested)
     table2 = test_catalog.create_table_if_not_exists(identifier, table_schema_nested)
     assert table1.name() == table2.name()
+
+
+@mock_aws
+def test_create_v1_table(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_nested: Schema, database_name: str, table_name: str
+) -> None:
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    properties = {"format-version": "1", "owner": "etl", "enabled": True}
+    table = test_catalog.create_table((database_name, table_name), table_schema_nested, properties=properties)
+    assert table.format_version == 1
+    assert properties == {"format-version": "1", "owner": "etl", "enabled": True}
+
+    # pylint: disable=W0212
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix("owner")] == {"S": "etl"}
+    assert item[_add_property_prefix("enabled")] == {"S": "true"}
+    assert _add_property_prefix("format-version") not in item
 
 
 @mock_aws
@@ -436,6 +474,17 @@ def test_list_namespaces(_bucket_initialize: None, database_list: list[str]) -> 
 
 
 @mock_aws
+def test_list_errors_are_wrapped(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.dynamodb.delete_table(TableName=DYNAMODB_TABLE_NAME_DEFAULT)
+
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_tables(database_name)
+    with pytest.raises(GenericDynamoDbError):
+        test_catalog.list_namespaces()
+
+
+@mock_aws
 def test_create_namespace_no_properties(_bucket_initialize: None, database_name: str) -> None:
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     test_catalog.create_namespace(namespace=database_name)
@@ -547,14 +596,14 @@ def test_update_namespace_properties(_bucket_initialize: None, database_name: st
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
     test_catalog.drop_namespace(database_name)
 
 

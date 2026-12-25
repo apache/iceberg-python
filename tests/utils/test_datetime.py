@@ -24,10 +24,24 @@ from pyiceberg.utils.datetime import (
     datetime_to_millis,
     datetime_to_nanos,
     days_to_date,
+    days_to_months,
+    days_to_years,
+    is_utc_timestamptz,
     micros_to_days,
+    micros_to_hours,
+    micros_to_months,
+    micros_to_time,
+    micros_to_timestamptz,
+    micros_to_years,
     millis_to_datetime,
+    nanos_to_days,
     nanos_to_hours,
     nanos_to_micros,
+    nanos_to_months,
+    nanos_to_time,
+    nanos_to_timestamp,
+    nanos_to_years,
+    time_str_to_micros,
     time_str_to_nanos,
     time_to_nanos,
     timestamp_to_micros,
@@ -95,6 +109,12 @@ def test_millis_to_datetime() -> None:
     assert millis_to_datetime(1690971805918) == datetime(2023, 8, 2, 10, 23, 25, 918000)
 
 
+def test_time_str_to_micros_rejects_zone_offsets() -> None:
+    for value in ("12:00:00Z", "12:00:00+02:00"):
+        with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+            time_str_to_micros(value)
+
+
 @pytest.mark.parametrize("time_str, nanos", [("00:00:00+00:00", 0), ("20:21:44.375612-05:00", 73304375612000)])
 def test_time_str_to_nanos(time_str: str, nanos: int) -> None:
     assert nanos == time_str_to_nanos(time_str)
@@ -126,6 +146,7 @@ def test_datetime_to_nanos(datetime_: datetime, nanos: int) -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612700),
         ("2025-02-23T20:21:44.37561278", 1740342104375612780),
         ("2025-02-23T20:21:44.375612001", 1740342104375612001),
+        ("2025-02-23T20:21", 1740342060000000000),
     ],
 )
 def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
@@ -133,13 +154,24 @@ def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamp_to_nanos_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_nanos("2025-02-23T16:21:44.375612001-04:00")
 
 
 def test_timestamp_to_nanos_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp without zone: invalid (must be ISO-8601)")):
         timestamp_to_nanos("invalid")
+
+
+def test_timestamp_to_nanos_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001", "2024-01-01T00:00:00,123"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp without zone: {timestamp} (must be ISO-8601)")):
+            timestamp_to_nanos(timestamp)
+
+
+def test_timestamp_to_nanos_rejects_zone_with_malformed_fraction() -> None:
+    with pytest.raises(ValueError, match=re.escape("Invalid timestamp without zone: 2024-01-01T00:00:001Z (must be ISO-8601)")):
+        timestamp_to_nanos("2024-01-01T00:00:001Z")
 
 
 @pytest.mark.parametrize(
@@ -150,6 +182,11 @@ def test_timestamp_to_nanos_invalid_timestamp() -> None:
         ("2025-02-23T16:21:44.3756127-04:00", 1740342104375612700),
         ("2025-02-23T16:21:44.37561278-04:00", 1740342104375612780),
         ("2025-02-23T16:21:44.375612001-04:00", 1740342104375612001),
+        ("2025-02-23T20:21:44.375612001Z", 1740342104375612001),
+        ("1970-01-01T00:00:00Z", 0),
+        ("1970-01-01T00:00:00z", 0),
+        ("2025-02-23T20:21Z", 1740342060000000000),
+        ("2025-02-23T16:21-04:00", 1740342060000000000),
     ],
 )
 def test_timestamptz_to_nanos(timestamp: str, nanos: int) -> None:
@@ -157,13 +194,36 @@ def test_timestamptz_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamptz_to_nanos_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_nanos("2025-02-23T20:21:44.375612001")
 
 
 def test_timestamptz_to_nanos_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp with zone: invalid (must be ISO-8601)")):
         timestamptz_to_nanos("invalid")
+
+
+def test_timestamptz_to_nanos_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001Z", "2024-01-01T00:00:00,123Z"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp with zone: {timestamp} (must be ISO-8601)")):
+            timestamptz_to_nanos(timestamp)
+
+
+@pytest.mark.parametrize(
+    "timestamp, is_utc",
+    [
+        ("2025-02-23T20:21:44.375612001Z", True),
+        ("2025-02-23T20:21:44.375612001z", True),
+        ("2025-02-23T20:21:44.375612001+00:00", True),
+        ("2025-02-23T20:21:44.375612001+00:00:00", True),
+        ("2025-02-23T20:21:44.375612001-00:00", True),
+        ("2025-02-23T16:21:44.375612001-04:00", False),
+        ("2025-02-23T20:21:44.375612001", False),
+        ("invalid", False),
+    ],
+)
+def test_is_utc_timestamptz(timestamp: str, is_utc: bool) -> None:
+    assert is_utc_timestamptz(timestamp) is is_utc
 
 
 @pytest.mark.parametrize(
@@ -174,6 +234,7 @@ def test_timestamptz_to_nanos_invalid_timestamp() -> None:
         ("2025-02-23T20:21:44.3756127", 1740342104375612),
         ("2025-02-23T20:21:44.37561278", 1740342104375612),
         ("2025-02-23T20:21:44.375612001", 1740342104375612),
+        ("2025-02-23T20:21", 1740342060000000),
     ],
 )
 def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
@@ -181,13 +242,19 @@ def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamp_to_micros_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_micros("2025-02-23T16:21:44.375612001-04:00")
 
 
 def test_timestamp_to_micros_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp without zone: invalid (must be ISO-8601)")):
         timestamp_to_micros("invalid")
+
+
+def test_timestamp_to_micros_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001", "2024-01-01T00:00:00,123"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp without zone: {timestamp} (must be ISO-8601)")):
+            timestamp_to_micros(timestamp)
 
 
 @pytest.mark.parametrize(
@@ -199,6 +266,13 @@ def test_timestamp_to_micros_invalid_timestamp() -> None:
         ("2025-02-23T16:21:44.37561278-04:00", 1740342104375612),
         ("2025-02-23T16:21:44.375612001-04:00", 1740342104375612),
         ("2025-02-23T16:21:44-04:00:00", 1740342104000000),
+        ("2025-02-23T20:21:44.375612+00:00", 1740342104375612),
+        ("2025-02-23T20:21:44.375612Z", 1740342104375612),
+        ("2025-02-23T20:21:44.375612001Z", 1740342104375612),
+        ("1970-01-01T00:00:00Z", 0),
+        ("1970-01-01T00:00:00z", 0),
+        ("2025-02-23T20:21Z", 1740342060000000),
+        ("2025-02-23T16:21-04:00", 1740342060000000),
     ],
 )
 def test_timestamptz_to_micros(timestamp: str, micros: int) -> None:
@@ -206,13 +280,19 @@ def test_timestamptz_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamptz_to_micros_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_micros("2025-02-23T20:21:44.375612001")
 
 
 def test_timestamptz_to_micros_invalid_timestamp() -> None:
     with pytest.raises(ValueError, match=re.escape("Invalid timestamp with zone: invalid (must be ISO-8601)")):
         timestamptz_to_micros("invalid")
+
+
+def test_timestamptz_to_micros_requires_decimal_point_for_fraction() -> None:
+    for timestamp in ("2024-01-01T00:00:001Z", "2024-01-01T00:00:00,123Z"):
+        with pytest.raises(ValueError, match=re.escape(f"Invalid timestamp with zone: {timestamp} (must be ISO-8601)")):
+            timestamptz_to_micros(timestamp)
 
 
 @pytest.mark.parametrize("nanos, micros", [(1510871468000001001, 1510871468000001), (-1510871468000001001, -1510871468000002)])
@@ -279,6 +359,11 @@ def test_to_human_timestamp() -> None:
         (0, "1970-01-01T00:00:00"),
         (-1, "1969-12-31T23:59:59.999999"),
         (1_740_342_104_375_612, "2025-02-23T20:21:44.375612"),
+        # trailing zeros of the fraction are dropped, as Java's ISO_LOCAL_DATE_TIME does
+        (1_500_000, "1970-01-01T00:00:01.5"),
+        (1_123_000, "1970-01-01T00:00:01.123"),
+        (-500_000, "1969-12-31T23:59:59.5"),
+        (60_000_000, "1970-01-01T00:01:00"),
     ]:
         assert to_human_timestamp(micros) == expected
 
@@ -288,5 +373,87 @@ def test_to_human_timestamptz() -> None:
         (0, "1970-01-01T00:00:00+00:00"),
         (-1, "1969-12-31T23:59:59.999999+00:00"),
         (1_740_342_104_375_612, "2025-02-23T20:21:44.375612+00:00"),
+        (1_500_000, "1970-01-01T00:00:01.5+00:00"),
+        (1_123_000, "1970-01-01T00:00:01.123+00:00"),
+        (-500_000, "1969-12-31T23:59:59.5+00:00"),
+        (60_000_000, "1970-01-01T00:01:00+00:00"),
     ]:
         assert to_human_timestamptz(micros) == expected
+
+
+def test_micros_to_time() -> None:
+    for micros, expected in [
+        (0, time(0, 0, 0)),
+        (3_661_000_000, time(1, 1, 1)),
+        (73_304_375_612, time(20, 21, 44, 375612)),
+    ]:
+        assert micros_to_time(micros) == expected
+
+
+def test_micros_to_timestamptz() -> None:
+    for micros, expected in [
+        (0, datetime(1970, 1, 1, 0, 0, 0, tzinfo=UTC)),
+        (-1, datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)),
+        (1_740_342_104_375_612, datetime(2025, 2, 23, 20, 21, 44, 375612, tzinfo=UTC)),
+    ]:
+        assert micros_to_timestamptz(micros) == expected
+
+
+def test_micros_to_hours() -> None:
+    for micros, expected in [(0, 0), (3_600_000_000, 1), (-1, -1)]:
+        assert micros_to_hours(micros) == expected
+
+
+def test_nanos_to_timestamp() -> None:
+    for nanos, expected in [
+        (0, datetime(1970, 1, 1, 0, 0, 0)),
+        (1_740_342_104_375_612_000, datetime(2025, 2, 23, 20, 21, 44, 375612)),
+    ]:
+        assert nanos_to_timestamp(nanos) == expected
+
+
+def test_nanos_to_time() -> None:
+    for nanos, expected in [
+        (0, time(0, 0, 0)),
+        (73_304_375_612_000, time(20, 21, 44, 375612)),
+    ]:
+        assert nanos_to_time(nanos) == expected
+
+
+def test_nanos_to_days() -> None:
+    for nanos, expected in [(0, 0), (86_400_000_000_000, 1), (-1, -1)]:
+        assert nanos_to_days(nanos) == expected
+
+
+def test_nanos_to_months() -> None:
+    for nanos, expected in [(0, 0), (-1, -1), (1_740_342_104_375_612_000, 661)]:
+        assert nanos_to_months(nanos) == expected
+
+
+def test_nanos_to_years() -> None:
+    for nanos, expected in [(0, 0), (-1, -1), (1_740_342_104_375_612_000, 55)]:
+        assert nanos_to_years(nanos) == expected
+
+
+@pytest.mark.parametrize(
+    "days, years, months",
+    [
+        (0, 0, 0),
+        (-1, -1, -1),
+        (2932896, 8029, 96359),
+        (2932897, 8030, 96360),
+        (-719162, -1969, -23628),
+        (-719163, -1970, -23629),
+        (-719529, -1971, -23641),
+    ],
+)
+def test_days_to_years_and_months(days: int, years: int, months: int) -> None:
+    assert days_to_years(days) == years
+    assert days_to_months(days) == months
+
+
+def test_years_and_months_beyond_the_date_range() -> None:
+    day_micros = 86_400_000_000
+
+    assert micros_to_years(2932897 * day_micros) == 8030
+    assert micros_to_months(2932897 * day_micros) == 96360

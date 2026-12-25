@@ -43,9 +43,9 @@ from typing import (
 
 from pydantic import (
     BeforeValidator,
+    ConfigDict,
     Field,
     PrivateAttr,
-    SerializeAsAny,
     field_validator,
     model_serializer,
     model_validator,
@@ -53,11 +53,19 @@ from pydantic import (
 from pydantic_core.core_schema import ValidationInfo, ValidatorFunctionWrapHandler
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, TableVersion
+from pyiceberg.typedef import (
+    IcebergBaseModel,
+    IcebergRootModel,
+    L,
+    TableVersion,
+)
+from pyiceberg.typedef import (
+    transform_dict_value_to_str as transform_dict_value_to_str,
+)
 from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
-DECIMAL_REGEX = re.compile(r"decimal\((\d+),\s*(\d+)\)")
+DECIMAL_REGEX = re.compile(r"decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)")
 FIXED = "fixed"
 FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 
@@ -65,44 +73,53 @@ FIXED_PARSER = ParseNumberFromBrackets(FIXED)
 DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_CRS = "OGC:CRS84"
 DEFAULT_GEOGRAPHY_ALGORITHM = "spherical"
+_GEOGRAPHY_ALGORITHMS = ("spherical", "vincenty", "thomas", "andoyer", "karney")
 
-# Regex patterns for parsing geometry and geography type strings
-# Matches: geometry, geometry('CRS'), geometry('crs'), geometry("CRS")
-GEOMETRY_REGEX = re.compile(r"geometry(?:\(\s*['\"]([^'\"]+)['\"]\s*\))?$")
-# Matches: geography, geography('CRS'), geography('crs', 'algo')
-GEOGRAPHY_REGEX = re.compile(r"geography(?:\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?\s*\))?$")
-
-
-def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
-    """Transform all values in the dictionary to string. Raise an error if any value is None."""
-    result = {}
-    for key, value in d.items():
-        if value is None:
-            raise ValueError(f"None type is not a supported value in properties: {key}")
-        result[key] = str(value).lower() if isinstance(value, bool) else str(value)
-    return result
+# Accept Java's unquoted parameters and the existing quoted forms.
+_GEOSPATIAL_PARAMETER = r"""('[^']+'|"[^"]+"|[^'",()\s][^'",()]*?)"""
+GEOMETRY_REGEX = re.compile(rf"geometry\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*\))?", re.IGNORECASE)
+GEOGRAPHY_REGEX = re.compile(
+    rf"geography\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*(?:,\s*{_GEOSPATIAL_PARAMETER}\s*)?\))?", re.IGNORECASE
+)
 
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     if isinstance(decimal, str):
-        matches = DECIMAL_REGEX.search(decimal)
+        matches = DECIMAL_REGEX.fullmatch(decimal)
         if matches:
             return int(matches.group(1)), int(matches.group(2))
-        else:
-            raise ValidationError(f"Could not parse {decimal} into a DecimalType")
-    elif isinstance(decimal, dict):
+        raise ValidationError(f"Could not parse {decimal} into a DecimalType")
+    if isinstance(decimal, dict):
         return decimal["precision"], decimal["scale"]
-    else:
-        return decimal
+    return decimal
+
+
+def _check_present(v: dict[str, Any], key: str) -> None:
+    # The constructors fill in defaults, so a missing key is only visible on the raw input
+    if key not in v and key.replace("-", "_") not in v:
+        raise ValueError(f"Cannot parse missing field: {key}")
+
+
+def _check_fields_required_present(fields: Any) -> Any:
+    if isinstance(fields, (list, tuple)):
+        for field in fields:
+            if isinstance(field, dict):
+                _check_present(field, "required")
+    return fields
 
 
 def _parse_fixed_type(fixed: Any) -> int:
     if isinstance(fixed, str):
         return FIXED_PARSER.match(fixed)
-    elif isinstance(fixed, dict):
+    if isinstance(fixed, dict):
         return fixed["length"]
-    else:
-        return fixed
+    return fixed
+
+
+def _parse_geospatial_parameter(value: str | None, default: str) -> str:
+    if value is None:
+        return default
+    return value[1:-1] if value.startswith(("'", '"')) else value.strip()
 
 
 def _parse_geometry_type(geometry: Any) -> str:
@@ -115,16 +132,13 @@ def _parse_geometry_type(geometry: Any) -> str:
         The CRS string (defaults to DEFAULT_GEOMETRY_CRS if not specified).
     """
     if isinstance(geometry, str):
-        match = GEOMETRY_REGEX.match(geometry)
+        match = GEOMETRY_REGEX.fullmatch(geometry.strip())
         if match:
-            crs = match.group(1)
-            return crs if crs else DEFAULT_GEOMETRY_CRS
-        else:
-            raise ValidationError(f"Could not parse {geometry} into a GeometryType")
-    elif isinstance(geometry, dict):
+            return _parse_geospatial_parameter(match.group(1), DEFAULT_GEOMETRY_CRS)
+        raise ValidationError(f"Could not parse {geometry} into a GeometryType")
+    if isinstance(geometry, dict):
         return geometry.get("crs", DEFAULT_GEOMETRY_CRS)
-    else:
-        return geometry
+    return geometry
 
 
 def _parse_geography_type(geography: Any) -> tuple[str, str]:
@@ -137,19 +151,17 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
         Tuple of (CRS, algorithm) with defaults applied where not specified.
     """
     if isinstance(geography, str):
-        match = GEOGRAPHY_REGEX.match(geography)
+        match = GEOGRAPHY_REGEX.fullmatch(geography.strip())
         if match:
-            crs = match.group(1) if match.group(1) else DEFAULT_GEOGRAPHY_CRS
-            algorithm = match.group(2) if match.group(2) else DEFAULT_GEOGRAPHY_ALGORITHM
+            crs = _parse_geospatial_parameter(match.group(1), DEFAULT_GEOGRAPHY_CRS)
+            algorithm = _parse_geospatial_parameter(match.group(2), DEFAULT_GEOGRAPHY_ALGORITHM)
             return crs, algorithm
-        else:
-            raise ValidationError(f"Could not parse {geography} into a GeographyType")
-    elif isinstance(geography, dict):
+        raise ValidationError(f"Could not parse {geography} into a GeographyType")
+    if isinstance(geography, dict):
         crs = geography.get("crs", DEFAULT_GEOGRAPHY_CRS)
         algorithm = geography.get("algorithm", DEFAULT_GEOGRAPHY_ALGORITHM)
         return crs, algorithm
-    else:
-        return geography
+    return geography
 
 
 def strtobool(val: str) -> bool:
@@ -162,10 +174,54 @@ def strtobool(val: str) -> bool:
     val = val.lower()
     if val in ("y", "yes", "t", "true", "on", "1"):
         return True
-    elif val in ("n", "no", "f", "false", "off", "0"):
+    if val in ("n", "no", "f", "false", "off", "0"):
         return False
-    else:
-        raise ValueError(f"Invalid truth value: {val!r}")
+    raise ValueError(f"Invalid truth value: {val!r}")
+
+
+def _parse_primitive_type(v: str) -> PrimitiveType:
+    if v == "boolean":
+        return BooleanType()
+    if v == "string":
+        return StringType()
+    if v == "int":
+        return IntegerType()
+    if v == "long":
+        return LongType()
+    if v == "float":
+        return FloatType()
+    if v == "double":
+        return DoubleType()
+    if v == "timestamp":
+        return TimestampType()
+    if v == "timestamptz":
+        return TimestamptzType()
+    if v == "timestamp_ns":
+        return TimestampNanoType()
+    if v == "timestamptz_ns":
+        return TimestamptzNanoType()
+    if v == "date":
+        return DateType()
+    if v == "time":
+        return TimeType()
+    if v == "uuid":
+        return UUIDType()
+    if v == "binary":
+        return BinaryType()
+    if v == "unknown":
+        return UnknownType()
+    if v.startswith("fixed"):
+        return FixedType(_parse_fixed_type(v))
+    if v.startswith("decimal"):
+        precision, scale = _parse_decimal_type(v)
+        return DecimalType(precision, scale)
+    if v.lstrip().lower().startswith("geometry"):
+        crs = _parse_geometry_type(v)
+        return GeometryType(crs)
+    if v.lstrip().lower().startswith("geography"):
+        crs, algorithm = _parse_geography_type(v)
+        return GeographyType(crs, algorithm)
+    raise ValueError(f"Type not recognized: {v}")
 
 
 class IcebergType(IcebergBaseModel):
@@ -178,6 +234,8 @@ class IcebergType(IcebergBaseModel):
         'IcebergType()'
     """
 
+    model_config = ConfigDict(polymorphic_serialization=True)
+
     @model_validator(mode="wrap")
     @classmethod
     def handle_primitive_type(cls, v: Any, handler: ValidatorFunctionWrapHandler) -> IcebergType:
@@ -188,64 +246,24 @@ class IcebergType(IcebergBaseModel):
             # a CRS string (or CRS, algorithm tuple). If we try to parse those as type
             # strings here, we'd re-enter this validator (or raise) instead of letting
             # pydantic validate the raw root values.
-            if cls.__name__ == "GeometryType" and not v.startswith("geometry"):
+            if cls.__name__ == "GeometryType" and not v.lstrip().lower().startswith("geometry"):
                 return handler(v)
-            if cls.__name__ == "GeographyType" and not v.startswith("geography"):
+            if cls.__name__ == "GeographyType" and not v.lstrip().lower().startswith("geography"):
                 return handler(v)
 
-            if v == "boolean":
-                return BooleanType()
-            elif v == "string":
-                return StringType()
-            elif v == "int":
-                return IntegerType()
-            elif v == "long":
-                return LongType()
-            if v == "float":
-                return FloatType()
-            if v == "double":
-                return DoubleType()
-            if v == "timestamp":
-                return TimestampType()
-            if v == "timestamptz":
-                return TimestamptzType()
-            if v == "timestamp_ns":
-                return TimestampNanoType()
-            if v == "timestamptz_ns":
-                return TimestamptzNanoType()
-            if v == "date":
-                return DateType()
-            if v == "time":
-                return TimeType()
-            if v == "uuid":
-                return UUIDType()
-            if v == "binary":
-                return BinaryType()
-            if v == "unknown":
-                return UnknownType()
-            if v.startswith("fixed"):
-                return FixedType(_parse_fixed_type(v))
-            if v.startswith("decimal"):
-                precision, scale = _parse_decimal_type(v)
-                return DecimalType(precision, scale)
-            if v.startswith("geometry"):
-                crs = _parse_geometry_type(v)
-                return GeometryType(crs)
-            if v.startswith("geography"):
-                crs, algorithm = _parse_geography_type(v)
-                return GeographyType(crs, algorithm)
-            else:
-                raise ValueError(f"Type not recognized: {v}")
+            return _parse_primitive_type(v)
         if isinstance(v, dict) and cls == IcebergType:
             complex_type = v.get("type")
             if complex_type == "list":
+                _check_present(v, "element-required")
                 return ListType(**v)
-            elif complex_type == "map":
+            if complex_type == "map":
+                _check_present(v, "value-required")
                 return MapType(**v)
-            elif complex_type == "struct":
+            if complex_type == "struct":
+                _check_present(v, "fields")
                 return StructType(**v)
-            else:
-                return NestedField(**v)
+            return NestedField(**v)
         return handler(v)
 
     @property
@@ -261,7 +279,8 @@ class IcebergType(IcebergBaseModel):
         return 1
 
 
-class PrimitiveType(Singleton, IcebergRootModel[str], IcebergType):
+# The keyword-only arguments of RootModel.model_dump are positional in IcebergBaseModel
+class PrimitiveType(Singleton, IcebergRootModel[Any], IcebergType):  # ty: ignore[incompatible-method-override]
     """Base class for all Iceberg Primitive Types."""
 
     root: Any = Field()
@@ -329,18 +348,12 @@ class DecimalType(PrimitiveType):
         super().__init__(root=(precision, scale))
 
     @model_validator(mode="after")
-    def check_precision(self) -> DecimalType:
-        precision = getattr(self, "precision", None) or self.root[0]
-
-        if not (1 <= precision <= 38):
-            raise ValidationError(f"Decimal precision must be between 1 and 38 (inclusive), got: {precision}")
-        return self
-
-    @model_validator(mode="after")
-    def check_scale(self) -> DecimalType:
+    def check_precision_and_scale(self) -> DecimalType:
         precision = getattr(self, "precision", None) or self.root[0]
         scale = getattr(self, "scale", None) or self.root[1]
 
+        if not (1 <= precision <= 38):
+            raise ValidationError(f"Decimal precision must be between 1 and 38 (inclusive), got: {precision}")
         if not (0 <= scale <= precision):
             raise ValidationError(f"Decimal scale must be between 0 and the precision {precision} (inclusive), got: {scale}")
         return self
@@ -376,7 +389,7 @@ class DecimalType(PrimitiveType):
         """Pickle the DecimalType class."""
         return self.precision, self.scale
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to root to another object."""
         return self.root == other.root if isinstance(other, DecimalType) else False
 
@@ -385,9 +398,12 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
     if v is not None:
         from pyiceberg.conversions import from_json
 
-        return from_json(context.data.get("field_type"), v)
-    else:
-        return None
+        field_type = context.data.get("field_type")
+        # The spec does not allow non-null defaults for these types
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+            raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
+        return from_json(field_type, v)
+    return None
 
 
 DefaultValue = Annotated[L, BeforeValidator(_deserialize_default_value)]
@@ -426,21 +442,29 @@ class NestedField(IcebergType):
 
     field_id: int = Field(alias="id")
     name: str = Field()
-    field_type: SerializeAsAny[IcebergType] = Field(alias="type")
+    field_type: IcebergType = Field(alias="type")
     required: bool = Field(default=False)
     doc: str | None = Field(default=None, repr=False)
     initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)  # type: ignore
     write_default: DefaultValue | None = Field(alias="write-default", default=None, repr=True)  # type: ignore
+    # The initial-default as bound literals hold it: days or microseconds for temporal types
+    _initial_default_value: Any = PrivateAttr()
 
     @field_validator("field_type", mode="before")
     def convert_field_type(cls, v: Any) -> IcebergType:
         """Convert string values into IcebergType instances."""
         if isinstance(v, str):
             try:
-                return IcebergType.handle_primitive_type(v, None)
+                return _parse_primitive_type(v)
             except ValueError as e:
                 raise ValueError(f"Unsupported field type: '{v}'") from e
         return v
+
+    @model_validator(mode="after")
+    def check_unknown_optional(self) -> NestedField:
+        if self.required and isinstance(self.field_type, UnknownType):
+            raise ValueError(f"Cannot create required field with unknown type: {self.name}")
+        return self
 
     def __init__(
         self,
@@ -455,14 +479,29 @@ class NestedField(IcebergType):
     ):
         # We need an init when we want to use positional arguments, but
         # need also to support the aliases.
-        data["id"] = data["id"] if "id" in data else field_id
+        data["id"] = data.get("id", field_id)
         data["name"] = name
-        data["type"] = data["type"] if "type" in data else field_type
+        data["type"] = data.get("type", field_type)
         data["required"] = required
         data["doc"] = doc
-        data["initial-default"] = data["initial-default"] if "initial-default" in data else initial_default
-        data["write-default"] = data["write-default"] if "write-default" in data else write_default
+        data["initial-default"] = data.get("initial-default", initial_default)
+        data["write-default"] = data.get("write-default", write_default)
         super().__init__(**data)
+        self._initial_default_value = None
+        if self.initial_default is not None:
+            from pyiceberg.expressions.literals import TimestampNanoLiteral, literal
+
+            default_literal = (
+                TimestampNanoLiteral(self.initial_default)
+                if isinstance(self.field_type, (TimestampNanoType, TimestamptzNanoType))
+                else literal(self.initial_default)
+            )
+            self._initial_default_value = default_literal.to(self.field_type).value
+
+    @property
+    def initial_default_value(self) -> Any:
+        """The initial-default as bound literals hold it: days or microseconds for temporal types."""
+        return self._initial_default_value
 
     @model_serializer()
     def serialize_model(self) -> dict[str, Any]:
@@ -536,6 +575,11 @@ class StructType(IcebergType):
         super().__init__(**data)
         self._hash = hash(self.fields)
 
+    @field_validator("fields", mode="before")
+    @classmethod
+    def check_required_present(cls, fields: Any) -> Any:
+        return _check_fields_required_present(fields)
+
     def field(self, field_id: int) -> NestedField | None:
         for field in self.fields:
             if field.field_id == field_id:
@@ -543,15 +587,24 @@ class StructType(IcebergType):
         return None
 
     def field_by_name(self, name: str, case_sensitive: bool = True) -> NestedField | None:
+        """Return the field with the given name, or None when there is no such field.
+
+        Raises:
+            ValueError: When case_sensitive is False and two fields have names that differ only by case.
+        """
         if case_sensitive:
             for field in self.fields:
                 if field.name == name:
                     return field
         else:
-            name_lower = name.lower()
+            # Index every field first, as Java's caseInsensitiveField does, so any lookup fails on a collision
+            fields_by_lower_name: dict[str, NestedField] = {}
             for field in self.fields:
-                if field.name.lower() == name_lower:
-                    return field
+                lower_name = field.name.lower()
+                if (existing := fields_by_lower_name.get(lower_name)) is not None:
+                    raise ValueError(f"Cannot build lower case index: {existing.name} and {field.name} collide")
+                fields_by_lower_name[lower_name] = field
+            return fields_by_lower_name.get(name.lower())
         return None
 
     def __str__(self) -> str:
@@ -574,7 +627,7 @@ class StructType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the object if it is equal to another object."""
         return self.fields == other.fields if isinstance(other, StructType) else False
 
@@ -589,7 +642,7 @@ class ListType(IcebergType):
 
     type: Literal["list"] = Field(default="list")
     element_id: int = Field(alias="element-id")
-    element_type: SerializeAsAny[IcebergType] = Field(alias="element")
+    element_type: IcebergType = Field(alias="element")
     element_required: bool = Field(alias="element-required", default=True)
     _element_field: NestedField = PrivateAttr()
     _hash: int = PrivateAttr()
@@ -597,9 +650,9 @@ class ListType(IcebergType):
     def __init__(
         self, element_id: int | None = None, element: IcebergType | None = None, element_required: bool = True, **data: Any
     ):
-        data["element-id"] = data["element-id"] if "element-id" in data else element_id
+        data["element-id"] = data.get("element-id", element_id)
         data["element"] = element or data["element_type"]
-        data["element-required"] = data["element-required"] if "element-required" in data else element_required
+        data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
         self._hash = hash(data.values())
 
@@ -624,7 +677,7 @@ class ListType(IcebergType):
         """Use the cache hash value of the StructType class."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the list type to another list type."""
         return self.element_field == other.element_field if isinstance(other, ListType) else False
 
@@ -639,9 +692,9 @@ class MapType(IcebergType):
 
     type: Literal["map"] = Field(default="map")
     key_id: int = Field(alias="key-id")
-    key_type: SerializeAsAny[IcebergType] = Field(alias="key")
+    key_type: IcebergType = Field(alias="key")
     value_id: int = Field(alias="value-id")
-    value_type: SerializeAsAny[IcebergType] = Field(alias="value")
+    value_type: IcebergType = Field(alias="value")
     value_required: bool = Field(alias="value-required", default=True)
     _hash: int = PrivateAttr()
 
@@ -654,11 +707,11 @@ class MapType(IcebergType):
         value_required: bool = True,
         **data: Any,
     ):
-        data["key-id"] = data["key-id"] if "key-id" in data else key_id
-        data["key"] = data["key"] if "key" in data else key_type
-        data["value-id"] = data["value-id"] if "value-id" in data else value_id
-        data["value"] = data["value"] if "value" in data else value_type
-        data["value-required"] = data["value-required"] if "value-required" in data else value_required
+        data["key-id"] = data.get("key-id", key_id)
+        data["key"] = data.get("key", key_type)
+        data["value-id"] = data.get("value-id", value_id)
+        data["value"] = data.get("value", value_type)
+        data["value-required"] = data.get("value-required", value_required)
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 
@@ -692,7 +745,7 @@ class MapType(IcebergType):
         """Return the hash of the MapType."""
         return self._hash
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare the MapType to another object."""
         return (
             self.key_field == other.key_field and self.value_field == other.value_field if isinstance(other, MapType) else False
@@ -990,7 +1043,7 @@ class GeometryType(PrimitiveType):
         >>> GeometryType("EPSG:4326")
         GeometryType(crs='EPSG:4326')
         >>> str(GeometryType("EPSG:4326"))
-        "geometry('EPSG:4326')"
+        'geometry(EPSG:4326)'
     """
 
     root: str = Field(default=DEFAULT_GEOMETRY_CRS)
@@ -1001,9 +1054,7 @@ class GeometryType(PrimitiveType):
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
-        return f"geometry('{self.crs}')"
+        return f"geometry({self.crs})"
 
     @property
     def crs(self) -> str:
@@ -1018,9 +1069,7 @@ class GeometryType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOMETRY_CRS:
-            return "geometry"
-        return f"geometry('{self.crs}')"
+        return f"geometry({self.crs})"
 
     def __hash__(self) -> int:
         """Return the hash of the CRS."""
@@ -1030,7 +1079,7 @@ class GeometryType(PrimitiveType):
         """Pickle the GeometryType class."""
         return (self.crs,)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeometryType) else False
 
@@ -1056,10 +1105,10 @@ class GeographyType(PrimitiveType):
         'OGC:CRS84'
         >>> column_foo.algorithm
         'spherical'
-        >>> GeographyType("EPSG:4326", "planar")
-        GeographyType(crs='EPSG:4326', algorithm='planar')
-        >>> str(GeographyType("EPSG:4326", "planar"))
-        "geography('EPSG:4326', 'planar')"
+        >>> GeographyType("EPSG:4326", "spherical")
+        GeographyType(crs='EPSG:4326')
+        >>> str(GeographyType("EPSG:4326", "spherical"))
+        'geography(EPSG:4326, spherical)'
     """
 
     root: tuple[str, str] = Field(default=(DEFAULT_GEOGRAPHY_CRS, DEFAULT_GEOGRAPHY_ALGORITHM))
@@ -1067,14 +1116,18 @@ class GeographyType(PrimitiveType):
     def __init__(self, crs: str = DEFAULT_GEOGRAPHY_CRS, algorithm: str = DEFAULT_GEOGRAPHY_ALGORITHM) -> None:
         super().__init__(root=(crs, algorithm))
 
+    @field_validator("root")
+    @classmethod
+    def check_algorithm(cls, root: tuple[str, str]) -> tuple[str, str]:
+        crs, algorithm = root
+        if algorithm.lower() not in _GEOGRAPHY_ALGORITHMS:
+            raise ValidationError(f"Invalid edge interpolation algorithm: {algorithm}")
+        return crs, algorithm.lower()
+
     @model_serializer
     def ser_model(self) -> str:
         """Serialize the model to a string."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography('{self.crs}')"
-        return f"geography('{self.crs}', '{self.algorithm}')"
+        return f"geography({self.crs}, {self.algorithm})"
 
     @property
     def crs(self) -> str:
@@ -1096,11 +1149,7 @@ class GeographyType(PrimitiveType):
 
     def __str__(self) -> str:
         """Return the string representation."""
-        if self.crs == DEFAULT_GEOGRAPHY_CRS and self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return "geography"
-        if self.algorithm == DEFAULT_GEOGRAPHY_ALGORITHM:
-            return f"geography('{self.crs}')"
-        return f"geography('{self.crs}', '{self.algorithm}')"
+        return f"geography({self.crs}, {self.algorithm})"
 
     def __hash__(self) -> int:
         """Return the hash of the tuple."""
@@ -1110,7 +1159,7 @@ class GeographyType(PrimitiveType):
         """Pickle the GeographyType class."""
         return self.crs, self.algorithm
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare to another object."""
         return self.root == other.root if isinstance(other, GeographyType) else False
 

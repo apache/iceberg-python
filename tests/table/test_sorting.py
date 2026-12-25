@@ -30,7 +30,7 @@ from pyiceberg.table.sorting import (
     SortField,
     SortOrder,
 )
-from pyiceberg.transforms import BucketTransform, IdentityTransform, VoidTransform, YearTransform
+from pyiceberg.transforms import BucketTransform, IdentityTransform, UnknownTransform, VoidTransform, YearTransform
 from pyiceberg.types import IntegerType, NestedField, StructType
 
 
@@ -146,6 +146,19 @@ def test_deserialize_sort_field_str_direction() -> None:
         assert SortField.model_validate(payload) == expected
 
 
+def test_deserialize_sort_field_null_or_empty_defaults() -> None:
+    cases: tuple[tuple[dict[str, Any], SortDirection, NullOrder], ...] = (
+        ({"source-id": 19, "direction": "asc", "null-order": None}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+        ({"source-id": 19, "direction": "desc", "null-order": None}, SortDirection.DESC, NullOrder.NULLS_LAST),
+        ({"source-id": 19, "direction": None, "null-order": None}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+        ({"source-id": 19, "direction": "", "null-order": ""}, SortDirection.ASC, NullOrder.NULLS_FIRST),
+    )
+    for payload, expected_direction, expected_null_order in cases:
+        field = SortField.model_validate(payload)
+        assert field.direction == expected_direction
+        assert field.null_order == expected_null_order
+
+
 def test_deserialize_sort_field_empty_source_ids_rejected() -> None:
     payload = '{"source-ids":[],"transform":"identity","direction":"asc","null-order":"nulls-first"}'
     with pytest.raises(Exception, match="Empty source-ids is not allowed"):
@@ -176,6 +189,19 @@ def test_incompatible_non_primitive_type() -> None:
         sort_order.check_compatible(schema)
 
     assert "Cannot sort by non-primitive source field: 1: foo: optional struct<>" in str(exc.value)
+
+
+def test_compatible_unknown_transform() -> None:
+    schema = Schema(NestedField(1, "foo", IntegerType()), NestedField(2, "bar", StructType(NestedField(3, "baz", IntegerType()))))
+
+    # Like Java, a transform this version does not know is assumed valid for its source
+    SortOrder(SortField(source_id=1, transform=UnknownTransform("zorder[3]"))).check_compatible(schema)
+
+    # but the source must still exist and be primitive
+    with pytest.raises(ValidationError, match="Cannot find source column for sort field"):
+        SortOrder(SortField(source_id=9, transform=UnknownTransform("zorder[3]"))).check_compatible(schema)
+    with pytest.raises(ValidationError, match="Cannot sort by non-primitive source field"):
+        SortOrder(SortField(source_id=2, transform=UnknownTransform("zorder[3]"))).check_compatible(schema)
 
 
 def test_incompatible_transform_source_type() -> None:
