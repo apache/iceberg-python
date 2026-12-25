@@ -373,7 +373,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
             property_name = TableProperties.WRITE_UPDATE_ISOLATION_LEVEL
         else:
             property_name = TableProperties.WRITE_DELETE_ISOLATION_LEVEL
-        return IsolationLevel(self.properties.get(property_name, TableProperties.WRITE_ISOLATION_LEVEL_DEFAULT).lower())
+        return IsolationLevel(self.properties.get(property_name, TableProperties.WRITE_ISOLATION_LEVEL_DEFAULT))
 
     def current_snapshot(self) -> Snapshot | None:
         """Get the current snapshot for this table, or None if there is no current snapshot."""
