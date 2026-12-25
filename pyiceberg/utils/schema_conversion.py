@@ -546,6 +546,10 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
         return {"type": "array", "element-id": list_type.element_id, "items": element_result}
 
     def map(self, map_type: MapType, key_result: AvroType, value_result: AvroType) -> AvroType:
+        # Sets the schema name in case of a record
+        for result, field_id in ((key_result, map_type.key_id), (value_result, map_type.value_id)):
+            if isinstance(result, dict) and result.get("type") == "record":
+                result["name"] = f"r{field_id}"
         if isinstance(key_result, StringType):
             # Avro Maps does not support other keys than a String,
             return {

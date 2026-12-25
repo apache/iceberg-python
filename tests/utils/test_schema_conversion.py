@@ -509,3 +509,26 @@ def test_iceberg_to_avro_cross_nested_ids() -> None:
     assert map_record["name"] == "k3_v4"
     assert map_record["fields"][1]["type"]["element-id"] == 5
     assert AvroSchemaConversion().avro_to_iceberg(avro_result) == schema
+
+
+def test_iceberg_to_avro_map_struct_key_and_value_names() -> None:
+    schema = Schema(
+        NestedField(
+            field_id=1,
+            name="m",
+            field_type=MapType(
+                key_id=2,
+                key_type=StructType(NestedField(field_id=4, name="a", field_type=IntegerType(), required=True)),
+                value_id=3,
+                value_type=StructType(NestedField(field_id=5, name="b", field_type=StringType(), required=True)),
+                value_required=True,
+            ),
+            required=True,
+        )
+    )
+    avro_result = AvroSchemaConversion().iceberg_to_avro(schema)
+    assert isinstance(avro_result, dict)
+    map_record = avro_result["fields"][0]["type"]["items"]
+    assert map_record["fields"][0]["type"]["name"] == "r2"
+    assert map_record["fields"][1]["type"]["name"] == "r3"
+    assert AvroSchemaConversion().avro_to_iceberg(avro_result) == schema
