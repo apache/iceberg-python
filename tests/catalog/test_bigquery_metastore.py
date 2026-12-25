@@ -198,6 +198,34 @@ def test_drop_table_does_not_delete_non_iceberg_table(
     client_mock.delete_table.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "bq_table_factory",
+    [
+        view_mock,
+        native_table_mock,
+        lambda: external_table_mock(None),
+        lambda: external_table_mock({"metadata_location": "gs://bucket/metadata.json", TABLE_TYPE_PROP: "HIVE"}),
+        lambda: external_table_mock({TABLE_TYPE_PROP: ICEBERG_TABLE_TYPE_VALUE}),
+    ],
+    ids=["view", "native-table", "no-parameters", "non-iceberg-external-table", "missing-metadata-location"],
+)
+def test_load_table_rejects_non_iceberg_table(
+    mocker: MockFixture, gcp_dataset_name: str, table_name: str, bq_table_factory: Callable[[], Table]
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = bq_table_factory()
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    load_file_io_mock = mocker.patch("pyiceberg.catalog.bigquery_metastore.load_file_io")
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchIcebergTableError, match=f"^Table is not a valid Iceberg table: {gcp_dataset_name}.{table_name}$"):
+        catalog.load_table((gcp_dataset_name, table_name))
+
+    assert not catalog.table_exists((gcp_dataset_name, table_name))
+    load_file_io_mock.assert_not_called()
+
+
 def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
     client_mock = MagicMock()
     mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)

@@ -563,6 +563,7 @@ _TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
 
 @dataclass(frozen=True, slots=True)
 class _RetryContext:
+    has_idempotency_key: bool = False
     idempotency_key_deadline: float | None = None
 
     @classmethod
@@ -570,10 +571,12 @@ class _RetryContext:
         cls,
         request: PreparedRequest,
         idempotency_key_lifetime: timedelta | None,
-    ) -> _RetryContext | None:
-        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
-            return None
-        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+    ) -> _RetryContext:
+        has_idempotency_key = IDEMPOTENCY_KEY_HEADER in request.headers
+        deadline = None
+        if has_idempotency_key and idempotency_key_lifetime is not None:
+            deadline = time.monotonic() + idempotency_key_lifetime.total_seconds()
+        return cls(has_idempotency_key=has_idempotency_key, idempotency_key_deadline=deadline)
 
 
 # Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
@@ -606,13 +609,20 @@ def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
 
 
 class _IdempotencyKeyLifetimeRetry(Retry):
-    """Retry that declines to retry a keyed request once the next attempt would outlive the key.
+    """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
-    The REST spec says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since
-    the server may have forgotten the key and apply the mutation again. Mirrors the Java client's
-    `ExponentialHttpRequestRetryStrategy`: a retry is declined when the time since the first attempt
-    plus the next sleep reaches the lifetime.
+    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
+    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
+    since the request never reached the server.
     """
+
+    def _is_method_retryable(self, method: str) -> bool:
+        ctx = _RETRY_CONTEXT.get()
+        if method.upper() == "POST" and ctx is not None and not ctx.has_idempotency_key:
+            return False
+        return super()._is_method_retryable(method)
 
     def increment(
         self,
@@ -1546,6 +1556,7 @@ class RestCatalog(Catalog):
         properties: Properties = EMPTY_DICT,
     ) -> View:
         self._check_endpoint(Capability.V1_CREATE_VIEW)
+        view_version.validate_representations()
         iceberg_schema = self._convert_schema_if_needed(schema)
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
 

@@ -343,9 +343,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if field.field_id in self._updates:
             raise ValueError(f"Cannot delete a column that has updates: {full_name}")
         if not (self._moves.keys() - {TABLE_ROOT_ID}).isdisjoint(descendant_ids) or any(
-            move.field_id == field.field_id or move.other_field_id == field.field_id
-            for moves in self._moves.values()
-            for move in moves
+            field.field_id in (move.field_id, move.other_field_id) for moves in self._moves.values() for move in moves
         ):
             raise ValueError(f"Cannot delete a column that has moves: {full_name}")
 
@@ -381,6 +379,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         if self._is_deleted(field_from.field_id):
             raise ValueError(f"Cannot rename a column that will be deleted: {path_from}")
+
+        if (kind := self._list_element_or_map_value(field_from.field_id)) is not None and new_name != field_from.name:
+            raise ValueError(f"Cannot rename a {kind}: {path_from}")
 
         if updated := self._updates.get(field_from.field_id):
             self._updates[field_from.field_id] = NestedField(
@@ -425,6 +426,18 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 self._identifier_field_ids.add(self._schema.find_field(field_name, self._case_sensitive).field_id)
             except ValueError:
                 self._identifier_field_names.add(field_name)
+
+    def _list_element_or_map_value(self, field_id: int) -> str | None:
+        # A list element and a map value have no name, doc, or default in the spec, so changes to those cannot apply
+        parent_id = self._schema._lazy_id_to_parent.get(field_id)
+        if parent_id is None:
+            return None
+        parent_type = self._schema.find_field(parent_id).field_type
+        if isinstance(parent_type, ListType) and parent_type.element_id == field_id:
+            return "list element"
+        if isinstance(parent_type, MapType) and parent_type.value_id == field_id:
+            return "map value"
+        return None
 
     def _is_deleted(self, field_id: int) -> bool:
         # A field is also deleted when a column that contains it is deleted
@@ -517,6 +530,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
+        if default_value is not None and (kind := self._list_element_or_map_value(field.field_id)) is not None:
+            raise ValueError(f"Cannot set a default value for a {kind}: {name}")
+
         self._store_update(
             NestedField(
                 field_id=field.field_id,
@@ -557,6 +573,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {full_name}")
+
+        if doc is not None and (kind := self._list_element_or_map_value(field.field_id)) is not None:
+            raise ValueError(f"Cannot set doc for a {kind}: {full_name}")
 
         if field_type is not None:
             if not field.field_type.is_primitive:
@@ -603,7 +622,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             if not parent_field.field_type.is_struct:
                 raise ValueError(f"Cannot move fields in non-struct type: {parent_field.field_type}")
 
-            if move.op == _MoveOperation.After or move.op == _MoveOperation.Before:
+            if move.op in {_MoveOperation.After, _MoveOperation.Before}:
                 if move.other_field_id is None:
                     raise ValueError("Expected other field when performing before/after move")
 
@@ -613,7 +632,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             self._moves[parent_field.field_id] = [*self._moves.get(parent_field.field_id, []), move]
         else:
             # In the top level field
-            if move.op == _MoveOperation.After or move.op == _MoveOperation.Before:
+            if move.op in {_MoveOperation.After, _MoveOperation.Before}:
                 if move.other_field_id is None:
                     raise ValueError("Expected other field when performing before/after move")
 
@@ -932,6 +951,13 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
 
         element_required = list_type.element_required
         if update := self._updates.get(list_type.element_id):
+            if (
+                update.name != "element"
+                or update.doc is not None
+                or update.initial_default is not None
+                or update.write_default is not None
+            ):
+                raise ValueError(f"Cannot update name, doc, or default of a list element: {list_type}")
             element_required = update.required
 
         return ListType(element_id=list_type.element_id, element=element_type, element_required=element_required)
@@ -958,6 +984,13 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
 
         value_required = map_type.value_required
         if update := self._updates.get(map_type.value_id):
+            if (
+                update.name != "value"
+                or update.doc is not None
+                or update.initial_default is not None
+                or update.write_default is not None
+            ):
+                raise ValueError(f"Cannot update name, doc, or default of a map value: {map_type}")
             value_required = update.required
 
         return MapType(
@@ -1096,9 +1129,11 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
 class PartnerIdByNameAccessor(PartnerAccessor[int]):
     partner_schema: Schema
     case_sensitive: bool
+    _partner_struct: StructType
 
     def __init__(self, partner_schema: Schema, case_sensitive: bool) -> None:
         self.partner_schema = partner_schema
+        self._partner_struct = partner_schema.as_struct()
         self.case_sensitive = case_sensitive
 
     def schema_partner(self, partner: int | None) -> int | None:
@@ -1107,7 +1142,7 @@ class PartnerIdByNameAccessor(PartnerAccessor[int]):
     def field_partner(self, partner_field_id: int | None, field_id: int, field_name: str) -> int | None:
         if partner_field_id is not None:
             if partner_field_id == -1:
-                struct = self.partner_schema.as_struct()
+                struct = self._partner_struct
             else:
                 struct = self.partner_schema.find_field(partner_field_id).field_type
                 if not isinstance(struct, StructType):
@@ -1155,7 +1190,7 @@ def _move_fields(fields: tuple[NestedField, ...], moves: list[_Move]) -> tuple[N
 
         if move.op == _MoveOperation.First:
             reordered = [field, *reordered]
-        elif move.op == _MoveOperation.Before or move.op == _MoveOperation.After:
+        elif move.op in {_MoveOperation.Before, _MoveOperation.After}:
             other_field_id = move.other_field_id
             other_field_pos = next(i for i, field in enumerate(reordered) if field.field_id == other_field_id)
             if move.op == _MoveOperation.Before:

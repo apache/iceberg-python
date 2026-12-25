@@ -68,9 +68,11 @@ from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
@@ -286,6 +288,21 @@ def test_ref_binding_nested_struct_field() -> None:
 
 def test_in_to_eq() -> None:
     assert In("x", (34.56,)) == EqualTo("x", 34.56)
+
+
+def test_in_not_in_with_iterator() -> None:
+    # One-shot iterables must not be consumed twice: __new__ materializes the
+    # literals to decide on collapsing, __init__ must reuse that set
+    assert In("x", (i for i in [1, 2])) == In("x", [1, 2])
+    assert NotIn("x", (i for i in [1, 2])) == NotIn("x", [1, 2])
+    assert In("x", iter([1, 2, 3])) == In("x", [1, 2, 3])
+    assert In("x", filter(None, [1, 2])) == In("x", [1, 2])
+    assert In("x", values=(i for i in [1, 2])) == In("x", [1, 2])
+    assert In("x", (i for i in [1, 1])) == EqualTo("x", 1)
+    assert NotIn("x", iter([])) == AlwaysTrue()
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
+    assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
 
 
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
@@ -1537,3 +1554,26 @@ _assert_literal_predicate_type(NotIn("a", ("a", "b", "c")))
 assert_type(In("a", ("a", "b", "c")), In)
 assert_type(In("a", (1, 2, 3)), In)
 assert_type(NotIn("a", ("a", "b", "c")), NotIn)
+
+
+def test_bind_binary_and_fixed_predicates_after_json_round_trip() -> None:
+    schema = Schema(NestedField(1, "b", BinaryType()), NestedField(2, "x", FixedType(3)))
+    predicates: list[BooleanExpression] = [
+        EqualTo("b", b"\x00\xff"),
+        NotIn("b", [b"", b"abc"]),
+        LessThan("x", b"abc"),
+        In("x", [b"abc", b"def"]),
+    ]
+    for predicate in predicates:
+        restored = BooleanExpression.model_validate_json(predicate.model_dump_json())
+        assert bind(schema, restored, case_sensitive=True) == bind(schema, predicate, case_sensitive=True)
+
+
+@pytest.mark.parametrize("field_type", [BinaryType(), FixedType(1)])
+@pytest.mark.parametrize("predicate_type", [StartsWith, NotStartsWith])
+def test_bind_starts_with_string_on_binary_is_not_hex_decoded(
+    predicate_type: type[StartsWith] | type[NotStartsWith], field_type: PrimitiveType
+) -> None:
+    schema = Schema(NestedField(1, "b", field_type))
+    with pytest.raises(TypeError, match="Cannot convert StringLiteral"):
+        bind(schema, predicate_type("b", "00"), case_sensitive=True)

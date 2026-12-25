@@ -25,7 +25,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Generic
 
 from pyiceberg.avro.codecs import AvroCompressionCodec
@@ -41,8 +41,10 @@ from pyiceberg.expressions.visitors import (
     ROWS_MUST_MATCH,
     _InclusiveMetricsEvaluator,
     _StrictMetricsEvaluator,
+    expression_evaluator,
     inclusive_projection,
     manifest_evaluator,
+    residual_evaluator_of,
 )
 from pyiceberg.io import FileIO, OutputFile
 from pyiceberg.manifest import (
@@ -304,6 +306,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return self._process_manifests(added_manifests.result() + delete_manifests.result() + existing_manifests.result())
 
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation to write in the snapshot summary."""
+        return self._operation
+
     def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
         from pyiceberg.table import TableProperties
 
@@ -339,7 +345,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
         return update_snapshot_summaries(
-            summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
+            summary=Summary(operation=self._snapshot_operation(), **ssc.build(), **snapshot_properties),
             previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
@@ -654,6 +660,35 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             schema, self._predicate, case_sensitive=self._case_sensitive
         ).eval
 
+        def _build_partition_evaluator(spec_id: int) -> Callable[[Record], bool]:
+            partition_schema = Schema(*self.spec(spec_id).partition_type(schema).fields)
+            return expression_evaluator(partition_schema, self.partition_filters[spec_id], self._case_sensitive)
+
+        partition_evaluators: dict[int, Callable[[Record], bool]] = KeyDefaultDict(_build_partition_evaluator)
+
+        @lru_cache(maxsize=128)
+        def _residual_metrics_evaluator(spec_id: int, partition: Record) -> Callable[[DataFile], bool]:
+            residual_evaluator = residual_evaluator_of(self.spec(spec_id), self._predicate, self._case_sensitive, schema)
+            residual = residual_evaluator.residual_for(partition)
+            return _StrictMetricsEvaluator(schema, residual, case_sensitive=self._case_sensitive).eval
+
+        def _evaluate(spec_id: int, data_file: DataFile) -> tuple[bool, bool]:
+            """Return whether all rows of the file match the predicate and, if not, whether some rows might match."""
+            if strict_metrics_evaluator(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            if inclusive_metrics_evaluator(data_file) == ROWS_MIGHT_NOT_MATCH:
+                return False, False
+            if self.spec(spec_id).is_unpartitioned():
+                # Without a partition the residual is the predicate itself, which the bounds could not decide
+                return False, True
+            # The column bounds cannot decide, for example because they are truncated. Like Java's ManifestFilterManager,
+            # let the partition of the file decide what it can, and evaluate the metrics on the rest of the predicate.
+            if not partition_evaluators[spec_id](data_file.partition):
+                return False, False
+            if _residual_metrics_evaluator(spec_id, data_file.partition)(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            return False, True
+
         existing_manifests = []
         total_deleted_entries = []
         partial_rewrites_needed = False
@@ -681,10 +716,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 # if it was planned originally and concurrently added files survive.
                                 if explicit_files is not None:
                                     should_delete = entry.data_file in explicit_files
+                                    might_match = False
                                 elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
+                                    might_match = False
                                 else:
-                                    should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
+                                    should_delete, might_match = _evaluate(manifest_file.partition_spec_id, entry.data_file)
 
                                 if should_delete:
                                     # Based on the metadata, it can be dropped right away
@@ -693,11 +730,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 else:
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
-                                    if (
-                                        explicit_files is None
-                                        and self._planned_delete_files is None
-                                        and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
-                                    ):
+                                    if might_match:
                                         partial_rewrites_needed = True
 
                             if len(deleted_entries) > 0:
@@ -838,10 +871,29 @@ class _MergeAppendFiles(_FastAppendFiles):
 
 
 class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
-    """Overwrites data from the table. This will produce an OVERWRITE snapshot.
+    """Overwrites data from the table.
 
-    Data and delete files were added and removed in a logical overwrite operation.
+    Data and delete files were added and removed in a logical overwrite operation. The snapshot operation
+    follows the data files that were changed, see ``_snapshot_operation``.
     """
+
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation that matches the data files added and removed, like Java's BaseOverwriteFiles.
+
+        A commit that only removes data files is a DELETE, for example when a delete rewrites a file and no
+        row is left. A commit that only adds data files is an APPEND. A row filter from ``delete_by_predicate``
+        counts as removing data files. Delete files are not data files, so a commit that adds delete files
+        stays an OVERWRITE. Everything else is an OVERWRITE, also on a branch without snapshots.
+        """
+        adds_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._added_data_files)
+        deletes_data_files = self._predicate != AlwaysFalse() or any(
+            data_file.content == DataFileContent.DATA for data_file in self._deleted_data_files
+        )
+        if deletes_data_files and not adds_data_files:
+            return Operation.DELETE
+        if adds_data_files and not deletes_data_files:
+            return Operation.APPEND
+        return Operation.OVERWRITE
 
     def _existing_manifests(self) -> list[ManifestFile]:
         """Determine if there are any existing manifest files."""
@@ -996,9 +1048,7 @@ class UpdateSnapshot:
     def overwrite(self, commit_uuid: uuid.UUID | None = None) -> _OverwriteFiles:
         return _OverwriteFiles(
             commit_uuid=commit_uuid,
-            operation=Operation.OVERWRITE
-            if self._transaction.table_metadata.snapshot_by_name(name=self._branch) is not None
-            else Operation.APPEND,
+            operation=Operation.OVERWRITE,
             transaction=self._transaction,
             io=self._io,
             branch=self._branch,

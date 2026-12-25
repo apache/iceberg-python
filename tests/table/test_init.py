@@ -36,10 +36,12 @@ from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
+    BooleanExpression,
     EqualTo,
     In,
     IsNaN,
     IsNull,
+    StartsWith,
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
@@ -55,6 +57,7 @@ from pyiceberg.table import (
     Table,
     TableIdentifier,
     TableProperties,
+    Transaction,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -114,6 +117,7 @@ from pyiceberg.transforms import (
     BucketTransform,
     DayTransform,
     IdentityTransform,
+    TruncateTransform,
     VoidTransform,
 )
 from pyiceberg.typedef import Record
@@ -1566,6 +1570,69 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_rename_doc_default_on_list_element_and_map_value_fail(table_v2: Table) -> None:
+    """A list element and a map value have no name, doc, or default, so those changes raise instead of dropping."""
+    schema = Schema(
+        NestedField(1, "lst", ListType(2, IntegerType(), element_required=False), required=False),
+        NestedField(3, "mp", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=False),
+        NestedField(
+            6,
+            "pts",
+            ListType(7, StructType(NestedField(8, "x", IntegerType(), required=False)), element_required=False),
+            required=False,
+        ),
+    )
+
+    def update(**kwargs: Any) -> UpdateSchema:
+        return UpdateSchema(transaction=table_v2.transaction(), schema=schema, **kwargs)
+
+    for path, kind in [("lst.element", "list element"), ("mp.value", "map value")]:
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update().rename_column(path, "renamed")
+        with pytest.raises(ValueError, match=f"Cannot set doc for a {kind}"):
+            update().update_column(path, doc="a doc")
+        with pytest.raises(ValueError, match=f"Cannot set a default value for a {kind}"):
+            update().set_default_value(path, 5)
+        # allow_incompatible_changes does not bypass these, same as map keys
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update(allow_incompatible_changes=True).rename_column(path, "renamed")
+
+    # A doc combined with a type change raises before anything is staged
+    combined = update()
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        combined.update_column("lst.element", field_type=LongType(), doc="a doc")
+    assert combined._apply() == schema
+
+    # Type and required changes on element and value still apply
+    promoted = update().update_column("lst.element", field_type=LongType())._apply()
+    assert promoted.find_field("lst").field_type == ListType(2, LongType(), element_required=False)
+    required = update(allow_incompatible_changes=True).update_column(("mp", "value"), required=True)._apply()
+    assert required.find_field("mp").field_type == MapType(4, StringType(), 5, IntegerType(), value_required=True)
+
+    # No-ops stay allowed
+    assert update().rename_column("lst.element", "element")._apply() == schema
+    assert update().set_default_value("mp.value", None)._apply() == schema
+
+    # A struct field inside an element keeps its name, doc, and default
+    renamed = update().rename_column("pts.element.x", "z")._apply()
+    assert renamed.find_field("pts.element.z").field_id == 8
+    documented = update().update_column("pts.element.x", doc="the x")._apply()
+    assert documented.find_field("pts.element.x").doc == "the x"
+    defaulted = update().set_default_value("pts.element.x", 5)._apply()
+    assert defaulted.find_field("pts.element.x").write_default == 5
+
+    # Case-insensitive paths raise too, and so does the apply-time backstop
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False).update_column(
+            "LST.ELEMENT", doc="a doc"
+        )
+    for path, field_id, kind in [("lst.element", 2, "list element"), ("mp.value", 5, "map value")]:
+        staged = update().update_column(path, field_type=LongType())
+        staged._updates[field_id] = NestedField(field_id, "zz", LongType(), required=False)
+        with pytest.raises(ValueError, match=f"Cannot update name, doc, or default of a {kind}"):
+            staged._apply()
+
+
 def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
     """The requirement check compares against the pending update, not the original column."""
     update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
@@ -1842,6 +1909,21 @@ def test_update_nested_list_in_struct_required(table_v2: Table) -> None:
     assert nested_list.element_required is True
 
 
+def test_commit_to_table_with_unknown_transforms(example_table_metadata_v2: dict[str, Any]) -> None:
+    """Like Java, a transform this version does not know does not block commits and is written back unchanged."""
+    metadata = json.loads(json.dumps(example_table_metadata_v2))
+    metadata["partition-specs"][0]["fields"][0]["transform"] = "zorder[3]"
+    metadata["sort-orders"][0]["fields"][1]["transform"] = "zorder[3]"
+    base_metadata = TableMetadataUtil.parse_obj(metadata)
+
+    new_metadata = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"k": "v"}),))
+
+    assert new_metadata.properties["k"] == "v"
+    written = json.loads(new_metadata.model_dump_json())
+    assert written["partition-specs"][0]["fields"][0]["transform"] == "zorder[3]"
+    assert written["sort-orders"][0]["fields"][1]["transform"] == "zorder[3]"
+
+
 def test_apply_set_properties_update(table_v2: Table) -> None:
     base_metadata = table_v2.metadata
 
@@ -1864,6 +1946,52 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
         "test_c": "test_c",
     }
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_set_properties_format_version_upgrades(table_v1: Table) -> None:
+    transaction = table_v1.transaction()
+    transaction.set_properties({"format-version": "2", "owner": "test"})
+
+    assert transaction.table_metadata.format_version == 2
+    assert transaction.table_metadata.properties["owner"] == "test"
+    assert "format-version" not in transaction.table_metadata.properties
+
+
+def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    transaction.set_properties({"format-version": "2"})
+
+    assert transaction.table_metadata == table_v2.metadata
+    assert transaction._updates == ()
+
+
+@pytest.mark.parametrize("format_version", ["2.0", "two"])
+def test_set_properties_rejects_non_integer_format_version(table_v1: Table, format_version: str) -> None:
+    with pytest.raises(ValueError, match="Could not parse table property format-version to an integer"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+@pytest.mark.parametrize("format_version", ["", None])
+def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None) -> None:
+    with pytest.raises(ValueError, match="Invalid table property format-version"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+def test_set_properties_format_version_commits_once(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", table_schema_simple, properties={"format-version": "1"})
+
+    Transaction(table, autocommit=True).set_properties({"format-version": "2", "owner": "test"})
+
+    table = catalog.load_table("ns.t")
+    assert table.format_version == 2
+    assert table.properties["owner"] == "test"
+    assert len(table.metadata.metadata_log) == 1
+
+
+def test_set_properties_rejects_format_version_downgrade(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Cannot downgrade v2 table to v1"):
+        table_v2.transaction().set_properties({"format-version": "1"})
 
 
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
@@ -3911,6 +4039,63 @@ def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalo
     table.delete("k = 1")
 
     assert table.scan().to_arrow()["k"].to_pylist() == [3]
+
+
+def test_delete_drops_files_whose_partition_decides_the_filter(catalog: Catalog) -> None:
+    """Drop a file from metadata when its partition decides what its column bounds cannot prove."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "tenant_id", StringType(), required=False), NestedField(2, "kind", StringType(), required=False)
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="tenant_id"))
+    table = catalog.create_table("default.delete_partition_residual", schema=schema, partition_spec=spec)
+
+    # The default truncate(16) metrics keep the same prefix of each tenant as the bounds, so they prove no equality.
+    tenant_a, tenant_b, tenant_c = (f"00000000-0000-4000-8000-00000000000{tenant}" for tenant in "abc")
+    rows = [(tenant_a, "x"), (tenant_b, "x"), (tenant_c, "x"), (tenant_c, "y"), (None, "x")]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant, "kind": kind} for tenant, kind in rows], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[tuple[str | None, str]]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        remaining = table.scan().to_arrow().sort_by([("tenant_id", "ascending"), ("kind", "ascending")]).to_pylist()
+        return snapshot.summary.operation, [(row["tenant_id"], row["kind"]) for row in remaining]
+
+    # The partition decides the whole filter
+    assert delete(EqualTo("tenant_id", tenant_a)) == (Operation.DELETE, rows[1:])
+    # The partition decides its part of the filter, and the bounds of kind prove the rest
+    assert delete(And(EqualTo("tenant_id", tenant_b), EqualTo("kind", "x"))) == (Operation.DELETE, rows[2:])
+    # The bounds of kind cannot prove the rest, so the file is rewritten
+    assert delete(And(EqualTo("tenant_id", tenant_c), EqualTo("kind", "x"))) == (Operation.OVERWRITE, rows[3:])
+
+
+def test_delete_uses_the_residual_of_a_truncate_partition(catalog: Catalog) -> None:
+    """Drop a file whose truncate partition proves the filter, and rewrite a file whose partition cannot prove it."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "tenant_id", StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(24), name="tenant_id_trunc"))
+    table = catalog.create_table("default.delete_truncate_residual", schema=schema, partition_spec=spec)
+
+    # Two tenants share the first partition and its file, the third is alone in the second
+    prefix_a, prefix_b = "00000000-0000-4000-8000-", "11111111-1111-4111-8111-"
+    tenants = [f"{prefix_a}00000000000a", f"{prefix_a}00000000000b", f"{prefix_b}00000000000a"]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant} for tenant in tenants], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[str]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        return snapshot.summary.operation, sorted(table.scan().to_arrow()["tenant_id"].to_pylist())
+
+    # The partition proves a prefix as long as its width, which column bounds never prove
+    assert delete(StartsWith("tenant_id", prefix_b)) == (Operation.DELETE, tenants[:2])
+    # The partition cannot prove an equality and neither can the truncated bounds, so the file is rewritten
+    assert delete(EqualTo("tenant_id", tenants[0])) == (Operation.OVERWRITE, tenants[1:2])
 
 
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
