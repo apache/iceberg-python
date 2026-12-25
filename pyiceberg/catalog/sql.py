@@ -318,6 +318,7 @@ class SqlCatalog(MetastoreCatalog):
         namespace_identifier = Catalog.namespace_from(identifier)
         table_name = Catalog.table_name_from(identifier)
         self._check_namespace_exists_in_strict_mode(namespace_identifier)
+        self._check_table_does_not_exist(identifier)
 
         namespace = Catalog.namespace_to_string(namespace_identifier)
         location = self._resolve_table_location(location, namespace, table_name)
