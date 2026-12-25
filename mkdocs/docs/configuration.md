@@ -140,11 +140,14 @@ These properties control conflict detection behavior during concurrent writes.
 
 ### Scan options
 
-During client-side scan planning, PyIceberg caches residual filters so it can reuse them for files with the same relevant partition values.
-A residual filter is the part of the row filter that still needs to be evaluated against rows in a file after checking its partition.
+Pass option values as strings in `table.scan()`.
 
-The `read.residual-cache.max-size` option sets the maximum number of cached entries. It defaults to `128` and must be a positive integer.
-Pass the value as a string in `table.scan()` options. This scan allows up to `256` cached entries.
+| Key                            | Options          | Default | Description                                                                 |
+| ------------------------------ | ---------------- | ------- | --------------------------------------------------------------------------- |
+| `read.residual-cache.max-size` | Positive integer | 128     | Maximum number of residual filters cached during client-side scan planning. |
+
+A residual filter is the part of the row filter that still needs to be evaluated against rows in a file after checking its partition.
+The following scan allows up to `256` cached entries.
 
 ```python
 scan = table.scan(
