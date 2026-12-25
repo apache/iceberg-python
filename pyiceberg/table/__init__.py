@@ -1442,7 +1442,8 @@ class Transaction:
     def _rebuild_expire_updates(self) -> None:
         """Rebuild snapshot expiration updates and ref assertions after refreshing table metadata."""
         self._updates = tuple(u for u in self._updates if not isinstance(u, RemoveSnapshotsUpdate))
-        self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
+        if not self._snapshot_producers:
+            self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
 
         for expire in self._expire_snapshots:
             updates, requirements = expire._commit()

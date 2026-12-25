@@ -34,6 +34,8 @@ from pyiceberg.table.update import (
     AssertRefSnapshotId,
     RemoveSnapshotsUpdate,
     SetPartitionStatisticsUpdate,
+    TableRequirement,
+    TableUpdate,
     update_table_metadata,
 )
 from pyiceberg.table.update.snapshot import ExpireSnapshots
@@ -485,10 +487,10 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
 
 def test_expire_snapshots_asserts_ref_snapshot_id_requirements(table_v2: Table) -> None:
     """Test that expiring snapshots stages AssertRefSnapshotId for protected refs."""
-    EXPIRE_SNAPSHOT = 3051729675574597004
-    KEEP_SNAPSHOT = 3055729675574597004
+    expire_snapshot = 3051729675574597004
+    keep_snapshot_id = 3055729675574597004
 
-    keep_snapshot = table_v2.metadata.snapshot_by_id(KEEP_SNAPSHOT)
+    keep_snapshot = table_v2.metadata.snapshot_by_id(keep_snapshot_id)
     assert keep_snapshot is not None
     mock_response = CommitTableResponse(
         metadata=table_v2.metadata.model_copy(update={"snapshots": [keep_snapshot]}),
@@ -502,21 +504,21 @@ def test_expire_snapshots_asserts_ref_snapshot_id_requirements(table_v2: Table) 
     table_v2.metadata = table_v2.metadata.model_copy(
         update={
             "refs": {
-                "main": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="branch"),
-                "tag1": MagicMock(snapshot_id=KEEP_SNAPSHOT, snapshot_ref_type="tag"),
+                "main": MagicMock(snapshot_id=keep_snapshot_id, snapshot_ref_type="branch"),
+                "tag1": MagicMock(snapshot_id=keep_snapshot_id, snapshot_ref_type="tag"),
             }
         }
     )
 
-    table_v2.maintenance.expire_snapshots().by_id(EXPIRE_SNAPSHOT).commit()
+    table_v2.maintenance.expire_snapshots().by_id(expire_snapshot).commit()
 
     table_v2.catalog.commit_table.assert_called_once()
     args, _ = table_v2.catalog.commit_table.call_args
     requirements = args[1] if len(args) > 1 else ()
     ref_reqs = [r for r in requirements if isinstance(r, AssertRefSnapshotId)]
     assert {r.ref: r.snapshot_id for r in ref_reqs} == {
-        "main": KEEP_SNAPSHOT,
-        "tag1": KEEP_SNAPSHOT,
+        "main": keep_snapshot_id,
+        "tag1": keep_snapshot_id,
     }
 
 
@@ -637,7 +639,11 @@ def test_expire_snapshots_retries_on_in_flight_commit_failed(tmp_path_factory: p
         orig_commit_table = cat.commit_table
         attempts = 0
 
-        def flaky_commit_table(table, requirements, updates):  # type: ignore[no-untyped-def]
+        def flaky_commit_table(
+            table: Table,
+            requirements: tuple[TableRequirement, ...],
+            updates: tuple[TableUpdate, ...],
+        ) -> CommitTableResponse:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
@@ -653,6 +659,83 @@ def test_expire_snapshots_retries_on_in_flight_commit_failed(tmp_path_factory: p
         reloaded = cat.load_table("ns.t")
         assert reloaded.metadata.snapshot_by_id(s1) is None
         assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    finally:
+        cat2.engine.dispose()
+        cat.engine.dispose()
+
+
+def test_expire_snapshots_in_transaction_with_append_retries_on_concurrent_append(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Test that append + ExpireSnapshots(tx) in one transaction retries cleanly on concurrent append."""
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire_tx_append")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    db_uri = f"sqlite:///{(tmp_dir / 'catalog.db').as_posix()}"
+    cat = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    cat2 = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+        s2 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.manage_snapshots().create_tag(s2, "keep_s2").commit()
+
+        tx = t.transaction()
+        tx.append(pa.table({"x": [3]}))
+        ExpireSnapshots(tx).by_id(s1).commit()
+
+        # Concurrent writer appends before tx commits
+        cat2.load_table("ns.t").append(pa.table({"x": [4]}))
+
+        tx.commit_transaction()
+
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert reloaded.metadata.refs["keep_s2"].snapshot_id == s2
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4]
+    finally:
+        cat2.engine.dispose()
+        cat.engine.dispose()
+
+
+def test_expire_snapshots_before_append_in_transaction_retries_on_concurrent_append(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Test that ExpireSnapshots(tx) before append in one transaction retries cleanly on concurrent append."""
+    import pyarrow as pa
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    tmp_dir = tmp_path_factory.mktemp("iceberg_expire_before_append")
+    warehouse = f"file://{tmp_dir.as_posix()}"
+    db_uri = f"sqlite:///{(tmp_dir / 'catalog.db').as_posix()}"
+    cat = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    cat2 = SqlCatalog("c", uri=db_uri, warehouse=warehouse)
+    try:
+        cat.create_namespace("ns")
+        t = cat.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+        t.append(pa.table({"x": [1]}))
+        s1 = t.current_snapshot().snapshot_id  # type: ignore[union-attr]
+        t.append(pa.table({"x": [2]}))
+
+        tx = t.transaction()
+        ExpireSnapshots(tx).by_id(s1).commit()
+        tx.append(pa.table({"x": [3]}))
+
+        # Concurrent writer appends before tx commits
+        cat2.load_table("ns.t").append(pa.table({"x": [4]}))
+
+        tx.commit_transaction()
+
+        reloaded = cat.load_table("ns.t")
+        assert reloaded.metadata.snapshot_by_id(s1) is None
+        assert sorted(reloaded.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4]
     finally:
         cat2.engine.dispose()
         cat.engine.dispose()
