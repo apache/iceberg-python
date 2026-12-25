@@ -2120,6 +2120,60 @@ def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
     assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
 
 
+LONG_NAME = "3f1c2a9e-5b7d-4e8a-9c1f-0a2b3c4d5e6f"
+
+
+@pytest.mark.parametrize(
+    "delete_filter, expected_operation, remaining_ids",
+    [
+        # Strict metrics cannot prove that every row matches an IN filter, so the file is read and rewritten.
+        # No row is left, so the commit only removes the file.
+        ("id in (1, 2, 3)", Operation.DELETE, [10, 11]),
+        # The bounds of a string longer than 16 characters are truncated, so the file is read and rewritten.
+        (f"name == '{LONG_NAME}'", Operation.DELETE, [10, 11]),
+        # Rows are left in both files, so the commit removes and adds files.
+        ("id in (1, 10)", Operation.OVERWRITE, [3, 11]),
+    ],
+)
+def test_delete_snapshot_operation_follows_the_changed_files(
+    catalog: Catalog, delete_filter: str, expected_operation: Operation, remaining_ids: list[int]
+) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
+    tbl = catalog.create_table(f"default.delete_snapshot_operation_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1, 3], "name": [LONG_NAME, LONG_NAME]}, schema=arrow_schema))
+    tbl.append(pa.table({"id": [10, 11], "name": ["b", "b"]}, schema=arrow_schema))
+
+    tbl.delete(delete_filter)
+
+    assert [snapshot.summary.operation for snapshot in tbl.snapshots() if snapshot.summary] == [
+        Operation.APPEND,
+        Operation.APPEND,
+        expected_operation,
+    ]
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == remaining_ids
+
+
+def test_overwrite_snapshot_that_only_adds_files_is_an_append(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([("id", pa.int64())])
+    tbl = catalog.create_table(f"default.overwrite_only_adds_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1]}, schema=arrow_schema))
+    data_files = list(
+        _dataframe_to_data_files(table_metadata=tbl.metadata, df=pa.table({"id": [2]}, schema=arrow_schema), io=tbl.io)
+    )
+
+    with tbl.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        for data_file in data_files:
+            overwrite.append_data_file(data_file)
+
+    assert [snapshot.summary.operation for snapshot in tbl.snapshots() if snapshot.summary] == [
+        Operation.APPEND,
+        Operation.APPEND,
+    ]
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2]
+
+
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.overwrite_history", schema=pa.schema([("x", pa.int64())]))

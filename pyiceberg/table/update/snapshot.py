@@ -304,6 +304,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return self._process_manifests(added_manifests.result() + delete_manifests.result() + existing_manifests.result())
 
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation to write in the snapshot summary."""
+        return self._operation
+
     def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
         from pyiceberg.table import TableProperties
 
@@ -339,7 +343,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
         return update_snapshot_summaries(
-            summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
+            summary=Summary(operation=self._snapshot_operation(), **ssc.build(), **snapshot_properties),
             previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
@@ -838,10 +842,26 @@ class _MergeAppendFiles(_FastAppendFiles):
 
 
 class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
-    """Overwrites data from the table. This will produce an OVERWRITE snapshot.
+    """Overwrites data from the table.
 
-    Data and delete files were added and removed in a logical overwrite operation.
+    Data and delete files were added and removed in a logical overwrite operation. The snapshot operation
+    follows the data files that were changed, see ``_snapshot_operation``.
     """
+
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation that matches the data files added and removed, like Java's BaseOverwriteFiles.
+
+        A commit that only removes data files is a DELETE, for example when a delete rewrites a file and no
+        row is left. A commit that only adds data files is an APPEND. Delete files are not data files, so a
+        commit that adds delete files stays an OVERWRITE.
+        """
+        adds_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._added_data_files)
+        deletes_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._deleted_data_files)
+        if deletes_data_files and not adds_data_files:
+            return Operation.DELETE
+        if adds_data_files and not deletes_data_files:
+            return Operation.APPEND
+        return self._operation
 
     def _existing_manifests(self) -> list[ManifestFile]:
         """Determine if there are any existing manifest files."""
