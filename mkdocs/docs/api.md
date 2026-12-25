@@ -1829,9 +1829,9 @@ cleanup_old_snapshots("analytics.user_events", [12345, 67890, 11111])
 
 ### Expiring Branches and Tags
 
-A branch or tag protects the snapshot it points at from expiration, along with that snapshot's
-ancestors. A ref left behind by a failed job therefore pins storage indefinitely unless it is
-removed.
+A branch or tag protects the snapshot it points at from expiration, and a branch also keeps the
+ancestors its retention policy keeps. A ref left behind by a failed job therefore pins storage
+indefinitely unless it is removed.
 
 `remove_expired_refs()` drops refs whose retention period has elapsed, using the ref's own
 `max-ref-age-ms` when set and the `history.expire.max-ref-age-ms` table property otherwise.
