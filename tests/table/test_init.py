@@ -138,6 +138,7 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
     TimestamptzType,
     TimeType,
@@ -2146,6 +2147,113 @@ def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Ta
     assert new_metadata.last_column_id == table_v2.metadata.last_column_id
     # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
     assert test_context.is_added_schema(1)
+
+
+@pytest.mark.parametrize("table", [lf("table_v1"), lf("table_v2")])
+def test_set_current_schema_rejects_v3_fields_before_v3(table: Table) -> None:
+    # A table repaired by dropping a v3-only column still has the old schema in its history.
+    for field, error in [
+        (NestedField(4, "ts", TimestampNanoType(), required=False), "timestamp_ns is only supported in 3 or higher"),
+        (NestedField(4, "count", LongType(), required=False, initial_default=0), "Non-null initial-default for count"),
+    ]:
+        schema = Schema(*table.schema().fields, field, schema_id=2, identifier_field_ids=table.schema().identifier_field_ids)
+        metadata = table.metadata.model_copy(update={"schemas": [*table.metadata.schemas, schema], "last_column_id": 4})
+
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=2),))
+
+
+def test_set_current_schema_repairs_in_stages(table_v2: Table) -> None:
+    original = table_v2.schema()
+    times = NestedField(4, "times", ListType(5, TimestampNanoType()), required=False)
+    count = NestedField(6, "count", LongType(), required=False, initial_default=0)
+    partial = Schema(*original.fields, times, schema_id=2, identifier_field_ids=original.identifier_field_ids)
+    invalid = Schema(*partial.fields, count, schema_id=3, identifier_field_ids=original.identifier_field_ids)
+    metadata = table_v2.metadata.model_copy(
+        update={"schemas": [*table_v2.metadata.schemas, partial, invalid], "current_schema_id": 3, "last_column_id": 6}
+    )
+
+    updated = update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=2),))
+    assert updated.schema() == partial
+
+    repaired = update_table_metadata(updated, (SetCurrentSchemaUpdate(schema_id=original.schema_id),))
+    assert repaired.schema() == original
+
+    with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+        update_table_metadata(repaired, (SetCurrentSchemaUpdate(schema_id=2),))
+
+
+def test_set_current_schema_repairs_nested_fields_in_collections(table_v2: Table) -> None:
+    original = table_v2.schema()
+    count = NestedField(7, "count", LongType(), required=False, initial_default=0)
+    ts = NestedField(8, "ts", TimestampNanoType(), required=False)
+    current = StructType(count, ts)
+    partial = StructType(count)
+
+    for before, after in [
+        (ListType(5, current, element_required=False), ListType(5, partial, element_required=False)),
+        (MapType(5, StringType(), 6, current, value_required=False), MapType(5, StringType(), 6, partial, value_required=False)),
+    ]:
+        records = NestedField(4, "records", before, required=False)
+        repaired = NestedField(4, "records", after, required=False)
+        source = Schema(*original.fields, records, schema_id=2, identifier_field_ids=original.identifier_field_ids)
+        target = Schema(*original.fields, repaired, schema_id=3, identifier_field_ids=original.identifier_field_ids)
+        metadata = table_v2.metadata.model_copy(
+            update={"schemas": [*table_v2.metadata.schemas, source, target], "current_schema_id": 2, "last_column_id": 8}
+        )
+
+        updated = update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=3),))
+
+        assert updated.current_schema_id == 3
+        assert updated.schema() == target
+
+
+def test_set_current_schema_rejects_changes_to_retained_fields_during_repair(table_v2: Table) -> None:
+    original = table_v2.schema()
+    count = NestedField(4, "count", LongType(), required=False, initial_default=0)
+    ts = NestedField(5, "ts", TimestampNanoType(), required=False)
+    current = Schema(*original.fields, count, ts, schema_id=2, identifier_field_ids=original.identifier_field_ids)
+
+    for changed in [ts.model_copy(update={"name": "renamed"}), ts.model_copy(update={"doc": "Updated"})]:
+        target = Schema(*original.fields, changed, schema_id=3, identifier_field_ids=original.identifier_field_ids)
+        metadata = table_v2.metadata.model_copy(
+            update={"schemas": [*table_v2.metadata.schemas, current, target], "current_schema_id": 2, "last_column_id": 5}
+        )
+
+        with pytest.raises(ValueError, match="timestamp_ns is only supported in 3 or higher"):
+            update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=3),))
+
+
+def test_set_current_schema_rejects_drops_that_do_not_repair_the_schema(table_v2: Table) -> None:
+    original = table_v2.schema()
+    count = NestedField(4, "count", LongType(), required=False)
+    ts = NestedField(5, "ts", TimestampNanoType(), required=False)
+    current = Schema(*original.fields, count, ts, schema_id=2, identifier_field_ids=original.identifier_field_ids)
+
+    for field, error in [
+        # Dropping count leaves the incompatible ts column untouched.
+        (ts, "timestamp_ns is only supported in 3 or higher"),
+        # Dropping ts also restores a non-null default on count.
+        (NestedField(4, "count", LongType(), required=False, initial_default=0), "Non-null initial-default for count"),
+    ]:
+        restored = Schema(*original.fields, field, schema_id=3, identifier_field_ids=original.identifier_field_ids)
+        metadata = table_v2.metadata.model_copy(
+            update={"schemas": [*table_v2.metadata.schemas, current, restored], "current_schema_id": 2, "last_column_id": 5}
+        )
+
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=3),))
+
+
+def test_set_current_schema_allows_v3_fields_on_v3(table_v3: Table) -> None:
+    original = table_v3.schema()
+    previous = Schema(*original.fields[:3], schema_id=2, identifier_field_ids=original.identifier_field_ids)
+    metadata = table_v3.metadata.model_copy(update={"schemas": [*table_v3.metadata.schemas, previous], "current_schema_id": 2})
+
+    updated = update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=original.schema_id),))
+
+    assert updated.current_schema_id == original.schema_id
+    assert updated.schema() == original
 
 
 def test_update_metadata_table_schema(table_v2: Table) -> None:

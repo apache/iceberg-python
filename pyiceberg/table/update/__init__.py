@@ -28,7 +28,7 @@ from pydantic import Field, computed_field, model_serializer
 
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, validate_partition_name
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, _is_schema_repair
 from pyiceberg.table.metadata import (
     SUPPORTED_TABLE_FORMAT_VERSION,
     EncryptedKey,
@@ -437,6 +437,14 @@ def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _Ta
     schema = base_metadata.schema_by_id(new_schema_id)
     if schema is None:
         raise ValueError(f"Schema with id {new_schema_id} does not exist")
+
+    # Historical schemas may predate format version checks. Newly added schemas were checked on add.
+    if not context.is_added_schema(new_schema_id):
+        try:
+            schema.check_format_version_compatibility(base_metadata.format_version)
+        except ValueError:
+            if not _is_schema_repair(base_metadata.schema(), schema, base_metadata.format_version):
+                raise
 
     # As in Java, the partition specs are bound to the new schema, which checks their field names against it
     for spec in base_metadata.partition_specs:
