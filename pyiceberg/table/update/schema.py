@@ -425,7 +425,11 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         current_schema: Schema | None = self._schema
         if self._adds or self._updates or self._deletes:
             struct = visit(self._schema, _ApplyChanges(self._adds, self._updates, self._deletes, {}))
-            current_schema = Schema(*struct.fields) if isinstance(struct, StructType) else None
+            try:
+                current_schema = Schema(*struct.fields) if isinstance(struct, StructType) else None
+            except ValueError:
+                # The pending state can contain duplicate names that a later rename resolves, _apply() validates the final schema
+                current_schema = None
 
         for field_name in fields:
             if current_schema is not None:

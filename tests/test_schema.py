@@ -2321,7 +2321,32 @@ def test_set_identifier_fields_surfaces_pending_duplicate_column_name(table_v2: 
     )
 
     with pytest.raises(ValueError, match="Invalid schema, multiple fields for name b"):
-        UpdateSchema(transaction=Transaction(table_v2), schema=schema).rename_column("a", "b").set_identifier_fields("b")
+        (
+            UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+            .rename_column("a", "b")
+            .set_identifier_fields("b")
+            ._apply()
+        )
+
+
+def test_set_identifier_fields_with_transient_duplicate_column_name(table_v2: Table) -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="id", field_type=LongType(), required=True),
+        NestedField(field_id=2, name="a", field_type=LongType(), required=False),
+        NestedField(field_id=3, name="b", field_type=LongType(), required=False),
+    )
+
+    applied = (
+        UpdateSchema(transaction=Transaction(table_v2), schema=schema)
+        .rename_column("a", "b")
+        .set_identifier_fields("id")
+        .rename_column("b", "c")
+        ._apply()
+    )
+
+    assert applied.identifier_field_ids == [1]
+    assert applied.identifier_field_names() == {"id"}
+    assert [field.name for field in applied.fields] == ["id", "b", "c"]
 
 
 def test_set_identifier_fields_before_add_column(table_v2: Table) -> None:
@@ -2371,6 +2396,7 @@ def test_set_identifier_fields_on_added_nested_column_before_struct_rename(table
         ._apply()
     )
 
+    assert applied.identifier_field_ids == [3]
     assert applied.identifier_field_names() == {"account.id"}
 
 
