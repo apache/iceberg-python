@@ -202,6 +202,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: If the BigQuery table with the name is not an Iceberg table, such as a view.
         """
         dataset_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
@@ -211,6 +212,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
                 table_id=table_name,
             )
             table = self.client.get_table(table_ref)
+            if not self._is_iceberg_table(table):
+                raise NoSuchIcebergTableError(f"Table is not a valid Iceberg table: {dataset_name}.{table_name}")
             return self._convert_bigquery_table_to_iceberg_table(identifier, table)
         except NotFound as e:
             raise NoSuchTableError(f"Table does not exist: {dataset_name}.{table_name}") from e
