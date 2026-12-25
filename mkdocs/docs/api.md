@@ -1162,6 +1162,21 @@ readable_metrics: [
 
 To show only data files or delete files in the current snapshot, use `table.inspect.data_files()` and `table.inspect.delete_files()` respectively.
 
+#### Nested column metrics
+
+`readable_metrics` has one entry per primitive field. Nested fields use full paths such as `location.lat` for a struct field and `tags.element` for a list element.
+
+For a table with a `location.lat` field and at least one data file, read the bounds for that field in the first data file:
+
+```python
+files = table.inspect.data_files()
+metrics = files["readable_metrics"][0].as_py()
+latitude = metrics["location.lat"]
+print(latitude["lower_bound"], latitude["upper_bound"])
+```
+
+A bound is `None` when the file has no recorded value for it.
+
 ## Add Files
 
 Expert Iceberg users may choose to commit existing parquet files to the Iceberg table as data files, without rewriting them.

@@ -1843,6 +1843,21 @@ def test_update_nested_list_in_struct_required(table_v2: Table) -> None:
     assert nested_list.element_required is True
 
 
+def test_commit_to_table_with_unknown_transforms(example_table_metadata_v2: dict[str, Any]) -> None:
+    """Like Java, a transform this version does not know does not block commits and is written back unchanged."""
+    metadata = json.loads(json.dumps(example_table_metadata_v2))
+    metadata["partition-specs"][0]["fields"][0]["transform"] = "zorder[3]"
+    metadata["sort-orders"][0]["fields"][1]["transform"] = "zorder[3]"
+    base_metadata = TableMetadataUtil.parse_obj(metadata)
+
+    new_metadata = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"k": "v"}),))
+
+    assert new_metadata.properties["k"] == "v"
+    written = json.loads(new_metadata.model_dump_json())
+    assert written["partition-specs"][0]["fields"][0]["transform"] == "zorder[3]"
+    assert written["sort-orders"][0]["fields"][1]["transform"] == "zorder[3]"
+
+
 def test_apply_set_properties_update(table_v2: Table) -> None:
     base_metadata = table_v2.metadata
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from functools import cached_property, partial, singledispatch
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from pyiceberg.exceptions import ResolveError
 from pyiceberg.typedef import EMPTY_DICT, IcebergBaseModel, StructProtocol
@@ -55,6 +55,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    _check_fields_required_present,
 )
 
 if TYPE_CHECKING:
@@ -119,6 +120,11 @@ class Schema(IcebergBaseModel):
         schema_is_equal = all(lhs == rhs for lhs, rhs in zip(self.columns, other.columns, strict=True))
 
         return identifier_field_ids_is_equal and schema_is_equal
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def check_required_present(cls, fields: Any) -> Any:
+        return _check_fields_required_present(fields)
 
     @model_validator(mode="after")
     def check_schema(self) -> Schema:

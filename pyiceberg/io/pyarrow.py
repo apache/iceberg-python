@@ -205,6 +205,7 @@ from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
+from pyiceberg.utils.deprecated import deprecated
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
@@ -3772,6 +3773,7 @@ def _check_pyarrow_schema_compatible(
     return iceberg_schema
 
 
+@deprecated(deprecated_in="0.13.0", removed_in="0.14.0", help_message="Use parquet_file_to_data_file(...) instead")
 def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_paths: Iterator[str]) -> Iterator[DataFile]:
     for file_path in file_paths:
         data_file = parquet_file_to_data_file(io=io, table_metadata=table_metadata, file_path=file_path)
