@@ -29,7 +29,16 @@ from typing import Literal as LiteralType
 from uuid import UUID
 
 import mmh3
-from pydantic import BeforeValidator, Field, PlainSerializer, PositiveInt, PrivateAttr, WithJsonSchema, model_validator
+from pydantic import (
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    PositiveInt,
+    PrivateAttr,
+    WithJsonSchema,
+    model_serializer,
+    model_validator,
+)
 
 from pyiceberg.expressions import (
     BoundEqualTo,
@@ -250,25 +259,71 @@ else:
     ]
 
 
-class SingleSourceField(IcebergBaseModel):
-    """Base model for transform fields accepting `source-id` or a mutually exclusive single-element `source-ids` list."""
+class TransformSourceMixin(IcebergBaseModel):
+    """Shared `source-id` and `source-ids` handling for fields that apply a transform to source columns.
+
+    Both partition fields and sort fields carry this pair, and the spec writes only one of the
+    two: `source-id` for a transform with a single argument, `source-ids` for a multi-argument
+    transform.
+
+    Attributes:
+        source_id(int): The source column id of the table's schema.
+        source_ids(list[int] | None): The source column ids of a multi-argument transform.
+    """
 
     source_id: int = Field(alias="source-id")
+    source_ids: list[int] | None = Field(alias="source-ids", default=None, repr=False)
+
+    @property
+    def transform_arguments(self) -> list[int]:
+        """Return the source column ids that the transform is applied to."""
+        source_ids = self.source_ids
+        if source_ids is not None and len(source_ids) > 1:
+            return list(source_ids)
+        return [self.source_id]
+
+    @property
+    def is_multi_argument(self) -> bool:
+        """Return True if the transform takes more than one source column."""
+        return len(self.transform_arguments) > 1
 
     @model_validator(mode="before")
     @classmethod
     def map_source_ids_onto_source_id(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "source-ids" in data:
-            if "source-id" in data:
-                raise ValueError("source-id and source-ids are mutually exclusive")
-            source_ids = data["source-ids"]
-            if isinstance(source_ids, list):
-                if len(source_ids) == 0:
-                    raise ValueError("Empty source-ids is not allowed")
-                if len(source_ids) > 1:
-                    raise ValueError("Multi argument transforms are not yet supported")
-                data["source-id"] = source_ids[0]
+        if not isinstance(data, dict) or "source-ids" not in data:
+            return data
+
+        if "source-id" in data:
+            raise ValueError("source-id and source-ids are mutually exclusive")
+
+        source_ids = data["source-ids"]
+        if not isinstance(source_ids, list):
+            return data
+        if len(source_ids) == 0:
+            raise ValueError("Empty source-ids is not allowed")
+
+        data["source-id"] = source_ids[0]
+        if len(source_ids) == 1:
+            data.pop("source-ids", None)
+            return data
+
+        if data.get("transform") is None:
+            raise ValueError("Transform is required for a multi-argument field")
+        # Multi-argument transforms cannot be evaluated; per the spec, v3 readers
+        # must read tables with such transforms, ignoring them
+        data["transform"] = UnknownTransform(transform=str(data["transform"]))
         return data
+
+    @model_serializer(mode="wrap")
+    def _serialize_source_ids(self, handler: Any) -> Any:
+        serialized = handler(self)
+        # Per the spec, single-argument transforms write only source-id and
+        # multi-argument transforms write only source-ids
+        if self.is_multi_argument:
+            serialized.pop("source-id", None)
+        else:
+            serialized.pop("source-ids", None)
+        return serialized
 
 
 class BucketTransform(Transform[S, int]):

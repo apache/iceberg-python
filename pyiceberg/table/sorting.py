@@ -23,7 +23,7 @@ from pydantic import BeforeValidator, Field, ValidationInfo
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import IdentityTransform, SerializedTransform, SingleSourceField, Transform, UnknownTransform
+from pyiceberg.transforms import IdentityTransform, SerializedTransform, Transform, TransformSourceMixin, UnknownTransform
 from pyiceberg.typedef import IcebergBaseModel
 from pyiceberg.types import IcebergType
 
@@ -62,11 +62,12 @@ def _coerce_null_order(v: Any, info: ValidationInfo) -> Any:
     return v or _default_null_order(info.data.get("direction"))
 
 
-class SortField(SingleSourceField):
+class SortField(TransformSourceMixin):
     """Sort order field.
 
+    The source columns are carried by `TransformSourceMixin`.
+
     Args:
-      source_id (int): Source column id from the table’s schema.
       transform (str): Transform that is used to produce values to be sorted on from the source column.
                        This is the same transform as described in partition transforms.
       direction (SortDirection): Sort direction, that can only be either asc or desc.
@@ -104,7 +105,8 @@ class SortField(SingleSourceField):
         if isinstance(self.transform, IdentityTransform):
             # In the case of an identity transform, we can omit the transform
             return f"{self.source_id} {self.direction} {self.null_order}"
-        return f"{self.transform}({self.source_id}) {self.direction} {self.null_order}"
+        sources = ", ".join(str(source_id) for source_id in self.transform_arguments)
+        return f"{self.transform}({sources}) {self.direction} {self.null_order}"
 
 
 INITIAL_SORT_ORDER_ID = 1

@@ -35,8 +35,8 @@ from pyiceberg.transforms import (
     IdentityTransform,
     MonthTransform,
     SerializedTransform,
-    SingleSourceField,
     Transform,
+    TransformSourceMixin,
     TruncateTransform,
     UnknownTransform,
     VoidTransform,
@@ -71,14 +71,15 @@ def _url_encode(value: str) -> str:
     return quote_plus(value, safe="*").replace("~", "%7E")
 
 
-class PartitionField(SingleSourceField):
+class PartitionField(TransformSourceMixin):
     """PartitionField represents how one partition value is derived from the source column via transformation.
 
     Attributes:
-        source_id(int): The source column id of table's schema.
         field_id(int): The partition field id across all the table partition specs.
         transform(Transform): The transform used to produce partition values from source column.
         name(str): The name of this partition field.
+
+    The source columns are carried by `TransformSourceMixin`.
     """
 
     field_id: int = Field(alias="field-id")
@@ -106,7 +107,8 @@ class PartitionField(SingleSourceField):
 
     def __str__(self) -> str:
         """Return the string representation of the PartitionField class."""
-        return f"{self.field_id}: {self.name}: {self.transform}({self.source_id})"
+        sources = ", ".join(str(source_id) for source_id in self.transform_arguments)
+        return f"{self.field_id}: {self.name}: {self.transform}({sources})"
 
 
 class PartitionSpec(IcebergBaseModel):
@@ -187,7 +189,7 @@ class PartitionSpec(IcebergBaseModel):
         if len(self.fields) != len(other.fields):
             return False
         return all(
-            this_field.source_id == that_field.source_id
+            this_field.transform_arguments == that_field.transform_arguments
             and this_field.transform == that_field.transform
             and this_field.name == that_field.name
             for this_field, that_field in zip(self.fields, other.fields, strict=True)
