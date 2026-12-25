@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -50,6 +51,7 @@ from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
+from pyiceberg.manifest import ManifestFile
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
@@ -719,6 +721,28 @@ def test_purge_table_deletes_statistics_files(
 
     assert not table.io.new_input(statistics_path).exists()
     assert not table.io.new_input(partition_statistics_path).exists()
+
+
+def test_purge_table_reads_shared_manifests_once(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    for _ in range(3):
+        table.append(
+            pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple))
+        )
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert len(data_file_paths) == 3
+    # Every append keeps the manifests of the earlier snapshots
+    assert [len(snapshot.manifests(table.io)) for snapshot in table.metadata.snapshots] == [1, 2, 3]
+
+    read_manifest = ManifestFile.fetch_manifest_entry
+    with mock.patch.object(ManifestFile, "fetch_manifest_entry", autospec=True, side_effect=read_manifest) as mock_read:
+        catalog.purge_table(test_table_identifier)
+
+    assert mock_read.call_count == 3
+    assert not any(table.io.new_input(path).exists() for path in data_file_paths)
 
 
 def test_purge_encrypted_table_without_kms_client(
