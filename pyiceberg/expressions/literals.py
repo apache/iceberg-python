@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal, getcontext, localcontext
 from functools import singledispatchmethod
-from math import isfinite, isinf, isnan
+from math import copysign, isfinite, isinf, isnan
 from typing import Any, Generic, cast
 from uuid import UUID
 
@@ -414,6 +414,20 @@ def _serialize_float(value: float, info: SerializationInfo) -> float | str:
     return value
 
 
+def _float_literal_eq(self: Literal[float], other: Any) -> bool:
+    if not isinstance(other, Literal):
+        return False
+    if isinstance(other.value, float) and self.value == 0.0 and other.value == 0.0:
+        return copysign(1.0, self.value) == copysign(1.0, other.value)
+    return self.value == other.value
+
+
+def _float_literal_hash(self: Literal[float]) -> int:
+    if self.value == 0.0:
+        return hash((self.value, copysign(1.0, self.value)))
+    return hash(self.value)
+
+
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         if isinstance(value, float):
@@ -427,7 +441,7 @@ class FloatLiteral(Literal[float]):
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        return self.value == other
+        return _float_literal_eq(self, other)
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
@@ -447,7 +461,7 @@ class FloatLiteral(Literal[float]):
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
-        return hash(self.value)
+        return _float_literal_hash(self)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -473,6 +487,14 @@ class DoubleLiteral(Literal[float]):
     @model_serializer
     def ser_model(self, info: SerializationInfo) -> float | str:
         return _serialize_float(self.root, info)
+
+    def __eq__(self, other: object) -> bool:
+        """Return the equality of two instances of the DoubleLiteral class."""
+        return _float_literal_eq(self, other)
+
+    def __hash__(self) -> int:
+        """Return a hashed representation of the DoubleLiteral class."""
+        return _float_literal_hash(self)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
