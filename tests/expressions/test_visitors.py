@@ -18,6 +18,7 @@
 
 import datetime as dt
 import uuid
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from threading import Event
@@ -160,11 +161,11 @@ class FooBoundBooleanExpressionVisitor(BoundBooleanExpressionVisitor[list[str]])
     def __init__(self) -> None:
         self.visit_history: list[str] = []
 
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> list[str]:
+    def visit_in(self, term: BoundTerm, literals: Collection[Any]) -> list[str]:
         self.visit_history.append("IN")
         return self.visit_history
 
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> list[str]:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[Any]) -> list[str]:
         self.visit_history.append("NOT_IN")
         return self.visit_history
 
@@ -2226,3 +2227,32 @@ def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
                 resolve_missing_columns(bound_expr, file_schema)
 
     assert (IntegerType(), LongType()) in changes
+
+
+def test_expression_evaluator_signed_zero_in() -> None:
+    expr = In("f", [0.0, -0.0])
+    assert isinstance(expr, In)
+    assert len(expr.literals) == 2
+
+    for field_type in (FloatType(), DoubleType()):
+        schema = Schema(NestedField(1, "f", field_type, required=False), schema_id=1)
+
+        pos_zero = Record(0.0)
+        assert expression_evaluator(schema, In("f", [-0.0, 1.0]), case_sensitive=True)(pos_zero) is False
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 1.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(pos_zero) is False
+        assert expression_evaluator(schema, In("f", [-0.0, 0.0]), case_sensitive=True)(pos_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 0.0]), case_sensitive=True)(pos_zero) is False
+
+        neg_zero = Record(-0.0)
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(neg_zero) is False
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, In("f", [-0.0, 1.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 1.0]), case_sensitive=True)(neg_zero) is False
+        assert expression_evaluator(schema, In("f", [-0.0, 0.0]), case_sensitive=True)(neg_zero) is True
+        assert expression_evaluator(schema, NotIn("f", [-0.0, 0.0]), case_sensitive=True)(neg_zero) is False
+
+        nan_val = Record(float("nan"))
+        assert expression_evaluator(schema, In("f", [0.0, 1.0]), case_sensitive=True)(nan_val) is False
+        assert expression_evaluator(schema, NotIn("f", [0.0, 1.0]), case_sensitive=True)(nan_val) is True

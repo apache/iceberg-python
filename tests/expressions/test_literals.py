@@ -235,6 +235,25 @@ def test_infinite_literal_serialization(literal_type: type[FloatLiteral] | type[
     assert literal_type(math.inf).model_dump() == math.inf
 
 
+def test_float_and_double_literal_signed_zero_eq_hash_contract() -> None:
+    for lit_cls in (FloatLiteral, DoubleLiteral):
+        pos_zero = lit_cls(0.0)
+        neg_zero = lit_cls(-0.0)
+
+        assert pos_zero != neg_zero
+        assert pos_zero == lit_cls(0.0)
+        assert neg_zero == lit_cls(-0.0)
+        assert hash(pos_zero) == hash(lit_cls(0.0))
+        assert hash(neg_zero) == hash(lit_cls(-0.0))
+        assert hash(pos_zero) != hash(neg_zero)
+        assert pos_zero != 0.0
+        assert neg_zero != -0.0
+
+    assert FloatLiteral(0.0) == DoubleLiteral(0.0)
+    assert hash(FloatLiteral(0.0)) == hash(DoubleLiteral(0.0))
+    assert FloatLiteral(0.0) != DoubleLiteral(-0.0)
+
+
 def test_long_to_double_conversion() -> None:
     lit = literal(34).to(LongType())
     dbl_lit = lit.to(DoubleType())
