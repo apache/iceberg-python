@@ -462,6 +462,7 @@ def test_iceberg_to_avro_nested_list_and_map_ids() -> None:
     )
 
     avro_result = AvroSchemaConversion().iceberg_to_avro(schema)
+    assert isinstance(avro_result, dict)
     fields = {field["name"]: field["type"] for field in avro_result["fields"]}
 
     assert fields["nested_list"]["element-id"] == 2
@@ -501,6 +502,7 @@ def test_iceberg_to_avro_cross_nested_ids() -> None:
         )
     )
     avro_result = AvroSchemaConversion().iceberg_to_avro(schema)
+    assert isinstance(avro_result, dict)
     outer = avro_result["fields"][0]["type"]
     assert outer["element-id"] == 2
     map_record = outer["items"]["items"]
