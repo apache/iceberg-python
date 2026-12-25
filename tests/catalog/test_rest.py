@@ -65,6 +65,7 @@ from pyiceberg.catalog.rest import (
     _parse_idempotency_key_lifetime,
     _RetryTimeoutHTTPAdapter,
 )
+from pyiceberg.catalog.rest.auth import AuthManager, OAuth2AuthManager
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     CommitFailedException,
@@ -3492,6 +3493,59 @@ def test_rest_catalog_with_oauth2_auth_type(requests_mock: Mocker) -> None:
     }
     catalog = RestCatalog("rest", **catalog_properties)  # type: ignore
     assert catalog.uri == TEST_URI
+
+
+def test_rest_catalog_with_auth_from_environment_variables(requests_mock: Mocker) -> None:
+    requests_mock.post(f"{TEST_URI}oauth2/token", json={"access_token": TEST_TOKEN, "token_type": "Bearer", "expires_in": 3600})
+    requests_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    env = {
+        "PYICEBERG_CATALOG__REST__URI": TEST_URI,
+        "PYICEBERG_CATALOG__REST__AUTH__TYPE": "oauth2",
+        "PYICEBERG_CATALOG__REST__AUTH__OAUTH2__CLIENT_ID": "some_client_id",
+        "PYICEBERG_CATALOG__REST__AUTH__OAUTH2__CLIENT_SECRET": "some_client_secret",
+        "PYICEBERG_CATALOG__REST__AUTH__OAUTH2__TOKEN_URL": f"{TEST_URI}oauth2/token",
+        "PYICEBERG_CATALOG__REST__AUTH__OAUTH2__REFRESH_MARGIN": "30",
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+        catalog = RestCatalog("rest", **Config._from_environment_variables({})["catalog"]["rest"])  # type: ignore
+
+    assert requests_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
+    assert isinstance(catalog._auth_manager, OAuth2AuthManager)
+    assert catalog._auth_manager.token_provider.refresh_margin == 30
+
+
+class TypedAuthManager(AuthManager):
+    def __init__(self, enabled: bool, retries: int, scopes: list[str], verify: str | bool = True) -> None:
+        self.options = (enabled, retries, scopes, verify)
+
+    def auth_header(self) -> str | None:
+        return None
+
+
+def test_rest_catalog_coerces_flattened_auth_options(rest_mock: Mocker) -> None:
+    properties = {
+        "auth.type": "custom",
+        "auth.impl": f"{__name__}.TypedAuthManager",
+        "auth.custom.enabled": "true",
+        "auth.custom.retries": "3",
+        "auth.custom.scopes": "a, b",
+        "auth.custom.verify": "false",
+    }
+
+    catalog = RestCatalog("rest", uri=TEST_URI, **properties)
+
+    assert isinstance(catalog._auth_manager, TypedAuthManager)
+    assert catalog._auth_manager.options == (True, 3, ["a", "b"], False)
+
+
+def test_rest_catalog_rejects_invalid_auth_config() -> None:
+    impl = f"{__name__}.TypedAuthManager"
+    for properties, message in [
+        ({"auth": "oauth2"}, "auth must be a mapping"),
+        ({"auth.type": "custom", "auth.impl": impl, "auth.custom.retries": "three"}, "Invalid value for auth option retries"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            RestCatalog("rest", uri=TEST_URI, **properties)
 
 
 def test_rest_catalog_oauth2_non_200_token_response(requests_mock: Mocker) -> None:

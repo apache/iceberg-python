@@ -756,6 +756,24 @@ def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
             session.cert = ssl_client_cert
 
 
+def _auth_config_from_properties(properties: Properties) -> dict[str, Any] | None:
+    """Return the `auth` block, rebuilt from flattened `auth.*` properties such as those set by environment variables."""
+    if (auth_config := properties.get(AUTH)) is not None:
+        if not isinstance(auth_config, dict):
+            raise ValueError(f"{AUTH} must be a mapping, set {AUTH}.type and {AUTH}.<type>.<option> instead")
+        return auth_config
+    if (auth_type := properties.get(f"{AUTH}.type")) is None:
+        return None
+    prefix = f"{AUTH}.{auth_type}."
+    return {
+        "type": auth_type,
+        "impl": properties.get(f"{AUTH}.impl"),
+        auth_type: {
+            key.removeprefix(prefix).replace("-", "_"): value for key, value in properties.items() if key.startswith(prefix)
+        },
+    }
+
+
 class RestCatalog(Catalog):
     uri: str
     _session: Session
@@ -812,7 +830,7 @@ class RestCatalog(Catalog):
         if ssl_config := self.properties.get(SSL):
             _apply_ssl_config(session, ssl_config)
 
-        if auth_config := self.properties.get(AUTH):
+        if auth_config := _auth_config_from_properties(self.properties):
             auth_type = auth_config.get("type")
             if auth_type is None:
                 raise ValueError("auth.type must be defined")
