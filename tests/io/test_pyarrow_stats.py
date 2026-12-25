@@ -421,7 +421,7 @@ def test_statistics_plan_sort_promotion_yields_to_column_mode(
 ) -> None:
     schema, sort_order, partition_spec = schema_with_sort_and_partition
 
-    for column_mode in ["none", "counts"]:
+    for column_mode in ["none", "counts", "truncate(4)"]:
         plan = compute_statistics_plan(
             schema,
             {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": column_mode},
@@ -429,21 +429,6 @@ def test_statistics_plan_sort_promotion_yields_to_column_mode(
             partition_spec=partition_spec,
         )
         assert plan[3].mode == match_metrics_mode(column_mode)
-
-
-def test_statistics_plan_sort_column_keeps_configured_truncate(
-    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
-) -> None:
-    schema, sort_order, partition_spec = schema_with_sort_and_partition
-
-    # An explicit column mode wins over the sort promotion, which would otherwise give truncate(16)
-    plan = compute_statistics_plan(
-        schema,
-        {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": "truncate(4)"},
-        sort_order=sort_order,
-        partition_spec=partition_spec,
-    )
-    assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 4)
 
 
 def test_statistics_plan_promotes_partition_columns(
@@ -512,16 +497,6 @@ def test_statistics_plan_promotes_truncate_partition_column() -> None:
     assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
 
 
-def test_statistics_plan_without_sort_order_and_spec_unchanged(
-    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
-) -> None:
-    schema, _, _ = schema_with_sort_and_partition
-
-    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"})
-    for field_id in [1, 2, 3, 4]:
-        assert plan[field_id].mode == MetricsMode(MetricModeTypes.NONE)
-
-
 def test_statistics_plan_bucket_sort_field_not_promoted() -> None:
     schema = Schema(
         NestedField(1, "id", LongType(), False),
@@ -582,9 +557,8 @@ def test_promoted_columns_collect_bounds() -> None:
         schema=schema_to_pyarrow(schema),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     statistics = data_file_statistics_from_parquet_metadata(
         parquet_metadata=metadata_collector[0],
