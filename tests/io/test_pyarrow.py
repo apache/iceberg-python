@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=protected-access,unused-argument,redefined-outer-name
+import base64
 import json
 import logging
 import math
@@ -107,6 +108,7 @@ from pyiceberg.io.pyarrow import (
     _create_arrow_read_format,
     _determine_partitions,
     _get_parquet_writer_kwargs,
+    _has_min_max_statistics,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -1877,6 +1879,65 @@ def test_read_geospatial_logical_type_with_and_without_geoarrow(tmp_path: Path, 
     assert with_geoarrow.schema.field("geo").type == geoarrow_type
     assert without_geoarrow.schema.field("geo").type == pa.large_binary()
     assert with_geoarrow.to_pydict() == without_geoarrow.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_filter_geospatial_column_with_parquet_statistics(tmp_path: Path, geo_type: PrimitiveType) -> None:
+    """A null filter reads files from PyArrow < 21, which stored geoarrow.wkb as binary with a min and max value."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(geo_type)
+    struct_type = pa.struct([pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+            pa.field("nested", struct_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"}),
+        ]
+    )
+    wkb = pa.array([None, _POINT_WKB, _POINT_WKB], pa.binary())
+    storage = pa.table({"id": pa.array([1, 2, 3]), "geo": wkb, "nested": pa.StructArray.from_arrays([wkb], names=["geo"])})
+    file_path = str(tmp_path / "geo.parquet")
+    # Keep the extension types in the Arrow schema only, so the Parquet columns are plain binary
+    with pq.ParquetWriter(file_path, storage.schema, store_schema=False) as writer:
+        # The first row group has only nulls, so it has no min and max value
+        writer.write_table(storage, row_group_size=1)
+        writer.add_key_value_metadata({"ARROW:schema": base64.b64encode(arrow_schema.serialize().to_pybytes()).decode()})
+    metadata = pq.read_metadata(file_path)
+    assert [metadata.row_group(pos).column(1).statistics.has_min_max for pos in range(3)] == [False, True, True]
+    assert pq.read_schema(file_path).equals(arrow_schema)
+
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+        NestedField(3, "nested", StructType(NestedField(4, "geo", geo_type, required=False)), required=False),
+    )
+    for column in ("geo", "nested.geo"):
+        for row_filter, expected in [
+            (NotNull(column), [2, 3]),
+            (IsNull(column), [1]),
+            (And(NotNull(column), GreaterThan("id", 2)), [3]),
+            (Or(IsNull(column), EqualTo("id", 3)), [1, 3]),
+            (And(NotNull(column), GreaterThan("id", 3)), []),
+        ]:
+            assert _scan_geospatial_file(file_path, table_schema, row_filter)["id"].to_pylist() == expected, row_filter
+
+
+@pytest.mark.skipif(
+    version.parse(pyarrow.__version__) < version.parse("21.0.0"), reason="Requires the Parquet GEOMETRY logical type"
+)
+def test_geospatial_logical_type_has_no_min_max_statistics(tmp_path: Path) -> None:
+    """A filter on a GEOMETRY column can be pushed down, as only the other column has statistics to compare."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(GeometryType())
+    wkb = pa.ExtensionArray.from_storage(geoarrow_type, pa.array([_POINT_WKB, None], geoarrow_type.storage_type))
+    file_path = str(tmp_path / "geo.parquet")
+    pq.write_table(pa.table({"id": pa.array([1, 2]), "geo": wkb}), file_path)
+
+    fragment = ds.ParquetFileFormat().make_fragment(file_path, LocalFileSystem())
+    assert _has_min_max_statistics(fragment, "id")
+    assert not _has_min_max_statistics(fragment, "geo")
 
 
 def test_read_nested_binary_wkb_as_geospatial_without_geoarrow(tmp_path: Path) -> None:
