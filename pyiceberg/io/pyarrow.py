@@ -74,7 +74,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
+from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -1254,18 +1254,15 @@ def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema
     collector = _NaNUnmentionedTermsCollector()
     collector.collect(expr)
 
-    # Convert the set of terms to a sorted list so that layout of the expression to build is deterministic.
     nan_unmentioned_bound_terms: list[BoundTerm] = sorted(
         collector.nan_unmentioned_bound_terms, key=lambda term: term.ref().field.name
     )
 
-    preserve_expr = ~pc.coalesce(cast(Any, expression_to_pyarrow(expr, schema)), cast(Any, pc.scalar(False)))
-    nan_expr: BooleanExpression = AlwaysFalse()
+    pyarrow_expr = expression_to_pyarrow(expr, schema)
+    complementary_expr = cast(pc.Expression, pc.invert(cast(Any, pyarrow_expr).is_valid()) | pc.invert(pyarrow_expr))
     for term in nan_unmentioned_bound_terms:
-        nan_expr = Or(nan_expr, BoundIsNaN(term=term))
-    if nan_expr == AlwaysFalse():
-        return preserve_expr
-    return preserve_expr | expression_to_pyarrow(nan_expr, schema)
+        complementary_expr = complementary_expr | expression_to_pyarrow(BoundIsNaN(term=term), schema)
+    return complementary_expr
 
 
 def _create_arrow_read_format(file_format: FileFormat, key_metadata: bytes | None, **kwargs: Any) -> ds.FileFormat:

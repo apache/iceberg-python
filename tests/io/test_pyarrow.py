@@ -83,6 +83,7 @@ from pyiceberg.expressions import (
     NotNull,
     Or,
     StartsWith,
+    parser,
 )
 from pyiceberg.expressions.literals import literal
 from pyiceberg.io import (
@@ -106,6 +107,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertViewTypes,
     _create_arrow_read_format,
     _determine_partitions,
+    _expression_to_complementary_pyarrow,
     _get_parquet_writer_kwargs,
     _primitive_to_physical,
     _read_all_delete_files,
@@ -3237,6 +3239,43 @@ bar: [[1,3]]
 baz: [[true,null]]"""
 
     assert str(with_deletes) == expected_str
+
+
+def test_complementary_pyarrow_keeps_null_and_false_rows() -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    schema = Schema(
+        NestedField(1, "x", DoubleType(), required=False),
+        NestedField(2, "y", DoubleType(), required=False),
+    )
+    table = pa.table(
+        {
+            "x": [1.0, None, float("nan"), 1.0],
+            "y": pa.array([1.0, 1.0, None, None], pa.float64()),
+        }
+    )
+    expr = bind(schema, parser.parse("x is not null and (y is not null or y = 1)"), True)
+    result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()
+
+    assert len(result["x"]) == 3
+    assert result["x"][0] is None
+    assert math.isnan(result["x"][1])
+    assert result["x"][2] == 1.0
+    assert result["y"] == [1.0, None, None]
+
+
+def test_complementary_pyarrow_keeps_nan_rows() -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    schema = Schema(NestedField(1, "floats", DoubleType(), required=False))
+    table = pa.table({"floats": pa.array([1.0, float("nan"), 2.0, None], pa.float64())})
+
+    expr = bind(schema, parser.parse("floats != 2.0"), True)
+    result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()["floats"]
+
+    assert len(result) == 3
+    assert math.isnan(result[0])
+    assert result[1:] == [2.0, None]
 
 
 def test_pyarrow_wrap_fsspec(example_task: FileScanTask, table_schema_simple: Schema) -> None:
