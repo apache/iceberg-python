@@ -47,12 +47,11 @@ def _match_key(col: str, value: Any) -> BooleanExpression:
 
 def _select_keys(df: pa.Table, join_cols: list[str]) -> pa.Table:
     """Select the join columns, with extension types such as ``arrow.uuid`` replaced by their storage types."""
+    from pyiceberg.io.pyarrow import _ConvertToStorageTypes, visit_pyarrow
+
     keys = df.select(join_cols)
-    for index, field in enumerate(keys.schema):
-        # PyArrow has no group by or dictionary encode kernels for extension types
-        if isinstance(field.type, pa.BaseExtensionType):
-            keys = keys.set_column(index, field.name, keys.column(index).cast(field.type.storage_type))
-    return keys
+    # PyArrow has no group by or dictionary encode kernels for extension types
+    return keys.cast(visit_pyarrow(keys.schema, _ConvertToStorageTypes()))
 
 
 def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
