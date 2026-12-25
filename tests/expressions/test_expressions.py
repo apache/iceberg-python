@@ -76,6 +76,7 @@ from pyiceberg.types import (
     ListType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
     StructType,
     TimeType,
@@ -285,6 +286,21 @@ def test_ref_binding_nested_struct_field() -> None:
 
 def test_in_to_eq() -> None:
     assert In("x", (34.56,)) == EqualTo("x", 34.56)
+
+
+def test_in_not_in_with_iterator() -> None:
+    # One-shot iterables must not be consumed twice: __new__ materializes the
+    # literals to decide on collapsing, __init__ must reuse that set
+    assert In("x", (i for i in [1, 2])) == In("x", [1, 2])
+    assert NotIn("x", (i for i in [1, 2])) == NotIn("x", [1, 2])
+    assert In("x", iter([1, 2, 3])) == In("x", [1, 2, 3])
+    assert In("x", filter(None, [1, 2])) == In("x", [1, 2])
+    assert In("x", values=(i for i in [1, 2])) == In("x", [1, 2])
+    assert In("x", (i for i in [1, 1])) == EqualTo("x", 1)
+    assert NotIn("x", iter([])) == AlwaysTrue()
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
+    assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
 
 
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
@@ -792,6 +808,23 @@ def test_and_serialization() -> None:
 
     assert expr.model_dump_json() == json_repr
     assert BooleanExpression.model_validate_json(json_repr) == expr
+
+
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        EqualTo("f", float("inf")),
+        NotEqualTo("f", float("-inf")),
+        LessThan("f", float("inf")),
+        GreaterThan("f", float("-inf")),
+        In("f", [float("inf"), float("-inf")]),
+    ],
+)
+def test_infinity_serialization(expr: BooleanExpression, field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "f", field_type))
+    deserialized = BooleanExpression.model_validate_json(expr.model_dump_json())
+    assert bind(schema, deserialized, case_sensitive=True) == bind(schema, expr, case_sensitive=True)
 
 
 def test_or() -> None:

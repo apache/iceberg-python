@@ -17,6 +17,7 @@
 # pylint:disable=redefined-outer-name
 
 
+import contextlib
 from datetime import date
 from typing import Any
 
@@ -359,10 +360,8 @@ def test_dynamic_partition_overwrite_non_identity_transform(
     session_catalog: Catalog, arrow_table_with_null: pa.Table, spec: PartitionSpec, format_version: int
 ) -> None:
     identifier = "default.dynamic_partition_overwrite_non_identity_transform"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier=identifier,
@@ -417,10 +416,8 @@ def test_dynamic_partition_overwrite_unpartitioned_evolve_to_identity_transform(
 ) -> None:
     identifier = f"default.unpartitioned_table_v{format_version}_evolve_into_identity_transformed_partition_field_{part_col}"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier=identifier,
@@ -456,10 +453,8 @@ def test_dynamic_partition_overwrite_unpartitioned_evolve_to_identity_transform(
 def test_summaries_with_null(spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table) -> None:
     identifier = "default.arrow_partitioned_table_summaries"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
     tbl = session_catalog.create_table(
         identifier=identifier,
         schema=TABLE_SCHEMA,
@@ -622,10 +617,8 @@ def test_data_files_with_table_partitioned_with_null(
 
     identifier = "default.arrow_partitioned_data_files"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
     tbl = session_catalog.create_table(
         identifier=identifier,
         schema=TABLE_SCHEMA,
@@ -676,15 +669,13 @@ def test_dynamic_partition_overwrite_rename_column(spark: SparkSession, session_
         properties={"format-version": str(format_version)},
     )
 
-    with tbl.transaction() as tx:
-        with tx.update_spec() as schema:
-            schema.add_identity("place")
+    with tbl.transaction() as tx, tx.update_spec() as schema:
+        schema.add_identity("place")
 
     tbl.append(arrow_table)
 
-    with tbl.transaction() as tx:
-        with tx.update_schema() as schema:
-            schema.rename_column("place", "city")
+    with tbl.transaction() as tx, tx.update_schema() as schema:
+        schema.rename_column("place", "city")
 
     arrow_table = pa.Table.from_pydict(
         {
@@ -715,10 +706,8 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
     )
 
     identifier = f"default.partitioned_{format_version}_test_dynamic_partition_overwrite_evolve_partition"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier=identifier,
@@ -726,9 +715,8 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
         properties={"format-version": str(format_version)},
     )
 
-    with tbl.transaction() as tx:
-        with tx.update_spec() as schema:
-            schema.add_identity("place")
+    with tbl.transaction() as tx, tx.update_spec() as schema:
+        schema.add_identity("place")
 
     tbl.append(arrow_table)
 
@@ -760,10 +748,8 @@ def test_dynamic_partition_overwrite_evolve_partition(spark: SparkSession, sessi
 def test_invalid_arguments(spark: SparkSession, session_catalog: Catalog) -> None:
     identifier = "default.arrow_partitioned_data_files"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier=identifier,
@@ -795,10 +781,8 @@ def test_truncate_transform(
 ) -> None:
     identifier = "default.truncate_transform"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = _create_table(
         session_catalog=session_catalog,
@@ -848,10 +832,8 @@ def test_identity_and_bucket_transform_spec(
 ) -> None:
     identifier = "default.identity_and_bucket_transform"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = _create_table(
         session_catalog=session_catalog,
@@ -890,10 +872,8 @@ def test_unsupported_transform(
 ) -> None:
     identifier = "default.unsupported_transform"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier=identifier,
@@ -934,10 +914,8 @@ def test_bucket_transform(
 ) -> None:
     identifier = "default.bucket_transform"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = _create_table(
         session_catalog=session_catalog,
@@ -1166,10 +1144,8 @@ def test_stage_only_dynamic_partition_overwrite_files(
     spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table, format_version: int
 ) -> None:
     identifier = f"default.test_stage_only_dynamic_partition_overwrite_files_v{format_version}"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
     tbl = session_catalog.create_table(
         identifier=identifier,
         schema=TABLE_SCHEMA,

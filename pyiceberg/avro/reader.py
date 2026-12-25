@@ -304,7 +304,7 @@ class OptionReader(Reader):
 
     def skip(self, decoder: BinaryDecoder) -> None:
         if decoder.read_int() > 0:
-            return self.option.skip(decoder)
+            self.option.skip(decoder)
 
 
 class StructReader(Reader):
@@ -400,8 +400,7 @@ class ListReader(Reader):
             if self._is_int_list:
                 read_items.extend(decoder.read_ints(block_count))
             else:
-                for _ in range(block_count):
-                    read_items.append(self.element.read(decoder))
+                read_items.extend(self.element.read(decoder) for _ in range(block_count))
             block_count = decoder.read_int()
         return read_items
 
