@@ -2215,6 +2215,13 @@ def test_union_with_pa_schema(primitive_fields: NestedField, table_v2: Table) ->
     assert new_schema == expected_schema
 
 
+def test_as_struct_returns_same_struct() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=True))
+
+    assert schema.as_struct() == StructType(*schema.fields)
+    assert schema.as_struct() is schema.as_struct()
+
+
 def test_union_with_pa_schema_uses_table_format_version(table_v2: Table, table_v3: Table) -> None:
     pa_schema = pa.schema(
         [

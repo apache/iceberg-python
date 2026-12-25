@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=protected-access,unused-argument,redefined-outer-name
+import base64
 import json
 import logging
 import math
@@ -107,6 +108,7 @@ from pyiceberg.io.pyarrow import (
     _create_arrow_read_format,
     _determine_partitions,
     _get_parquet_writer_kwargs,
+    _has_min_max_statistics,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -1879,6 +1881,65 @@ def test_read_geospatial_logical_type_with_and_without_geoarrow(tmp_path: Path, 
     assert with_geoarrow.to_pydict() == without_geoarrow.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
 
 
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_filter_geospatial_column_with_parquet_statistics(tmp_path: Path, geo_type: PrimitiveType) -> None:
+    """A null filter reads files from PyArrow < 21, which stored geoarrow.wkb as binary with a min and max value."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(geo_type)
+    struct_type = pa.struct([pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+            pa.field("nested", struct_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"}),
+        ]
+    )
+    wkb = pa.array([None, _POINT_WKB, _POINT_WKB], pa.binary())
+    storage = pa.table({"id": pa.array([1, 2, 3]), "geo": wkb, "nested": pa.StructArray.from_arrays([wkb], names=["geo"])})
+    file_path = str(tmp_path / "geo.parquet")
+    # Keep the extension types in the Arrow schema only, so the Parquet columns are plain binary
+    with pq.ParquetWriter(file_path, storage.schema, store_schema=False) as writer:
+        # The first row group has only nulls, so it has no min and max value
+        writer.write_table(storage, row_group_size=1)
+        writer.add_key_value_metadata({"ARROW:schema": base64.b64encode(arrow_schema.serialize().to_pybytes()).decode()})
+    metadata = pq.read_metadata(file_path)
+    assert [metadata.row_group(pos).column(1).statistics.has_min_max for pos in range(3)] == [False, True, True]
+    assert pq.read_schema(file_path).equals(arrow_schema)
+
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+        NestedField(3, "nested", StructType(NestedField(4, "geo", geo_type, required=False)), required=False),
+    )
+    for column in ("geo", "nested.geo"):
+        for row_filter, expected in [
+            (NotNull(column), [2, 3]),
+            (IsNull(column), [1]),
+            (And(NotNull(column), GreaterThan("id", 2)), [3]),
+            (Or(IsNull(column), EqualTo("id", 3)), [1, 3]),
+            (And(NotNull(column), GreaterThan("id", 3)), []),
+        ]:
+            assert _scan_geospatial_file(file_path, table_schema, row_filter)["id"].to_pylist() == expected, row_filter
+
+
+@pytest.mark.skipif(
+    version.parse(pyarrow.__version__) < version.parse("21.0.0"), reason="Requires the Parquet GEOMETRY logical type"
+)
+def test_geospatial_logical_type_has_no_min_max_statistics(tmp_path: Path) -> None:
+    """A filter on a GEOMETRY column can be pushed down, as only the other column has statistics to compare."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(GeometryType())
+    wkb = pa.ExtensionArray.from_storage(geoarrow_type, pa.array([_POINT_WKB, None], geoarrow_type.storage_type))
+    file_path = str(tmp_path / "geo.parquet")
+    pq.write_table(pa.table({"id": pa.array([1, 2]), "geo": wkb}), file_path)
+
+    fragment = ds.ParquetFileFormat().make_fragment(file_path, LocalFileSystem())
+    assert _has_min_max_statistics(fragment, "id")
+    assert not _has_min_max_statistics(fragment, "geo")
+
+
 def test_read_nested_binary_wkb_as_geospatial_without_geoarrow(tmp_path: Path) -> None:
     list_type = pa.list_(pa.field("element", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}))
     struct_type = pa.struct([pa.field("point", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
@@ -2373,6 +2434,99 @@ def test_identity_transform_null_partition_value_takes_precedence_over_initial_d
     for projected_schema in (table_schema, Schema(table_schema.fields[0])):
         assert scan(projected_schema, IsNull("partition_col"))["other_field"].to_pylist() == ["foo", "bar"]
         assert scan(projected_schema, EqualTo("partition_col", 7)).num_rows == 0
+
+
+def test_identity_transform_column_projection_required_field(tmpdir: str) -> None:
+    """A required identity partition column missing from the data file must project from the partition value."""
+    arrow_schema = pa.schema([pa.field("other_field", pa.string(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})])
+    file_path = _write_table_to_file(
+        f"{tmpdir}/required_partition.parquet", arrow_schema, pa.table({"other_field": ["foo", "bar"]}, schema=arrow_schema)
+    )
+    partition_spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "partition_col"))
+
+    def scan(table_schema: Schema, partition_value: Any, row_filter: BooleanExpression) -> pa.Table:
+        table_metadata = TableMetadataV3(
+            location=str(tmpdir), last_column_id=2, schemas=[table_schema], partition_specs=[partition_spec], next_row_id=0
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=file_path,
+            file_format=FileFormat.PARQUET,
+            partition=Record(partition_value),
+            record_count=2,
+            file_size_in_bytes=os.path.getsize(file_path),
+            spec_id=partition_spec.spec_id,
+        )
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter).to_table([FileScanTask(data_file)])
+
+    for initial_default in (None, 7):
+        table_schema = Schema(
+            NestedField(1, "other_field", StringType(), required=False),
+            NestedField(2, "partition_col", IntegerType(), required=True, initial_default=initial_default),
+        )
+
+        result = scan(table_schema, 1, AlwaysTrue())
+        assert result.to_pydict() == {"other_field": ["foo", "bar"], "partition_col": [1, 1]}
+        assert not result.schema.field("partition_col").nullable
+        assert scan(table_schema, 1, EqualTo("partition_col", 1)).num_rows == 2
+        assert scan(table_schema, 1, EqualTo("partition_col", 2)).num_rows == 0
+
+        # A null partition value cannot fill a required column, whether or not the field has an initial-default
+        with pytest.raises(ResolveError, match="Field is required, but its identity partition value is null"):
+            scan(table_schema, None, AlwaysTrue())
+
+
+def test_identity_transform_column_projection_required_field_under_null_parent(tmpdir: str) -> None:
+    """A null partition value fills a required nested column only where its optional parent struct is null."""
+    table_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(
+            2,
+            "location",
+            StructType(
+                NestedField(3, "city", StringType(), required=False),
+                NestedField(4, "region", StringType(), required=True),
+            ),
+            required=False,
+        ),
+    )
+    partition_spec = PartitionSpec(PartitionField(4, 1000, IdentityTransform(), "region"))
+    table_metadata = TableMetadataV2(
+        location=str(tmpdir), last_column_id=4, format_version=2, schemas=[table_schema], partition_specs=[partition_spec]
+    )
+
+    location_type = pa.struct([pa.field("city", pa.string(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})])
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("location", location_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+
+    def scan(locations: list[dict[str, str] | None], partition_value: Any) -> pa.Table:
+        file_path = _write_table_to_file(
+            f"{tmpdir}/nested_{sum(location is not None for location in locations)}_{partition_value}.parquet",
+            arrow_schema,
+            pa.table({"id": [1, 2], "location": pa.array(locations, type=location_type)}, schema=arrow_schema),
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=file_path,
+            file_format=FileFormat.PARQUET,
+            partition=Record(partition_value),
+            record_count=2,
+            file_size_in_bytes=os.path.getsize(file_path),
+            spec_id=partition_spec.spec_id,
+        )
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, AlwaysTrue()).to_table([FileScanTask(data_file)])
+
+    assert scan([None, None], None).to_pydict() == {"id": [1, 2], "location": [None, None]}
+    assert scan([{"city": "Bern"}, None], "north").to_pydict() == {
+        "id": [1, 2],
+        "location": [{"city": "Bern", "region": "north"}, None],
+    }
+    with pytest.raises(ResolveError, match="Field is required, but its identity partition value is null"):
+        scan([{"city": "Bern"}, None], None)
 
 
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
@@ -6392,6 +6546,47 @@ def test_task_to_record_batches_row_ids(
     result = pa.Table.from_batches(result_batches)
     assert result.schema.field(ROW_ID.name).type == pa.int64()
     assert list(zip(result["id"].to_pylist(), result[ROW_ID.name].to_pylist(), strict=True)) == expected
+
+
+def test_task_to_record_batches_row_ids_with_position_column_name(tmpdir: str) -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("__iceberg_file_position", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    arrow_table = pa.table(
+        [pa.array([1, 2, 3], type=pa.int32()), pa.array([10, 20, 30], type=pa.int32())],
+        schema=arrow_schema,
+    )
+    data_file = _write_table_to_data_file(f"{tmpdir}/row_ids_position_name.parquet", arrow_schema, arrow_table)
+    data_file.first_row_id = 100
+
+    table_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "__iceberg_file_position", IntegerType(), required=False),
+    )
+    projected_schema = Schema(*table_schema.fields, ROW_ID)
+    result_batches = list(
+        _task_to_record_batches(
+            PyArrowFileIO(),
+            FileScanTask(data_file),
+            bound_row_filter=bind(table_schema, GreaterThan("id", 1), case_sensitive=True),
+            projected_schema=projected_schema,
+            table_schema=table_schema,
+            projected_field_ids={1, 2, ROW_ID.field_id},
+            positional_deletes=None,
+            case_sensitive=True,
+        )
+    )
+
+    assert pa.Table.from_batches(result_batches).to_pydict() == {
+        "id": [2, 3],
+        "__iceberg_file_position": [20, 30],
+        ROW_ID.name: [101, 102],
+    }
 
 
 def _read_last_updated_sequence_numbers(

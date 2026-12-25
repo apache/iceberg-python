@@ -453,6 +453,9 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         Returns:
             List[Identifier]: list of table identifiers.
+
+        Raises:
+            NoSuchNamespaceError: If a namespace with the given name does not exist, or the identifier is invalid.
         """
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
 
@@ -485,6 +488,10 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
+
+        if not table_identifiers:
+            # GSI queries are eventually consistent, so check the namespace with a consistent read
+            self._ensure_namespace_exists(database_name=database_name)
 
         return table_identifiers
 

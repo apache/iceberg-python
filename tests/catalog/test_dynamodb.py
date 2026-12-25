@@ -464,6 +464,20 @@ def test_list_tables(
 
 
 @mock_aws
+def test_list_tables_empty_namespace(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.create_namespace(namespace=database_name)
+    assert test_catalog.list_tables(database_name) == []
+
+
+@mock_aws
+def test_list_tables_non_exist_namespace(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    with pytest.raises(NoSuchNamespaceError, match=f"Namespace does not exist: {database_name}"):
+        test_catalog.list_tables(database_name)
+
+
+@mock_aws
 def test_list_namespaces(_bucket_initialize: None, database_list: list[str]) -> None:
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     for database_name in database_list:

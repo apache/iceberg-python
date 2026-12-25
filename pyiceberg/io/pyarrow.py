@@ -170,6 +170,7 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
+from pyiceberg.table.sorting import SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform, VoidTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
 from pyiceberg.types import (
@@ -2001,6 +2002,20 @@ def _get_column_projection_values(
     return projected_missing_fields
 
 
+def _has_min_max_statistics(fragment: ds.Fragment, column_name: str | None) -> bool:
+    """Return whether a row group of the Parquet file has a min and max value for the column."""
+    if not isinstance(fragment, ds.ParquetFileFragment):
+        return False
+
+    metadata = fragment.metadata
+    column_index = next((pos for pos in range(metadata.num_columns) if metadata.schema.column(pos).path == column_name), None)
+    if column_index is None:
+        return False
+
+    all_statistics = (metadata.row_group(pos).column(column_index).statistics for pos in range(metadata.num_row_groups))
+    return any(statistics is not None and statistics.has_min_max for statistics in all_statistics)
+
+
 def _task_to_record_batches(
     io: FileIO,
     task: FileScanTask,
@@ -2051,7 +2066,7 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
-        filters_uuid = False
+        filters_extension_statistics = False
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so integer to long, float to double, and decimal precision promotions compare in the table's type.
@@ -2065,9 +2080,15 @@ def _task_to_record_batches(
                 file_schema,
                 _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
             )
-            # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
-            filters_uuid = any(
-                isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
+            # Arrow cannot compare the Parquet statistics of an arrow.uuid or geoarrow.wkb column, so a filter on it cannot
+            # be pushed down. Columns with the GEOMETRY or GEOGRAPHY logical type have no such statistics.
+            filters_extension_statistics = any(
+                isinstance(field_type := file_schema.find_type(field_id), UUIDType)
+                or (
+                    isinstance(field_type, (GeometryType, GeographyType))
+                    and _has_min_max_statistics(fragment, file_schema.find_column_name(field_id))
+                )
+                for field_id in extract_field_ids(file_row_filter)
             )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
@@ -2076,7 +2097,7 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_uuid
+        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_extension_statistics
         last_updated_index = next(
             (
                 index
@@ -2091,7 +2112,7 @@ def _task_to_record_batches(
             schema=physical_schema,
             # This will push down the query to Arrow.
             # But in case there are positional deletes or row IDs, rows must be counted before filtering,
-            # and a filter on a UUID column can only run on the rows that were read
+            # and a filter on extension type statistics can only run on the rows that were read
             filter=pyarrow_filter if not filter_after_read else None,
             columns=[col.name for col in file_project_schema.columns],
         )
@@ -2116,12 +2137,16 @@ def _task_to_record_batches(
                 # (https://github.com/apache/arrow/pull/46057): RecordBatch.filter raises
                 # IndexError on PyArrow <21 when the result is empty; Table.filter does not.
                 table = pa.Table.from_batches([current_batch])
+                # Avoid conflicts with the data columns
+                position_column = _POSITION_COLUMN
+                while position_column in table.column_names:
+                    position_column = f"_{position_column}"
                 if positions is not None:
-                    table = table.append_column(_POSITION_COLUMN, positions)
+                    table = table.append_column(position_column, positions)
                 table = table.filter(pyarrow_filter)
                 if positions is not None:
-                    positions = table.column(_POSITION_COLUMN).combine_chunks()
-                    table = table.drop_columns([_POSITION_COLUMN])
+                    positions = table.column(position_column).combine_chunks()
+                    table = table.drop_columns([position_column])
                 current_batch = current_batch.slice(0, 0) if table.num_rows == 0 else table.combine_chunks().to_batches()[0]
 
             # skip empty batches
@@ -2594,16 +2619,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 array = self._cast_if_needed(field, field_array)
                 field_arrays.append(array)
                 fields.append(self._construct_field(field, array.type))
+            elif field.field_id in self._projected_missing_fields:
+                # An identity partition column that is not stored in the data file takes its value from the partition
+                projected_value = self._projected_missing_fields[field.field_id]
+                # A null can fill a required field only where its parent struct is null as well
+                parent_is_null = not isinstance(struct_array, pa.RecordBatch) and struct_array.null_count == len(struct_array)
+                if projected_value is None and field.required and not parent_is_null:
+                    raise ResolveError(f"Field is required, but its identity partition value is null: {field}")
+                arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
+                # pyarrow-stubs lacks fallback overloads accepting a general DataType / Scalar
+                field_arrays.append(
+                    pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                )
+                fields.append(self._construct_field(field, arrow_type))
             elif field.optional or field.initial_default is not None:
                 # When an optional field is added, or when a required field with a non-null initial default is added
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
-                if field.field_id in self._projected_missing_fields:
-                    projected_value = self._projected_missing_fields[field.field_id]
-                    # pyarrow-stubs lacks fallback overloads accepting a general DataType / Scalar
-                    field_arrays.append(
-                        pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
-                    )
-                elif field.initial_default is None:
+                if field.initial_default is None:
                     field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
                     field_arrays.append(
@@ -2972,6 +3004,13 @@ def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
     return limiter.field_ids
 
 
+def _promote_to_include_bounds(mode: MetricsMode) -> MetricsMode:
+    """Promote a metrics mode so that it includes bounds, mirroring Java's MetricsConfig.promoteToIncludeBounds."""
+    if mode.type in [MetricModeTypes.NONE, MetricModeTypes.COUNTS]:
+        return MetricsMode(MetricModeTypes.TRUNCATE, DEFAULT_TRUNCATION_LENGTH)
+    return mode
+
+
 @dataclass(frozen=True)
 class StatisticsCollector:
     field_id: int
@@ -2987,9 +3026,17 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _default_mode: str
     _configured_default: bool
     _inferred_field_ids: set[int]
+    _sort_field_ids: frozenset[int]
+    _partition_field_ids: frozenset[int]
     _collection_depth: int = 0
 
-    def __init__(self, schema: Schema, properties: dict[str, str]):
+    def __init__(
+        self,
+        schema: Schema,
+        properties: dict[str, str],
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
+    ):
         from pyiceberg.table import TableProperties
 
         self._schema = schema
@@ -3012,6 +3059,18 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
             )
             max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
         self._inferred_field_ids = _limit_metrics_field_ids(schema, max_inferred)
+        # Mirrors Java's MetricsConfig: only sort fields and partition fields whose
+        # transform preserves order promote the metrics of their source column.
+        self._sort_field_ids = (
+            frozenset(field.source_id for field in sort_order.fields if field.transform.preserves_order)
+            if sort_order is not None
+            else frozenset()
+        )
+        self._partition_field_ids = (
+            frozenset(field.source_id for field in partition_spec.fields if field.transform.preserves_order)
+            if partition_spec is not None
+            else frozenset()
+        )
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -3071,6 +3130,16 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         else:
             metrics_mode = match_metrics_mode(self._default_mode)
 
+        if not col_mode and self._field_id in self._sort_field_ids:
+            # Sort columns collect bounds by default; an explicit column mode, resolved
+            # above, still wins. Mirrors Java's MetricsConfig.sortColumnModes.
+            metrics_mode = _promote_to_include_bounds(metrics_mode)
+
+        if self._field_id in self._partition_field_ids:
+            # Forced even over an explicit column mode, as in Java's
+            # MetricsConfig.partitionColumnModes, which is applied last.
+            metrics_mode = MetricsMode(MetricModeTypes.FULL)
+
         if not isinstance(primitive, (StringType, BinaryType)) and metrics_mode.type == MetricModeTypes.TRUNCATE:
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
@@ -3084,6 +3153,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
 def compute_statistics_plan(
     schema: Schema,
     table_properties: dict[str, str],
+    sort_order: SortOrder | None = None,
+    partition_spec: PartitionSpec | None = None,
 ) -> dict[int, StatisticsCollector]:
     """
     Compute the statistics plan for all columns.
@@ -3094,12 +3165,18 @@ def compute_statistics_plan(
     is computed and then adjusted according to the data type of the column. For nested columns the minimum
     and maximum values are not computed. And truncation is only applied to text of binary strings.
 
+    Following Java's MetricsConfig, source columns of order-preserving sort fields are promoted
+    to a mode that includes bounds (unless a mode is configured for the column), and source
+    columns of order-preserving partition fields are forced to full metrics.
+
     Args:
         table_properties (from pyiceberg.table.metadata.TableMetadata): The Iceberg table metadata properties.
             They are required to compute the mapping of column position to iceberg schema type id. It's also
             used to set the mode for column metrics collection
+        sort_order: The table's sort order, used to promote the metrics of its source columns.
+        partition_spec: The table's partition spec, used to promote the metrics of its source columns.
     """
-    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties))
+    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties, sort_order, partition_spec))
     result: dict[int, StatisticsCollector] = {}
     for stats_col in stats_cols:
         result[stats_col.field_id] = stats_col
@@ -3476,6 +3553,8 @@ class ParquetFormatWriter(FileFormatWriter):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> None:
         self._output_file = output_file
         self._file_schema = file_schema
@@ -3483,7 +3562,7 @@ class ParquetFormatWriter(FileFormatWriter):
         self._fos: OutputStream | None = None
         self._parquet_writer_kwargs = _get_parquet_writer_kwargs(properties)
         self._parquet_writer_kwargs["encryption_properties"] = _parquet_encryption_properties(key_metadata)
-        self._stats_columns = compute_statistics_plan(file_schema, properties)
+        self._stats_columns = compute_statistics_plan(file_schema, properties, sort_order, partition_spec)
         self._nan_value_counts: dict[int, int] = {}
         self._row_group_size = property_as_int(
             properties=properties,
@@ -3541,8 +3620,10 @@ class ParquetFormatModel(FileFormatModel):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> ParquetFormatWriter:
-        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata)
+        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata, sort_order, partition_spec)
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         if include_field_ids:
@@ -3604,7 +3685,14 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
         fo = io.new_output(file_path)
         key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(fo, file_schema, file_properties, key_metadata=key_metadata)
+        writer = format_model.create_writer(
+            fo,
+            file_schema,
+            file_properties,
+            key_metadata=key_metadata,
+            sort_order=table_metadata.sort_order(),
+            partition_spec=table_metadata.spec(),
+        )
         with writer:
             writer.write(arrow_table)
         statistics = writer.result()
@@ -3798,7 +3886,11 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.
         raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
-    stats_columns = compute_statistics_plan(schema, table_metadata.properties)
+    # Uses the table metadata's current spec and sort order, so a file written under an
+    # older spec is evaluated against the current one
+    stats_columns = compute_statistics_plan(
+        schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
+    )
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
     if additional_paths := sorted(path for path, field_id in parquet_column_mapping.items() if field_id not in stats_columns):
         raise ValueError(

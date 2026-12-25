@@ -49,8 +49,7 @@ def catch_exception() -> Callable:  # type: ignore
                 ctx = click.get_current_context(silent=True)
                 if ctx is None:
                     raise
-                _, output = _catalog_and_output(ctx)
-                output.exception(e)
+                ctx.obj["output"].exception(e)
                 ctx.exit(1)
 
         return wrapper
@@ -107,24 +106,18 @@ def run(
     else:
         ctx.obj["output"] = JsonOutput(verbose=verbose)
 
-    if ctx.invoked_subcommand == "version":
-        return
-
-    try:
-        ctx.obj["catalog"] = load_catalog(catalog, **properties)
-    except Exception as e:
-        ctx.obj["output"].exception(e)
-        ctx.exit(1)
-
-    if not isinstance(ctx.obj["catalog"], Catalog):
-        ctx.obj["output"].exception(
-            ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
-        )
-        ctx.exit(1)
+    # The catalog is loaded when a command first needs it, so that --help works without one
+    ctx.obj["catalog_name"] = catalog
+    ctx.obj["catalog_properties"] = properties
 
 
 def _catalog_and_output(ctx: Context) -> tuple[Catalog, Output]:
-    """Small helper to set the types."""
+    """Return the catalog, loading it on first use, and the output."""
+    if "catalog" not in ctx.obj:
+        loaded = load_catalog(ctx.obj["catalog_name"], **ctx.obj["catalog_properties"])
+        if not isinstance(loaded, Catalog):
+            raise ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
+        ctx.obj["catalog"] = loaded
     return ctx.obj["catalog"], ctx.obj["output"]
 
 

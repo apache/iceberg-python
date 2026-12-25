@@ -865,7 +865,7 @@ class Transaction:
 
         A delete may produce zero or more snapshots based on the operation:
 
-            - DELETE: In case existing Parquet files can be dropped completely.
+            - DELETE: In case existing Parquet files can be dropped completely, also when a rewrite leaves no rows.
             - OVERWRITE: In case existing Parquet files need to be rewritten to drop rows that match the delete filter.
 
         Args:
@@ -1697,6 +1697,7 @@ class Table:
 
         The incremental append scan returns the rows added by append snapshots in a snapshot
         range that match the provided row_filter, projected onto the table's current schema.
+        Non-append snapshots in the range are skipped, so this is not a changelog scan.
 
         Args:
             from_snapshot_id_exclusive:
