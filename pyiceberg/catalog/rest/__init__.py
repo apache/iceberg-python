@@ -20,6 +20,7 @@ import logging
 import os
 import platform
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -39,6 +40,7 @@ from typing import (
 )
 from urllib.parse import quote, unquote, urlencode
 
+from cachetools import TTLCache
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
@@ -101,15 +103,21 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     RemotePlanTimeoutError,
+    RESTError,
     TableAlreadyExistsError,
     UnauthorizedError,
     ViewAlreadyExistsError,
 )
 from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.io import (
+    ADLS_SAS_TOKEN,
+    ADLS_TOKEN,
+    AWS_SESSION_TOKEN,
+    GCS_TOKEN,
     REMOTE_SIGNING_CONFIG,
     REMOTE_SIGNING_ENDPOINT,
     S3_REMOTE_SIGNING_ENABLED,
+    S3_SESSION_TOKEN,
     S3_SIGNER,
     FileIO,
     load_file_io,
@@ -359,6 +367,10 @@ IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 OAUTH2_SERVER_URI = "oauth2-server-uri"
 SNAPSHOT_LOADING_MODE = "snapshot-loading-mode"
 REFERENCED_BY = "referenced-by"
+REST_TABLE_CACHE_MAX_ENTRIES = "rest-table-cache.max-entries"
+REST_TABLE_CACHE_MAX_ENTRIES_DEFAULT = 100
+REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS = "rest-table-cache.expire-after-write-ms"
+REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS_DEFAULT = 5 * 60 * 1000  # 5 minutes, matches Java
 AUTH = "auth"
 CUSTOM = "custom"
 SCAN_PLANNING_MODE = "scan-planning-mode"
@@ -406,6 +418,57 @@ else:
         value = (value & ~(0xF << 76)) | (0x7 << 76)
         value = (value & ~(0x3 << 62)) | (0x2 << 62)
         return uuid.UUID(int=value)
+
+
+def _is_short_lived_credential(key: str) -> bool:
+    """Whether a loadTable config key carries a short-lived storage credential."""
+    return key in (S3_SESSION_TOKEN, AWS_SESSION_TOKEN, GCS_TOKEN, ADLS_TOKEN, TOKEN) or key.startswith(ADLS_SAS_TOKEN)
+
+
+class _RestTableCache:
+    """Tables loaded with an `ETag`, reused when the server answers `304 Not Modified`, like Java's `RESTTableCache`.
+
+    Loads that vend short-lived storage credentials are not cached, since a `304` cannot refresh them.
+    """
+
+    def __init__(self, max_entries: int, expire_after_write_ms: int) -> None:
+        if max_entries < 0:
+            raise ValueError(f"Invalid value for {REST_TABLE_CACHE_MAX_ENTRIES}: {max_entries} (must be non-negative)")
+        if expire_after_write_ms <= 0:
+            raise ValueError(
+                f"Invalid value for {REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS}: {expire_after_write_ms} (must be positive)"
+            )
+        self._settings = (max_entries, expire_after_write_ms)
+        self._cache: TTLCache[Identifier, tuple[str, TableResponse]] | None = (
+            TTLCache(maxsize=max_entries, ttl=expire_after_write_ms / 1000) if max_entries > 0 else None
+        )
+        self._lock = threading.Lock()
+
+    def __reduce__(self) -> tuple[type[_RestTableCache], tuple[int, int]]:
+        """Restore as an empty cache with the same settings."""
+        return _RestTableCache, self._settings
+
+    def get(self, identifier: Identifier) -> tuple[str, TableResponse] | None:
+        if self._cache is None:
+            return None
+        with self._lock:
+            return self._cache.get(identifier)
+
+    def put(self, identifier: Identifier, etag: str | None, response: TableResponse) -> None:
+        if self._cache is None:
+            return
+        vends_credentials = bool(response.storage_credentials) or any(map(_is_short_lived_credential, response.config))
+        with self._lock:
+            if etag and not vends_credentials:
+                self._cache[identifier] = (etag, response)
+            else:
+                self._cache.pop(identifier, None)
+
+    def invalidate(self, identifier: str | Identifier) -> None:
+        if self._cache is None:
+            return
+        with self._lock:
+            self._cache.pop(Catalog.identifier_to_tuple(identifier), None)
 
 
 def _retry_hook(retry_state: RetryCallState) -> None:
@@ -779,6 +842,7 @@ class RestCatalog(Catalog):
     _namespace_separator: str
     _idempotency_enabled: bool = False
     _idempotency_key_lifetime: timedelta | None = None
+    _table_cache: _RestTableCache
 
     def __init__(self, name: str, **properties: str):
         """Rest Catalog.
@@ -794,6 +858,12 @@ class RestCatalog(Catalog):
         self.uri = properties[URI]
         self._fetch_config()
         self._session = self._create_session()
+        self._table_cache = _RestTableCache(
+            property_as_int(self.properties, REST_TABLE_CACHE_MAX_ENTRIES, REST_TABLE_CACHE_MAX_ENTRIES_DEFAULT),
+            property_as_int(
+                self.properties, REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS_DEFAULT
+            ),
+        )
 
     def _create_token_session(self) -> Session:
         """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
@@ -1694,6 +1764,7 @@ class RestCatalog(Catalog):
             overwrite=overwrite,
         )
         serialized_json = request.model_dump_json().encode(UTF8)
+        self._table_cache.invalidate(identifier)
         response = self._session.post(
             self.url(Endpoints.register_table, namespace=namespace_and_table["namespace"]),
             data=serialized_json,
@@ -1796,19 +1867,27 @@ class RestCatalog(Catalog):
         validated_referenced_by = (
             tuple(self._identifier_to_validated_tuple(view) for view in referenced_by) if referenced_by else None
         )
+        identifier_tuple = self.identifier_to_tuple(identifier)
+        cached = self._table_cache.get(identifier_tuple)
         response = self._session.get(
             self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
             params=self._read_params(params, validated_referenced_by),
+            headers={"If-None-Match": cached[0]} if cached else None,
         )
+        if response.status_code == 304:
+            if cached is None:
+                raise RESTError("Received 304 Not Modified for a table load without If-None-Match")
+            return self._response_to_table(identifier_tuple, cached[1], referenced_by=validated_referenced_by)
         try:
             response.raise_for_status()
         except HTTPError as exc:
+            if response.status_code == 404:
+                self._table_cache.invalidate(identifier_tuple)
             _handle_non_200_response(exc, {404: NoSuchTableError})
 
         table_response = TableResponse.model_validate_json(response.text)
-        return self._response_to_table(
-            self.identifier_to_tuple(identifier), table_response, referenced_by=validated_referenced_by
-        )
+        self._table_cache.put(identifier_tuple, response.headers.get("ETag"), table_response)
+        return self._response_to_table(identifier_tuple, table_response, referenced_by=validated_referenced_by)
 
     @retry(**_RETRY_ARGS)
     def _load_credentials(
@@ -1844,6 +1923,7 @@ class RestCatalog(Catalog):
     @override
     def drop_table(self, identifier: str | Identifier, purge_requested: bool = False) -> None:
         self._check_endpoint(Capability.V1_DELETE_TABLE)
+        self._table_cache.invalidate(identifier)
         response = self._session.delete(
             self.url(Endpoints.drop_table, prefixed=True, **self._split_identifier_for_path(identifier)),
             params={"purgeRequested": "true" if purge_requested else "false"},
@@ -1877,6 +1957,7 @@ class RestCatalog(Catalog):
         if not self.namespace_exists(destination_namespace):
             raise NoSuchNamespaceError(f"Destination namespace does not exist: {destination_namespace}")
 
+        self._table_cache.invalidate(from_identifier)
         response = self._session.post(self.url(Endpoints.rename_table), json=payload, headers=self._mutation_headers())
         try:
             response.raise_for_status()
@@ -1983,6 +2064,7 @@ class RestCatalog(Catalog):
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
+        self._table_cache.invalidate(identifier)
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
