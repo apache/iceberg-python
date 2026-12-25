@@ -353,7 +353,7 @@ REST_CLIENT_MAX_RETRIES = "rest.client.max-retries"
 REST_CLIENT_RETRY_BACKOFF_FACTOR = "rest.client.retry-backoff-factor"
 # Hard-coded internally so users cannot misconfigure the retry policy
 # (e.g. setting raise_on_status=False would swallow 4xx errors silently).
-_CONNECTION_RETRY_STATUS_FORCELIST = (429, 500, 502, 503, 504)
+_CONNECTION_RETRY_STATUS_FORCELIST = (408, 429, 500, 502, 503, 504)
 _CONNECTION_RETRY_ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 OAUTH2_SERVER_URI = "oauth2-server-uri"
@@ -612,10 +612,10 @@ class _IdempotencyKeyLifetimeRetry(Retry):
     """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
     POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
-    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
-    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
-    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
-    since the request never reached the server.
+    safe to replay, apart from 429 and 503 with Retry-After. A 408 is retried only for a keyed request. The REST
+    spec also says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since the server may
+    have forgotten the key and apply the mutation again. Mirrors the Java client's
+    `ExponentialHttpRequestRetryStrategy`. Connect errors still retry, since the request never reached the server.
     """
 
     def _is_method_retryable(self, method: str) -> bool:
@@ -644,6 +644,12 @@ class _IdempotencyKeyLifetimeRetry(Retry):
         return new_retry
 
     def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if status_code == 408:
+            # 408 is in the status forcelist, but only a keyed request may retry it, matching the
+            # Java client. This also covers a keyed POST when no lifetime was advertised, so POST
+            # is not in the allowed methods.
+            ctx = _RETRY_CONTEXT.get()
+            return bool(self.total) and ctx is not None and ctx.has_idempotency_key
         if super().is_retry(method, status_code, has_retry_after=has_retry_after):
             return True
         # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
@@ -748,7 +754,7 @@ def _create_connection_adapter(
             allowed_methods=_CONNECTION_RETRY_ALLOWED_METHODS | {"POST"} if retry_post else _CONNECTION_RETRY_ALLOWED_METHODS,
             # Return the final response on retry exhaustion (instead of raising MaxRetryError)
             # so `_handle_non_200_response` can map the 5xx status to a typed exception
-            # (ServiceUnavailableError, etc.). 4xx codes are not in status_forcelist and are
+            # (ServiceUnavailableError, etc.). Other 4xx codes are not in status_forcelist and are
             # never retried, so they reach the same mapping unchanged.
             raise_on_status=False,
         ),

@@ -2891,7 +2891,7 @@ def test_session_with_connection_timeout_and_retries(rest_mock: Mocker) -> None:
     assert https_adapter.max_retries.total == 5
     assert https_adapter.max_retries.backoff_factor == 1.0
     # Internal retry policy: transient codes and idempotent methods only.
-    assert https_adapter.max_retries.status_forcelist == [429, 500, 502, 503, 504]
+    assert https_adapter.max_retries.status_forcelist == [408, 429, 500, 502, 503, 504]
     allowed_methods = https_adapter.max_retries.allowed_methods or frozenset()
     assert set(allowed_methods) == {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
 
@@ -3104,6 +3104,45 @@ def test_session_retries_keyed_post_with_the_same_key() -> None:
         key = server["idempotency_keys"][0]
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_retries_keyed_post_on_408_with_the_same_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+
+        key = server["idempotency_keys"][0]
+        assert key is not None
+        assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_does_not_retry_unkeyed_request_on_408() -> None:
+    # 408 is in the status forcelist, but only a request carrying an Idempotency-Key may retry it.
+    # A GET is an allowed method and a POST joins the allowed methods when a lifetime is advertised,
+    # so neither may retry a 408 without the key.
+    for method, lifetime in (("get", None), ("post", "PT30M")):
+        with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408) as server:
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    REST_CLIENT_MAX_RETRIES: "3",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            response = getattr(catalog._session, method)(f"http://127.0.0.1:{server['port']}/v1/namespaces")
+            assert response.status_code == 408, method
+            assert server["namespace_calls"] == 1, method
+            assert server["idempotency_keys"] == [None], method
 
 
 def test_session_does_not_retry_keyed_post_past_the_key_lifetime() -> None:
