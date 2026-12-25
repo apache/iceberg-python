@@ -336,3 +336,29 @@ def test_null_partition_value_only_decides_null_checks() -> None:
             residual_evaluator_of(spec=spec, expr=NotNull("x"), case_sensitive=True, schema=schema).residual_for(Record(None))
             == AlwaysFalse()
         )
+
+
+def test_residual_evaluator_identity_partition_signed_zero_in() -> None:
+    pos_zero = Record(0.0)
+    neg_zero = Record(-0.0)
+    cases = [
+        (pos_zero, In("f", [-0.0, 1.0]), AlwaysFalse()),
+        (pos_zero, NotIn("f", [-0.0, 1.0]), AlwaysTrue()),
+        (pos_zero, In("f", [0.0, 1.0]), AlwaysTrue()),
+        (pos_zero, NotIn("f", [0.0, 1.0]), AlwaysFalse()),
+        (pos_zero, In("f", [-0.0, 0.0, 5.0]), AlwaysTrue()),
+        (pos_zero, NotIn("f", [-0.0, 0.0, 5.0]), AlwaysFalse()),
+        (neg_zero, In("f", [0.0, 1.0]), AlwaysFalse()),
+        (neg_zero, NotIn("f", [0.0, 1.0]), AlwaysTrue()),
+        (neg_zero, In("f", [-0.0, 1.0]), AlwaysTrue()),
+        (neg_zero, NotIn("f", [-0.0, 1.0]), AlwaysFalse()),
+        (neg_zero, In("f", [-0.0, 0.0, 5.0]), AlwaysTrue()),
+        (neg_zero, NotIn("f", [-0.0, 0.0, 5.0]), AlwaysFalse()),
+    ]
+    for field_type in (FloatType(), DoubleType()):
+        schema = Schema(NestedField(1, "f", field_type, required=False))
+        spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "f_part"))
+        for record, expr, expected in cases:
+            assert (
+                residual_evaluator_of(spec=spec, expr=expr, case_sensitive=True, schema=schema).residual_for(record) == expected
+            )
