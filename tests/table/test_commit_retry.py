@@ -632,7 +632,7 @@ def test_file_overwrite_validates_concurrent_file_delete(
 def commit_partition_position_delete(
     table: Table, partition: Record, file_path: str, pos: int, row: dict[str, Any] | None = None
 ) -> None:
-    """PyIceberg cannot write delete files, so commit one without path bounds, as other engines write them.
+    """Commit a position delete file without path bounds, as other engines write them.
 
     If ``row`` is given, it is stored as the deleted row, which gives the delete file bounds on the data columns.
     """
@@ -640,22 +640,13 @@ def commit_partition_position_delete(
     import pyarrow.parquet as pq
 
     from pyiceberg.conversions import to_bytes
-    from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestWriter, ManifestWriterV2
-    from pyiceberg.partitioning import PartitionSpec
+    from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
     from pyiceberg.table.update.snapshot import _OverwriteFiles
 
-    class DeleteManifestWriter(ManifestWriterV2):
-        def content(self) -> ManifestContent:
-            return ManifestContent.DELETES
-
-        @property
-        def _meta(self) -> dict[str, str]:
-            return {**super()._meta, "content": "deletes"}
-
-    def new_delete_manifest_writer(producer: _OverwriteFiles, spec: PartitionSpec) -> ManifestWriter:
-        return DeleteManifestWriter(
-            spec, producer.schema(), producer.new_manifest_output(), producer._snapshot_id, producer._compression
-        )
+    # append_data_file rejects delete files
+    class _AddDeleteFile(_OverwriteFiles):
+        def _added_files(self) -> list[DataFile]:
+            return [delete_file]
 
     columns: dict[str, list[Any]] = {"file_path": [file_path], "pos": [pos]}
     bounds = None
@@ -678,12 +669,8 @@ def commit_partition_position_delete(
         spec_id=table.spec().spec_id,
     )
 
-    with (
-        patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer),
-        table.transaction() as transaction,
-        transaction.update_snapshot().overwrite() as overwrite,
-    ):
-        overwrite.append_data_file(delete_file)
+    with table.transaction() as transaction, _AddDeleteFile(Operation.OVERWRITE, transaction, table.io):
+        pass
 
 
 def test_file_overwrite_validates_concurrent_position_delete_in_nan_partition(catalog: Catalog) -> None:

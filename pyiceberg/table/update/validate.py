@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from collections import defaultdict
 from collections.abc import Iterator
 
 from pyiceberg.exceptions import ValidationException
@@ -31,12 +30,15 @@ from pyiceberg.manifest import (
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.delete_file_index import DeleteFileIndex
+from pyiceberg.table.deletion_vector import _is_deletion_vector
 from pyiceberg.table.snapshots import Operation, Snapshot, ancestors_between_ids
 from pyiceberg.typedef import Record
 
 VALIDATE_DATA_FILES_EXIST_OPERATIONS: set[Operation] = {Operation.OVERWRITE, Operation.REPLACE, Operation.DELETE}
+VALIDATE_DATA_FILES_EXIST_SKIP_DELETE_OPERATIONS: set[Operation] = {Operation.OVERWRITE, Operation.REPLACE}
 VALIDATE_ADDED_DATA_FILES_OPERATIONS: set[Operation] = {Operation.APPEND, Operation.OVERWRITE}
 VALIDATE_ADDED_DELETE_FILES_OPERATIONS: set[Operation] = {Operation.DELETE, Operation.OVERWRITE}
+VALIDATE_ADDED_DVS_OPERATIONS: set[Operation] = {Operation.OVERWRITE, Operation.DELETE, Operation.REPLACE}
 
 
 def _validation_history(
@@ -152,6 +154,7 @@ def _deleted_data_files(
     partition_set: dict[int, set[Record]] | None,
     parent_snapshot_id: int | None,
     case_sensitive: bool = True,
+    matching_operations: set[Operation] = VALIDATE_DATA_FILES_EXIST_OPERATIONS,
 ) -> Iterator[ManifestEntry]:
     """Find deleted data files matching a filter since a starting snapshot.
 
@@ -162,6 +165,7 @@ def _deleted_data_files(
         partition_set: dict of {spec_id: set[partition]} to filter on
         parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
         case_sensitive: Whether the data filter binds column names case-sensitively
+        matching_operations: Operations whose removed data files are returned
 
     Returns:
         List of conflicting manifest-entries
@@ -171,7 +175,7 @@ def _deleted_data_files(
         table,
         parent_snapshot_id,
         starting_snapshot,
-        VALIDATE_DATA_FILES_EXIST_OPERATIONS,
+        matching_operations,
         ManifestContent.DATA,
     )
 
@@ -216,25 +220,34 @@ def _validate_deleted_data_files(
 def _validate_data_files_exist(
     table: Table,
     starting_snapshot: Snapshot,
-    data_files: set[DataFile],
+    data_file_paths: set[str],
     parent_snapshot_id: int | None,
+    partition_set: dict[int, set[Record]] | None = None,
+    data_filter: BooleanExpression | None = None,
+    skip_deletes: bool = False,
+    case_sensitive: bool = True,
 ) -> None:
-    """Validate that explicitly replaced data files have not been concurrently deleted.
+    """Validate that the data files have not been concurrently removed.
 
     Args:
         table: Table to validate
         starting_snapshot: Ending snapshot on the branch being validated
-        data_files: Data files that must still exist
+        data_file_paths: Paths of the data files that must still exist
         parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+        partition_set: Optional partitions of the data files, to prune the scan
+        data_filter: Optional filter to match data files
+        skip_deletes: Whether to ignore data files removed by delete operations
+        case_sensitive: Whether the data filter binds column names case-sensitively
     """
-    partition_set: dict[int, set[Record]] = defaultdict(set)
-    for data_file in data_files:
-        partition_set[data_file.spec_id].add(data_file.partition)
-
+    matching_operations = (
+        VALIDATE_DATA_FILES_EXIST_SKIP_DELETE_OPERATIONS if skip_deletes else VALIDATE_DATA_FILES_EXIST_OPERATIONS
+    )
     conflicting_paths = {
         entry.data_file.file_path
-        for entry in _deleted_data_files(table, starting_snapshot, None, partition_set, parent_snapshot_id)
-        if entry.data_file in data_files
+        for entry in _deleted_data_files(
+            table, starting_snapshot, data_filter, partition_set, parent_snapshot_id, case_sensitive, matching_operations
+        )
+        if entry.data_file.file_path in data_file_paths
     }
     if conflicting_paths:
         raise ValidationException(f"Data files were concurrently deleted: {sorted(conflicting_paths)}")
@@ -417,3 +430,39 @@ def _validate_no_new_deletes_for_data_files(
         delete_files = deletes.for_data_file(seq_num, data_file, data_file.partition)
         if len(delete_files) > 0:
             raise ValidationException(f"Cannot commit, found new delete for replace data file {data_file}")
+
+
+def _validate_added_dvs(
+    table: Table,
+    starting_snapshot: Snapshot,
+    referenced_data_files: set[str],
+    parent_snapshot_id: int | None,
+) -> None:
+    """Validate that no DVs have been concurrently added for the data files referenced by new DVs.
+
+    Args:
+        table: Table to validate
+        starting_snapshot: Ending snapshot on the branch being validated
+        referenced_data_files: Data file paths that new DVs apply to
+        parent_snapshot_id: Snapshot id current at the start of the operation, excluded from the scan
+    """
+    if not referenced_data_files:
+        return
+
+    manifests, snapshot_ids = _validation_history(
+        table, parent_snapshot_id, starting_snapshot, VALIDATE_ADDED_DVS_OPERATIONS, ManifestContent.DELETES
+    )
+
+    for manifest in manifests:
+        if not manifest.has_added_files():
+            continue
+        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True):
+            delete_file = entry.data_file
+            if (
+                entry.snapshot_id in snapshot_ids
+                and _is_deletion_vector(delete_file)
+                and delete_file.referenced_data_file in referenced_data_files
+            ):
+                raise ValidationException(
+                    f"Found concurrently added DV for {delete_file.referenced_data_file}: {delete_file.file_path}"
+                )
