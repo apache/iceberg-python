@@ -79,6 +79,26 @@ def test_version_does_not_load_catalog(mocker: MockFixture) -> None:
     mock_load_catalog.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["list", "--help"],
+        ["files", "--help"],
+        ["properties", "--help"],
+        ["properties", "get", "table", "--help"],
+    ],
+)
+def test_help_does_not_load_catalog(mocker: MockFixture, args: list[str]) -> None:
+    mock_load_catalog = mocker.patch("pyiceberg.cli.console.load_catalog", side_effect=Exception("should not be called"))
+
+    runner = CliRunner()
+    result = runner.invoke(run, args)
+
+    assert result.exit_code == 0
+    assert result.output.startswith("Usage: ")
+    mock_load_catalog.assert_not_called()
+
+
 def test_version_flag() -> None:
     runner = CliRunner()
     result = runner.invoke(run, ["--version"])

@@ -251,6 +251,7 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
                 },
             },
         )
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
