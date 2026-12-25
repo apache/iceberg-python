@@ -81,7 +81,7 @@ def test_drop_table_with_database_location(
     # Expect that the table no longer exists.
     try:
         test_catalog.load_table(identifier)
-        raise AssertionError()
+        raise AssertionError
     except NoSuchTableError:
         assert True
 

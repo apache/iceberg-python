@@ -38,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -80,6 +80,7 @@ from pyiceberg.io import (
     S3_CONNECT_TIMEOUT,
     S3_ENDPOINT,
     S3_FORCE_VIRTUAL_ADDRESSING,
+    S3_PATH_STYLE_ACCESS,
     S3_PROFILE_NAME,
     S3_PROXY_URI,
     S3_REGION,
@@ -137,6 +138,11 @@ class S3V4RestSigner(S3RequestSigner):
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
+        # The signer calls the catalog, so it needs the same TLS settings.
+        if ssl_config := self.properties.get(SSL):
+            if not isinstance(ssl_config, dict):
+                raise ValueError(f"`{SSL}` must be a mapping, got: {type(ssl_config).__name__}")
+            _apply_ssl_config(self._session, ssl_config)
 
         base_uri = self._deprecated_signer_property(
             (S3_SIGNER_URI, SIGNER_URI), "Remove it, so that the signer uses the catalog URI."
@@ -276,11 +282,10 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
+    elif property_as_bool(properties, S3_PATH_STYLE_ACCESS, False):
+        config_kwargs["s3"] = {"addressing_style": "path"}
 
-    if s3_anonymous := properties.get(S3_ANONYMOUS):
-        anon = strtobool(s3_anonymous)
-    else:
-        anon = False
+    anon = strtobool(s3_anonymous) if (s3_anonymous := properties.get(S3_ANONYMOUS)) else False
 
     if server_side_encryption := properties.get(S3_SERVER_SIDE_ENCRYPTION):
         s3_additional_kwargs["ServerSideEncryption"] = server_side_encryption
@@ -362,6 +367,14 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if hostname and account_name is None:
         account_name = hostname.split(".")[0]
 
+    account_host = properties.get(ADLS_ACCOUNT_HOST)
+    if hostname and (endpoint := properties.get(f"{ADLS_CONNECTION_STRING}.{hostname}")):
+        # Java's adls.connection-string.<host> holds the endpoint for that host, not an Azure connection string
+        parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+        if parsed.scheme != "https" or parsed.path.strip("/"):
+            raise ValueError(f"The fsspec ADLS FileIO only supports https endpoints without a path, got: {endpoint}")
+        account_host = parsed.netloc
+
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
 
@@ -386,10 +399,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         ) -> None:
             pass
 
-    if token := properties.get(ADLS_TOKEN):
-        credential = StaticTokenCredential(token)
-    else:
-        credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
+    credential = StaticTokenCredential(token) if (token := properties.get(ADLS_TOKEN)) else properties.get(ADLS_CREDENTIAL)
 
     # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
     # non-None value as truthy, so a string from the config has to be parsed first.
@@ -406,7 +416,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         "tenant_id": properties.get(ADLS_TENANT_ID),
         "client_id": properties.get(ADLS_CLIENT_ID),
         "client_secret": properties.get(ADLS_CLIENT_SECRET),
-        "account_host": properties.get(ADLS_ACCOUNT_HOST),
+        "account_host": account_host,
         "anon": adls_anon,
     }
     return AzureBlobFileSystem(**azure_kwargs)
@@ -457,14 +467,14 @@ class FsspecInputFile(InputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def open(self, seekable: bool = True) -> InputStream:
@@ -504,14 +514,14 @@ class FsspecOutputFile(OutputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def create(self, overwrite: bool = False) -> OutputStream:
@@ -592,10 +602,7 @@ class FsspecFileIO(FileIO):
                 OutputFile instance is provided, the location attribute for that instance is used as the location
                 to delete.
         """
-        if isinstance(location, (InputFile, OutputFile)):
-            str_location = location.location  # Use InputFile or OutputFile location
-        else:
-            str_location = location
+        str_location = location.location if isinstance(location, (InputFile, OutputFile)) else location
 
         uri = urlparse(str_location)
         fs = self._get_fs_from_uri(uri, str_location)

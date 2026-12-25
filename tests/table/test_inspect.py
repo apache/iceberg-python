@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import uuid
 from collections.abc import Generator
 from pathlib import PosixPath
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.conversions import to_bytes
@@ -30,7 +32,18 @@ from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, FloatType, IntegerType, LongType, NestedField, PrimitiveType, StringType
+from pyiceberg.types import (
+    DoubleType,
+    FloatType,
+    IntegerType,
+    ListType,
+    LongType,
+    MapType,
+    NestedField,
+    PrimitiveType,
+    StringType,
+    UUIDType,
+)
 from tests.catalog.test_base import InMemoryCatalog
 
 
@@ -111,9 +124,8 @@ def test_inspect_entries_and_files_with_data_file_without_metrics(catalog: InMem
         file_size_in_bytes=1,
         spec_id=tbl.metadata.default_spec_id,
     )
-    with tbl.transaction() as tx:
-        with tx.update_snapshot().fast_append() as fast_append:
-            fast_append.append_data_file(data_file)
+    with tbl.transaction() as tx, tx.update_snapshot().fast_append() as fast_append:
+        fast_append.append_data_file(data_file)
 
     entries = tbl.inspect.entries().to_pylist()
     assert len(entries) == 1
@@ -190,6 +202,144 @@ def test_inspect_manifests_preserves_empty_string_bounds(catalog: InMemoryCatalo
     assert partition_summary["upper_bound"] == ""
 
 
+def test_inspect_files_and_entries_render_uuid_bounds(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "u", UUIDType(), required=False))
+    tbl = catalog.create_table("default.uuid_bounds", schema)
+    value = uuid.UUID(int=1)
+    tbl.append(pa.table({"u": pa.array([value.bytes], pa.uuid())}))
+
+    entries = tbl.inspect.entries()
+    assert entries.schema.field("readable_metrics").type.field("u").type.field("lower_bound").type == pa.uuid()
+    entries_metrics = entries.to_pydict()["readable_metrics"][0]["u"]
+    assert entries_metrics["lower_bound"] == value
+    assert entries_metrics["upper_bound"] == value
+
+    for files_table in [tbl.inspect.files(), tbl.inspect.data_files(), tbl.inspect.all_files(), tbl.inspect.all_data_files()]:
+        files_metrics = files_table.to_pydict()["readable_metrics"][0]["u"]
+        assert files_metrics["lower_bound"] == value
+        assert files_metrics["upper_bound"] == value
+
+    assert tbl.inspect.delete_files().num_rows == 0
+    assert tbl.inspect.all_delete_files().num_rows == 0
+
+
+def test_inspect_files_of_empty_table_with_uuid_column(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.empty_uuid", Schema(NestedField(1, "u", UUIDType(), required=False)))
+
+    assert tbl.inspect.files().num_rows == 0
+    assert tbl.inspect.all_files().num_rows == 0
+
+    # A snapshot without manifests
+    tbl.append(pa.table({"u": pa.array([], pa.uuid())}))
+    assert tbl.inspect.files().num_rows == 0
+    assert tbl.inspect.all_files().num_rows == 0
+
+
+def test_inspect_entries_and_partitions_with_uuid_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "u", UUIDType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="u"))
+    tbl = catalog.create_table("default.uuid_no_snapshots", schema, partition_spec=spec)
+
+    entries = tbl.inspect.entries()
+    partitions = tbl.inspect.partitions()
+    assert entries.num_rows == 0
+    assert partitions.num_rows == 0
+
+    tbl.append(pa.table({"u": pa.array([uuid.UUID(int=1).bytes], pa.uuid())}))
+    assert entries.schema == tbl.inspect.entries().schema
+    assert partitions.schema == tbl.inspect.partitions().schema
+
+
+def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCatalog) -> None:
+    schema = Schema(
+        NestedField(1, "l", ListType(2, UUIDType(), element_required=False), required=False),
+        NestedField(3, "m", MapType(4, StringType(), 5, UUIDType(), value_required=False), required=False),
+    )
+    tbl = catalog.create_table("default.uuid_list_map", schema)
+    uuids = pa.array([uuid.UUID(int=3).bytes], pa.uuid())
+    lists = pa.LargeListArray.from_arrays([0, 1], uuids)
+    maps = pa.MapArray.from_arrays([0, 1], pa.array(["k"]), uuids)
+    tbl.append(pa.table({"l": lists, "m": maps}))
+
+    for metadata_table in [tbl.inspect.entries(), tbl.inspect.files(), tbl.inspect.all_files()]:
+        readable_metrics_type = metadata_table.schema.field("readable_metrics").type
+        assert readable_metrics_type.field("l.element").type.field("lower_bound").type == pa.uuid()
+        assert readable_metrics_type.field("m.value").type.field("lower_bound").type == pa.uuid()
+        # Bounds are not kept for fields in a list or map
+        readable_metrics = metadata_table.to_pydict()["readable_metrics"][0]
+        assert readable_metrics["l.element"]["lower_bound"] is None
+        assert readable_metrics["m.value"]["upper_bound"] is None
+
+
+def test_inspect_files_and_entries_readable_metrics_of_nested_columns(catalog: InMemoryCatalog) -> None:
+    df = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "location": pa.array(
+                [{"lat": 1.5, "lon": 2.5}, {"lat": 3.5, "lon": 4.5}], pa.struct([("lat", pa.float64()), ("lon", pa.float64())])
+            ),
+            "tags": pa.array([["a", "b"], ["c"]], pa.large_list(pa.large_string())),
+            "props": pa.array([[("k1", 10)], [("k2", 20)]], pa.map_(pa.large_string(), pa.int64())),
+        }
+    )
+    tbl = catalog.create_table("default.nested_readable_metrics", schema=df.schema)
+    tbl.append(df)
+
+    # Like Java, one entry per primitive leaf, keyed by its full name and sorted by name, with
+    # (value_count, null_value_count, nan_value_count, lower_bound, upper_bound). List and map leaves have no bounds.
+    expected = {
+        "id": (2, 0, None, 1, 2),
+        "location.lat": (2, 0, 0, 1.5, 3.5),
+        "location.lon": (2, 0, 0, 2.5, 4.5),
+        "props.key": (2, 0, None, None, None),
+        "props.value": (2, 0, None, None, None),
+        "tags.element": (3, 0, None, None, None),
+    }
+    field_ids = {name: tbl.schema().find_field(name).field_id for name in expected}
+    for metadata_table in [tbl.inspect.entries(), tbl.inspect.files(), tbl.inspect.all_files()]:
+        row = metadata_table.to_pylist()[0]
+        # entries() nests the file columns in data_file
+        column_sizes = dict(row.get("data_file", row)["column_sizes"])
+        readable_metrics = row["readable_metrics"]
+        assert list(readable_metrics) == list(expected)
+        for name, (value_count, null_value_count, nan_value_count, lower_bound, upper_bound) in expected.items():
+            assert readable_metrics[name] == {
+                "column_size": column_sizes[field_ids[name]],
+                "value_count": value_count,
+                "null_value_count": null_value_count,
+                "nan_value_count": nan_value_count,
+                "lower_bound": lower_bound,
+                "upper_bound": upper_bound,
+            }, name
+
+
+def test_from_pylist_casts_uuid_inside_plain_and_fixed_size_lists() -> None:
+    from pyiceberg.table.inspect import _from_pylist
+
+    # PyIceberg schemas only produce large_list, but a hand-built schema with the other list kinds must work too
+    schema = pa.schema([pa.field("l", pa.list_(pa.uuid())), pa.field("f", pa.list_(pa.uuid(), 1))])
+    value = uuid.UUID(int=4)
+    table = _from_pylist([{"l": [value.bytes], "f": [value.bytes]}], schema)
+    assert table.schema == schema
+    assert table.to_pydict() == {"l": [[value]], "f": [[value]]}
+
+
+def test_inspect_partitions_and_files_render_uuid_partition(catalog: InMemoryCatalog, tmp_path: PosixPath) -> None:
+    schema = Schema(NestedField(1, "u", UUIDType(), required=False))
+    spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "u"))
+    tbl = catalog.create_table("default.uuid_partition", schema, partition_spec=spec)
+    value = uuid.UUID(int=2)
+    data_file = f"{tmp_path}/uuid-partition.parquet"
+    pq.write_table(pa.table({"u": pa.array([value.bytes], pa.uuid())}), data_file)
+    tbl.add_files([data_file])
+
+    partitions = tbl.inspect.partitions()
+    assert partitions.schema.field("partition").type.field("u").type == pa.uuid()
+    assert partitions.to_pydict()["partition"] == [{"u": value}]
+    assert tbl.inspect.files().to_pydict()["partition"] == [{"u": value}]
+    assert tbl.inspect.entries().to_pydict()["data_file"][0]["partition"] == {"u": value}
+
+
 def test_inspect_bounds_after_type_promotion(catalog: InMemoryCatalog) -> None:
     # Promotion does not rewrite existing files, so their bounds keep the narrower 4-byte encoding
     # while the current schema type is the 8-byte one.
@@ -249,6 +399,49 @@ def test_inspect_partitions_and_files_after_rename_field(catalog: InMemoryCatalo
 
     entries = tbl.inspect.entries().to_pydict()
     assert sorted(df["partition"]["p_renamed"] for df in entries["data_file"]) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("column", ["country", "population"])  # with the same type as region, and with another one
+def test_inspect_after_reusing_partition_field_name(catalog: InMemoryCatalog, column: str) -> None:
+    data = pa.table({"region": ["south"], "country": ["br"], "population": pa.array([203], pa.int32())})
+    tbl = catalog.create_table("default.reused_partition_field_name", data.schema)
+    with tbl.update_spec() as update:
+        update.add_field("region", IdentityTransform(), "place")
+    tbl.append(data)
+    with tbl.update_spec() as update:
+        update.remove_field("place")
+        update.add_field(column, IdentityTransform(), "place")
+    tbl.append(data)
+
+    expected = [{"place_1000": "south", "place": None}, {"place_1000": None, "place": data[column][0].as_py()}]
+    for partitions in (
+        tbl.inspect.files()["partition"].to_pylist(),
+        tbl.inspect.all_files()["partition"].to_pylist(),
+        tbl.inspect.partitions()["partition"].to_pylist(),
+        [data_file["partition"] for data_file in tbl.inspect.entries()["data_file"].to_pylist()],
+    ):
+        assert sorted(partitions, key=lambda partition: partition["place"] is not None) == expected
+
+
+@pytest.mark.parametrize("field_type, arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
+def test_inspect_partitions_groups_float_partition_values(
+    catalog: InMemoryCatalog, field_type: PrimitiveType, arrow_type: pa.DataType
+) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "f", field_type, required=False),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "f"))
+    tbl = catalog.create_table("default.float_partitions", schema, partition_spec=spec)
+    data = pa.table({"id": pa.array([1, 2, 3, 4], pa.int64()), "f": pa.array([float("nan"), -0.0, 0.0, 1.5], arrow_type)})
+    tbl.append(data)
+    tbl.append(data)
+
+    # Like Java's PartitionsTable: NaN equals NaN, and -0.0 and 0.0 are different partitions
+    partitions = tbl.inspect.partitions().to_pylist()
+    assert len(partitions) == 4
+    counts = {str(row["partition"]["f"]): (row["record_count"], row["file_count"]) for row in partitions}
+    assert counts == {"nan": (2, 2), "-0.0": (2, 2), "0.0": (2, 2), "1.5": (2, 2)}
 
 
 def test_inspect_files_after_v1_partition_field_readd(catalog: InMemoryCatalog) -> None:
@@ -354,6 +547,67 @@ def test_inspect_files_with_snapshot_id_zero_on_table_without_snapshots(catalog:
     assert getattr(tbl.inspect, method)().num_rows == 0
     with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
         getattr(tbl.inspect, method)(snapshot_id=0)
+
+
+def test_inspect_entries_and_partitions_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table(
+        "default.entries_partitions_no_snapshots",
+        Schema(NestedField(1, "x", LongType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x")),
+    )
+
+    entries = tbl.inspect.entries()
+    assert entries.num_rows == 0
+    assert entries.column_names == [
+        "status",
+        "snapshot_id",
+        "sequence_number",
+        "file_sequence_number",
+        "data_file",
+        "readable_metrics",
+    ]
+
+    partitions = tbl.inspect.partitions()
+    assert partitions.num_rows == 0
+    assert partitions.column_names == [
+        "partition",
+        "spec_id",
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
+
+    tbl.append(pa.table({"x": pa.array([1], pa.int64())}))
+    partitions_after_append = tbl.inspect.partitions()
+    assert partitions_after_append.num_rows == 1
+    assert partitions.schema.equals(partitions_after_append.schema)
+
+    unpartitioned_tbl = catalog.create_table(
+        "default.unpartitioned_no_snapshots", Schema(NestedField(1, "x", LongType(), required=False))
+    )
+    unpartitioned_partitions = unpartitioned_tbl.inspect.partitions()
+    assert unpartitioned_partitions.num_rows == 0
+    assert unpartitioned_partitions.column_names == [
+        "record_count",
+        "file_count",
+        "total_data_file_size_in_bytes",
+        "position_delete_record_count",
+        "position_delete_file_count",
+        "equality_delete_record_count",
+        "equality_delete_file_count",
+        "last_updated_at",
+        "last_updated_snapshot_id",
+    ]
+
+    for method in ("entries", "partitions"):
+        with pytest.raises(ValueError, match="Cannot find snapshot with ID 0"):
+            getattr(tbl.inspect, method)(snapshot_id=0)
 
 
 def test_inspect_manifests_by_snapshot_id(catalog: InMemoryCatalog) -> None:
