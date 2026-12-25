@@ -82,6 +82,7 @@ from pyiceberg.table.update import (
     U,
     UpdatesAndRequirements,
     UpdateTableMetadata,
+    _RemoveInvalidSnapshotRefUpdate,
 )
 from pyiceberg.typedef import EMPTY_DICT, KeyDefaultDict, Properties, Record
 from pyiceberg.utils.bin_packing import ListPacker
@@ -1664,6 +1665,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _updates: tuple[TableUpdate, ...]
     _requirements: tuple[TableRequirement, ...]
     _snapshot_ids_to_expire: set[int]
+    _refs_to_remove: dict[str, int]
+    _expire_older_than_ms: int | None
 
     def __init__(self, transaction: Transaction) -> None:
         from pyiceberg.table import TableProperties
@@ -1676,6 +1679,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
+        self._refs_to_remove = {}
+        self._expire_older_than_ms = None
 
     def _commit(self) -> UpdatesAndRequirements:
         """
@@ -1687,9 +1692,30 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             Tuple of updates and requirements to be committed,
             as required by the calling parent apply functions.
         """
-        # Remove any protected snapshot IDs from the set to expire, just in case
+        # Resolved here rather than in older_than() so that snapshots released by
+        # remove_expired_refs() are expirable no matter which order the two were called in.
         protected_ids = self._get_protected_snapshot_ids()
+        if self._expire_older_than_ms is not None:
+            retained_ids = self._get_branch_retained_snapshot_ids(self._expire_older_than_ms)
+            for snapshot in self._transaction.table_metadata.snapshots:
+                if (
+                    snapshot.timestamp_ms < self._expire_older_than_ms
+                    and snapshot.snapshot_id not in protected_ids
+                    and snapshot.snapshot_id not in retained_ids
+                ):
+                    self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
+
+        # Remove any protected snapshot IDs from the set to expire, just in case
         self._snapshot_ids_to_expire -= protected_ids
+        # Each removal asserts the snapshot the ref had when it was judged expired, so a ref that
+        # advanced in the meantime fails the commit instead of being removed.
+        metadata = self._transaction.table_metadata
+        for ref_name, snapshot_id in self._refs_to_remove.items():
+            if metadata.snapshot_by_id(snapshot_id) is None:
+                self._updates += (_RemoveInvalidSnapshotRefUpdate(ref_name=ref_name),)
+            else:
+                self._updates += (RemoveSnapshotRefUpdate(ref_name=ref_name),)
+            self._requirements += (AssertRefSnapshotId(ref=ref_name, snapshot_id=snapshot_id),)
         update = RemoveSnapshotsUpdate(snapshot_ids=self._snapshot_ids_to_expire)
         self._updates += (update,)
         return self._updates, self._requirements
@@ -1699,15 +1725,56 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         Get the IDs of protected snapshots.
 
         These are the HEAD snapshots of all branches and all tagged snapshots.  These ids are to be excluded from expiration.
+        Refs staged for removal by :meth:`remove_expired_refs` do not protect anything.
 
         Returns:
             Set of protected snapshot IDs to exclude from expiration.
         """
         return {
             ref.snapshot_id
-            for ref in self._transaction.table_metadata.refs.values()
-            if ref.snapshot_ref_type in [SnapshotRefType.TAG, SnapshotRefType.BRANCH]
+            for ref_name, ref in self._transaction.table_metadata.refs.items()
+            if ref.snapshot_ref_type in [SnapshotRefType.TAG, SnapshotRefType.BRANCH] and ref_name not in self._refs_to_remove
         }
+
+    def remove_expired_refs(self) -> ExpireSnapshots:
+        """
+        Remove branches and tags whose retention period has elapsed.
+
+        A ref's age is measured from the timestamp of the snapshot it points at, against its own
+        ``max-ref-age-ms`` when set, otherwise the ``history.expire.max-ref-age-ms`` table property.
+        The ``main`` branch never expires. A ref pointing at a snapshot that no longer exists is also
+        removed, since it can no longer be resolved.
+
+        This is step 2 of the snapshot retention policy in the Iceberg spec:
+        https://iceberg.apache.org/spec/#snapshot-retention-policy
+
+        Returns:
+            This for method chaining.
+        """
+        from pyiceberg.table import TableProperties
+
+        metadata = self._transaction.table_metadata
+        default_max_ref_age_ms = property_as_int(
+            metadata.properties,
+            TableProperties.MAX_REF_AGE_MS,
+            TableProperties.MAX_REF_AGE_MS_DEFAULT,
+        )
+        now_ms = datetime_to_millis(datetime.now(UTC))
+
+        for ref_name, ref in metadata.refs.items():
+            if ref_name == MAIN_BRANCH:
+                continue
+
+            snapshot = metadata.snapshot_by_id(ref.snapshot_id)
+            if snapshot is None:
+                self._refs_to_remove[ref_name] = ref.snapshot_id
+                continue
+
+            max_ref_age_ms = ref.max_ref_age_ms if ref.max_ref_age_ms is not None else default_max_ref_age_ms
+            if max_ref_age_ms is not None and now_ms - snapshot.timestamp_ms > max_ref_age_ms:
+                self._refs_to_remove[ref_name] = ref.snapshot_id
+
+        return self
 
     def by_id(self, snapshot_id: int) -> ExpireSnapshots:
         """
@@ -1763,22 +1830,17 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         Returns:
             This for method chaining.
         """
-        protected_ids = self._get_protected_snapshot_ids()
         if dt.tzinfo is None:
             dt = dt.astimezone()
         expire_from = datetime_to_millis(dt)
-        retained_ids = self._get_branch_retained_snapshot_ids(expire_from)
-        for snapshot in self._transaction.table_metadata.snapshots:
-            if (
-                snapshot.timestamp_ms < expire_from
-                and snapshot.snapshot_id not in protected_ids
-                and snapshot.snapshot_id not in retained_ids
-            ):
-                self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
+        if self._expire_older_than_ms is None or expire_from > self._expire_older_than_ms:
+            self._expire_older_than_ms = expire_from
         return self
 
     def _get_branch_retained_snapshot_ids(self, expire_older_than_ms: int) -> set[int]:
         """Get the IDs of the snapshots that the retention policies of the branches keep.
+
+        Branches staged for removal by :meth:`remove_expired_refs` keep nothing.
 
         Args:
             expire_older_than_ms (int): The cutoff for a branch without its own max-snapshot-age-ms.
@@ -1794,8 +1856,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         )
         now_ms = datetime_to_millis(datetime.now(UTC))
         retained_ids: set[int] = set()
-        for ref in metadata.refs.values():
-            if ref.snapshot_ref_type != SnapshotRefType.BRANCH:
+        for ref_name, ref in metadata.refs.items():
+            if ref.snapshot_ref_type != SnapshotRefType.BRANCH or ref_name in self._refs_to_remove:
                 continue
             older_than_ms = now_ms - ref.max_snapshot_age_ms if ref.max_snapshot_age_ms is not None else expire_older_than_ms
             min_snapshots_to_keep = (

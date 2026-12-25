@@ -159,6 +159,13 @@ class RemoveSnapshotRefUpdate(IcebergBaseModel):
     ref_name: str = Field(alias="ref-name")
 
 
+class _RemoveInvalidSnapshotRefUpdate(RemoveSnapshotRefUpdate):
+    """Remove a ref whose snapshot no longer exists, which RemoveSnapshotRefUpdate rejects.
+
+    Snapshot expiration removes such refs, as Java's RemoveSnapshots does. It is committed as a plain remove-snapshot-ref.
+    """
+
+
 class SetLocationUpdate(IcebergBaseModel):
     action: Literal["set-location"] = Field(default="set-location")
     location: str
@@ -655,7 +662,7 @@ def _(update: RemoveSnapshotRefUpdate, base_metadata: TableMetadata, context: _T
         return base_metadata
 
     existing_ref = base_metadata.refs[update.ref_name]
-    if base_metadata.snapshot_by_id(existing_ref.snapshot_id) is None:
+    if base_metadata.snapshot_by_id(existing_ref.snapshot_id) is None and not isinstance(update, _RemoveInvalidSnapshotRefUpdate):
         raise ValueError(f"Cannot remove {update.ref_name} ref with unknown snapshot {existing_ref.snapshot_id}")
 
     current_snapshot_id = None if update.ref_name == MAIN_BRANCH else base_metadata.current_snapshot_id
