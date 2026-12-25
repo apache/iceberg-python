@@ -490,7 +490,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             raise GenericDynamoDbError(_exception_message(e)) from e
 
         if not table_identifiers:
-            # The query returns no items for both an empty and a missing namespace
+            # GSI queries are eventually consistent, so check the namespace with a consistent read
             self._ensure_namespace_exists(database_name=database_name)
 
         return table_identifiers
