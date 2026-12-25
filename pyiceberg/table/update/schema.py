@@ -1094,9 +1094,11 @@ class _UnionByNameVisitor(SchemaWithPartnerVisitor[int, bool]):
 class PartnerIdByNameAccessor(PartnerAccessor[int]):
     partner_schema: Schema
     case_sensitive: bool
+    _partner_struct: StructType
 
     def __init__(self, partner_schema: Schema, case_sensitive: bool) -> None:
         self.partner_schema = partner_schema
+        self._partner_struct = partner_schema.as_struct()
         self.case_sensitive = case_sensitive
 
     def schema_partner(self, partner: int | None) -> int | None:
@@ -1105,7 +1107,7 @@ class PartnerIdByNameAccessor(PartnerAccessor[int]):
     def field_partner(self, partner_field_id: int | None, field_id: int, field_name: str) -> int | None:
         if partner_field_id is not None:
             if partner_field_id == -1:
-                struct = self.partner_schema.as_struct()
+                struct = self._partner_struct
             else:
                 struct = self.partner_schema.find_field(partner_field_id).field_type
                 if not isinstance(struct, StructType):
