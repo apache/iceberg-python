@@ -1275,7 +1275,7 @@ def strict_data_file_1() -> DataFile:
             13: 50,
             14: 50,
         },
-        null_value_counts={4: 50, 5: 10, 6: 0, 11: 50, 12: 0, 13: 1},
+        null_value_counts={4: 50, 5: 10, 6: 0, 7: 0, 11: 50, 12: 0, 13: 1},
         nan_value_counts={
             8: 50,
             9: 10,
@@ -1495,6 +1495,92 @@ def test_strict_comparison_without_nan_count(field_type: PrimitiveType, predicat
 
     should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file)
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain NaN"
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        LessThan("x", 5),
+        LessThanOrEqual("x", 1),
+        GreaterThan("x", 0),
+        GreaterThanOrEqual("x", 1),
+        EqualTo("x", 1),
+        In("x", {1, 5}),
+    ],
+)
+def test_strict_comparison_without_null_count(predicate: BooleanExpression) -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts=None,
+        nan_value_counts=None,
+        lower_bounds={1: to_bytes(IntegerType(), 1)},
+        upper_bounds={1: to_bytes(IntegerType(), 1)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain nulls"
+
+    data_file_no_nulls = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 0},
+        nan_value_counts=None,
+        lower_bounds={1: to_bytes(IntegerType(), 1)},
+        upper_bounds={1: to_bytes(IntegerType(), 1)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file_no_nulls)
+    assert should_read == ROWS_MUST_MATCH, "Should match: the null count is explicitly zero"
+
+    required_schema = Schema(NestedField(1, "x", IntegerType(), required=True))
+    should_read = _StrictMetricsEvaluator(required_schema, predicate).eval(data_file)
+    assert should_read == ROWS_MUST_MATCH, "Should match: a required column cannot contain nulls"
+
+    # A recorded null count wins over required, for example after a column
+    # evolved from optional to required.
+    data_file_recorded_nulls = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2},
+        null_value_counts={1: 1},
+        nan_value_counts=None,
+        lower_bounds={1: to_bytes(IntegerType(), 1)},
+        upper_bounds={1: to_bytes(IntegerType(), 1)},
+    )
+    should_read = _StrictMetricsEvaluator(required_schema, predicate).eval(data_file_recorded_nulls)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: recorded nulls in a now-required column"
+
+
+def test_strict_required_child_of_optional_struct_with_recorded_nulls() -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "x", IntegerType(), required=True)), required=False))
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={2: 2},
+        null_value_counts={2: 1},
+        nan_value_counts=None,
+        lower_bounds={2: to_bytes(IntegerType(), 1)},
+        upper_bounds={2: to_bytes(IntegerType(), 1)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, LessThan("s.x", 5)).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: recorded nulls in a required struct child"
 
 
 def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
