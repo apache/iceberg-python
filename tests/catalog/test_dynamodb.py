@@ -214,9 +214,12 @@ def test_create_duplicated_table(
         "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
     )
     test_catalog.create_namespace(namespace=database_name)
-    test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         test_catalog.create_table(identifier, table_schema_nested)
+
+    metadata_files = boto3.client("s3").list_objects_v2(Bucket=BUCKET_NAME)["Contents"]
+    assert [f"s3://{BUCKET_NAME}/{file['Key']}" for file in metadata_files] == [table.metadata_location]
 
 
 @mock_aws

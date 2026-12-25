@@ -660,6 +660,7 @@ class GlueCatalog(MetastoreCatalog):
                 properties=properties,
             )
 
+        self._check_table_does_not_exist(identifier)
         staged_table = self._create_staged_table(
             identifier=identifier,
             schema=schema,

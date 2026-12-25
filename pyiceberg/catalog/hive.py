@@ -84,7 +84,6 @@ from pyiceberg.schema import Schema, SchemaVisitor, visit
 from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
-    CreateTableTransaction,
     StagedTable,
     Table,
     TableProperties,
@@ -487,17 +486,9 @@ class HiveCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exists: {table_name}") from e
 
     @override
-    def create_table_transaction(
-        self,
-        identifier: str | Identifier,
-        schema: Union[Schema, "pa.Schema"],
-        location: str | None = None,
-        partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
-        sort_order: SortOrder = UNSORTED_SORT_ORDER,
-        properties: Properties = EMPTY_DICT,
-    ) -> CreateTableTransaction:
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
         # Check the metastore for any table with this name: table_exists() is False for a
-        # non-Iceberg table, which would otherwise only fail at commit, after the data files are written.
+        # non-Iceberg table, which would otherwise only fail at commit, after the files are written.
         database_name, table_name = self.identifier_to_database_and_table(identifier)
         with self._client as open_client:
             try:
@@ -506,9 +497,6 @@ class HiveCatalog(MetastoreCatalog):
                 pass
             else:
                 raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def create_table(
@@ -537,6 +525,7 @@ class HiveCatalog(MetastoreCatalog):
             AlreadyExistsError: If a table with the name already exists.
             ValueError: If the identifier is invalid.
         """
+        self._check_table_does_not_exist(identifier)
         properties = {**DEFAULT_PROPERTIES, **properties}
         staged_table = self._create_staged_table(
             identifier=identifier,
