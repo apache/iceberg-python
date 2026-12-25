@@ -55,6 +55,7 @@ from pyiceberg.table import (
     Table,
     TableIdentifier,
     TableProperties,
+    Transaction,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -1566,6 +1567,69 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
         update2.update_column(("metadata", "value"), required=True)._apply()
 
 
+def test_rename_doc_default_on_list_element_and_map_value_fail(table_v2: Table) -> None:
+    """A list element and a map value have no name, doc, or default, so those changes raise instead of dropping."""
+    schema = Schema(
+        NestedField(1, "lst", ListType(2, IntegerType(), element_required=False), required=False),
+        NestedField(3, "mp", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=False),
+        NestedField(
+            6,
+            "pts",
+            ListType(7, StructType(NestedField(8, "x", IntegerType(), required=False)), element_required=False),
+            required=False,
+        ),
+    )
+
+    def update(**kwargs: Any) -> UpdateSchema:
+        return UpdateSchema(transaction=table_v2.transaction(), schema=schema, **kwargs)
+
+    for path, kind in [("lst.element", "list element"), ("mp.value", "map value")]:
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update().rename_column(path, "renamed")
+        with pytest.raises(ValueError, match=f"Cannot set doc for a {kind}"):
+            update().update_column(path, doc="a doc")
+        with pytest.raises(ValueError, match=f"Cannot set a default value for a {kind}"):
+            update().set_default_value(path, 5)
+        # allow_incompatible_changes does not bypass these, same as map keys
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update(allow_incompatible_changes=True).rename_column(path, "renamed")
+
+    # A doc combined with a type change raises before anything is staged
+    combined = update()
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        combined.update_column("lst.element", field_type=LongType(), doc="a doc")
+    assert combined._apply() == schema
+
+    # Type and required changes on element and value still apply
+    promoted = update().update_column("lst.element", field_type=LongType())._apply()
+    assert promoted.find_field("lst").field_type == ListType(2, LongType(), element_required=False)
+    required = update(allow_incompatible_changes=True).update_column(("mp", "value"), required=True)._apply()
+    assert required.find_field("mp").field_type == MapType(4, StringType(), 5, IntegerType(), value_required=True)
+
+    # No-ops stay allowed
+    assert update().rename_column("lst.element", "element")._apply() == schema
+    assert update().set_default_value("mp.value", None)._apply() == schema
+
+    # A struct field inside an element keeps its name, doc, and default
+    renamed = update().rename_column("pts.element.x", "z")._apply()
+    assert renamed.find_field("pts.element.z").field_id == 8
+    documented = update().update_column("pts.element.x", doc="the x")._apply()
+    assert documented.find_field("pts.element.x").doc == "the x"
+    defaulted = update().set_default_value("pts.element.x", 5)._apply()
+    assert defaulted.find_field("pts.element.x").write_default == 5
+
+    # Case-insensitive paths raise too, and so does the apply-time backstop
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False).update_column(
+            "LST.ELEMENT", doc="a doc"
+        )
+    for path, field_id, kind in [("lst.element", 2, "list element"), ("mp.value", 5, "map value")]:
+        staged = update().update_column(path, field_type=LongType())
+        staged._updates[field_id] = NestedField(field_id, "zz", LongType(), required=False)
+        with pytest.raises(ValueError, match=f"Cannot update name, doc, or default of a {kind}"):
+            staged._apply()
+
+
 def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
     """The requirement check compares against the pending update, not the original column."""
     update = UpdateSchema(transaction=table_v2.transaction(), allow_incompatible_changes=True)
@@ -1842,6 +1906,21 @@ def test_update_nested_list_in_struct_required(table_v2: Table) -> None:
     assert nested_list.element_required is True
 
 
+def test_commit_to_table_with_unknown_transforms(example_table_metadata_v2: dict[str, Any]) -> None:
+    """Like Java, a transform this version does not know does not block commits and is written back unchanged."""
+    metadata = json.loads(json.dumps(example_table_metadata_v2))
+    metadata["partition-specs"][0]["fields"][0]["transform"] = "zorder[3]"
+    metadata["sort-orders"][0]["fields"][1]["transform"] = "zorder[3]"
+    base_metadata = TableMetadataUtil.parse_obj(metadata)
+
+    new_metadata = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"k": "v"}),))
+
+    assert new_metadata.properties["k"] == "v"
+    written = json.loads(new_metadata.model_dump_json())
+    assert written["partition-specs"][0]["fields"][0]["transform"] == "zorder[3]"
+    assert written["sort-orders"][0]["fields"][1]["transform"] == "zorder[3]"
+
+
 def test_apply_set_properties_update(table_v2: Table) -> None:
     base_metadata = table_v2.metadata
 
@@ -1864,6 +1943,52 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
         "test_c": "test_c",
     }
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_set_properties_format_version_upgrades(table_v1: Table) -> None:
+    transaction = table_v1.transaction()
+    transaction.set_properties({"format-version": "2", "owner": "test"})
+
+    assert transaction.table_metadata.format_version == 2
+    assert transaction.table_metadata.properties["owner"] == "test"
+    assert "format-version" not in transaction.table_metadata.properties
+
+
+def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    transaction.set_properties({"format-version": "2"})
+
+    assert transaction.table_metadata == table_v2.metadata
+    assert transaction._updates == ()
+
+
+@pytest.mark.parametrize("format_version", ["2.0", "two"])
+def test_set_properties_rejects_non_integer_format_version(table_v1: Table, format_version: str) -> None:
+    with pytest.raises(ValueError, match="Could not parse table property format-version to an integer"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+@pytest.mark.parametrize("format_version", ["", None])
+def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None) -> None:
+    with pytest.raises(ValueError, match="Invalid table property format-version"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+def test_set_properties_format_version_commits_once(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", table_schema_simple, properties={"format-version": "1"})
+
+    Transaction(table, autocommit=True).set_properties({"format-version": "2", "owner": "test"})
+
+    table = catalog.load_table("ns.t")
+    assert table.format_version == 2
+    assert table.properties["owner"] == "test"
+    assert len(table.metadata.metadata_log) == 1
+
+
+def test_set_properties_rejects_format_version_downgrade(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Cannot downgrade v2 table to v1"):
+        table_v2.transaction().set_properties({"format-version": "1"})
 
 
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:
@@ -2377,6 +2502,53 @@ def test_update_metadata_re_adding_existing_partition_spec_is_not_checked_again(
         AddSchemaUpdate(schema_=schema_without_x),
         SetCurrentSchemaUpdate(schema_id=-1),
         AddPartitionSpecUpdate(spec=existing_spec),
+    )
+
+    assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
+
+
+def test_update_metadata_checks_partition_names_against_current_schema(table_v2: Table) -> None:
+    # Each case adds a column and a partition field of the same name that is not sourced from that column
+    cases = [
+        (
+            PartitionField(source_id=1, field_id=1001, transform=BucketTransform(4), name="x_bucket"),
+            "Cannot create partition with a name that exists in schema: x_bucket",
+        ),
+        (
+            PartitionField(source_id=1, field_id=1001, transform=IdentityTransform(), name="x_copy"),
+            "Cannot create identity partition sourced from different field in schema: x_copy",
+        ),
+    ]
+    for field, error in cases:
+        schema = Schema(
+            *table_v2.metadata.schema().fields,
+            NestedField(field_id=4, name=field.name, field_type=LongType(), required=False),
+            schema_id=2,
+        )
+        spec = PartitionSpec(field, spec_id=1)
+        schema_updates = (AddSchemaUpdate(schema_=schema), SetCurrentSchemaUpdate(schema_id=-1))
+        spec_updates = (AddPartitionSpecUpdate(spec=spec), SetDefaultSpecUpdate(spec_id=-1))
+
+        # Either change is refused on top of the other, as when a stale handle commits it after another writer
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(update_table_metadata(table_v2.metadata, schema_updates), spec_updates)
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(update_table_metadata(table_v2.metadata, spec_updates), schema_updates)
+
+
+def test_update_metadata_set_current_schema_allows_partition_name_of_dropped_source(table_v2: Table) -> None:
+    # Spec 0 is identity(x); x is dropped and a new column takes its name, which leaves spec 0 as a historical spec
+    schema = Schema(
+        NestedField(field_id=2, name="y", field_type=LongType(), required=True),
+        NestedField(field_id=3, name="z", field_type=LongType(), required=True),
+        NestedField(field_id=4, name="x", field_type=LongType(), required=False),
+        schema_id=2,
+    )
+    updates = (
+        AddPartitionSpecUpdate(spec=PartitionSpec(spec_id=1)),
+        SetDefaultSpecUpdate(spec_id=-1),
+        AddSchemaUpdate(schema_=schema),
+        SetCurrentSchemaUpdate(schema_id=-1),
     )
 
     assert update_table_metadata(table_v2.metadata, updates).current_schema_id == 2
@@ -3982,6 +4154,10 @@ def test_manifest_compression_codec(catalog: Catalog) -> None:
             ({TableProperties.MANIFEST_COMPRESSION: "zstd"}, "zstandard"),
             ({TableProperties.MANIFEST_COMPRESSION: "zstd", TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "zstandard"),
             ({TableProperties.WRITE_AVRO_COMPRESSION: "null"}, "null"),
+            # Like Java, Iceberg codec names are matched case-insensitively and include uncompressed
+            ({TableProperties.MANIFEST_COMPRESSION: "uncompressed"}, "null"),
+            ({TableProperties.MANIFEST_COMPRESSION: "ZSTD"}, "zstandard"),
+            ({TableProperties.WRITE_AVRO_COMPRESSION: "UNCOMPRESSED"}, "null"),
         ]
     ):
         table = catalog.create_table(f"default.manifest_compression_{i}", schema=schema, properties=properties)

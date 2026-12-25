@@ -388,6 +388,11 @@ def test_schema_index_by_name_visitor(table_schema_nested: Schema) -> None:
     }
 
 
+def test_index_by_name_rejects_non_struct_type() -> None:
+    with pytest.raises(AttributeError, match="ListType object has no attribute 'fields'"):
+        index_by_name(ListType(element_id=1, element_type=StringType(), element_required=True))
+
+
 def test_schema_find_column_name(table_schema_nested: Schema) -> None:
     """Test finding a column name using its field ID"""
     assert table_schema_nested.find_column_name(1) == "foo"
@@ -1295,7 +1300,7 @@ def test_unknown_type_promotion_to_non_primitive_raises_resolve_error() -> None:
     assert "Cannot promote unknown to struct<1: field: optional string>" in str(exc_info.value)
 
 
-@pytest.fixture()
+@pytest.fixture
 def primitive_fields() -> list[NestedField]:
     return [
         NestedField(field_id=1, name=str(primitive_type), field_type=primitive_type, required=False)
@@ -1338,6 +1343,34 @@ def test_add_top_level_map_of_primitives(primitive_fields: NestedField, table_v2
         )
         applied = UpdateSchema(transaction=Transaction(table_v2), schema=Schema()).union_by_name(new_schema)._apply()
         assert applied.as_struct() == new_schema.as_struct()
+
+
+def test_union_by_name_updates_write_default(table_v3: Table) -> None:
+    current = Schema(NestedField(1, "aCol", IntegerType(), required=True, initial_default=34, write_default=34))
+    new_schema = Schema(NestedField(1, "aCol", IntegerType(), required=True, initial_default=99, write_default=35))
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current).union_by_name(new_schema)._apply()
+
+    assert applied.find_field("aCol").write_default == 35
+    assert applied.find_field("aCol").initial_default == 34
+
+
+@pytest.mark.parametrize("field_type", [TimestampNanoType(), TimestamptzNanoType()])
+@pytest.mark.parametrize("current_default, new_default", [(0, 2), (2, 1700000000000000000)])
+def test_union_by_name_updates_nano_timestamp_write_default(
+    table_v3: Table, field_type: PrimitiveType, current_default: int, new_default: int
+) -> None:
+    current = Schema(
+        NestedField(1, "aCol", field_type, required=True, initial_default=current_default, write_default=current_default)
+    )
+    new_schema = Schema(
+        NestedField(1, "aCol", field_type, required=True, initial_default=current_default, write_default=new_default)
+    )
+
+    applied = UpdateSchema(transaction=Transaction(table_v3), schema=current).union_by_name(new_schema)._apply()
+
+    assert applied.find_field("aCol").write_default == new_default
+    assert applied.find_field("aCol").initial_default == current_default
 
 
 def test_add_top_struct_of_primitives(primitive_fields: NestedField, table_v2: Table) -> None:

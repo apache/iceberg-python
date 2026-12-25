@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pyiceberg.table import Table
+    from pyiceberg.types import NestedField
 
 ALWAYS_TRUE = AlwaysTrue()
 
@@ -130,6 +131,16 @@ class InspectTable:
         """Index the snapshots by ID."""
         return {snapshot.snapshot_id: snapshot for snapshot in self.tbl.metadata.snapshots}
 
+    def _readable_metrics_columns(self) -> list[tuple[str, NestedField]]:
+        """Return the full name and field of each primitive column, sorted by name.
+
+        Metrics are kept per primitive field, so ``readable_metrics`` has one entry for each of these columns, like
+        Java's ``MetricsUtil.readableMetricsSchema``.
+        """
+        schema = self.tbl.metadata.schema()
+        columns = [(name, schema.find_field(name)) for name in sorted(schema.column_names)]
+        return [(name, field) for name, field in columns if field.field_type.is_primitive]
+
     def snapshots(self) -> pa.Table:
         """Return all snapshots of the table as a PyArrow Table.
 
@@ -198,7 +209,7 @@ class InspectTable:
 
         from pyiceberg.io.pyarrow import _to_arrow_value, schema_to_pyarrow
 
-        schema = self.tbl.metadata.schema()
+        readable_metrics_columns = self._readable_metrics_columns()
 
         readable_metrics_struct: list[pa.Field] = []
 
@@ -216,8 +227,7 @@ class InspectTable:
             )
 
         readable_metrics_struct.extend(
-            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
-            for field in self.tbl.metadata.schema().fields
+            pa.field(name, _readable_metrics_struct(field.field_type), nullable=False) for name, field in readable_metrics_columns
         )
 
         partition_record = self.tbl.metadata.specs_struct()
@@ -259,7 +269,7 @@ class InspectTable:
         )
 
         if snapshot_id is None and self.tbl.metadata.current_snapshot() is None:
-            return entries_schema.empty_table()
+            return _from_pylist([], entries_schema)
 
         entries = []
         snapshot = self._get_snapshot(snapshot_id)
@@ -272,7 +282,7 @@ class InspectTable:
                 lower_bounds = entry.data_file.lower_bounds or {}
                 upper_bounds = entry.data_file.upper_bounds or {}
                 readable_metrics = {
-                    schema.find_column_name(field.field_id): {
+                    name: {
                         "column_size": column_sizes.get(field.field_id),
                         "value_count": value_counts.get(field.field_id),
                         "null_value_count": null_value_counts.get(field.field_id),
@@ -281,7 +291,7 @@ class InspectTable:
                         "lower_bound": _readable_bound(field.field_type, lower_bounds.get(field.field_id)),
                         "upper_bound": _readable_bound(field.field_type, upper_bounds.get(field.field_id)),
                     }
-                    for field in self.tbl.metadata.schema().fields
+                    for name, field in readable_metrics_columns
                 }
 
                 partition = entry.data_file.partition
@@ -434,7 +444,7 @@ class InspectTable:
             table_schema = pa.unify_schemas([partitions_schema, table_schema])
 
         if snapshot is None:
-            return table_schema.empty_table()
+            return _from_pylist([], table_schema)
 
         scan = DataScan(
             table_metadata=self.tbl.metadata,
@@ -793,7 +803,7 @@ class InspectTable:
         from pyiceberg.io.pyarrow import _to_arrow_value
 
         files: list[dict[str, Any]] = []
-        schema = self.tbl.metadata.schema()
+        readable_metrics_columns = self._readable_metrics_columns()
         id_to_name = {field.field_id: field.name for field in self.tbl.metadata.specs_struct().fields}
         io = self.tbl.io
 
@@ -808,7 +818,7 @@ class InspectTable:
             lower_bounds = data_file.lower_bounds or {}
             upper_bounds = data_file.upper_bounds or {}
             readable_metrics = {
-                schema.find_column_name(field.field_id): {
+                name: {
                     "column_size": column_sizes.get(field.field_id),
                     "value_count": value_counts.get(field.field_id),
                     "null_value_count": null_value_counts.get(field.field_id),
@@ -816,7 +826,7 @@ class InspectTable:
                     "lower_bound": _readable_bound(field.field_type, lower_bounds.get(field.field_id)),
                     "upper_bound": _readable_bound(field.field_type, upper_bounds.get(field.field_id)),
                 }
-                for field in self.tbl.metadata.schema().fields
+                for name, field in readable_metrics_columns
             }
             partition = data_file.partition
             # specs_struct guarantees all partition field IDs across specs are mapped to their latest names
@@ -886,8 +896,8 @@ class InspectTable:
         pa_record_struct = schema_to_pyarrow(partition_record)
 
         readable_metrics_struct.extend(
-            pa.field(field.name, _readable_metrics_struct(field.field_type), nullable=False)
-            for field in self.tbl.metadata.schema().fields
+            pa.field(name, _readable_metrics_struct(field.field_type), nullable=False)
+            for name, field in self._readable_metrics_columns()
         )
 
         return pa.schema(

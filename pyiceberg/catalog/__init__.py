@@ -23,7 +23,7 @@ import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from types import TracebackType
@@ -37,6 +37,7 @@ from typing_extensions import override
 
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
     NotInstalledError,
@@ -93,6 +94,8 @@ MANIFEST = "manifest"
 MANIFEST_LIST = "manifest list"
 PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
+STATISTICS = "statistics"
+PARTITION_STATISTICS = "partition statistics"
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -354,14 +357,14 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
+def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -> None:
     """Delete data files linked to given manifests.
 
     Log warnings if failing to delete any file.
 
     Args:
         io: The FileIO used to delete the object.
-        manifests_to_delete: A list of manifest contains paths of data files to be deleted.
+        manifests_to_delete: The manifests that contain the paths of data files to be deleted.
     """
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
@@ -1024,7 +1027,15 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
-        if self.table_exists(identifier):
+        try:
+            self.load_table(identifier)
+        except NoSuchIcebergTableError:
+            # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
+            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
+        except NoSuchTableError:
+            pass
+        else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
         return CreateTableTransaction(
             self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
@@ -1062,9 +1073,9 @@ class MetastoreCatalog(Catalog, ABC):
         io = load_file_io(self.properties, table.metadata_location)
         metadata = table.metadata
         manifest_lists_to_delete = set()
-        manifests_to_delete: list[ManifestFile] = []
+        manifests_to_delete: set[ManifestFile] = set()
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            manifests_to_delete.update(snapshot.manifests(io, encryption_manager))
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}
@@ -1076,6 +1087,8 @@ class MetastoreCatalog(Catalog, ABC):
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.statistics}, STATISTICS)
+        delete_files(io, {statistics.statistics_path for statistics in metadata.partition_statistics}, PARTITION_STATISTICS)
         delete_files(io, {table.metadata_location}, METADATA)
 
     @override

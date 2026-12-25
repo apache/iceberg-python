@@ -30,7 +30,7 @@ from math import isfinite, isinf, isnan
 from typing import Any, Generic, cast
 from uuid import UUID
 
-from pydantic import Field, model_serializer
+from pydantic import Field, SerializationInfo, model_serializer
 
 from pyiceberg.typedef import IcebergRootModel, L
 from pyiceberg.types import (
@@ -407,12 +407,23 @@ def _float_to_decimal(value: float, type_var: DecimalType) -> Decimal:
         return shortest.quantize(Decimal((0, (1,), -type_var.scale)), rounding=ROUND_HALF_UP)
 
 
+def _serialize_float(value: float, info: SerializationInfo) -> float | str:
+    # JSON has no infinity, so write it as a string like Java does
+    if info.mode == "json" and isinf(value):
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
 class FloatLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         if isinstance(value, float):
             # Narrow to float32 like Java, so the value matches float32 bounds and partition values
             value = struct.unpack("<f", struct.pack("<f", value))[0]
         super().__init__(value, float)
+
+    @model_serializer
+    def ser_model(self, info: SerializationInfo) -> float | str:
+        return _serialize_float(self.root, info)
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
@@ -458,6 +469,10 @@ class FloatLiteral(Literal[float]):
 class DoubleLiteral(Literal[float]):
     def __init__(self, value: float) -> None:
         super().__init__(value, float)
+
+    @model_serializer
+    def ser_model(self, info: SerializationInfo) -> float | str:
+        return _serialize_float(self.root, info)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:  # type: ignore
@@ -818,6 +833,9 @@ class StringLiteral(Literal[str]):
     def _(self, type_var: FloatType) -> Literal[float]:
         try:
             number = float(self.value)
+            # An explicit infinity is a float value, unlike a number too large for a float such as 1e400
+            if isinf(number) and self.value.strip().lstrip("+-").lower() in ("inf", "infinity"):
+                return FloatLiteral(number)
             if FloatType.max < number:
                 return FloatAboveMax()
             if FloatType.min > number:

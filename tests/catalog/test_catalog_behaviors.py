@@ -27,6 +27,7 @@ from collections.abc import Callable, Generator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -50,11 +51,13 @@ from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
+from pyiceberg.manifest import ManifestFile
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties
 from pyiceberg.table.snapshots import Operation
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.statistics import StatisticsFile
 from pyiceberg.table.update import AddSchemaUpdate, SetCurrentSchemaUpdate
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, Record
@@ -690,6 +693,58 @@ def test_purge_table_respects_gc_enabled(
     assert not table.io.new_input(metadata_location).exists()
 
 
+def test_purge_table_deletes_statistics_files(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    snapshot_id = table.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    statistics_path = f"{table.location()}/metadata/{snapshot_id}.stats"
+    partition_statistics_path = f"{table.location()}/metadata/partition-stats-{snapshot_id}.parquet"
+    for path in (statistics_path, partition_statistics_path):
+        with table.io.new_output(path).create() as output_stream:
+            output_stream.write(b"statistics")
+    table.update_statistics().set_statistics(
+        StatisticsFile(
+            snapshot_id=snapshot_id,
+            statistics_path=statistics_path,
+            file_size_in_bytes=10,
+            file_footer_size_in_bytes=0,
+            blob_metadata=[],
+        )
+    ).commit()
+    table.update_partition_statistics().set_partition_statistics(snapshot_id, partition_statistics_path, 10).commit()
+
+    catalog.purge_table(test_table_identifier)
+
+    assert not table.io.new_input(statistics_path).exists()
+    assert not table.io.new_input(partition_statistics_path).exists()
+
+
+def test_purge_table_reads_shared_manifests_once(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    for _ in range(3):
+        table.append(
+            pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple))
+        )
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert len(data_file_paths) == 3
+    # Every append keeps the manifests of the earlier snapshots
+    assert [len(snapshot.manifests(table.io)) for snapshot in table.metadata.snapshots] == [1, 2, 3]
+
+    read_manifest = ManifestFile.fetch_manifest_entry
+    with mock.patch.object(ManifestFile, "fetch_manifest_entry", autospec=True, side_effect=read_manifest) as mock_read:
+        catalog.purge_table(test_table_identifier)
+
+    assert mock_read.call_count == 3
+    assert not any(table.io.new_input(path).exists() for path in data_file_paths)
+
+
 def test_purge_encrypted_table_without_kms_client(
     catalog: Catalog, test_table_identifier: Identifier, example_table_metadata_v3_encrypted: dict[str, Any], tmp_path: Path
 ) -> None:
@@ -822,6 +877,42 @@ def test_concurrent_commit_table(catalog: Catalog, table_schema_nested: Schema, 
         table_b.update_schema() as update,
     ):
         update.add_column(path="c", field_type=IntegerType())
+
+
+def test_stale_update_spec_rejects_name_of_concurrently_added_column(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    stale_table = catalog.create_table(test_table_identifier, table_schema_simple)
+
+    with catalog.load_table(test_table_identifier).update_schema() as update:
+        update.add_column(path="bar_bucket", field_type=LongType())
+
+    with (
+        pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"),
+        stale_table.update_spec() as update,
+    ):
+        update.add_field("bar", BucketTransform(4), "bar_bucket")
+
+    assert catalog.load_table(test_table_identifier).spec() == UNPARTITIONED_PARTITION_SPEC
+
+
+def test_stale_update_schema_rejects_name_of_concurrently_added_partition_field(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    stale_table = catalog.create_table(test_table_identifier, table_schema_simple)
+
+    with catalog.load_table(test_table_identifier).update_spec() as update:
+        update.add_field("bar", BucketTransform(4), "bar_bucket")
+
+    with (
+        pytest.raises(ValueError, match="Cannot create partition with a name that exists in schema: bar_bucket"),
+        stale_table.update_schema() as update,
+    ):
+        update.add_column(path="bar_bucket", field_type=LongType())
+
+    assert catalog.load_table(test_table_identifier).schema() == table_schema_simple
 
 
 def test_delete_metadata_multiple(catalog: Catalog, table_schema_nested: Schema, random_table_identifier: Identifier) -> None:
@@ -1686,7 +1777,7 @@ def test_create_namespace_with_null_properties(catalog: Catalog, test_namespace:
         catalog.create_namespace(namespace=test_namespace, properties={"key": None})
 
 
-@pytest.mark.parametrize("empty_namespace", ["", (), (""), ("", ""), " ", (" ")])
+@pytest.mark.parametrize("empty_namespace", ["", (), ("",), ("", ""), " ", (" ",)])
 def test_create_namespace_with_empty_identifier(catalog: Catalog, empty_namespace: Any) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.create_namespace(empty_namespace)

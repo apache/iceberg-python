@@ -1162,6 +1162,21 @@ readable_metrics: [
 
 To show only data files or delete files in the current snapshot, use `table.inspect.data_files()` and `table.inspect.delete_files()` respectively.
 
+#### Nested column metrics
+
+`readable_metrics` has one entry per primitive field. Nested fields use full paths such as `location.lat` for a struct field and `tags.element` for a list element.
+
+For a table with a `location.lat` field and at least one data file, read the bounds for that field in the first data file:
+
+```python
+files = table.inspect.data_files()
+metrics = files["readable_metrics"][0].as_py()
+latitude = metrics["location.lat"]
+print(latitude["lower_bound"], latitude["upper_bound"])
+```
+
+A bound is `None` when the file has no recorded value for it.
+
 ## Add Files
 
 Expert Iceberg users may choose to commit existing parquet files to the Iceberg table as data files, without rewriting them.
@@ -1786,6 +1801,13 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+`older_than` keeps the snapshots that the retention policy of each branch keeps:
+
+- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
+- its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_max_snapshot_age_ms()`.
+
+`by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
+
 #### Real-world Example
 
 ```python
@@ -1907,7 +1929,7 @@ With the REST catalog, pass `referenced_by` when loading a table or view through
 table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
 ```
 
-Refreshing the returned table does not resend `referenced_by`; load it again instead.
+Calling `table.refresh()` resends the same `referenced_by` chain.
 
 ## Check if a view exists
 

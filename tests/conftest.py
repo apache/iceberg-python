@@ -2381,7 +2381,7 @@ def moto_endpoint_url(moto_server: "ThreadedMotoServer") -> str:
     return f"http://{host}:{port}"
 
 
-@pytest.fixture(name="_s3", scope="function")
+@pytest.fixture(name="_s3")
 def fixture_s3(_aws_credentials: None, moto_endpoint_url: str) -> Generator[boto3.client, None, None]:
     """Yield a mocked S3 client."""
     with mock_aws():
@@ -2411,45 +2411,45 @@ RANDOM_LENGTH = 8  # Keep short to stay within Windows MAX_PATH (260 chars)
 NUM_TABLES = 2
 
 
-@pytest.fixture()
+@pytest.fixture
 def table_name() -> str:
     prefix = "my_iceberg_table-"
     random_tag = "".join(choice(string.ascii_letters) for _ in range(RANDOM_LENGTH))
     return (prefix + random_tag).lower()
 
 
-@pytest.fixture()
+@pytest.fixture
 def table_list(table_name: str) -> list[str]:
     return [f"{table_name}_{idx}" for idx in range(NUM_TABLES)]
 
 
-@pytest.fixture()
+@pytest.fixture
 def view_name() -> str:
     prefix = "my_iceberg_view-"
     random_tag = "".join(choice(string.ascii_letters) for _ in range(RANDOM_LENGTH))
     return (prefix + random_tag).lower()
 
 
-@pytest.fixture()
+@pytest.fixture
 def database_name() -> str:
     prefix = "my_iceberg_database-"
     random_tag = "".join(choice(string.ascii_letters) for _ in range(RANDOM_LENGTH))
     return (prefix + random_tag).lower()
 
 
-@pytest.fixture()
+@pytest.fixture
 def gcp_dataset_name() -> str:
     prefix = "my_iceberg_database_"
     random_tag = "".join(choice(string.ascii_letters) for _ in range(RANDOM_LENGTH))
     return (prefix + random_tag).lower()
 
 
-@pytest.fixture()
+@pytest.fixture
 def database_list(database_name: str) -> list[str]:
     return [f"{database_name}_{idx}" for idx in range(NUM_TABLES)]
 
 
-@pytest.fixture()
+@pytest.fixture
 def hierarchical_namespace_name() -> str:
     prefix = "my_iceberg_ns-"
     random_tag1 = "".join(choice(string.ascii_letters) for _ in range(RANDOM_LENGTH))
@@ -2457,7 +2457,7 @@ def hierarchical_namespace_name() -> str:
     return ".".join([prefix + random_tag1, prefix + random_tag2]).lower()
 
 
-@pytest.fixture()
+@pytest.fixture
 def hierarchical_namespace_list(hierarchical_namespace_name: str) -> list[str]:
     return [f"{hierarchical_namespace_name}_{idx}" for idx in range(NUM_TABLES)]
 
@@ -2533,7 +2533,7 @@ def get_gcs_path(bucket_name: str, database_name: str | None = None, table_name:
 @pytest.fixture(name="s3", scope="module")
 def fixture_s3_client() -> boto3.client:
     """Real S3 client for AWS Integration Tests."""
-    yield boto3.client("s3")
+    return boto3.client("s3")
 
 
 def clean_up(test_catalog: Catalog, prefix: str = "my_iceberg_database-") -> None:
@@ -3287,7 +3287,7 @@ def fixture_another_random_table_identifier(warehouse: Path, database_name: str,
 @pytest.fixture(name="random_hierarchical_identifier")
 def fixture_random_hierarchical_identifier(warehouse: Path, hierarchical_namespace_name: str, table_name: str) -> Identifier:
     os.makedirs(f"{warehouse}/{hierarchical_namespace_name}/{table_name}/metadata/", exist_ok=True)
-    return Catalog.identifier_to_tuple(".".join((hierarchical_namespace_name, table_name)))
+    return Catalog.identifier_to_tuple(f"{hierarchical_namespace_name}.{table_name}")
 
 
 @pytest.fixture(name="another_random_hierarchical_identifier")
@@ -3297,7 +3297,7 @@ def fixture_another_random_hierarchical_identifier(
     hierarchical_namespace_name = hierarchical_namespace_name + "_new"
     table_name = table_name + "_new"
     os.makedirs(f"{warehouse}/{hierarchical_namespace_name}/{table_name}/metadata/", exist_ok=True)
-    return Catalog.identifier_to_tuple(".".join((hierarchical_namespace_name, table_name)))
+    return Catalog.identifier_to_tuple(f"{hierarchical_namespace_name}.{table_name}")
 
 
 @pytest.fixture(scope="session")
@@ -3372,9 +3372,8 @@ def does_support_purge_table(catalog: Catalog) -> bool:
 
     if isinstance(catalog, RestCatalog):
         return property_as_bool(catalog.properties, "supports_purge_table", True)
-    from pyiceberg.catalog.hive import HiveCatalog
 
-    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
+    return not isinstance(catalog, NoopCatalog)
 
 
 def does_support_atomic_concurrent_updates(catalog: Catalog) -> bool:
