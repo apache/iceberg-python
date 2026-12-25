@@ -46,7 +46,7 @@ from pyiceberg.view.metadata import ViewMetadata
 def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
     # mock to prevent parsing ~/.pyiceberg.yaml or {PYICEBERG_HOME}/.pyiceberg.yaml
     mocker.patch.dict(os.environ, values={"HOME": empty_home_dir_path, "PYICEBERG_HOME": empty_home_dir_path})
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", Config())
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=Config())
 
     runner = CliRunner()
     result = runner.invoke(run, ["list"])
@@ -58,7 +58,7 @@ def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
 def test_hive_catalog_missing_uri_shows_helpful_error(mocker: MockFixture) -> None:
     mock_env_config = mocker.MagicMock()
     mock_env_config.get_catalog_config.return_value = {"type": "hive"}
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", mock_env_config)
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
     runner = CliRunner()
     result = runner.invoke(run, ["--catalog", "my_hive_catalog", "list"])
@@ -1249,7 +1249,7 @@ def test_json_properties_remove_table_does_not_exist(catalog: InMemoryCatalog) -
 
 
 def test_log_level_cli_option(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
 
     runner = CliRunner()
     runner.invoke(run, ["--log-level", "DEBUG", "list"])
@@ -1257,13 +1257,13 @@ def test_log_level_cli_option(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with DEBUG level
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.DEBUG
 
 
 def test_log_level_env_variable(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mocker.patch.dict(os.environ, {"PYICEBERG_LOG_LEVEL": "INFO"})
 
     runner = CliRunner()
@@ -1272,13 +1272,13 @@ def test_log_level_env_variable(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with INFO level
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.INFO
 
 
 def test_log_level_default_warning(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     # Ensure PYICEBERG_LOG_LEVEL is not set
     mocker.patch.dict(os.environ, {}, clear=False)
     if "PYICEBERG_LOG_LEVEL" in os.environ:
@@ -1290,13 +1290,13 @@ def test_log_level_default_warning(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with WARNING level (default)
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.WARNING
 
 
 def test_log_level_cli_overrides_env(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mocker.patch.dict(os.environ, {"PYICEBERG_LOG_LEVEL": "INFO"})
 
     runner = CliRunner()
@@ -1305,13 +1305,13 @@ def test_log_level_cli_overrides_env(mocker: MockFixture) -> None:
     # Verify CLI option overrides environment variable
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.ERROR
 
 
 def test_warehouse_cli_option_forwarded_to_catalog(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mock_catalog = MagicMock(spec=InMemoryCatalog)
     mock_catalog.list_tables.return_value = []
     mock_catalog.list_namespaces.return_value = []
@@ -1323,7 +1323,7 @@ def test_warehouse_cli_option_forwarded_to_catalog(mocker: MockFixture) -> None:
     )
 
     assert result.exit_code == 0
-    mock_basicConfig.assert_called_once()
+    mock_basic_config.assert_called_once()
     mock_load_catalog.assert_called_once_with("rest", uri="https://catalog.service", warehouse="example-warehouse")
 
 
@@ -1371,8 +1371,6 @@ def fixture_catalog_with_view(mocker: MockFixture, catalog: InMemoryCatalog) -> 
 
 
 def test_list_views(catalog_with_view: tuple[InMemoryCatalog, View]) -> None:
-    catalog, _ = catalog_with_view
-
     runner = CliRunner()
     result = runner.invoke(run, ["list-views", "default"])
     assert result.exit_code == 0

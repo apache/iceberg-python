@@ -34,7 +34,7 @@ from typing import Any, ClassVar, Self
 def _convert_to_hashable_type(element: Any) -> Any:
     if isinstance(element, dict):
         return tuple((_convert_to_hashable_type(k), _convert_to_hashable_type(v)) for k, v in element.items())
-    elif isinstance(element, list):
+    if isinstance(element, list):
         return tuple(map(_convert_to_hashable_type, element))
     return element
 
@@ -48,7 +48,7 @@ class Singleton:
             cls._instances[key] = super().__new__(cls)
         return cls._instances[key]
 
-    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
         """
         Prevent deep copy operations for singletons.
 

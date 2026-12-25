@@ -47,7 +47,6 @@ from pyparsing import (
     infix_notation,
     one_of,
     opAssoc,
-    sgl_quoted_string,
 )
 from pyparsing.common import pyparsing_common as common
 
@@ -118,7 +117,7 @@ def _(result: ParseResults) -> Reference:
 
 
 boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
-string = sgl_quoted_string.set_name("a quoted string")
+string = QuotedString("'", esc_quote="''", unquote_results=True, convert_whitespace_escapes=False).set_name("a quoted string")
 decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
@@ -133,13 +132,12 @@ literal_set = Group(
 def _(result: ParseResults) -> Literal[bool]:
     if strtobool(result[0]):
         return BooleanLiteral(True)
-    else:
-        return BooleanLiteral(False)
+    return BooleanLiteral(False)
 
 
 @string.set_parse_action
 def _(result: ParseResults) -> Literal[str]:
-    return StringLiteral(result[0][1:-1].replace("''", "'"))
+    return StringLiteral(result[0])
 
 
 @decimal.set_parse_action
@@ -175,11 +173,11 @@ def _(result: ParseResults) -> BooleanExpression:
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
         return LessThan(result.column, result[2])
-    elif result.op == "<=":
+    if result.op == "<=":
         return LessThanOrEqual(result.column, result[2])
-    elif result.op == ">":
+    if result.op == ">":
         return GreaterThan(result.column, result[2])
-    elif result.op == ">=":
+    if result.op == ">=":
         return GreaterThanOrEqual(result.column, result[2])
     if result.op in ("=", "=="):
         return EqualTo(result.column, result[2])
@@ -192,15 +190,15 @@ def _(result: ParseResults) -> BooleanExpression:
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
         return GreaterThan(result.column, result[0])
-    elif result.op == "<=":
+    if result.op == "<=":
         return GreaterThanOrEqual(result.column, result[0])
-    elif result.op == ">":
+    if result.op == ">":
         return LessThan(result.column, result[0])
-    elif result.op == ">=":
+    if result.op == ">=":
         return LessThanOrEqual(result.column, result[0])
-    elif result.op in ("=", "=="):
+    if result.op in ("=", "=="):
         return EqualTo(result.column, result[0])
-    elif result.op in ("!=", "<>"):
+    if result.op in ("!=", "<>"):
         return NotEqualTo(result.column, result[0])
     raise ValueError(f"Unsupported operation type: {result.op}")
 
@@ -248,10 +246,9 @@ def _evaluate_like_statement(result: ParseResults) -> BooleanExpression:
 
     if match and match.groupdict()["invalid_wildcard"]:
         raise ValueError("LIKE expressions only supports wildcard, '%', at the end of a string")
-    elif match and match.groupdict()["valid_wildcard"]:
+    if match and match.groupdict()["valid_wildcard"]:
         return StartsWith(result.column, StringLiteral(literal_like.value[:-1].replace("\\%", "%")))
-    else:
-        return EqualTo(result.column, StringLiteral(literal_like.value.replace("\\%", "%")))
+    return EqualTo(result.column, StringLiteral(literal_like.value.replace("\\%", "%")))
 
 
 predicate = (between | comparison | in_check | null_check | nan_check | starts_check | boolean).set_name("a predicate")
@@ -266,15 +263,15 @@ def _(result: ParseResults) -> BooleanExpression:
     return expr
 
 
-def handle_not(result: ParseResults) -> Not:
+def handle_not(result: ParseResults) -> BooleanExpression:
     return Not(result[0][0])
 
 
-def handle_and(result: ParseResults) -> And:
+def handle_and(result: ParseResults) -> BooleanExpression:
     return And(*result[0])
 
 
-def handle_or(result: ParseResults) -> Or:
+def handle_or(result: ParseResults) -> BooleanExpression:
     return Or(*result[0])
 
 

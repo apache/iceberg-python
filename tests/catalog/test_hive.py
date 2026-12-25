@@ -16,8 +16,10 @@
 #  under the License.
 # pylint: disable=protected-access,redefined-outer-name
 import base64
+import contextlib
 import copy
 import getpass
+import os
 import re
 import struct
 import sys
@@ -71,13 +73,16 @@ from pyiceberg.catalog.hive import (
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
+    NoSuchIcebergTableError,
     NoSuchNamespaceError,
+    NoSuchPropertyException,
     NoSuchTableError,
     TableAlreadyExistsError,
     WaitingForLockException,
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, visit
+from pyiceberg.table import CreateTableTransaction
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -252,16 +257,12 @@ class SaslServer(threading.Thread):
         return self._port
 
     def close(self) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._socket.close()
-        except Exception:
-            pass
         self.join(timeout=5)
         for client in self._clients:
-            try:
+            with contextlib.suppress(Exception):
                 client.close()
-            except Exception:
-                pass
 
 
 @pytest.fixture(scope="session")
@@ -864,6 +865,38 @@ def test_load_table(hive_table: HiveTable) -> None:
     assert expected == table.metadata
 
 
+@pytest.mark.parametrize("table_type", ["non_iceberg", None])
+def test_create_table_transaction_table_already_exists(
+    table_schema_simple: Schema, hive_table: HiveTable, table_type: str | None
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    if table_type is None:
+        hive_table.parameters.pop("table_type")
+    else:
+        hive_table.parameters["table_type"] = table_type
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        catalog.create_table_transaction(("default", "new_table"), schema=table_schema_simple)
+
+    assert "Table default.new_table already exists" in str(exc_info.value)
+
+
+def test_create_table_transaction(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.side_effect = NoSuchObjectException(message="hive.default.table table not found")
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    txn = catalog.create_table_transaction(("default", "table"), schema=table_schema_simple)
+
+    assert isinstance(txn, CreateTableTransaction)
+    catalog._client.__enter__().create_table.assert_not_called()
+
+
 def test_load_table_from_self_identifier(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1037,12 +1070,28 @@ def test_rename_table_from_self_identifier(hive_table: HiveTable) -> None:
     )
 
 
+def test_rename_table_to_non_iceberg_table_already_exists(hive_table: HiveTable) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
+        message="new table default.new_table already exists"
+    )
+
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        catalog.rename_table(("default", "some_table"), ("default", "New_Table"))
+
+    assert "Table already exists: New_Table" in str(exc_info.value)
+
+
 def test_rename_table_from_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().alter_table_with_environment_context.side_effect = NoSuchObjectException(
+    catalog._client.__enter__().get_table_req.side_effect = NoSuchObjectException(
         message="hive.default.does_not_exists table not found"
     )
 
@@ -1052,11 +1101,12 @@ def test_rename_table_from_does_not_exists() -> None:
     assert "Table does not exist: does_not_exists" in str(exc_info.value)
 
 
-def test_rename_table_to_namespace_does_not_exists() -> None:
+def test_rename_table_to_namespace_does_not_exists(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
 
     catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
     catalog._client.__enter__().alter_table_with_environment_context.side_effect = InvalidOperationException(
         message=(
             "Unable to change partition or table. Database default does not exist "
@@ -1078,6 +1128,37 @@ def test_rename_table_to_table_already_exists(hive_table: HiveTable) -> None:
         catalog.rename_table(("default", "some_table"), ("default", "new_tabl2e"))
 
     assert "Table already exists: new_tabl2e" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("table_parameters", "expected_exception"),
+    [
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339"},
+            NoSuchPropertyException,
+        ),
+        (
+            {"EXTERNAL": "TRUE", "transient_lastDdlTime": "1659092339", "table_type": "hive"},
+            NoSuchIcebergTableError,
+        ),
+    ],
+)
+def test_rename_table_rejects_non_iceberg_table(
+    hive_table: HiveTable, table_parameters: dict[str, str], expected_exception: type[Exception]
+) -> None:
+    non_iceberg_table = copy.deepcopy(hive_table)
+    non_iceberg_table.parameters = table_parameters
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog.table_exists = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=non_iceberg_table)
+
+    with pytest.raises(expected_exception):
+        catalog.rename_table(("default", "hive_table"), ("default", "renamed_table"))
+
+    catalog._client.__enter__().alter_table_with_environment_context.assert_not_called()
 
 
 def test_drop_database_does_not_empty() -> None:
@@ -1124,16 +1205,22 @@ def test_list_tables(hive_table: HiveTable) -> None:
     tbl4.tableName = "table4"
     tbl4.dbName = "database"
     tbl4.parameters.pop("table_type")
+    tbl5 = deepcopy(hive_table)
+    tbl5.tableName = "table5"
+    tbl5.dbName = "database"
+    tbl5.parameters = None
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().get_all_tables.return_value = ["table1", "table2", "table3", "table4"]
-    catalog._client.__enter__().get_table_objects_by_name_req.return_value = GetTablesResult(tables=[tbl1, tbl2, tbl3, tbl4])
+    catalog._client.__enter__().get_all_tables.return_value = ["table1", "table2", "table3", "table4", "table5"]
+    catalog._client.__enter__().get_table_objects_by_name_req.return_value = GetTablesResult(
+        tables=[tbl1, tbl2, tbl3, tbl4, tbl5]
+    )
 
     got_tables = catalog.list_tables("database")
     assert got_tables == [("database", "table1"), ("database", "table2")]
     catalog._client.__enter__().get_all_tables.assert_called_with(db_name="database")
     catalog._client.__enter__().get_table_objects_by_name_req.assert_called_with(
-        GetTablesRequest(dbName="database", tblNames=["table1", "table2", "table3", "table4"])
+        GetTablesRequest(dbName="database", tblNames=["table1", "table2", "table3", "table4", "table5"])
     )
 
 
@@ -1184,11 +1271,20 @@ def test_drop_table_does_not_exists() -> None:
     assert "Table does not exists: does_not_exists" in str(exc_info.value)
 
 
-def test_purge_table() -> None:
+def test_purge_table(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
-    with pytest.raises(NotImplementedError):
-        catalog.purge_table(("default", "does_not_exists"))
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.get_database.return_value = hive_database
+    client.get_table_req.side_effect = lambda _: GetTableResult(table=client.create_table.call_args[0][0])
+    table = catalog.create_table(("default", "table"), schema=table_schema_simple)
+    assert os.path.exists(table.metadata_location)
+
+    catalog.purge_table(("default", "table"))
+
+    client.drop_table.assert_called_with(dbname="default", name="table", deleteData=False)
+    assert not os.path.exists(table.metadata_location)
 
 
 def test_create_database() -> None:
@@ -1244,7 +1340,7 @@ def test_create_database_rejects_owner_type_without_owner() -> None:
 
     catalog._client = MagicMock()
 
-    with pytest.raises(ValueError, match="hive.metastore.database.owner-type requires hive.metastore.database.owner"):
+    with pytest.raises(ValueError, match=r"hive.metastore.database.owner-type requires hive.metastore.database.owner"):
         catalog.create_namespace("default", {"hive.metastore.database.owner-type": "USER"})
 
 
@@ -1253,7 +1349,7 @@ def test_create_database_rejects_lowercase_owner_type() -> None:
 
     catalog._client = MagicMock()
 
-    with pytest.raises(ValueError, match="Invalid hive.metastore.database.owner-type: group"):
+    with pytest.raises(ValueError, match=r"Invalid hive.metastore.database.owner-type: group"):
         catalog.create_namespace(
             "default",
             {
@@ -1401,16 +1497,109 @@ def test_update_namespace_properties_rejects_removing_owner_alone(hive_database:
         catalog.update_namespace_properties("default", removals={"hive.metastore.database.owner"})
 
 
-def test_update_namespace_properties_namespace_does_not_exists() -> None:
+@pytest.mark.parametrize(
+    "removals, updates, key",
+    [
+        ({"comment"}, {}, "comment"),
+        ({"location"}, {}, "location"),
+        (set(), {"comment": ""}, "comment"),
+        (set(), {"comment": "  "}, "comment"),
+        (set(), {"comment": None}, "comment"),
+        (set(), {"location": ""}, "location"),
+        (set(), {"location": "  "}, "location"),
+        (set(), {"location": None}, "location"),
+    ],
+)
+def test_update_namespace_properties_rejects_clearing_comment_or_location(
+    hive_database: HiveDatabase, removals: set[str], updates: dict[str, str | None], key: str
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match=f"^Hive cannot remove namespace properties: {key}$"):
+        catalog.update_namespace_properties("default", removals=removals, updates=updates)
+
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("updates, key", [({"comment": "new"}, "comment"), ({"location": "s3://warehouse/new"}, "location")])
+@pytest.mark.parametrize("hive2_compatible", [True, False])
+def test_update_namespace_properties_hive2_rejects_changing_comment_or_location(
+    hive_database: HiveDatabase, updates: dict[str, str], key: str, hive2_compatible: bool
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": str(hive2_compatible)})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    if hive2_compatible:
+        with pytest.raises(ValueError, match=f"^Hive 2 cannot change namespace properties: {key}$"):
+            catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_not_called()
+    else:
+        catalog.update_namespace_properties("default", updates=updates)
+        catalog._client.__enter__().alter_database.assert_called_once()
+
+
+def test_update_namespace_properties_hive2_rejects_blank_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = hive_database
+
+    with pytest.raises(ValueError, match=r"^Hive 2 cannot change namespace properties: comment$"):
+        catalog.update_namespace_properties("default", updates={"comment": ""})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+def test_update_namespace_properties_hive2_allows_unchanged_comment_and_location(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    location = database.locationUri
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    catalog.update_namespace_properties(
+        "default", updates={"comment": "a comment", "location": location, "owner": "example-owner"}
+    )
+
+    catalog._client.__enter__().alter_database.assert_called_once()
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.parameters["owner"] == "example-owner"
+    assert altered_database.description == "a comment"
+    assert altered_database.locationUri == location
+
+
+def test_update_namespace_properties_hive2_rejects_changed_location_with_unchanged_comment(hive_database: HiveDatabase) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{"hive.hive2-compatible": "true"})
+    database = deepcopy(hive_database)
+    database.description = "a comment"
+    database.locationUri = "s3://warehouse/current"
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    with pytest.raises(ValueError, match=r"^Hive 2 cannot change namespace properties: location$"):
+        catalog.update_namespace_properties("default", updates={"comment": "a comment", "location": "s3://warehouse/new"})
+    catalog._client.__enter__().alter_database.assert_not_called()
+
+
+@pytest.mark.parametrize("removals", [set(), {"comment"}])
+def test_update_namespace_properties_namespace_does_not_exists(removals: set[str]) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
     catalog._client.__enter__().get_database.side_effect = NoSuchObjectException(message="does_not_exists")
 
     with pytest.raises(NoSuchNamespaceError) as exc_info:
-        catalog.update_namespace_properties(("does_not_exists",), removals=set(), updates={})
+        catalog.update_namespace_properties(("does_not_exists",), removals=removals, updates={})
 
     assert "Database does not exists: does_not_exists" in str(exc_info.value)
+    catalog._client.__enter__().alter_database.assert_not_called()
 
 
 def test_update_namespace_properties_overlap() -> None:
@@ -1557,6 +1746,11 @@ def test_hive_lock_check_native_properties_take_precedence() -> None:
     assert catalog._lock_check_max_wait_time == 2.5
 
 
+def test_hive_lock_check_retries_must_be_integer() -> None:
+    with pytest.raises(ValueError, match=r"Could not parse table property lock-check-retries to an integer: 4.0"):
+        HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{LOCK_CHECK_RETRIES: "4.0"})
+
+
 def test_create_hive_client_success() -> None:
     properties = {"uri": "thrift://localhost:10000", "ugi": "user"}
 
@@ -1638,6 +1832,41 @@ def test_create_hive_client_failure() -> None:
         with pytest.raises(Exception, match="Connection failed"):
             HiveCatalog._create_hive_client(properties)
         assert mock_hive_client.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("ugi", "expected"),
+    [
+        ("alice", ("alice", [])),
+        ("alice:staff", ("alice", ["staff"])),
+        ("alice:staff:dev", ("alice", ["staff", "dev"])),
+        ("alice:", ("alice", [])),
+        ("alice::dev", ("alice", ["dev"])),
+    ],
+)
+def test_hive_client_set_ugi_with_group_names(ugi: str, expected: tuple[str, list[str]]) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_called_once_with(*expected)
+
+
+@pytest.mark.parametrize("ugi", [None, ""])
+def test_hive_client_without_ugi_does_not_call_set_ugi(ugi: str | None) -> None:
+    hive_client = _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
+
+    with patch("pyiceberg.catalog.hive.Client") as mock_client:
+        hive_client._client()
+
+    mock_client.return_value.set_ugi.assert_not_called()
+
+
+@pytest.mark.parametrize("ugi", [":staff", ":", "::dev"])
+def test_hive_client_rejects_empty_user_name(ugi: str) -> None:
+    with pytest.raises(ValueError, match="the user name must not be empty"):
+        _HiveClient(uri=HIVE_METASTORE_FAKE_URL, ugi=ugi)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Kerberos/puresasl not available on Windows")

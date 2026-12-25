@@ -14,14 +14,16 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import json
 from typing import Any
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 
 from pyiceberg.schema import Schema
 from pyiceberg.view import View
-from pyiceberg.view.metadata import SQLViewRepresentation, ViewHistoryEntry, ViewMetadata, ViewVersion
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewHistoryEntry, ViewMetadata, ViewRepresentation, ViewVersion
 
 
 @pytest.fixture
@@ -137,3 +139,86 @@ def test_view_version_unknown_id(view: View) -> None:
 
 def test_view_sql_for_unknown_dialect(view: View) -> None:
     assert not view.sql_for("trino")
+
+
+def test_sql_view_representation_default_type() -> None:
+    rep = SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    assert rep.type == "sql"
+    assert rep.sql == "SELECT 1"
+    assert rep.dialect == "spark"
+    assert json.loads(rep.model_dump_json())["type"] == "sql"
+
+
+def test_sql_view_representation_explicit_and_invalid_type() -> None:
+    rep = SQLViewRepresentation(type="sql", sql="SELECT 1", dialect="spark")
+    assert rep.type == "sql"
+
+    with pytest.raises(ValidationError):
+        SQLViewRepresentation.model_validate({"type": "other", "sql": "SELECT 1", "dialect": "spark"})
+
+
+def test_view_version_with_default_sql_representation() -> None:
+    rep = SQLViewRepresentation(sql="SELECT 1", dialect="spark")
+    view_rep = ViewRepresentation(rep)
+    version = ViewVersion(
+        version_id=1,
+        schema_id=1,
+        representations=[view_rep],
+        default_namespace=("default",),
+    )
+    assert version.representations[0].root.type == "sql"
+    assert json.loads(version.model_dump_json())["representations"][0]["type"] == "sql"
+
+
+def test_view_with_unknown_current_version(example_view_metadata_v1: dict[str, Any]) -> None:
+    """Like Java, the metadata can be read, and accessing the current version fails."""
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1, "current-version-id": 2})
+    view = View(("default", "test_view"), metadata)
+    with pytest.raises(ValueError, match=r"Cannot find current version 2 in view versions: \[1\]"):
+        view.current_version()
+    with pytest.raises(ValueError, match=r"Cannot find current version 2 in view versions: \[1\]"):
+        view.schema()
+
+
+def test_view_with_unknown_current_schema(example_view_metadata_v1: dict[str, Any]) -> None:
+    """Like Java, the metadata can be read, and accessing the current schema fails."""
+    version = {**example_view_metadata_v1["versions"][0], "schema-id": 2}
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1, "versions": [version]})
+    view = View(("default", "test_view"), metadata)
+    assert view.current_version().schema_id == 2
+    with pytest.raises(ValueError, match=r"Cannot find current schema with id 2 in schemas: \[1\]"):
+        view.schema()
+
+
+def test_view_metadata_with_multiple_queries_for_one_dialect(example_view_metadata_v1: dict[str, Any]) -> None:
+    """Like Java, such metadata can be read, so that a replacement can repair it."""
+    representations = [
+        {"type": "sql", "sql": "SELECT 1", "dialect": "spark"},
+        {"type": "sql", "sql": "SELECT 2", "dialect": "Spark"},
+    ]
+    version = {**example_view_metadata_v1["versions"][0], "representations": representations}
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1, "versions": [version]})
+    assert [representation.root.sql for representation in metadata.versions[0].representations] == ["SELECT 1", "SELECT 2"]
+
+
+def test_view_with_current_schema_without_fields(example_view_metadata_v1: dict[str, Any]) -> None:
+    """A schema without fields is falsy, and is still the current schema."""
+    schema = {"type": "struct", "schema-id": 1, "fields": []}
+    metadata = ViewMetadata.model_validate({**example_view_metadata_v1, "schemas": [schema]})
+    view = View(("default", "test_view"), metadata)
+    assert view.schema() == Schema(schema_id=1)
+
+
+def test_view_version_validate_representations() -> None:
+    representations = [
+        ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark")),
+        ViewRepresentation(SQLViewRepresentation(sql="SELECT 2", dialect="Spark")),
+    ]
+    version = ViewVersion(version_id=1, schema_id=1, representations=representations, default_namespace=("default",))
+    # Like Java, dialects are compared case-insensitively
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        version.validate_representations()
+
+    ViewVersion(
+        version_id=1, schema_id=1, representations=representations[:1], default_namespace=("default",)
+    ).validate_representations()

@@ -16,6 +16,8 @@
 # under the License.
 import logging
 import os
+import threading
+from functools import lru_cache
 
 import yaml
 
@@ -75,16 +77,32 @@ def _resolve_catalog_name(name: str, catalogs: frozenset[str]) -> str:
 
 
 class Config:
-    config: RecursiveDict
+    _config: RecursiveDict | None
     _env_catalogs: frozenset[str]
+    _lock: threading.Lock
 
     def __init__(self) -> None:
-        config = self._from_configuration_files() or {}
-        file_catalogs = _catalog_names(config)
-        config = merge_config(config, self._from_environment_variables(config))
-        self.config = FrozenDict(**config)
-        # Catalogs that only environment variables define, stored under the dashed spelling of their name
-        self._env_catalogs = _catalog_names(config) - file_catalogs
+        self._config = None
+        self._env_catalogs = frozenset()
+        self._lock = threading.Lock()
+
+    def _ensure_loaded(self) -> None:
+        if self._config is None:
+            with self._lock:
+                if self._config is None:
+                    config = self._from_configuration_files() or {}
+                    file_catalogs = _catalog_names(config)
+                    config = merge_config(config, self._from_environment_variables(config))
+                    # Catalogs that only environment variables define, stored under the dashed spelling of their name
+                    self._env_catalogs = _catalog_names(config) - file_catalogs
+                    self._config = FrozenDict(**config)
+
+    @property
+    def config(self) -> RecursiveDict:
+        """Return the resolved configuration dictionary, loading it on first access."""
+        self._ensure_loaded()
+        assert self._config is not None
+        return self._config
 
     @staticmethod
     def _from_configuration_files() -> RecursiveDict | None:
@@ -104,8 +122,7 @@ class Config:
                     if not isinstance(file_config, dict):
                         # An empty or comment-only document parses as None
                         return None
-                    file_config_lowercase = _lowercase_dictionary_keys(file_config)
-                    return file_config_lowercase
+                    return _lowercase_dictionary_keys(file_config)
             return None
 
         # Directories to search for the configuration file
@@ -213,3 +230,9 @@ class Config:
             except ValueError as err:
                 raise ValueError(f"{key} should be a boolean or left unset. Current value: {val}") from err
         return None
+
+
+@lru_cache(maxsize=1)
+def get_env_config() -> Config:
+    """Return a cached Config instance loaded from files and environment variables."""
+    return Config()

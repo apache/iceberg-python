@@ -79,7 +79,7 @@ from pyiceberg.utils.datetime import micros_to_timestamp, micros_to_timestamptz
 T = TypeVar("T")
 
 
-class BooleanExpressionVisitor(Generic[T], ABC):
+class BooleanExpressionVisitor(ABC, Generic[T]):
     @abstractmethod
     def visit_true(self) -> T:
         """Visit method for an AlwaysTrue boolean expression.
@@ -975,12 +975,11 @@ class _ColumnNameTranslator(BooleanExpressionVisitor[BooleanExpression]):
     def _as_unbound(self, predicate: BoundPredicate, column_name: str) -> BooleanExpression:
         if isinstance(predicate, BoundUnaryPredicate):
             return predicate.as_unbound(column_name)
-        elif isinstance(predicate, BoundLiteralPredicate):
+        if isinstance(predicate, BoundLiteralPredicate):
             return predicate.as_unbound(column_name, predicate.literal)
-        elif isinstance(predicate, BoundSetPredicate):
+        if isinstance(predicate, BoundSetPredicate):
             return predicate.as_unbound(column_name, predicate.literals)
-        else:
-            raise ValueError(f"Unsupported predicate: {predicate}")
+        raise ValueError(f"Unsupported predicate: {predicate}")
 
 
 class _MissingColumnResolver(_ColumnNameTranslator):
@@ -1127,8 +1126,7 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
                 conversion_function = conversions[iceberg_type_class]
                 if isinstance(literal, set):
                     return {conversion_function(lit) for lit in literal}  # type: ignore
-                else:
-                    return conversion_function(literal)  # type: ignore
+                return conversion_function(literal)  # type: ignore
         return literal
 
     def visit_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
@@ -1660,8 +1658,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         if self._contains_nulls_only(field_id):
             return ROWS_MUST_MATCH
-        else:
-            return ROWS_MIGHT_NOT_MATCH
+        return ROWS_MIGHT_NOT_MATCH
 
     def visit_not_null(self, term: BoundTerm) -> bool:
         # no need to check whether the field is required because binding evaluates that case
@@ -1670,16 +1667,14 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         if (null_count := self.null_counts.get(field_id)) is not None and null_count == 0:
             return ROWS_MUST_MATCH
-        else:
-            return ROWS_MIGHT_NOT_MATCH
+        return ROWS_MIGHT_NOT_MATCH
 
     def visit_is_nan(self, term: BoundTerm) -> bool:
         field_id = term.ref().field.field_id
 
         if self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
-        else:
-            return ROWS_MIGHT_NOT_MATCH
+        return ROWS_MIGHT_NOT_MATCH
 
     def visit_not_nan(self, term: BoundTerm) -> bool:
         field_id = term.ref().field.field_id
@@ -1697,7 +1692,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1715,7 +1710,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         upper_bytes = self.upper_bounds.get(field_id)
@@ -1733,7 +1728,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1755,7 +1750,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when: <-------X---Min----Max---------->
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1780,7 +1775,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # is tracked in https://github.com/apache/iceberg-python/issues/4763.
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         lower_bytes = self.lower_bounds.get(field_id)
@@ -1792,8 +1787,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
             if lower != literal.value or upper != literal.value:
                 return ROWS_MIGHT_NOT_MATCH
-            else:
-                return ROWS_MUST_MATCH
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1834,7 +1828,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id):
+        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         field = term.ref().field
@@ -1912,8 +1906,12 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def _can_contain_nulls(self, field_id: int) -> bool:
         return (null_count := self.null_counts.get(field_id)) is not None and null_count > 0
 
-    def _can_contain_nans(self, field_id: int) -> bool:
-        return (nan_count := self.nan_counts.get(field_id)) is not None and nan_count > 0
+    def _can_contain_nans(self, field_id: int, field_type: IcebergType) -> bool:
+        # A missing NaN count means the count is unknown, so a float or double column may contain NaN.
+        nan_count = self.nan_counts.get(field_id)
+        if nan_count is None:
+            return isinstance(field_type, (FloatType, DoubleType))
+        return nan_count > 0
 
 
 class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
@@ -1966,83 +1964,70 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
     def visit_is_null(self, term: BoundTerm) -> BooleanExpression:
         if term.eval(self.struct) is None:
             return AlwaysTrue()
-        else:
-            return AlwaysFalse()
+        return AlwaysFalse()
 
     def visit_not_null(self, term: BoundTerm) -> BooleanExpression:
         if term.eval(self.struct) is not None:
             return AlwaysTrue()
-        else:
-            return AlwaysFalse()
+        return AlwaysFalse()
 
     def visit_is_nan(self, term: BoundTerm) -> BooleanExpression:
         val = term.eval(self.struct)
         if isinstance(val, SupportsFloat) and math.isnan(val):
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_not_nan(self, term: BoundTerm) -> BooleanExpression:
         val = term.eval(self.struct)
         if isinstance(val, SupportsFloat) and math.isnan(val):
             return self.visit_false()
-        else:
-            return self.visit_true()
+        return self.visit_true()
 
     def visit_less_than(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) < literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_less_than_or_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) <= literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_greater_than(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) > literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) >= literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) == literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_not_equal(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         if term.eval(self.struct) != literal.value:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
         if term.eval(self.struct) in literals:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_not_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
         if term.eval(self.struct) not in literals:
             return self.visit_true()
-        else:
-            return self.visit_false()
+        return self.visit_false()
 
     def visit_starts_with(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         eval_res = term.eval(self.struct)
         if eval_res is not None and eval_res.startswith(literal.value):
             return AlwaysTrue()
-        else:
-            return AlwaysFalse()
+        return AlwaysFalse()
 
     def visit_not_starts_with(self, term: BoundTerm, literal: LiteralValue) -> BooleanExpression:
         return ~self.visit_starts_with(term, literal)

@@ -19,18 +19,17 @@ from __future__ import annotations
 import time
 from typing import Literal
 
-from pydantic import Field, RootModel, field_validator
+from pydantic import Field, RootModel
 
 from pyiceberg.schema import Schema
-from pyiceberg.typedef import IcebergBaseModel, Identifier, Properties
+from pyiceberg.typedef import IcebergBaseModel, Identifier, StringProperties
 from pyiceberg.typedef import ViewVersion as ViewVersionLiteral
-from pyiceberg.types import transform_dict_value_to_str
 
 
 class SQLViewRepresentation(IcebergBaseModel):
     """Represents the SQL query that defines the view."""
 
-    type: Literal["sql"] = Field()
+    type: Literal["sql"] = Field(default="sql")
     """A string that indicates the type of representation. Must be `sql`"""
     sql: str = Field()
     """A string that contains the SQL text of the view definition."""
@@ -60,6 +59,17 @@ class ViewVersion(IcebergBaseModel):
     default_namespace: Identifier = Field(alias="default-namespace")
     """Namespace to use when a reference in the SELECT is a single identifier"""
 
+    def validate_representations(self) -> None:
+        """Validate that there is at least one query and at most one per dialect."""
+        if not self.representations:
+            raise ValueError("Cannot create view without specifying a query")
+        dialects: set[str] = set()
+        for representation in self.representations:
+            dialect = representation.root.dialect.lower()
+            if dialect in dialects:
+                raise ValueError(f"Invalid view version: Cannot add multiple queries for dialect {dialect}")
+            dialects.add(dialect)
+
 
 class ViewHistoryEntry(IcebergBaseModel):
     """A log entry of a view version change."""
@@ -87,9 +97,5 @@ class ViewMetadata(IcebergBaseModel):
     """A list of known versions of the view"""
     version_log: list[ViewHistoryEntry] = Field(alias="version-log")
     """A list of version log entries"""
-    properties: dict[str, str] = Field(default_factory=dict)
+    properties: StringProperties = Field(default_factory=dict)
     """A string to string map of view properties"""
-
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)

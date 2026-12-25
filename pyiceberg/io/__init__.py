@@ -37,6 +37,7 @@ from types import TracebackType
 from typing import (
     ClassVar,
     Protocol,
+    Self,
     runtime_checkable,
 )
 from urllib.parse import urlparse
@@ -190,9 +191,12 @@ def _resolve_s3_properties(properties: Properties) -> Properties:
             if (encryption := S3_SSE_TYPE_TO_ENCRYPTION.get(normalized_sse_type)) is None:
                 raise ValueError(f"Unsupported {S3_SSE_TYPE}: {sse_type}")
             resolved[S3_SERVER_SIDE_ENCRYPTION] = encryption
-            if normalized_sse_type in ("kms", "dsse-kms") and S3_SSE_KMS_KEY_ID not in resolved:
-                if (sse_key := resolved.get(S3_SSE_KEY)) not in (None, ""):
-                    resolved[S3_SSE_KMS_KEY_ID] = sse_key
+            if (
+                normalized_sse_type in ("kms", "dsse-kms")
+                and S3_SSE_KMS_KEY_ID not in resolved
+                and (sse_key := resolved.get(S3_SSE_KEY)) not in (None, "")
+            ):
+                resolved[S3_SSE_KMS_KEY_ID] = sse_key
 
     return resolved
 
@@ -206,10 +210,10 @@ class InputStream(Protocol):
     """
 
     @abstractmethod
-    def read(self, size: int = 0) -> bytes: ...
+    def read(self, size: int = 0, /) -> bytes: ...
 
     @abstractmethod
-    def seek(self, offset: int, whence: int = SEEK_SET) -> int: ...
+    def seek(self, offset: int, whence: int = SEEK_SET, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -217,11 +221,13 @@ class InputStream(Protocol):
     @abstractmethod
     def close(self) -> None: ...
 
-    def __enter__(self) -> InputStream:
+    def __enter__(self) -> Self:
         """Provide setup when opening an InputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -234,7 +240,7 @@ class OutputStream(Protocol):  # pragma: no cover
     """
 
     @abstractmethod
-    def write(self, b: bytes) -> int: ...
+    def write(self, b: bytes, /) -> int: ...
 
     @abstractmethod
     def tell(self) -> int: ...
@@ -247,7 +253,9 @@ class OutputStream(Protocol):  # pragma: no cover
         """Provide setup when opening an OutputStream using a 'with' statement."""
 
     @abstractmethod
-    def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
+    def __exit__(
+        self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None, /
+    ) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
 
 
@@ -394,6 +402,11 @@ class FileIO(_TransientStateMixin, ABC):
         # Unpickled FileIOs start with an empty cache
         self._read_cached = _cached_reader(self)
 
+    @property
+    def read_cached(self) -> Callable[[str], bytes] | None:
+        """Return the function that reads files through the manifest cache, or None when the cache is disabled."""
+        return self._read_cached
+
     @abstractmethod
     def new_input(self, location: str) -> InputFile:
         """Get an InputFile instance to read bytes from the file at the given location.
@@ -461,7 +474,7 @@ def _import_file_io(io_impl: str, properties: Properties) -> FileIO | None:
         class_ = getattr(module, class_name)
         return class_(properties)
     except ModuleNotFoundError:
-        logger.warning(f"Could not initialize FileIO: {io_impl}", exc_info=logger.isEnabledFor(logging.DEBUG))
+        logger.warning("Could not initialize FileIO: %s", io_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
         return None
 
 
@@ -491,8 +504,7 @@ def load_file_io(properties: Properties = EMPTY_DICT, location: str | None = Non
         if file_io := _import_file_io(io_impl, properties):
             logger.info("Loaded FileIO: %s", io_impl)
             return file_io
-        else:
-            raise ValueError(f"Could not initialize FileIO: {io_impl}")
+        raise ValueError(f"Could not initialize FileIO: {io_impl}")
 
     # Check the table location
     if location and (file_io := _infer_file_io_from_scheme(location, properties)):
