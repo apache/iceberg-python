@@ -848,20 +848,31 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
     follows the data files that were changed, see ``_snapshot_operation``.
     """
 
+    _deletes_by_predicate: bool = False
+
+    def delete_by_predicate(self, predicate: BooleanExpression, case_sensitive: bool = True) -> None:
+        super().delete_by_predicate(predicate, case_sensitive)
+        # Like Java's MergingSnapshotProducer.deleteByRowFilter, a row filter means the commit deletes data,
+        # even when no complete data file is removed.
+        self._deletes_by_predicate = True
+
     def _snapshot_operation(self) -> Operation:
         """Return the operation that matches the data files added and removed, like Java's BaseOverwriteFiles.
 
         A commit that only removes data files is a DELETE, for example when a delete rewrites a file and no
-        row is left. A commit that only adds data files is an APPEND. Delete files are not data files, so a
-        commit that adds delete files stays an OVERWRITE.
+        row is left. A commit that only adds data files is an APPEND. A row filter from ``delete_by_predicate``
+        counts as removing data files. Delete files are not data files, so a commit that adds delete files
+        stays an OVERWRITE. Everything else is an OVERWRITE, also on a branch without snapshots.
         """
         adds_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._added_data_files)
-        deletes_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._deleted_data_files)
+        deletes_data_files = self._deletes_by_predicate or any(
+            data_file.content == DataFileContent.DATA for data_file in self._deleted_data_files
+        )
         if deletes_data_files and not adds_data_files:
             return Operation.DELETE
         if adds_data_files and not deletes_data_files:
             return Operation.APPEND
-        return self._operation
+        return Operation.OVERWRITE
 
     def _existing_manifests(self) -> list[ManifestFile]:
         """Determine if there are any existing manifest files."""

@@ -47,7 +47,7 @@ from pyiceberg.exceptions import (
     ViewAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
-from pyiceberg.expressions import NotEqualTo
+from pyiceberg.expressions import EqualTo, NotEqualTo
 from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
@@ -2172,6 +2172,39 @@ def test_overwrite_snapshot_that_only_adds_files_is_an_append(catalog: Catalog) 
         Operation.APPEND,
     ]
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2]
+
+
+def test_overwrite_snapshot_with_row_filter_that_adds_files_is_an_overwrite(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    arrow_schema = pa.schema([("id", pa.int64())])
+    tbl = catalog.create_table(f"default.overwrite_row_filter_adds_{catalog.name}", schema=arrow_schema)
+    tbl.append(pa.table({"id": [1]}, schema=arrow_schema))
+    data_files = list(
+        _dataframe_to_data_files(table_metadata=tbl.metadata, df=pa.table({"id": [2]}, schema=arrow_schema), io=tbl.io)
+    )
+
+    # No complete file matches the row filter, but the commit still deletes by a row filter, like Java's
+    # deleteByRowFilter, so it must not show up as an append in incremental append scans.
+    with tbl.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_by_predicate(EqualTo("id", 5))
+        for data_file in data_files:
+            overwrite.append_data_file(data_file)
+
+    assert [snapshot.summary.operation for snapshot in tbl.snapshots() if snapshot.summary] == [
+        Operation.APPEND,
+        Operation.OVERWRITE,
+    ]
+
+
+def test_overwrite_snapshot_without_changes_on_empty_table_is_an_overwrite(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(f"default.overwrite_no_changes_{catalog.name}", schema=pa.schema([("id", pa.int64())]))
+
+    with tbl.transaction() as tx, tx.update_snapshot().overwrite():
+        pass
+
+    # Java falls back to OVERWRITE, also when the branch has no snapshot yet.
+    assert [snapshot.summary.operation for snapshot in tbl.snapshots() if snapshot.summary] == [Operation.OVERWRITE]
 
 
 def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
