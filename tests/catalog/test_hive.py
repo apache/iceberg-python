@@ -19,6 +19,7 @@ import base64
 import contextlib
 import copy
 import getpass
+import os
 import re
 import struct
 import sys
@@ -1270,11 +1271,20 @@ def test_drop_table_does_not_exists() -> None:
     assert "Table does not exists: does_not_exists" in str(exc_info.value)
 
 
-def test_purge_table() -> None:
+def test_purge_table(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
-    with pytest.raises(NotImplementedError):
-        catalog.purge_table(("default", "does_not_exists"))
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.get_database.return_value = hive_database
+    client.get_table_req.side_effect = lambda _: GetTableResult(table=client.create_table.call_args[0][0])
+    table = catalog.create_table(("default", "table"), schema=table_schema_simple)
+    assert os.path.exists(table.metadata_location)
+
+    catalog.purge_table(("default", "table"))
+
+    client.drop_table.assert_called_with(dbname="default", name="table", deleteData=False)
+    assert not os.path.exists(table.metadata_location)
 
 
 def test_create_database() -> None:

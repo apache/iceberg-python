@@ -205,6 +205,7 @@ from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import millis_to_datetime
 from pyiceberg.utils.decimal import unscaled_to_decimal
+from pyiceberg.utils.deprecated import deprecated
 from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.utils.singleton import Singleton
 from pyiceberg.utils.truncate import truncate_upper_bound_binary_string, truncate_upper_bound_text_string
@@ -2134,6 +2135,7 @@ def _task_to_record_batches(
                 downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
                 projected_missing_fields=projected_missing_fields,
                 allow_timestamp_tz_mismatch=True,
+                allow_binary_as_geospatial=True,
             )
             if row_id_index is not None and positions is not None:
                 result_batch = _assign_row_ids(result_batch, row_id_index, positions, task.file.first_row_id)
@@ -2386,6 +2388,7 @@ def _to_requested_schema(
     projected_missing_fields: dict[int, Any] = EMPTY_DICT,
     allow_timestamp_tz_mismatch: bool = False,
     format_model: FileFormatModel | None = None,
+    allow_binary_as_geospatial: bool = False,
 ) -> pa.RecordBatch:
     if not requested_schema.fields:
         # A struct array without fields has length 0, so keep the rows of the batch instead
@@ -2402,6 +2405,7 @@ def _to_requested_schema(
             projected_missing_fields=projected_missing_fields,
             allow_timestamp_tz_mismatch=allow_timestamp_tz_mismatch,
             format_model=format_model,
+            allow_binary_as_geospatial=allow_binary_as_geospatial,
         ),
         ArrowAccessor(file_schema),
     )
@@ -2442,6 +2446,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     _projected_missing_fields: dict[int, Any]
     _allow_timestamp_tz_mismatch: bool
     _format_model: FileFormatModel | None
+    _allow_binary_as_geospatial: bool
 
     def __init__(
         self,
@@ -2451,6 +2456,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         projected_missing_fields: dict[int, Any] = EMPTY_DICT,
         allow_timestamp_tz_mismatch: bool = False,
         format_model: FileFormatModel | None = None,
+        allow_binary_as_geospatial: bool = False,
     ) -> None:
         if include_field_ids and format_model is None:
             raise ValueError("format_model is required when include_field_ids=True")
@@ -2462,6 +2468,10 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         # Allowed for reading (aligns with Spark); disallowed for writing to enforce Iceberg spec's strict typing.
         self._allow_timestamp_tz_mismatch = allow_timestamp_tz_mismatch
         self._format_model = format_model
+        # When True, allows projecting binary to geometry and geography, whose values are WKB stored in a binary column.
+        # PyArrow reads these columns as plain binary when it cannot decode the Parquet logical type, e.g. without
+        # geoarrow-types. Allowed for reading (aligns with Java); disallowed for writing, and not a promotion in the spec.
+        self._allow_binary_as_geospatial = allow_binary_as_geospatial
 
     def _cast_if_needed(self, field: NestedField, values: pa.Array) -> pa.Array:
         file_field = self._file_schema.find_field(field.field_id)
@@ -2541,8 +2551,13 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                             return values.cast(target_type)
 
             if field.field_type != file_field.field_type:
-                # promote() rejects string <-> binary, but tables changed by older versions must stay readable
-                if _is_string_binary_change(file_field.field_type, field.field_type):
+                # promote() rejects string <-> binary, but tables changed by older versions must stay readable.
+                # It also rejects binary -> geometry / geography, which is only projected when reading.
+                if _is_string_binary_change(file_field.field_type, field.field_type) or (
+                    self._allow_binary_as_geospatial
+                    and isinstance(file_field.field_type, BinaryType)
+                    and isinstance(field.field_type, (GeometryType, GeographyType))
+                ):
                     read_type = field.field_type
                 else:
                     read_type = promote(file_field.field_type, field.field_type)
@@ -2918,7 +2933,6 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
 
     def schema(self, schema: Schema, struct_result: Callable[[], None]) -> None:
         struct_result()
-        return
 
     def struct(self, struct: StructType, field_results: builtins.list[Callable[[], None]]) -> None:
         for field in struct.fields:
@@ -2930,17 +2944,14 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             if not self._should_continue():
                 break
             field_result()
-        return
 
     def field(self, field: NestedField, field_result: Callable[[], None]) -> None:
         field_result()
-        return
 
     def list(self, list_type: ListType, element_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(list_type.element_type, PrimitiveType):
             self.field_ids.add(list_type.element_id)
         element_result()
-        return
 
     def map(self, map_type: MapType, key_result: Callable[[], None], value_result: Callable[[], None]) -> None:
         if self._should_continue() and isinstance(map_type.key_type, PrimitiveType):
@@ -2949,7 +2960,6 @@ class _LimitMetricsFieldIds(PreOrderSchemaVisitor[None]):
             self.field_ids.add(map_type.value_id)
         key_result()
         value_result()
-        return
 
     def primitive(self, primitive: PrimitiveType) -> None:
         return None
@@ -3763,6 +3773,7 @@ def _check_pyarrow_schema_compatible(
     return iceberg_schema
 
 
+@deprecated(deprecated_in="0.13.0", removed_in="0.14.0", help_message="Use parquet_file_to_data_file(...) instead")
 def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_paths: Iterator[str]) -> Iterator[DataFile]:
     for file_path in file_paths:
         data_file = parquet_file_to_data_file(io=io, table_metadata=table_metadata, file_path=file_path)

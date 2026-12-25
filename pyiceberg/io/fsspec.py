@@ -80,6 +80,7 @@ from pyiceberg.io import (
     S3_CONNECT_TIMEOUT,
     S3_ENDPOINT,
     S3_FORCE_VIRTUAL_ADDRESSING,
+    S3_PATH_STYLE_ACCESS,
     S3_PROFILE_NAME,
     S3_PROXY_URI,
     S3_REGION,
@@ -281,6 +282,8 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
+    elif property_as_bool(properties, S3_PATH_STYLE_ACCESS, False):
+        config_kwargs["s3"] = {"addressing_style": "path"}
 
     anon = strtobool(s3_anonymous) if (s3_anonymous := properties.get(S3_ANONYMOUS)) else False
 

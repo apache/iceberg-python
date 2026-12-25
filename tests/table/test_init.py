@@ -55,6 +55,7 @@ from pyiceberg.table import (
     Table,
     TableIdentifier,
     TableProperties,
+    Transaction,
 )
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.metadata import EncryptedKey, TableMetadataUtil, TableMetadataV1, TableMetadataV2, _generate_snapshot_id
@@ -1842,6 +1843,21 @@ def test_update_nested_list_in_struct_required(table_v2: Table) -> None:
     assert nested_list.element_required is True
 
 
+def test_commit_to_table_with_unknown_transforms(example_table_metadata_v2: dict[str, Any]) -> None:
+    """Like Java, a transform this version does not know does not block commits and is written back unchanged."""
+    metadata = json.loads(json.dumps(example_table_metadata_v2))
+    metadata["partition-specs"][0]["fields"][0]["transform"] = "zorder[3]"
+    metadata["sort-orders"][0]["fields"][1]["transform"] = "zorder[3]"
+    base_metadata = TableMetadataUtil.parse_obj(metadata)
+
+    new_metadata = update_table_metadata(base_metadata, (SetPropertiesUpdate(updates={"k": "v"}),))
+
+    assert new_metadata.properties["k"] == "v"
+    written = json.loads(new_metadata.model_dump_json())
+    assert written["partition-specs"][0]["fields"][0]["transform"] == "zorder[3]"
+    assert written["sort-orders"][0]["fields"][1]["transform"] == "zorder[3]"
+
+
 def test_apply_set_properties_update(table_v2: Table) -> None:
     base_metadata = table_v2.metadata
 
@@ -1864,6 +1880,52 @@ def test_apply_set_properties_update(table_v2: Table) -> None:
         "test_c": "test_c",
     }
     assert new_metadata_add_only.last_updated_ms > base_metadata.last_updated_ms
+
+
+def test_set_properties_format_version_upgrades(table_v1: Table) -> None:
+    transaction = table_v1.transaction()
+    transaction.set_properties({"format-version": "2", "owner": "test"})
+
+    assert transaction.table_metadata.format_version == 2
+    assert transaction.table_metadata.properties["owner"] == "test"
+    assert "format-version" not in transaction.table_metadata.properties
+
+
+def test_set_properties_same_format_version_is_noop(table_v2: Table) -> None:
+    transaction = table_v2.transaction()
+    transaction.set_properties({"format-version": "2"})
+
+    assert transaction.table_metadata == table_v2.metadata
+    assert transaction._updates == ()
+
+
+@pytest.mark.parametrize("format_version", ["2.0", "two"])
+def test_set_properties_rejects_non_integer_format_version(table_v1: Table, format_version: str) -> None:
+    with pytest.raises(ValueError, match="Could not parse table property format-version to an integer"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+@pytest.mark.parametrize("format_version", ["", None])
+def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None) -> None:
+    with pytest.raises(ValueError, match="Invalid table property format-version"):
+        table_v1.transaction().set_properties({"format-version": format_version})
+
+
+def test_set_properties_format_version_commits_once(catalog: Catalog, table_schema_simple: Schema) -> None:
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", table_schema_simple, properties={"format-version": "1"})
+
+    Transaction(table, autocommit=True).set_properties({"format-version": "2", "owner": "test"})
+
+    table = catalog.load_table("ns.t")
+    assert table.format_version == 2
+    assert table.properties["owner"] == "test"
+    assert len(table.metadata.metadata_log) == 1
+
+
+def test_set_properties_rejects_format_version_downgrade(table_v2: Table) -> None:
+    with pytest.raises(ValueError, match="Cannot downgrade v2 table to v1"):
+        table_v2.transaction().set_properties({"format-version": "1"})
 
 
 def test_apply_set_properties_update_skips_unchanged_values(table_v2: Table) -> None:

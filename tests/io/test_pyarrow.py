@@ -26,6 +26,7 @@ import uuid
 import warnings
 import zlib
 from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -1760,6 +1761,171 @@ def project(
             for file in files
         ]
     )
+
+
+_POINT_WKB = bytes.fromhex("0101000000000000000000f03f0000000000000040")  # POINT (1 2)
+
+
+@contextmanager
+def _without_geoarrow() -> Generator[None, None, None]:
+    """Hide geoarrow-types, as when the geoarrow extra is not installed."""
+    try:
+        from geoarrow.types.type_pyarrow import unregistered_extension_types
+    except ImportError:
+        yield
+        return
+
+    # Without the registered extension types, PyArrow reads the Parquet geospatial logical types as plain binary
+    with unregistered_extension_types(), patch.dict(sys.modules, {"geoarrow.types": None}):
+        yield
+
+
+def _scan_geospatial_file(file_path: str, table_schema: Schema, row_filter: BooleanExpression | None = None) -> pa.Table:
+    partition_spec = PartitionSpec()
+    table_metadata = TableMetadataV3(
+        location=os.path.dirname(file_path),
+        last_column_id=table_schema.highest_field_id,
+        schemas=[table_schema],
+        partition_specs=[partition_spec],
+        next_row_id=0,
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=file_path,
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=2,
+        file_size_in_bytes=os.path.getsize(file_path),
+        spec_id=partition_spec.spec_id,
+    )
+    return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter or AlwaysTrue()).to_table(
+        [FileScanTask(data_file)]
+    )
+
+
+def _write_binary_wkb_file(file_path: str, storage_type: pa.DataType) -> str:
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", storage_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    return _write_table_to_file(file_path, arrow_schema, pa.table({"id": [1, 2], "geo": [_POINT_WKB, None]}, schema=arrow_schema))
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+def test_read_binary_wkb_as_geospatial_without_geoarrow(
+    tmp_path: Path, geo_type: PrimitiveType, storage_type: pa.DataType
+) -> None:
+    file_path = _write_binary_wkb_file(str(tmp_path / "geo.parquet"), storage_type)
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    with _without_geoarrow():
+        result = _scan_geospatial_file(file_path, table_schema)
+        not_null = _scan_geospatial_file(file_path, table_schema, NotNull("geo"))
+
+    assert result.schema.field("geo").type == pa.large_binary()
+    assert result.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+    assert not_null.to_pydict() == {"id": [1], "geo": [_POINT_WKB]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+def test_read_binary_wkb_as_geospatial_with_geoarrow(tmp_path: Path, geo_type: PrimitiveType, storage_type: pa.DataType) -> None:
+    pytest.importorskip("geoarrow.types")
+    file_path = _write_binary_wkb_file(str(tmp_path / "geo.parquet"), storage_type)
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    result = _scan_geospatial_file(file_path, table_schema)
+
+    assert result.schema.field("geo").type == schema_to_pyarrow(geo_type)
+    assert result.schema.field("geo").type.extension_name == "geoarrow.wkb"
+    assert result.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_read_geospatial_logical_type_with_and_without_geoarrow(tmp_path: Path, geo_type: PrimitiveType) -> None:
+    pytest.importorskip("geoarrow.types")
+    # Written as the Parquet GEOMETRY / GEOGRAPHY logical type when PyArrow supports it, as Java and Spark do
+    geoarrow_type = schema_to_pyarrow(geo_type)
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    wkb = pa.ExtensionArray.from_storage(geoarrow_type, pa.array([_POINT_WKB, None], geoarrow_type.storage_type))
+    file_path = _write_table_to_file(
+        str(tmp_path / "geo.parquet"), arrow_schema, pa.table({"id": pa.array([1, 2]), "geo": wkb}, schema=arrow_schema)
+    )
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    with_geoarrow = _scan_geospatial_file(file_path, table_schema)
+    with _without_geoarrow():
+        without_geoarrow = _scan_geospatial_file(file_path, table_schema)
+
+    assert with_geoarrow.schema.field("geo").type == geoarrow_type
+    assert without_geoarrow.schema.field("geo").type == pa.large_binary()
+    assert with_geoarrow.to_pydict() == without_geoarrow.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+
+
+def test_read_nested_binary_wkb_as_geospatial_without_geoarrow(tmp_path: Path) -> None:
+    list_type = pa.list_(pa.field("element", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}))
+    struct_type = pa.struct([pa.field("point", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
+    map_type = pa.map_(
+        pa.field("key", pa.string(), nullable=False, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "6"}),
+        pa.field("value", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "7"}),
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field("points", list_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("location", struct_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"}),
+            pa.field("named", map_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "5"}),
+        ]
+    )
+    rows = {
+        "points": [[_POINT_WKB, None], None],
+        "location": [{"point": _POINT_WKB}, None],
+        "named": [[("a", _POINT_WKB)], None],
+    }
+    file_path = _write_table_to_file(str(tmp_path / "nested.parquet"), arrow_schema, pa.table(rows, schema=arrow_schema))
+    table_schema = Schema(
+        NestedField(1, "points", ListType(2, GeometryType(), element_required=False), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "point", GeographyType(), required=False)), required=False),
+        NestedField(5, "named", MapType(6, StringType(), 7, GeometryType(), value_required=False), required=False),
+    )
+
+    with _without_geoarrow():
+        result = _scan_geospatial_file(file_path, table_schema)
+
+    assert result.schema.field("points").type.value_type == pa.large_binary()
+    assert result.schema.field("location").type.field("point").type == pa.large_binary()
+    assert result.schema.field("named").type.item_type == pa.large_binary()
+    assert result.to_pydict() == rows
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_binary_to_geospatial_is_only_projected_when_reading(geo_type: PrimitiveType) -> None:
+    requested_schema = Schema(NestedField(1, "geo", geo_type, required=False))
+    file_schema = Schema(NestedField(1, "geo", BinaryType(), required=False))
+    batch = pa.record_batch({"geo": pa.array([_POINT_WKB, None], pa.large_binary())})
+
+    with pytest.raises(ResolveError, match="Cannot promote binary to geo"):
+        _to_requested_schema(requested_schema, file_schema, batch)
+
+    result = _to_requested_schema(requested_schema, file_schema, batch, allow_binary_as_geospatial=True)
+    assert result.schema.field("geo").type == schema_to_pyarrow(geo_type)
+    assert result.column("geo").to_pylist() == [_POINT_WKB, None]
 
 
 def test_projection_add_column(file_int: str) -> None:
