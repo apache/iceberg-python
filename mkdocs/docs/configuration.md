@@ -503,7 +503,8 @@ catalog:
 `requests` cannot split the connection and socket timeouts, so the two values are summed and applied
 as a single request timeout. Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
-`502`, `503`, `504`. Other failures are not retried.
+`502`, `503`, `504`. Idempotent methods and requests carrying an `Idempotency-Key` also retry on
+`408`; a `POST` without the key does not.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
 `Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for

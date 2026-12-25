@@ -76,6 +76,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     OAuthError,
+    RESTError,
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
@@ -2910,7 +2911,7 @@ def test_session_with_connection_timeout_and_retries(rest_mock: Mocker) -> None:
     assert https_adapter.max_retries.total == 5
     assert https_adapter.max_retries.backoff_factor == 1.0
     # Internal retry policy: transient codes and idempotent methods only.
-    assert https_adapter.max_retries.status_forcelist == [429, 500, 502, 503, 504]
+    assert https_adapter.max_retries.status_forcelist == [408, 429, 500, 502, 503, 504]
     allowed_methods = https_adapter.max_retries.allowed_methods or frozenset()
     assert set(allowed_methods) == {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
 
@@ -3123,6 +3124,95 @@ def test_session_retries_keyed_post_with_the_same_key() -> None:
         key = server["idempotency_keys"][0]
         assert key is not None
         assert server["idempotency_keys"] == [key, key]
+
+
+def test_session_retries_keyed_post_on_408_with_the_same_key() -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "1",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        catalog.create_namespace("foo")
+
+        key = server["idempotency_keys"][0]
+        assert key is not None
+        assert server["idempotency_keys"] == [key, key]
+
+
+@pytest.mark.parametrize(
+    "method,lifetime,expected_status,expected_calls",
+    [
+        # Java parity: an unkeyed idempotent method retries on 408.
+        ("get", None, 200, 2),
+        ("get", "PT30M", 200, 2),
+        # An unkeyed POST is not safe to replay, even when a lifetime puts POST in the allowed methods.
+        ("post", "PT30M", 408, 1),
+    ],
+)
+def test_session_retries_unkeyed_408_only_for_idempotent_methods(
+    method: str, lifetime: str | None, expected_status: int, expected_calls: int
+) -> None:
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        response = getattr(catalog._session, method)(f"http://127.0.0.1:{server['port']}/v1/namespaces")
+        assert response.status_code == expected_status
+        assert server["namespace_calls"] == expected_calls
+        assert server["idempotency_keys"] == [None] * expected_calls
+
+
+def test_session_retries_keyed_post_on_408_without_advertised_lifetime() -> None:
+    # No lifetime advertised, so POST is not in the allowed methods and the catalog does not
+    # send a key itself. A request that carries one still retries on 408, with the same key.
+    with _local_rest_server_503_then_200(num_failures=1, failure_status=408) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        response = catalog._session.post(
+            f"http://127.0.0.1:{server['port']}/v1/namespaces", json={}, headers={IDEMPOTENCY_KEY_HEADER: "test-key"}
+        )
+        assert response.status_code == 200
+        assert server["namespace_calls"] == 2
+        assert server["idempotency_keys"] == ["test-key", "test-key"]
+
+
+@pytest.mark.parametrize("lifetime,retry_after", [("PT0S", None), ("-PT5M", None), ("PT30S", "60")])
+def test_session_does_not_retry_keyed_post_on_408_past_the_key_lifetime(lifetime: str, retry_after: str | None) -> None:
+    # Zero or negative lifetime disables keyed retries; a Retry-After past the lifetime does too.
+    with _local_rest_server_503_then_200(
+        num_failures=1, idempotency_key_lifetime=lifetime, failure_status=408, retry_after=retry_after
+    ) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(RESTError):
+            catalog.create_namespace("foo")
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"][0] is not None
 
 
 def test_session_does_not_retry_keyed_post_past_the_key_lifetime() -> None:
