@@ -266,6 +266,7 @@ class PartitionSpec(IcebergBaseModel):
         Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
         Void fields, which a V1 table keeps for removed partition fields, are always null. Their segments
         are optional, since partition_to_path writes them but other writers may leave them out.
+        Java skips specs with void fields and uses an older matching spec, while add_files always uses the current spec.
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
         to another inference strategy.
         """
