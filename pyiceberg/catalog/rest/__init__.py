@@ -41,7 +41,7 @@ from urllib3.util.retry import Retry
 from pyiceberg import __version__
 from pyiceberg.catalog import BOTOCORE_SESSION, TOKEN, URI, WAREHOUSE_LOCATION, Catalog, PropertiesUpdateSummary
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER, AuthManager, AuthManagerAdapter, AuthManagerFactory, LegacyOAuth2AuthManager
-from pyiceberg.catalog.rest.response import _handle_non_200_response
+from pyiceberg.catalog.rest.response import _error_type, _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
     PlanCancelled,
@@ -1406,7 +1406,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {404: NoSuchNamespaceError, 409: TableAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: TableAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         table_response = TableResponse.model_validate_json(response.text)
         return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
@@ -1894,7 +1898,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {404: NoSuchNamespaceError, 409: ViewAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: ViewAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)

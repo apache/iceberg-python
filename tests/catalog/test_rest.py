@@ -68,6 +68,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     OAuthError,
+    RESTError,
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
@@ -1875,6 +1876,27 @@ def test_register_table_404(rest_mock: Mocker) -> None:
     assert "Namespace does not exist" in str(e.value)
 
 
+def test_register_table_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/table/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_table(
+            identifier=("fokko", "registered_table"), metadata_location="s3://warehouse/database/table/metadata.json"
+        )
+
+
 def test_create_view_200(rest_mock: Mocker, table_schema_simple: Schema, example_view_metadata_rest_json: dict[str, Any]) -> None:
     rest_mock.post(
         f"{TEST_URI}v1/namespaces/fokko/views",
@@ -1989,6 +2011,32 @@ def test_register_view_404(rest_mock: Mocker) -> None:
             identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
         )
     assert "Namespace does not exist" in str(e.value)
+
+
+def test_register_view_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.head(
+        f"{TEST_URI}v1/namespaces/fokko/tables/registered_view",
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register-view",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/view/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_view(
+            identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
+        )
 
 
 def test_create_view_404(
