@@ -17,6 +17,7 @@
 # pylint: disable=broad-except,redefined-builtin,redefined-outer-name
 import logging
 from collections.abc import Callable
+from datetime import datetime
 from functools import wraps
 from typing import (
     Any,
@@ -41,11 +42,13 @@ from pyiceberg.view import View
 def catch_exception() -> Callable:  # type: ignore
     def decorator(func: Callable) -> Callable:  # type: ignore
         @wraps(func)
-        def wrapper(*args: Any, **kwargs: Any):  # type: ignore
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return func(*args, **kwargs)
             except Exception as e:
-                ctx: Context = click.get_current_context(silent=True)
+                ctx = click.get_current_context(silent=True)
+                if ctx is None:
+                    raise
                 _, output = _catalog_and_output(ctx)
                 output.exception(e)
                 ctx.exit(1)
@@ -312,7 +315,7 @@ def drop() -> None:
 @click.option("--purge", is_flag=True, help="Request that the catalog purge all table files.", default=False)
 @click.pass_context
 @catch_exception()
-def table(ctx: Context, identifier: str, purge: bool) -> None:  # noqa: F811
+def table(ctx: Context, identifier: str, purge: bool) -> None:
     """Drop a table."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -340,7 +343,7 @@ def namespace(ctx: Context, identifier: str) -> None:  # noqa: F811
 @click.argument("identifier")
 @click.pass_context
 @catch_exception()
-def view(ctx: Context, identifier: str) -> None:  # noqa: F811
+def view(ctx: Context, identifier: str) -> None:
     """Drop a view."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -526,6 +529,55 @@ def list_refs(ctx: Context, identifier: str, type: str, verbose: bool) -> None:
     ]
 
     output.describe_refs(relevant_refs)
+
+
+class _IsoDateTime(click.ParamType):
+    name = "datetime"
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: Context | None) -> datetime:
+        try:
+            return datetime.fromisoformat(value)
+        except (ValueError, TypeError):
+            return self.fail(f"'{value}' is not a valid ISO-8601 datetime.", param, ctx)
+
+
+@run.command("expire-snapshots")
+@click.argument("identifier")
+@click.option(
+    "--snapshot-id",
+    "snapshot_ids",
+    type=int,
+    multiple=True,
+    help="Snapshot ID to expire. May be passed multiple times.",
+)
+@click.option(
+    "--older-than",
+    "older_than",
+    type=_IsoDateTime(),
+    help="Expire all unprotected snapshots with a timestamp older than this ISO-8601 datetime.",
+)
+@click.pass_context
+@catch_exception()
+def expire_snapshots(
+    ctx: Context,
+    identifier: str,
+    snapshot_ids: tuple[int, ...],
+    older_than: datetime | None,
+) -> None:
+    """Expire snapshots on a table."""
+    if not snapshot_ids and older_than is None:
+        raise click.UsageError("Must provide at least one of --snapshot-id or --older-than.")
+
+    catalog, output = _catalog_and_output(ctx)
+    table = catalog.load_table(identifier)
+
+    with table.maintenance.expire_snapshots() as expire:
+        if snapshot_ids:
+            expire.by_ids([*snapshot_ids])
+        if older_than is not None:
+            expire.older_than(older_than)
+
+    output.text(f"Expired snapshots on {identifier}")
 
 
 def _retention_properties(ref: SnapshotRef, table_properties: dict[str, str]) -> dict[str, str]:

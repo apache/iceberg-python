@@ -30,6 +30,7 @@ Note:
 """
 
 import codecs
+import math
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
@@ -108,9 +109,7 @@ def handle_none(func: Callable) -> Callable:  # type: ignore
     """
 
     def wrapper(primitive_type: PrimitiveType, value_str: str | None) -> Any:
-        if value_str is None:
-            return None
-        elif value_str == "__HIVE_DEFAULT_PARTITION__":
+        if value_str is None or value_str == "__HIVE_DEFAULT_PARTITION__":
             return None
         return func(primitive_type, value_str)
 
@@ -207,8 +206,8 @@ def _(_: PrimitiveType, value_str: str) -> bytes:
 
 @singledispatch
 def to_bytes(
-    primitive_type: PrimitiveType, _: bool | bytes | Decimal | date | datetime | float | int | str | time | uuid.UUID
-) -> bytes:
+    primitive_type: PrimitiveType, _: bool | bytes | Decimal | date | datetime | float | str | time | uuid.UUID
+) -> bytes | None:
     """Convert a built-in python value to bytes.
 
     This conversion follows the serialization scheme for storing single values as individual binary values
@@ -324,7 +323,7 @@ def _(primitive_type: DecimalType, value: Decimal) -> bytes:
     value_scale = -int(exponent)
     if value_scale != primitive_type.scale:
         raise ValueError(f"Cannot serialize value, scale of value does not match type {primitive_type}: {value_scale}")
-    elif len(digits) > primitive_type.precision:
+    if len(digits) > primitive_type.precision:
         raise ValueError(
             f"Cannot serialize value, precision of value is greater than precision of type {primitive_type}: {len(digits)}"
         )
@@ -335,7 +334,7 @@ def _(primitive_type: DecimalType, value: Decimal) -> bytes:
 @to_bytes.register(UnknownType)
 def _(_: UnknownType, value: Any) -> None:
     """Return None since the unknown type has no binary representation."""
-    return None
+    return
 
 
 @singledispatch  # type: ignore
@@ -602,7 +601,7 @@ def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
         primitive_type (PrimitiveType): An implementation of the PrimitiveType base class.
         val (Any): The arbitrary JSON value to convert into the right form
     """
-    raise TypeError(f"Cannot deserialize bytes, type {primitive_type} not supported: {str(val)}")
+    raise TypeError(f"Cannot deserialize bytes, type {primitive_type} not supported: {val!s}")
 
 
 @from_json.register(BooleanType)
@@ -628,12 +627,11 @@ def _(primitive_type: DateType, val: Any) -> date:
     """JSON date is string encoded."""
     if isinstance(val, str):
         return days_to_date(date_str_to_days(val))
-    elif isinstance(val, int) and not isinstance(val, bool):
+    if isinstance(val, int) and not isinstance(val, bool):
         return days_to_date(val)
-    elif isinstance(val, date) and not isinstance(val, datetime):
+    if isinstance(val, date) and not isinstance(val, datetime):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimeType)
@@ -641,12 +639,11 @@ def _(primitive_type: TimeType, val: Any) -> time:
     """JSON ISO8601 string into Python time."""
     if isinstance(val, str):
         return micros_to_time(time_str_to_micros(val))
-    elif isinstance(val, int) and not isinstance(val, bool):
+    if isinstance(val, int) and not isinstance(val, bool):
         return micros_to_time(val)
-    elif isinstance(val, time):
+    if isinstance(val, time):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestampType)
@@ -654,25 +651,26 @@ def _(primitive_type: TimestampType, val: Any) -> datetime:
     """JSON ISO8601 string into Python datetime."""
     if isinstance(val, str):
         return micros_to_timestamp(timestamp_to_micros(val))
-    elif isinstance(val, int) and not isinstance(val, bool):
+    if isinstance(val, int) and not isinstance(val, bool):
         return micros_to_timestamp(val)
-    elif isinstance(val, datetime):
+    if isinstance(val, datetime):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestamptzType)
 def _(primitive_type: TimestamptzType, val: Any) -> datetime:
     """JSON ISO8601 string into Python datetime."""
     if isinstance(val, str):
-        return micros_to_timestamptz(timestamptz_to_micros(val))
-    elif isinstance(val, int) and not isinstance(val, bool):
+        micros = timestamptz_to_micros(val)
+        if not is_utc_timestamptz(val):
+            raise ValueError(f"Cannot parse default as a {primitive_type} value: {val}, offset must be +00:00")
+        return micros_to_timestamptz(micros)
+    if isinstance(val, int) and not isinstance(val, bool):
         return micros_to_timestamptz(val)
-    elif isinstance(val, datetime):
+    if isinstance(val, datetime):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestampNanoType)
@@ -683,12 +681,11 @@ def _(primitive_type: TimestampNanoType, val: Any) -> int:
     """
     if isinstance(val, str):
         return timestamp_to_nanos(val)
-    elif isinstance(val, datetime):
+    if isinstance(val, datetime):
         return datetime_to_nanos(val)
-    elif isinstance(val, int) and not isinstance(val, bool):
+    if isinstance(val, int) and not isinstance(val, bool):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(TimestamptzNanoType)
@@ -702,12 +699,11 @@ def _(primitive_type: TimestamptzNanoType, val: Any) -> int:
         if not is_utc_timestamptz(val):
             raise ValueError(f"Cannot parse default as a {TimestamptzNanoType()} value: {val}, offset must be +00:00")
         return nanos
-    elif isinstance(val, datetime):
+    if isinstance(val, datetime):
         return datetime_to_nanos(val)
-    elif isinstance(val, int) and not isinstance(val, bool):
+    if isinstance(val, int) and not isinstance(val, bool):
         return val
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(FloatType)
@@ -715,7 +711,13 @@ def _(primitive_type: FloatType, val: Any) -> float:
     """JSON float deserializes into a Python float, rounded to float32."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
-    return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(val))[0]
+    try:
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+        return _FLOAT_STRUCT.unpack(_FLOAT_STRUCT.pack(fval))[0]
+    except OverflowError as e:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
 
 
 @from_json.register(DoubleType)
@@ -723,7 +725,13 @@ def _(primitive_type: DoubleType, val: Any) -> float:
     """JSON float deserializes into a Python float."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
-    return float(val)
+    try:
+        val = float(val)
+    except OverflowError as e:
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}") from e
+    if not math.isfinite(val):
+        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    return val
 
 
 @from_json.register(StringType)
@@ -753,10 +761,9 @@ def _(primitive_type: BinaryType, val: Any) -> bytes:
     """JSON hexadecimal encoded string into bytes."""
     if isinstance(val, bytes):
         return val
-    elif isinstance(val, str):
+    if isinstance(val, str):
         return codecs.decode(val.encode(UTF8), "hex")
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(DecimalType)
@@ -783,12 +790,11 @@ def _(primitive_type: UUIDType, val: Any) -> uuid.UUID:
     """Convert JSON string into Python UUID."""
     if isinstance(val, uuid.UUID):
         return val
-    elif isinstance(val, str):
+    if isinstance(val, str):
         return uuid.UUID(val)
-    elif isinstance(val, bytes):
+    if isinstance(val, bytes):
         return uuid.UUID(bytes=val)
-    else:
-        raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
+    raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
 
 @from_json.register(GeometryType)

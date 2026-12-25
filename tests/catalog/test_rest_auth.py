@@ -25,6 +25,15 @@ import pytest
 import requests
 from requests_mock import Mocker
 
+from pyiceberg.catalog.rest import (
+    REST_CLIENT_CONNECTION_TIMEOUT_MS,
+    REST_CLIENT_MAX_RETRIES,
+    REST_CLIENT_RETRY_BACKOFF_FACTOR,
+    REST_CLIENT_SOCKET_TIMEOUT_MS,
+    RestCatalog,
+    _RetryTimeoutHTTPAdapter,
+    _user_agent,
+)
 from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     BasicAuthManager,
@@ -32,8 +41,10 @@ from pyiceberg.catalog.rest.auth import (
     GoogleAuthManager,
     LegacyOAuth2AuthManager,
     NoopAuthManager,
+    OAuth2AuthManager,
     OAuth2TokenProvider,
 )
+from tests.catalog.test_rest import _local_rest_server_503_then_200
 
 TEST_URI = "https://iceberg-test-catalog/"
 GOOGLE_CREDS_URI = "https://oauth2.googleapis.com/token"
@@ -217,9 +228,11 @@ def test_google_auth_manager_refreshes_expiring_token(google_mock: Mocker, googl
 
 def test_google_auth_manager_import_error() -> None:
     """Test GoogleAuthManager raises ImportError if google-auth is not installed."""
-    with patch.dict("sys.modules", {"google.auth": None, "google.auth.transport.requests": None}):
-        with pytest.raises(ImportError, match="Google Auth libraries not found. Please install 'google-auth'."):
-            GoogleAuthManager()
+    with (
+        patch.dict("sys.modules", {"google.auth": None, "google.auth.transport.requests": None}),
+        pytest.raises(ImportError, match=r"Google Auth libraries not found. Please install 'google-auth'."),
+    ):
+        GoogleAuthManager()
 
 
 @patch("azure.identity.DefaultAzureCredential")
@@ -294,9 +307,11 @@ def test_entra_auth_manager_custom_scopes(mock_default_cred: MagicMock, rest_moc
 
 def test_entra_auth_manager_import_error() -> None:
     """Test EntraAuthManager raises ImportError if azure-identity is not installed."""
-    with patch.dict("sys.modules", {"azure.identity": None}):
-        with pytest.raises(ImportError, match="Azure Identity library not found"):
-            EntraAuthManager()
+    with (
+        patch.dict("sys.modules", {"azure.identity": None}),
+        pytest.raises(ImportError, match="Azure Identity library not found"),
+    ):
+        EntraAuthManager()
 
 
 @patch("azure.identity.DefaultAzureCredential")
@@ -318,17 +333,163 @@ def test_entra_auth_manager_token_failure(mock_default_cred: MagicMock, rest_moc
     assert len(history) == 0
 
 
+def test_oauth2_token_provider_uses_ssl_settings(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    provider = OAuth2TokenProvider(
+        client_id="client", client_secret="secret", token_url=token_url, verify="/ca.pem", cert=("/cert.pem", "/key.pem")
+    )
+
+    provider.get_token()
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_rest_catalog_passes_ssl_settings_to_oauth2_token_request(rest_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    rest_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        ssl={"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},  # type: ignore[arg-type]
+        auth={"type": "oauth2", "oauth2": {"client_id": "client", "client_secret": "secret", "token_url": token_url}},  # type: ignore[arg-type]
+    )
+
+    assert catalog._session.auth.auth_manager.auth_header() == "Bearer token"  # type: ignore[union-attr]
+
+    assert rest_mock.last_request.verify == "/ca.pem"
+    assert rest_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
 def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
     requests_mock.post(
         token_url,
         [{"json": {"access_token": "first", "expires_in": 3600}}, {"json": {"access_token": "second", "expires_in": 3600}}],
     )
-    provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+    session = requests.Session()
+    session.verify = "/ca.pem"
+    session.cert = ("/cert.pem", "/key.pem")
+    session.headers["User-Agent"] = _user_agent()
+    adapter = _RetryTimeoutHTTPAdapter(timeout=15.0)
+    session.mount("https://", adapter)
+
+    provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url, session=session)
     assert provider.get_token() == "first"
 
     unpickled = pickle.loads(pickle.dumps(provider))
 
-    # The cached token is not carried over, since its expiry is relative to the original process' clock
+    # The cached token is not carried over, since its expiry is relative to the original process' clock,
+    # while the configured session (SSL, headers, adapter timeout) survives unpickling.
     assert unpickled.get_token() == "second"
     assert unpickled.client_id == "client"
+    assert unpickled._session is not None
+    assert isinstance(unpickled._session.adapters["https://"], _RetryTimeoutHTTPAdapter)
+    assert unpickled._session.adapters["https://"]._timeout == 15.0
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+    assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
+
+
+def test_oauth2_auth_manager_uses_provided_session_and_closes(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    requests_mock.post(token_url, json={"access_token": "token", "expires_in": 3600})
+    session = requests.Session()
+    session.verify = "/ca.pem"
+    session.cert = ("/cert.pem", "/key.pem")
+    session.headers["User-Agent"] = _user_agent()
+
+    manager = OAuth2AuthManager(client_id="client", client_secret="secret", token_url=token_url, session=session)
+    assert manager.auth_header() == "Bearer token"
+    assert manager.token_provider._session is session
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+    assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
+
+    with patch.object(session, "close", wraps=session.close) as mock_close:
+        manager.close()
+        manager.close()
+        assert mock_close.call_count == 2
+
+
+def test_rest_catalog_oauth2_session_retries_matching_java() -> None:
+    # Java's ExponentialHttpRequestRetryStrategy retries unkeyed POST on 429, or 503 with Retry-After.
+    for status_code, retry_after in [(429, None), (503, "0")]:
+        with _local_rest_server_503_then_200(
+            token_failures=1, token_failure_status=status_code, token_retry_after=retry_after
+        ) as server:
+            uri = f"http://127.0.0.1:{server['port']}/"
+            oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": uri,
+                    "auth": {"type": "oauth2", "oauth2": oauth2_config},  # type: ignore[arg-type]
+                    REST_CLIENT_CONNECTION_TIMEOUT_MS: "5000",
+                    REST_CLIENT_SOCKET_TIMEOUT_MS: "60000",
+                    REST_CLIENT_MAX_RETRIES: "2",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            try:
+                # Caller's original config dict must not be mutated
+                assert set(oauth2_config.keys()) == {"client_id", "client_secret", "token_url"}
+                assert isinstance(catalog._auth_manager, OAuth2AuthManager)
+                token_session = catalog._auth_manager.token_provider._session
+                assert token_session is not None
+                assert token_session.auth is None
+                adapter = token_session.adapters["http://"]
+                assert isinstance(adapter, _RetryTimeoutHTTPAdapter)
+                assert adapter._timeout == 65.0
+                assert adapter.max_retries.total == 2
+                assert catalog._auth_manager.auth_header() == "Bearer retried_token"
+            finally:
+                catalog.close()
+
+            # 2 calls during _fetch_config (failure then 200) + 1 call for the catalog session
+            assert server["token_calls"] == 3
+            assert server["user_agents"] == [_user_agent()] * 3
+
+
+def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> None:
+    # Unkeyed POST must not retry on bare 503 (without Retry-After) or 500, matching Java.
+    for status_code in (500, 503):
+        with _local_rest_server_503_then_200(token_failures=1, token_failure_status=status_code) as server:
+            uri = f"http://127.0.0.1:{server['port']}/"
+            oauth2_config = {"client_id": "client", "client_secret": "secret", "token_url": f"{uri}oauth/tokens"}
+            with pytest.raises(requests.HTTPError):
+                RestCatalog(
+                    "rest",
+                    **{
+                        "uri": uri,
+                        "auth": {"type": "oauth2", "oauth2": oauth2_config},  # type: ignore[arg-type]
+                        REST_CLIENT_MAX_RETRIES: "2",
+                        REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                    },
+                )
+            assert server["token_calls"] == 1
+
+
+class _AuthHeaderOnlyManager:
+    """Custom auth manager implementing only auth_header() without subclassing AuthManager."""
+
+    def auth_header(self) -> str:
+        return "Bearer custom-token"
+
+
+def test_rest_catalog_with_custom_auth_manager_without_close(rest_mock: Mocker) -> None:
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        auth={
+            "type": "custom",
+            "impl": f"{__name__}._AuthHeaderOnlyManager",
+            "custom": {},
+        },  # type: ignore[arg-type]
+    )
+
+    assert rest_mock.last_request.headers["Authorization"] == "Bearer custom-token"
+    catalog.close()

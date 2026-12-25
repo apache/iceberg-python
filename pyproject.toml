@@ -36,7 +36,7 @@ dependencies = [
     "click>=7.1.1",
     "rich>=10.11.0",
     "pyyaml>=6.0",
-    "pydantic>=2.0,<3.0,!=2.4.0,!=2.4.1,!=2.12.0,!=2.12.1", # 2.4.0, 2.4.1, 2.12.0, 2.12.1 has a critical bug
+    "pydantic>=2.13.2,<3.0",
     "fsspec>=2023.1.0",
     "pyparsing>=3.1.0",
     "tenacity>=8.2.3",
@@ -97,6 +97,7 @@ gcp-auth = ["google-auth>=2.4.0"]
 entra-auth = ["azure-identity>=1.25.1"]
 geoarrow = ["geoarrow-types>=0.3.0"]
 encryption = ["cryptography>=42.0.0"]
+datasketches = ["datasketches>=5.1.0"]
 
 [dependency-groups]
 dev = [
@@ -126,11 +127,13 @@ dev = [
     "ipykernel>=6.29.0",
     "ty==1.0.0",
     "datafusion>=53",
+    "datasketches>=5.1.0; python_version < '3.14'",
+    "pytest-xdist==3.9.0",
 ]
-coverage = ["coverage[toml]>=7.4.2"]
-# for mkdocs
+coverage = ["coverage[toml]>=7.10.0"]
+# for properdocs
 docs = [
-    "mkdocs==1.6.1",
+    "properdocs==1.6.7",
     "griffe==2.4.1",
     "jinja2==3.1.6",
     "mkdocstrings==1.0.8",
@@ -195,16 +198,40 @@ select = [
     "F", # Pyflakes
     "B", # flake8-bugbear
     "PIE", # flake8-pie
+    "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
+    "SIM", # flake8-simplify
+    "RET", # flake8-return
+    "RSE", # flake8-raise
+    "FLY", # flynt
+    "PT001", # flake8-pytest-style (fixture parentheses)
+    "PT003", # flake8-pytest-style (extraneous function scope)
+    "PT022", # flake8-pytest-style (useless yield fixture)
+    "PT030", # flake8-pytest-style (pytest.warns match too broad)
+    "PT031", # flake8-pytest-style (pytest.warns single statement)
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
     "D", # pydocstyle
+    "ANN0", # flake8-annotations (arguments)
+    "ANN2", # flake8-annotations (return types)
+    "N", # pep8-naming
+    "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
+    "PT014", # flake8-pytest-style (duplicate parametrize cases)
+    "PLR1711", # pylint (useless return)
+    "PLR1714", # pylint (repeated equality comparison)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
     "D203", "D212", "D213",
     "D404", "D405", "D406", "D407", "D411", "D413", "D415", "D417",
+    "N805", # pydantic validators use `cls`
+    "N818", # public exceptions mirror Java names
+    # Intentional non-ASCII characters in docstrings, comments and strings
+    "RUF001", "RUF002", "RUF003",
 ]
 
 # Allow autofix for all enabled rules (when `--fix`) is provided.
@@ -212,10 +239,13 @@ fixable = ["ALL"]
 unfixable = []
 
 # pydocstyle skips test files by default (match = (?!test_).*\.py); mirror that for the D rules.
-per-file-ignores = { "tests/**/test_*.py" = ["D"] }
+per-file-ignores = { "tests/**/test_*.py" = ["D"], "setup.py" = ["N801"], "vendor/**" = ["N"] }
 
 # Allow unused variables when underscore-prefixed.
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.flake8-annotations]
+mypy-init-return = true
 
 [tool.ruff.lint.pyupgrade]
 # Preserve types, even if a file imports `from __future__ import annotations`.
@@ -248,11 +278,6 @@ filterwarnings = [
   "error",
   # Ignore Python version deprecation, end-of-life and unsupported warnings from google.api_core while we still support 3.11
   "ignore:You are using a (non-supported )?Python version:FutureWarning:google.api_core",
-  # Python 3.13 sqlite3 module ResourceWarnings for unclosed database connections
-  "ignore:unclosed database in <sqlite3.Connection object*:ResourceWarning",
-  # Ignore Ray subprocess cleanup warnings
-  "ignore:unclosed file:ResourceWarning",
-  "ignore:subprocess.*is still running:ResourceWarning",
   # anyio pytest plugin imports CallSpec2, renamed in pytest 9.2
   "ignore:_pytest.python.CallSpec2 has been renamed:pytest.PytestRemovedIn10Warning",
   # Ignore google-crc32c C extension missing warning (common on Python 3.14+)
@@ -276,7 +301,7 @@ implicit_reexport = false
 ignore_missing_imports = true
 
 [tool.ty.src]
-exclude = ["vendor/"]
+exclude = ["vendor/", "tests/"]
 
 [tool.ty.environment]
 # The vendored Hive Metastore client is packaged from vendor/, so it must stay importable
@@ -286,28 +311,10 @@ extra-paths = ["vendor"]
 # griffe and mkdocs_gen_files are only installed with the docs dependency group
 allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
 
-[tool.ty.rules]
-# Rules that currently report errors are disabled so ty can run in CI; re-enable each one as its errors are fixed
-abstract-class-instantiation = "ignore"
-incompatible-method-override = "ignore"
-incompatible-mutable-override = "ignore"
-invalid-argument-type = "ignore"
-invalid-assignment = "ignore"
-invalid-explicit-return = "ignore"
-invalid-generic-class = "ignore"
-invalid-type-form = "ignore"
-lost-keyword-for-regular-parameter = "ignore"
-missing-argument = "ignore"
-missing-attribute = "ignore"
-missing-module-member = "ignore"
-missing-union-attribute = "ignore"
-no-matching-overload = "ignore"
-not-callable = "ignore"
-not-subscriptable = "ignore"
-unsupported-operator = "ignore"
-
 [tool.coverage.run]
 source = ['pyiceberg/']
+# Measure pytest-xdist workers
+patch = ["subprocess"]
 
 [tool.codespell]
 ignore-words-list = "BoundIn,fo,MoR,NotIn,notIn,oT"

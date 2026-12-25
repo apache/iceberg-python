@@ -69,8 +69,11 @@ def days_to_date(days: int) -> date:
 
 
 def time_str_to_micros(time_str: str) -> int:
-    """Convert an ISO-8601 formatted time to microseconds from midnight."""
-    return time_to_micros(time.fromisoformat(time_str))
+    """Convert an ISO-8601 local time to microseconds from midnight."""
+    parsed_time = time.fromisoformat(time_str)
+    if parsed_time.tzinfo is not None:
+        raise ValueError(f"Zone offset provided, but not expected: {time_str}")
+    return time_to_micros(parsed_time)
 
 
 def time_to_micros(t: time) -> int:
@@ -80,10 +83,7 @@ def time_to_micros(t: time) -> int:
 
 def datetime_to_micros(dt: datetime) -> int:
     """Convert a datetime to microseconds from 1970-01-01T00:00:00.000000."""
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
@@ -114,10 +114,7 @@ def datetime_to_nanos(dt: datetime) -> int:
     """Convert a datetime to nanoseconds from 1970-01-01T00:00:00.000000000."""
     # python datetime and time doesn't have nanoseconds support yet
     # https://github.com/python/cpython/issues/59648
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
 
 
@@ -170,10 +167,7 @@ def timestamptz_to_nanos(timestamptz_str: str) -> int:
 
 def datetime_to_millis(dt: datetime) -> int:
     """Convert a datetime to milliseconds from 1970-01-01T00:00:00.000000."""
-    if dt.tzinfo:
-        delta = dt - EPOCH_TIMESTAMPTZ
-    else:
-        delta = dt - EPOCH_TIMESTAMP
+    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
     return (delta.days * 86400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
 
 
@@ -233,12 +227,13 @@ def to_human_time(micros_from_midnight: int) -> str:
 
 def to_human_timestamptz(timestamp_micros: int) -> str:
     """Convert a TimestamptzType value to human string."""
-    return (EPOCH_TIMESTAMPTZ + timedelta(microseconds=timestamp_micros)).isoformat()
+    # The same string as for the nanosecond type, so trailing zeros of the fraction are dropped here too
+    return to_human_timestamptz_ns(micros_to_nanos(timestamp_micros))
 
 
 def to_human_timestamp(timestamp_micros: int) -> str:
     """Convert a TimestampType value to human string."""
-    return (EPOCH_TIMESTAMP + timedelta(microseconds=timestamp_micros)).isoformat()
+    return to_human_timestamp_ns(micros_to_nanos(timestamp_micros))
 
 
 def to_human_timestamp_ns(timestamp_nanos: int) -> str:
@@ -331,3 +326,8 @@ def nanos_to_hours(nanos: int) -> int:
 def nanos_to_micros(nanos: int) -> int:
     """Convert a nanoseconds timestamp to microsecond timestamp by dropping precision."""
     return nanos // 1000
+
+
+def micros_to_nanos(micros: int) -> int:
+    """Convert a microseconds timestamp to nanosecond timestamp."""
+    return micros * 1000

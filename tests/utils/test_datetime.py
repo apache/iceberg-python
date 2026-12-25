@@ -41,6 +41,7 @@ from pyiceberg.utils.datetime import (
     nanos_to_time,
     nanos_to_timestamp,
     nanos_to_years,
+    time_str_to_micros,
     time_str_to_nanos,
     time_to_nanos,
     timestamp_to_micros,
@@ -108,6 +109,12 @@ def test_millis_to_datetime() -> None:
     assert millis_to_datetime(1690971805918) == datetime(2023, 8, 2, 10, 23, 25, 918000)
 
 
+def test_time_str_to_micros_rejects_zone_offsets() -> None:
+    for value in ("12:00:00Z", "12:00:00+02:00"):
+        with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+            time_str_to_micros(value)
+
+
 @pytest.mark.parametrize("time_str, nanos", [("00:00:00+00:00", 0), ("20:21:44.375612-05:00", 73304375612000)])
 def test_time_str_to_nanos(time_str: str, nanos: int) -> None:
     assert nanos == time_str_to_nanos(time_str)
@@ -147,7 +154,7 @@ def test_timestamp_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamp_to_nanos_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_nanos("2025-02-23T16:21:44.375612001-04:00")
 
 
@@ -187,7 +194,7 @@ def test_timestamptz_to_nanos(timestamp: str, nanos: int) -> None:
 
 
 def test_timestamptz_to_nanos_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_nanos("2025-02-23T20:21:44.375612001")
 
 
@@ -235,7 +242,7 @@ def test_timestamp_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamp_to_micros_unexpected_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
+    with pytest.raises(ValueError, match=r"Zone offset provided, but not expected: 2025-02-23T16:21:44.375612001-04:00"):
         timestamp_to_micros("2025-02-23T16:21:44.375612001-04:00")
 
 
@@ -273,7 +280,7 @@ def test_timestamptz_to_micros(timestamp: str, micros: int) -> None:
 
 
 def test_timestamptz_to_micros_missing_zone_offset() -> None:
-    with pytest.raises(ValueError, match="Missing zone offset: 2025-02-23T20:21:44.375612001"):
+    with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_micros("2025-02-23T20:21:44.375612001")
 
 
@@ -352,6 +359,11 @@ def test_to_human_timestamp() -> None:
         (0, "1970-01-01T00:00:00"),
         (-1, "1969-12-31T23:59:59.999999"),
         (1_740_342_104_375_612, "2025-02-23T20:21:44.375612"),
+        # trailing zeros of the fraction are dropped, as Java's ISO_LOCAL_DATE_TIME does
+        (1_500_000, "1970-01-01T00:00:01.5"),
+        (1_123_000, "1970-01-01T00:00:01.123"),
+        (-500_000, "1969-12-31T23:59:59.5"),
+        (60_000_000, "1970-01-01T00:01:00"),
     ]:
         assert to_human_timestamp(micros) == expected
 
@@ -361,6 +373,10 @@ def test_to_human_timestamptz() -> None:
         (0, "1970-01-01T00:00:00+00:00"),
         (-1, "1969-12-31T23:59:59.999999+00:00"),
         (1_740_342_104_375_612, "2025-02-23T20:21:44.375612+00:00"),
+        (1_500_000, "1970-01-01T00:00:01.5+00:00"),
+        (1_123_000, "1970-01-01T00:00:01.123+00:00"),
+        (-500_000, "1969-12-31T23:59:59.5+00:00"),
+        (60_000_000, "1970-01-01T00:01:00+00:00"),
     ]:
         assert to_human_timestamptz(micros) == expected
 

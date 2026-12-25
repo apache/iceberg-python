@@ -19,9 +19,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self, runtime_checkable
 
 from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
@@ -131,17 +133,15 @@ class FileFormatWriter(ABC):
             raise RuntimeError("Writer has not been closed yet")
         return self._result
 
-    def __enter__(self) -> FileFormatWriter:
+    def __enter__(self) -> Self:
         """Enter the context manager."""
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager, closing the writer and caching statistics."""
         if exc_type is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.close()
-            except Exception:
-                pass
             return
         self._result = self.close()
 
@@ -175,7 +175,7 @@ class FileFormatModel(Protocol):
 class FileFormatFactory:
     """Registry of FileFormatModel implementations."""
 
-    _registry: dict[FileFormat, FileFormatModel] = {}
+    _registry: ClassVar[dict[FileFormat, FileFormatModel]] = {}
 
     @classmethod
     def register(cls, model: FileFormatModel) -> None:

@@ -15,10 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 from datetime import date
+from typing import Annotated
 
 import pytest
+from pydantic import Field, TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
-from pyiceberg.typedef import FrozenDict, KeyDefaultDict, Record
+from pyiceberg.exceptions import ValidationError
+from pyiceberg.typedef import FrozenDict, IcebergBaseModel, IdIn, KeyDefaultDict, Record, StringProperties
 from pyiceberg.types import DateType, IntegerType, NestedField, StructType
 
 
@@ -106,3 +110,66 @@ def test_record_equality_compares_nested_records_once() -> None:
         calls = 0
         assert left != right
         assert calls <= depth, suffix
+
+
+def test_model_dump_nested_exclude() -> None:
+    class Inner(IcebergBaseModel):
+        a: int = 1
+        b: int = 2
+
+    class Outer(IcebergBaseModel):
+        inner: Inner = Inner()
+        c: int = 3
+
+    assert Outer().model_dump(exclude={"inner": {"a"}}) == {"inner": {"b": 2}, "c": 3}
+    assert Outer().model_dump_json(exclude={"inner": {"a"}}) == '{"inner":{"b":2},"c":3}'
+    assert Outer().model_dump(exclude={"inner": True}) == {"c": 3}
+    assert Outer().model_dump(exclude={"inner"}) == {"c": 3}
+
+
+def test_string_properties_field_type() -> None:
+    class Model(IcebergBaseModel):
+        properties: StringProperties = Field(default_factory=dict)
+
+    m = Model.model_validate({"properties": {"flag": True, "count": 42, "name": "ok"}})
+    assert m.properties == {"flag": "true", "count": "42", "name": "ok"}
+
+    with pytest.raises(PydanticValidationError, match="None type is not a supported value in properties: bad"):
+        Model.model_validate({"properties": {"bad": None}})
+
+
+def test_id_in_validator() -> None:
+    class Item(IcebergBaseModel):
+        item_id: int
+
+    class Container(IcebergBaseModel):
+        items: list[Item] = Field(default_factory=list)
+        selected_id: Annotated[int, IdIn("items", attr="item_id", allow=frozenset({0}))] = Field(default=0, validate_default=True)
+
+    assert Container(items=[Item(item_id=1)], selected_id=1).selected_id == 1
+    assert Container(items=[], selected_id=0).selected_id == 0
+
+    with pytest.raises(ValidationError, match="selected_id 99 can't be found in items"):
+        Container(items=[Item(item_id=1)], selected_id=99)
+
+    with pytest.raises(PydanticValidationError, match=r"items\.0\.item_id"):
+        Container.model_validate({"items": [{"item_id": "not-an-int"}], "selected_id": 1})
+
+    # JSON validation path (pydantic 2.13.0 had info.data=None; 2.13.1 had info.field_name=None)
+    assert Container.model_validate_json('{"items": [{"item_id": 1}], "selected_id": 1}').selected_id == 1
+    with pytest.raises(ValidationError, match="selected_id 99 can't be found in items"):
+        Container.model_validate_json('{"items": [{"item_id": 1}], "selected_id": 99}')
+
+    # Standalone validation has info.data=None and should skip the sibling lookup rather than raising TypeError
+    standalone = TypeAdapter(Annotated[int, IdIn("items", attr="item_id")])
+    assert standalone.validate_python(99) == 99
+    assert standalone.validate_json("99") == 99
+
+
+def test_serialize_by_alias_default_and_override() -> None:
+    class Model(IcebergBaseModel):
+        field_id: int = Field(alias="field-id")
+
+    m = Model(field_id=7)
+    assert m.model_dump() == {"field-id": 7}
+    assert m.model_dump(by_alias=False) == {"field_id": 7}
