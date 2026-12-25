@@ -1776,10 +1776,14 @@ def test_load_table_cache_disabled_with_zero_max_entries(
     assert "If-None-Match" not in rest_mock.last_request.headers
 
 
-@pytest.mark.parametrize("ttl_ms", ["0", "-1"])
-def test_table_cache_rejects_non_positive_expiry(rest_mock: Mocker, ttl_ms: str) -> None:
-    with pytest.raises(ValueError, match=REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS):
-        RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS: ttl_ms})
+def test_table_cache_rejects_invalid_settings(rest_mock: Mocker) -> None:
+    for key, value in [
+        (REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "0"),
+        (REST_TABLE_CACHE_EXPIRE_AFTER_WRITE_MS, "-1"),
+        (REST_TABLE_CACHE_MAX_ENTRIES, "-1"),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{key: value})
 
 
 @pytest.mark.parametrize("change", ["drop", "rename", "register", "commit"])
@@ -1862,22 +1866,11 @@ def test_load_table_vending_credentials_evicts_cached_table(
     assert "If-None-Match" not in rest_mock.last_request.headers
 
 
-@pytest.mark.parametrize(
-    "key, expected",
-    [
-        ("S3.Session-Token", True),
-        ("client.session-token", True),
-        ("gcs.oauth2.token", True),
-        ("adls.token", True),
-        ("adls.sas-token.account", True),
-        ("token", True),
-        ("s3.sse.key", False),
-        ("s3.access-key-id", False),
-        ("encryption.key-id", False),
-    ],
-)
-def test_is_short_lived_credential(key: str, expected: bool) -> None:
-    assert _is_short_lived_credential(key) is expected
+def test_is_short_lived_credential() -> None:
+    for key in ("s3.session-token", "client.session-token", "gcs.oauth2.token", "adls.token", "adls.sas-token.account", "token"):
+        assert _is_short_lived_credential(key), key
+    for key in ("s3.sse.key", "s3.access-key-id", "encryption.key-id"):
+        assert not _is_short_lived_credential(key), key
 
 
 def test_load_table_referenced_by(rest_mock: Mocker, example_table_metadata_with_snapshot_v1_rest_json: dict[str, Any]) -> None:

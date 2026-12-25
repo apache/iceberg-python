@@ -80,11 +80,7 @@ def test_load_table_reuses_cached_table_on_not_modified(
     catalog.create_table(identifier, table_schema_nested)
     statuses: list[int] = []
 
-    # The fixture predates apache/iceberg#17598, so its unquoted ETags get a `--gzip` suffix that Jetty never strips.
-    with (
-        mock.patch.dict(catalog._session.headers, {"Accept-Encoding": "identity"}),
-        mock.patch.object(catalog._session, "hooks", {"response": [lambda r, **_: statuses.append(r.status_code)]}),
-    ):
+    with mock.patch.object(catalog._session, "hooks", {"response": [lambda r, **_: statuses.append(r.status_code)]}):
         loaded = catalog.load_table(identifier)
         reloaded = catalog.load_table(identifier)
 
