@@ -285,31 +285,34 @@ class PartitionSpec(IcebergBaseModel):
                 return None
 
         segments = [segment for segment in location.split("/") if segment][:-1]  # exclude the file name
-        field_types = {field.field_id: field.field_type for field in self.partition_type(schema).fields}
+        partition_type = self.partition_type(schema)
 
         # Match from the last field, as the path can have other directories before the partition
-        values: dict[int, Any] = {}
-        for partition_field in reversed(self.fields):
+        values: list[Any] = []
+        for partition_field, field_type in zip(reversed(self.fields), reversed(partition_type.fields), strict=True):
             key, separator, raw_value = segments[-1].partition("=") if segments else ("", "", "")
-            matches = bool(separator) and unquote(key).lower() == partition_field.name.lower()
-            if matches:
+            if matches := bool(separator) and unquote(key).lower() == partition_field.name.lower():
                 segments.pop()
             if isinstance(partition_field.transform, VoidTransform):
+                values.append(None)
                 continue
             if not matches:
                 return None
 
-            field_type = field_types[partition_field.field_id]
             value_str = unquote(raw_value)
             try:
                 # An empty string is a real value for a string field, distinct from null
-                value = partition_to_py(field_type, value_str) if value_str or isinstance(field_type, StringType) else None
+                value = (
+                    partition_to_py(field_type.field_type, value_str)
+                    if value_str or isinstance(field_type.field_type, StringType)
+                    else None
+                )
             except (ValueError, ArithmeticError):
                 # e.g. calendar strings for date/time types are not supported yet
                 return None
-            values[partition_field.field_id] = value
+            values.append(value)
 
-        return Record(*[values.get(field.field_id) for field in self.fields])
+        return Record(*reversed(values))
 
     def check_compatible(self, schema: Schema, allow_missing_fields: bool = False) -> None:
         # if the underlying field is dropped, we cannot check they are compatible -- continue

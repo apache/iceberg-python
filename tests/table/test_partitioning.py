@@ -247,29 +247,30 @@ def test_partition_from_path_empty_string() -> None:
     assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=/00000-0.parquet", schema) == Record("hello", None)
 
 
-@pytest.mark.parametrize("void_position", [0, 1, 2])
-@pytest.mark.parametrize("void_source_id", [2, 99])  # 99 is not in the schema, like a dropped column
-def test_partition_from_path_with_void_field(void_position: int, void_source_id: int) -> None:
+def test_partition_from_path_with_void_field() -> None:
     schema = Schema(
         NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
         NestedField(field_id=2, name="bar", field_type=StringType(), required=False),
         NestedField(field_id=3, name="baz", field_type=IntegerType(), required=False),
     )
-    fields = [
-        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
-        PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="baz"),
-    ]
-    fields.insert(void_position, PartitionField(source_id=void_source_id, field_id=1002, transform=VoidTransform(), name="bar"))
-    expected: list[str | int | None] = ["hello", 123]
-    expected.insert(void_position, None)
+    for void_source_id in (2, 99):  # 99 is not in the schema, like a dropped column
+        for void_position in range(3):
+            fields = [
+                PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+                PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="baz"),
+            ]
+            void_field = PartitionField(source_id=void_source_id, field_id=1002, transform=VoidTransform(), name="bar")
+            fields.insert(void_position, void_field)
+            expected: list[str | int | None] = ["hello", 123]
+            expected.insert(void_position, None)
 
-    spec = PartitionSpec(*fields)
+            spec = PartitionSpec(*fields)
 
-    # Without the void field, and as written by partition_to_path
-    paths = ["foo=hello/baz=123", spec.partition_to_path(Record(*expected), schema)]
-    assert paths[1].count("bar=null") == 1
-    for path in paths:
-        assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record(*expected)
+            # Without the void field, and as written by partition_to_path
+            paths = ["foo=hello/baz=123", spec.partition_to_path(Record(*expected), schema)]
+            assert paths[1].count("bar=null") == 1
+            for path in paths:
+                assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record(*expected)
 
 
 def test_partition_from_path_multiple_void_fields() -> None:
