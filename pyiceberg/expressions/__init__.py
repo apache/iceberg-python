@@ -931,13 +931,17 @@ class LiteralPredicate(UnboundPredicate, ABC):
         lit = self.literal.to(field_type)
 
         if isinstance(lit, AboveMax):
-            if isinstance(self, (LessThan, LessThanOrEqual, NotEqualTo)):
+            if isinstance(self, (LessThan, LessThanOrEqual)):
+                return And(BoundNotNull(bound_term), BoundNotNaN(bound_term))
+            if isinstance(self, NotEqualTo):
                 return AlwaysTrue()
             if isinstance(self, (GreaterThan, GreaterThanOrEqual, EqualTo)):
                 return AlwaysFalse()
             raise ValueError(f"Cannot bind {type(self).__name__} with AboveMax literal")
         if isinstance(lit, BelowMin):
-            if isinstance(self, (GreaterThan, GreaterThanOrEqual, NotEqualTo)):
+            if isinstance(self, (GreaterThan, GreaterThanOrEqual)):
+                return And(BoundNotNull(bound_term), BoundNotNaN(bound_term))
+            if isinstance(self, NotEqualTo):
                 return AlwaysTrue()
             if isinstance(self, (LessThan, LessThanOrEqual, EqualTo)):
                 return AlwaysFalse()
