@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud.bigquery import Client, Dataset, DatasetReference, TableReference
 from google.cloud.bigquery import Table as BQTable
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
@@ -30,11 +30,13 @@ from typing_extensions import override
 
 from pyiceberg.catalog import WAREHOUSE_LOCATION, MetastoreCatalog, PropertiesUpdateSummary
 from pyiceberg.exceptions import (
+    CommitFailedException,
     NamespaceAlreadyExistsError,
     NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
     TableAlreadyExistsError,
+    ValidationException,
 )
 from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
@@ -244,7 +246,90 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
     def commit_table(
         self, table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
     ) -> CommitTableResponse:
-        raise NotImplementedError
+        """Commit updates to a table.
+
+        Args:
+            table (Table): The table to be updated.
+            requirements: (Tuple[TableRequirement, ...]): Table requirements.
+            updates: (Tuple[TableUpdate, ...]): Table updates.
+
+        Returns:
+            CommitTableResponse: The updated metadata.
+
+        Raises:
+            NoSuchTableError: If the table is dropped while the commit is in progress.
+            NoSuchIcebergTableError: If the BigQuery table with the name is not an Iceberg table, such as a view.
+            CommitFailedException: Requirement not met, or a conflict with a concurrent commit.
+        """
+        table_identifier = table.name()
+        dataset_name, table_name = self.identifier_to_database_and_table(table_identifier, NoSuchTableError)
+        table_ref = TableReference(
+            dataset_ref=DatasetReference(project=self.project_id, dataset_id=dataset_name),
+            table_id=table_name,
+        )
+
+        current_bq_table: BQTable | None
+        current_options: ExternalCatalogTableOptions | None
+        current_table: Table | None
+        try:
+            current_bq_table = self.client.get_table(table_ref)
+        except NotFound:
+            current_bq_table = None
+            current_options = None
+            current_table = None
+        else:
+            current_options = current_bq_table.external_catalog_table_options
+            if current_options is None or not self._is_iceberg_table(current_bq_table):
+                raise NoSuchIcebergTableError(f"Table is not a valid Iceberg table: {dataset_name}.{table_name}")
+            if not current_bq_table.etag:
+                raise ValidationException(
+                    f"Etag of legacy table {dataset_name}.{table_name} is empty, "
+                    "manually update the table via the BigQuery API or recreate and retry"
+                )
+            current_table = self._convert_bigquery_table_to_iceberg_table(table_identifier, current_bq_table)
+
+        updated_staged_table = self._update_and_stage_table(current_table, table_identifier, requirements, updates)
+        if current_table and updated_staged_table.metadata == current_table.metadata:
+            # no changes, do nothing
+            return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
+        self._write_metadata(
+            metadata=updated_staged_table.metadata,
+            io=updated_staged_table.io,
+            metadata_path=updated_staged_table.metadata_location,
+        )
+
+        if current_bq_table and current_options and current_table:
+            # table exists, update the table
+            # Only the parameters change, the storage descriptor and the connection of the table are kept.
+            current_options.parameters = self._create_table_parameters(
+                metadata_file_location=updated_staged_table.metadata_location,
+                table_metadata=updated_staged_table.metadata,
+                previous_metadata_location=current_table.metadata_location,
+            )
+            current_bq_table.external_catalog_table_options = current_options
+            try:
+                # The client sends the etag of the table as `If-Match` to implement optimistic locking:
+                # BigQuery rejects the update if the table was changed after it was read above.
+                # autodetect_schema makes BigQuery read the schema again from the new metadata, like Java does.
+                self.client.update_table(current_bq_table, ["external_catalog_table_options"], autodetect_schema=True)
+            except PreconditionFailed as e:
+                raise CommitFailedException(
+                    f"Cannot commit {dataset_name}.{table_name} because BigQuery detected a concurrent update to the table"
+                ) from e
+            except NotFound as e:
+                raise NoSuchTableError(f"Table does not exist: {dataset_name}.{table_name}") from e
+        else:
+            # table does not exist, create the table
+            try:
+                self.client.create_table(
+                    self._make_new_table(updated_staged_table.metadata, updated_staged_table.metadata_location, table_ref)
+                )
+            except Conflict as e:
+                raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
+
+        return CommitTableResponse(
+            metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
+        )
 
     @override
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
@@ -431,10 +516,15 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             catalog=self,
         )
 
-    def _create_table_parameters(self, metadata_file_location: str, table_metadata: TableMetadata) -> dict[str, Any]:
-        parameters: dict[str, Any] = table_metadata.properties
+    def _create_table_parameters(
+        self, metadata_file_location: str, table_metadata: TableMetadata, previous_metadata_location: str | None = None
+    ) -> dict[str, Any]:
+        # Copy the properties, the parameters below must not end up in the table metadata.
+        parameters: dict[str, Any] = dict(table_metadata.properties)
         if table_metadata.table_uuid:
             parameters["uuid"] = str(table_metadata.table_uuid)
+        if previous_metadata_location:
+            parameters[PREVIOUS_METADATA_LOCATION_PROP] = previous_metadata_location
         parameters[METADATA_LOCATION_PROP] = metadata_file_location
         parameters[TABLE_TYPE_PROP] = ICEBERG_TABLE_TYPE_VALUE
         parameters["EXTERNAL"] = True
