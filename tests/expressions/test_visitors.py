@@ -280,17 +280,17 @@ def test_bind_visitor_already_bound(table_schema_simple: Schema) -> None:
     )
     with pytest.raises(TypeError) as exc_info:
         visit(bound, visitor=BindVisitor(schema=table_schema_simple, case_sensitive=True))
-    assert (
+    assert str(exc_info.value) == (
         "Found already bound predicate: BoundEqualTo(term=BoundReference("
         "field=NestedField(field_id=1, name='foo', field_type=StringType(), required=False), "
         "accessor=Accessor(position=0,inner=None)), literal=literal('hello'))"
-    ) == str(exc_info.value)
+    )
 
 
 def test_visit_bound_visitor_unknown_predicate() -> None:
     with pytest.raises(TypeError) as exc_info:
         visit_bound_predicate({"something"}, FooBoundBooleanExpressionVisitor())  # type: ignore
-    assert "Unknown predicate: {'something'}" == str(exc_info.value)
+    assert str(exc_info.value) == "Unknown predicate: {'something'}"
 
 
 def test_always_true_expression_binding(table_schema_simple: Schema) -> None:
@@ -841,7 +841,9 @@ def test_bound_boolean_expression_visitor_not_starts_with() -> None:
 def _to_byte_buffer(field_type: IcebergType, val: Any) -> bytes:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
-    return to_bytes(field_type, val)
+    result = to_bytes(field_type, val)
+    assert result is not None
+    return result
 
 
 def _to_manifest_file(*partitions: PartitionFieldSummary) -> ManifestFile:
@@ -2170,12 +2172,13 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     [
         (StringType(), BinaryType(), b"abc"),
         (BinaryType(), StringType(), "abc"),
+        (BinaryType(), StringType(), "abcd"),
     ],
 )
 def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
     file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
 ) -> None:
-    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal must not be converted."""
     table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
     file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
 
@@ -2223,5 +2226,4 @@ def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
                 bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
                 resolve_missing_columns(bound_expr, file_schema)
 
-    assert (StringType(), BinaryType()) in changes
-    assert (BinaryType(), StringType()) in changes
+    assert (IntegerType(), LongType()) in changes
