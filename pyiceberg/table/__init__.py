@@ -618,8 +618,8 @@ class Transaction:
         Shorthand API for appending PyArrow data to a table transaction.
 
         Accepts a fully materialised ``pa.Table`` or a streaming
-        ``pa.RecordBatchReader``. Streaming is microbatched by
-        ``write.target-file-size-bytes`` so memory stays bounded; the reader is
+        ``pa.RecordBatchReader``. Streaming writes one file at a time and rolls
+        at ``write.target-file-size-bytes`` so memory stays bounded; the reader is
         consumed once and cannot be reused.
 
         Streaming writes are currently only supported on unpartitioned tables;
@@ -650,13 +650,10 @@ class Transaction:
             in storage that are not referenced by any snapshot. Clean these
             up with expire/orphan-file maintenance jobs.
 
-            ``write.target-file-size-bytes`` is currently interpreted as
-            uncompressed in-memory Arrow bytes (the bin-packing weight) rather
-            than compressed on-disk Parquet bytes. The resulting files are
-            typically 3-10× smaller than the property suggests after
-            compression. This matches the existing ``pa.Table`` write path and
-            will be tightened once the writer is switched to a
-            rolling-``ParquetWriter`` with ``OutputStream.tell()`` (#2998).
+            For a ``pa.RecordBatchReader``, ``write.target-file-size-bytes``
+            is the size of the files on disk. For a ``pa.Table`` it is still
+            interpreted as uncompressed in-memory Arrow bytes, so the files are
+            typically 3-10× smaller than the property suggests.
 
         Args:
             df: An Arrow Table, RecordBatchReader or PyCapsule stream of records to append.
@@ -770,8 +767,8 @@ class Transaction:
         Shorthand for adding a table overwrite with a PyArrow table or RecordBatchReader to the transaction.
 
         Accepts a fully materialised ``pa.Table`` or a streaming
-        ``pa.RecordBatchReader``. Streaming is microbatched by
-        ``write.target-file-size-bytes`` so memory stays bounded; the reader is
+        ``pa.RecordBatchReader``. Streaming writes one file at a time and rolls
+        at ``write.target-file-size-bytes`` so memory stays bounded; the reader is
         consumed once and cannot be reused.
 
         Streaming writes are currently only supported on unpartitioned tables;
@@ -802,13 +799,10 @@ class Transaction:
             in storage that are not referenced by any snapshot. Clean these
             up with expire/orphan-file maintenance jobs.
 
-            ``write.target-file-size-bytes`` is currently interpreted as
-            uncompressed in-memory Arrow bytes (the bin-packing weight) rather
-            than compressed on-disk Parquet bytes. The resulting files are
-            typically 3-10× smaller than the property suggests after
-            compression. This matches the existing ``pa.Table`` write path and
-            will be tightened once the writer is switched to a
-            rolling-``ParquetWriter`` with ``OutputStream.tell()`` (#2998).
+            For a ``pa.RecordBatchReader``, ``write.target-file-size-bytes``
+            is the size of the files on disk. For a ``pa.Table`` it is still
+            interpreted as uncompressed in-memory Arrow bytes, so the files are
+            typically 3-10× smaller than the property suggests.
 
         An overwrite may produce zero or more snapshots based on the operation:
 

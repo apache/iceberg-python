@@ -423,7 +423,7 @@ assert example.scan(snapshot_id=delete_snapshot.snapshot_id).to_arrow()["id"].to
 
 ### Streaming writes from a `RecordBatchReader`
 
-`tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and microbatches it into Parquet files of approximately `write.target-file-size-bytes` (default 512 MiB), keeping memory usage bounded by the target size. All files are committed in a single snapshot.
+`tbl.append()` and `tbl.overwrite()` also accept a `pyarrow.RecordBatchReader` directly, which lets you write datasets that don't fit in memory without materialising them as a `pa.Table` first. PyIceberg consumes the reader once and writes one Parquet file at a time, starting the next file when the size on disk reaches `write.target-file-size-bytes` (default 512 MiB). Memory usage is bounded by the size of a row group (`write.parquet.row-group-size-bytes`, default 128 MiB) and of the incoming record batches. All files are committed in a single snapshot.
 
 ```python
 reader = pa.RecordBatchReader.from_batches(schema, batch_iter)

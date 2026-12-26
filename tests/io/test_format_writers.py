@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 import pytest
 
 from pyiceberg.io.fileformat import FileFormatFactory, FileFormatModel
@@ -144,6 +145,42 @@ def test_close_is_idempotent(
     stats1 = writer.close()
     stats2 = writer.close()
     assert stats1 is stats2
+
+
+def test_length(format_model: FileFormatModel, table_schema_simple: Schema, arrow_table_simple: pa.Table, tmp_path: Path) -> None:
+    """length() grows with each write and is the size of the file after close."""
+    output_file = PyArrowFileIO().new_output(str(tmp_path / f"test.{format_model.file_extension()}"))
+    writer = format_model.create_writer(output_file, table_schema_simple, {})
+    lengths = [writer.length()]
+    for _ in range(2):
+        writer.write(arrow_table_simple)
+        lengths.append(writer.length())
+    writer.close()
+
+    assert lengths[0] == 0 < lengths[1] < lengths[2]
+    assert writer.length() == len(output_file)
+
+
+@pytest.mark.parametrize(
+    "properties, expected_row_groups",
+    [
+        ({}, [100]),
+        ({"write.parquet.row-group-limit": "40"}, [40, 40, 20]),
+        ({"write.parquet.row-group-size-bytes": "240"}, [30, 30, 30, 10]),
+    ],
+)
+def test_parquet_writer_combines_small_writes(tmp_path: Path, properties: dict[str, str], expected_row_groups: list[int]) -> None:
+    """Small writes are combined into row groups instead of each becoming one."""
+    path = str(tmp_path / "test.parquet")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    data = pa.table({"id": pa.array(range(100), type=pa.int64())})
+    with FileFormatFactory.get(FileFormat.PARQUET).create_writer(PyArrowFileIO().new_output(path), schema, properties) as writer:
+        for offset in range(0, 100, 10):
+            writer.write(data.slice(offset, 10))
+
+    metadata = pq.read_metadata(path)
+    assert [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)] == expected_row_groups
+    assert pq.read_table(path).equals(data)
 
 
 def test_close_without_write_raises(format_model: FileFormatModel, table_schema_simple: Schema, tmp_path: Path) -> None:

@@ -45,11 +45,13 @@ from decimal import Decimal
 from enum import Enum
 from functools import lru_cache, singledispatch
 from importlib import import_module
+from types import TracebackType
 from typing import (
     IO,
     TYPE_CHECKING,
     Any,
     Generic,
+    Self,
     TypeVar,
     cast,
     overload,
@@ -166,7 +168,7 @@ from pyiceberg.schema import (
 )
 from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
 from pyiceberg.table.deletion_vector import read_deletion_vectors
-from pyiceberg.table.locations import load_location_provider
+from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
@@ -3569,6 +3571,25 @@ class ParquetFormatWriter(FileFormatWriter):
             property_name=TableProperties.PARQUET_ROW_GROUP_LIMIT,
             default=TableProperties.PARQUET_ROW_GROUP_LIMIT_DEFAULT,
         )
+        # A row group is at most one file, so that the compression ratio is known before a file reaches the target size
+        self._row_group_bytes = min(
+            property_as_int(
+                properties=properties,
+                property_name=TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES,
+                default=TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES_DEFAULT,
+            ),
+            property_as_int(
+                properties=properties,
+                property_name=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                default=TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT,
+            ),
+        )
+        # Rows that do not fill a row group yet, so that small writes do not each become a row group
+        self._pending: list[pa.Table] = []
+        self._pending_rows = 0
+        self._pending_bytes = 0
+        self._compression_ratio = 1.0
+        self._closed_length: int | None = None
 
     def write(self, table: pa.Table) -> None:
         if self._writer is None:
@@ -3584,9 +3605,41 @@ class ParquetFormatWriter(FileFormatWriter):
                 fos.close()
                 raise
             self._fos = fos
-        self._writer.write(table, row_group_size=self._row_group_size)
+        self._pending.append(table)
+        self._pending_rows += table.num_rows
+        self._pending_bytes += table.nbytes
+        if self._pending_bytes >= self._row_group_bytes:
+            self._flush(self._pending_rows)
+        elif self._pending_rows >= self._row_group_size:
+            self._flush(self._pending_rows - self._pending_rows % self._row_group_size)
         for field_id, count in _nan_value_counts_from_arrow(table, self._file_schema, self._stats_columns).items():
             self._nan_value_counts[field_id] = self._nan_value_counts.get(field_id, 0) + count
+
+    def _flush(self, num_rows: int) -> None:
+        """Write the first `num_rows` pending rows and keep the others pending."""
+        assert self._writer is not None and self._fos is not None
+        pending = pa.concat_tables(self._pending)
+        table, rest = pending.slice(0, num_rows), pending.slice(num_rows)
+        self._pending = [rest] if rest.num_rows > 0 else []
+        self._pending_rows = rest.num_rows
+        self._pending_bytes = rest.nbytes if rest.num_rows > 0 else 0
+
+        start = self._fos.tell()
+        self._writer.write(table, row_group_size=self._row_group_size)
+        if table.nbytes > 0:
+            self._compression_ratio = min(1.0, (self._fos.tell() - start) / table.nbytes)
+
+    def length(self) -> int:
+        """Return the bytes written so far plus the estimated on-disk size of the pending rows.
+
+        Pending rows count at their in-memory size, scaled by the compression ratio of the last row group.
+        The ratio is 1.0 until the first row group of the file is written.
+        """
+        if self._closed_length is not None:
+            return self._closed_length
+        if self._fos is None:
+            return 0
+        return self._fos.tell() + int(self._pending_bytes * self._compression_ratio)
 
     def close(self) -> DataFileStatistics:
         if self._result is not None:
@@ -3594,7 +3647,12 @@ class ParquetFormatWriter(FileFormatWriter):
         if self._writer is None or self._fos is None:
             raise ValueError("Cannot close a writer that was never written to")
         with self._fos:
-            self._writer.close()
+            try:
+                if self._pending:
+                    self._flush(self._pending_rows)
+            finally:
+                self._writer.close()
+            self._closed_length = self._fos.tell()
             self._result = data_file_statistics_from_parquet_metadata(
                 parquet_metadata=self._writer.writer.metadata,
                 stats_columns=self._stats_columns,
@@ -3645,79 +3703,137 @@ def _metrics_properties_for_file_schema(properties: Properties, table_schema: Sc
     return file_properties
 
 
-def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteTask]) -> Iterator[DataFile]:
-    from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
+class _DataFileWriter:
+    """Writes record batches to one data file of a table."""
 
-    file_format = FileFormat(
-        table_metadata.properties.get(
-            TableProperties.WRITE_FILE_FORMAT,
-            TableProperties.WRITE_FILE_FORMAT_DEFAULT,
+    def __init__(self, io: FileIO, table_metadata: TableMetadata, location_provider: LocationProvider, task: WriteTask) -> None:
+        from pyiceberg.table import DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE, TableProperties
+
+        self._table_metadata = table_metadata
+        self._task = task
+        self._file_format = FileFormat(
+            table_metadata.properties.get(
+                TableProperties.WRITE_FILE_FORMAT,
+                TableProperties.WRITE_FILE_FORMAT_DEFAULT,
+            )
         )
-    )
-    format_model = FileFormatFactory.get(file_format)
-    location_provider = load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+        self._format_model = FileFormatFactory.get(self._file_format)
+        self._downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
 
-    def write_data_file(task: WriteTask) -> DataFile:
         table_schema = table_metadata.schema()
         if (sanitized_schema := sanitize_column_names(table_schema)) != table_schema:
-            file_schema = sanitized_schema
-            file_properties = _metrics_properties_for_file_schema(table_metadata.properties, table_schema, file_schema)
+            self._file_schema = sanitized_schema
+            file_properties = _metrics_properties_for_file_schema(table_metadata.properties, table_schema, sanitized_schema)
         else:
-            file_schema = table_schema
+            self._file_schema = table_schema
             file_properties = table_metadata.properties
 
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
-        batches = [
-            _to_requested_schema(
-                requested_schema=file_schema,
-                file_schema=task.schema,
-                batch=batch,
-                downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
-                include_field_ids=True,
-                format_model=format_model,
-            )
-            for batch in task.record_batches
-        ]
-        arrow_table = pa.Table.from_batches(batches)
-        file_path = location_provider.new_data_location(
-            data_file_name=task.generate_data_file_filename(format_model.file_extension()),
+        self._file_path = location_provider.new_data_location(
+            data_file_name=task.generate_data_file_filename(self._format_model.file_extension()),
             partition_key=task.partition_key,
         )
-        fo = io.new_output(file_path)
-        key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(
-            fo,
-            file_schema,
+        self._output_file = io.new_output(self._file_path)
+        self._key_metadata = _new_data_file_key_metadata(table_metadata)
+        self._writer = self._format_model.create_writer(
+            self._output_file,
+            self._file_schema,
             file_properties,
-            key_metadata=key_metadata,
+            key_metadata=self._key_metadata,
             sort_order=table_metadata.sort_order(),
             partition_spec=table_metadata.spec(),
         )
-        with writer:
-            writer.write(arrow_table)
-        statistics = writer.result()
 
+    def __enter__(self) -> Self:
+        """Enter the context manager."""
+        self._writer.__enter__()
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
+        """Exit the context manager, closing the file."""
+        self._writer.__exit__(exc_type, exc_val, exc_tb)
+
+    def write(self, batches: list[pa.RecordBatch]) -> None:
+        self._writer.write(
+            pa.Table.from_batches(
+                [
+                    _to_requested_schema(
+                        requested_schema=self._file_schema,
+                        file_schema=self._task.schema,
+                        batch=batch,
+                        downcast_ns_timestamp_to_us=self._downcast_ns_timestamp_to_us,
+                        include_field_ids=True,
+                        format_model=self._format_model,
+                    )
+                    for batch in batches
+                ]
+            )
+        )
+
+    def length(self) -> int:
+        return self._writer.length()
+
+    def data_file(self) -> DataFile:
+        """Return the data file, once the file is closed."""
         return DataFile.from_args(
             content=DataFileContent.DATA,
-            file_path=file_path,
-            file_format=file_format,
-            partition=task.partition_key.partition if task.partition_key else Record(),
-            file_size_in_bytes=len(fo),
+            file_path=self._file_path,
+            file_format=self._file_format,
+            partition=self._task.partition_key.partition if self._task.partition_key else Record(),
+            file_size_in_bytes=len(self._output_file),
             # After this has been fixed:
             # https://github.com/apache/iceberg-python/issues/271
             # sort_order_id=task.sort_order_id,
             sort_order_id=None,
             # Just copy these from the table for now
-            spec_id=table_metadata.default_spec_id,
+            spec_id=self._table_metadata.default_spec_id,
             equality_ids=None,
-            key_metadata=key_metadata.to_bytes() if key_metadata is not None else None,
-            **statistics.to_serialized_dict(),
+            key_metadata=self._key_metadata.to_bytes() if self._key_metadata is not None else None,
+            **self._writer.result().to_serialized_dict(),
         )
+
+
+def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteTask]) -> Iterator[DataFile]:
+    location_provider = load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+
+    def write_data_file(task: WriteTask) -> DataFile:
+        with _DataFileWriter(io, table_metadata, location_provider, task) as writer:
+            writer.write(task.record_batches)
+        return writer.data_file()
 
     executor = ExecutorFactory.get_or_create()
     data_files = executor.map(write_data_file, tasks)
 
     return iter(data_files)
+
+
+def _slice_record_batches(batches: Iterable[pa.RecordBatch], max_bytes: int) -> Iterator[pa.RecordBatch]:
+    """Split record batches into slices of about `max_bytes` or less, and skip empty batches.
+
+    Slices are sized by the average row size of the batch, because the size of a slice counts a dictionary in full.
+    """
+    for batch in batches:
+        rows = max(1, max_bytes * batch.num_rows // batch.nbytes) if batch.nbytes > max_bytes else max(1, batch.num_rows)
+        for offset in range(0, batch.num_rows, rows):
+            yield batch.slice(offset, rows)
+
+
+def _write_rolling_files(
+    io: FileIO,
+    table_metadata: TableMetadata,
+    batches: Iterable[pa.RecordBatch],
+    tasks: Iterator[WriteTask],
+    target_file_size: int,
+) -> Iterator[DataFile]:
+    """Write a stream of record batches to one file at a time, rolling to the next file at the target size on disk."""
+    location_provider = load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+    # Small slices keep a file from growing far past the target within one large batch
+    slices = _slice_record_batches(batches, max_bytes=max(1, target_file_size // 16))
+    for first_slice in slices:
+        with _DataFileWriter(io, table_metadata, location_provider, next(tasks)) as writer:
+            writer.write([first_slice])
+            while writer.length() < target_file_size and (next_slice := next(slices, None)) is not None:
+                writer.write([next_slice])
+        yield writer.data_file()
 
 
 def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[pa.RecordBatch]]:
@@ -3747,6 +3863,11 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
     )
 
 
+@deprecated(
+    deprecated_in="0.13.0",
+    removed_in="0.14.0",
+    help_message="Streaming writes no longer use it, and roll at the target file size on disk",
+)
 def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size: int) -> Iterator[list[pa.RecordBatch]]:
     """Microbatch a single-pass stream of RecordBatches into target-sized groups.
 
@@ -3777,9 +3898,8 @@ def bin_pack_record_batches(batches: Iterable[pa.RecordBatch], target_file_size:
         bytes (``RecordBatch.nbytes``), not compressed on-disk Parquet bytes.
         The resulting Parquet file after compression is typically 3-10×
         smaller than ``target_file_size``. Matches the existing
-        :func:`bin_pack_arrow_table` semantics; both will be tightened to true
-        on-disk bytes once the writer is switched to a rolling-
-        ``ParquetWriter`` with ``OutputStream.tell()`` (#2998).
+        :func:`bin_pack_arrow_table` semantics. Writing a ``pa.RecordBatchReader``
+        does not use this function, and measures bytes on disk instead.
     """
     buffer: list[pa.RecordBatch] = []
     buffer_bytes = 0.0
@@ -3936,7 +4056,6 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     from pyiceberg.table import TableProperties
 
     for key_pattern in [
-        TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES,
         TableProperties.PARQUET_BLOOM_FILTER_MAX_BYTES,
         f"{TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX}.*",
     ]:
@@ -3996,8 +4115,8 @@ def _dataframe_to_data_files(
     For a ``pa.Table`` the data is materialised in memory and bin-packed into
     target-sized files (with partition splitting if the table is partitioned).
 
-    For a ``pa.RecordBatchReader`` batches are streamed and microbatched into
-    target-sized files using bounded memory (see :func:`bin_pack_record_batches`).
+    For a ``pa.RecordBatchReader`` batches are streamed into one file at a time,
+    which rolls to the next file once it reaches the target size on disk.
     Streaming writes are currently only supported on unpartitioned tables;
     partitioned support is tracked in
     https://github.com/apache/iceberg-python/issues/2152.
@@ -4040,13 +4159,14 @@ def _dataframe_to_data_files(
                 "Materialise the reader as a pa.Table first, or follow "
                 "https://github.com/apache/iceberg-python/issues/2152 for partitioned streaming support."
             )
-        yield from write_file(
+        yield from _write_rolling_files(
             io=io,
             table_metadata=table_metadata,
+            batches=df,
             tasks=(
-                WriteTask(write_uuid=write_uuid, task_id=next(counter), record_batches=batches, schema=task_schema)
-                for batches in bin_pack_record_batches(df, target_file_size)
+                WriteTask(write_uuid=write_uuid, task_id=task_id, record_batches=[], schema=task_schema) for task_id in counter
             ),
+            target_file_size=target_file_size,
         )
         return
 
