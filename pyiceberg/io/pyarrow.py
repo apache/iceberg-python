@@ -3174,9 +3174,7 @@ def compute_statistics_plan(
 
     Args:
         schema (Schema): The Iceberg schema of the data being written.
-        table_properties (from pyiceberg.table.metadata.TableMetadata): The Iceberg table metadata properties.
-            They are required to compute the mapping of column position to iceberg schema type id. It's also
-            used to set the mode for column metrics collection
+        table_properties (dict[str, str]): The Iceberg table properties, used to set the mode for column metrics collection.
         sort_order: The table's sort order, used to promote the metrics of its source columns.
         partition_spec: The table's partition spec, used to promote the metrics of its source columns.
     """
