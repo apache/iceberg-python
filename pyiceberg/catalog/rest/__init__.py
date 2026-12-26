@@ -532,7 +532,12 @@ class NamespaceResponse(IcebergBaseModel):
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
     removed: list[str] = Field()
     updated: list[str] = Field()
-    missing: list[str] = Field()
+    # optional and nullable in the REST spec; servers may omit it when nothing is missing
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("missing", mode="before")
+    def missing_null_to_empty(cls, missing: list[str] | None) -> list[str]:
+        return missing if missing is not None else []
 
 
 class ListTableResponseEntry(IcebergBaseModel):
@@ -563,6 +568,7 @@ _TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
 
 @dataclass(frozen=True, slots=True)
 class _RetryContext:
+    has_idempotency_key: bool = False
     idempotency_key_deadline: float | None = None
 
     @classmethod
@@ -570,10 +576,12 @@ class _RetryContext:
         cls,
         request: PreparedRequest,
         idempotency_key_lifetime: timedelta | None,
-    ) -> _RetryContext | None:
-        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
-            return None
-        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+    ) -> _RetryContext:
+        has_idempotency_key = IDEMPOTENCY_KEY_HEADER in request.headers
+        deadline = None
+        if has_idempotency_key and idempotency_key_lifetime is not None:
+            deadline = time.monotonic() + idempotency_key_lifetime.total_seconds()
+        return cls(has_idempotency_key=has_idempotency_key, idempotency_key_deadline=deadline)
 
 
 # Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
@@ -606,13 +614,20 @@ def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
 
 
 class _IdempotencyKeyLifetimeRetry(Retry):
-    """Retry that declines to retry a keyed request once the next attempt would outlive the key.
+    """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
-    The REST spec says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since
-    the server may have forgotten the key and apply the mutation again. Mirrors the Java client's
-    `ExponentialHttpRequestRetryStrategy`: a retry is declined when the time since the first attempt
-    plus the next sleep reaches the lifetime.
+    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
+    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
+    since the request never reached the server.
     """
+
+    def _is_method_retryable(self, method: str) -> bool:
+        ctx = _RETRY_CONTEXT.get()
+        if method.upper() == "POST" and ctx is not None and not ctx.has_idempotency_key:
+            return False
+        return super()._is_method_retryable(method)
 
     def increment(
         self,
@@ -1961,14 +1976,17 @@ class RestCatalog(Catalog):
         table_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
         table_request = CommitTableRequest(identifier=table_identifier, requirements=requirements, updates=updates)
 
-        headers = self._session.headers
+        headers = self._mutation_headers()
+        # A table token is request-local only. Session.auth still wins, so this
+        # does not replace basic, google, or custom AuthManagers. A table-scoped
+        # session, matching Java's OAuth2Manager.tableSession, is a follow-up.
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
-            headers={**headers, **self._mutation_headers()},
+            headers=headers,
         )
         try:
             response.raise_for_status()

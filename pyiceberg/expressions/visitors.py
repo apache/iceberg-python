@@ -986,8 +986,8 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    integer to long, float to double, and decimal precision promotions, or when its literal cannot be converted to the
-    file's type, which happens after a change between string and binary. Every other predicate is bound to the file's type.
+    integer to long, float to double, and decimal precision promotions, or when its literal must not be converted to the
+    file's type, which is the case after a change between string and binary. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
@@ -1019,7 +1019,7 @@ def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
 
 
 def _is_string_binary_change(file_type: IcebergType, table_type: IcebergType) -> bool:
-    """Whether a column changed between string and binary, whose literals cannot convert into each other."""
+    """Whether a column changed between string and binary, whose literals must not be converted into each other."""
     return (isinstance(file_type, StringType) and isinstance(table_type, BinaryType)) or (
         isinstance(file_type, BinaryType) and isinstance(table_type, StringType)
     )
