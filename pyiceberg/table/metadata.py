@@ -48,6 +48,7 @@ from pyiceberg.table.sorting import (
     assign_fresh_sort_order_ids,
 )
 from pyiceberg.table.statistics import PartitionStatisticsFile, StatisticsFile
+from pyiceberg.transforms import Transform, VoidTransform
 from pyiceberg.typedef import (
     EMPTY_DICT,
     IcebergBaseModel,
@@ -338,11 +339,15 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
         # Collect all the fields, ordered by the last spec that has them
         struct_fields: dict[int, PartitionField] = {}
+        transforms: dict[int, Transform[Any, Any]] = {}
         for spec in self.partition_specs:
             if selected_spec_ids is None or spec.spec_id in selected_spec_ids:
                 for field in spec.fields:
                     struct_fields.pop(field.field_id, None)
                     struct_fields[field.field_id] = field
+                    # A V1 spec keeps a removed field as a void field, which must not replace the type of the written values
+                    if field.field_id not in transforms or not isinstance(field.transform, VoidTransform):
+                        transforms[field.field_id] = field.transform
 
         # A V2 spec leaves out removed fields, so a later field can have the same name. The latest field
         # keeps it, and the others get the name that UpdateSpec gives to a void field on a V1 table.
@@ -353,7 +358,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
         for field_id in sorted(struct_fields):
             field = struct_fields[field_id]
             source_type = self._resolve_field_type(field.source_id)
-            result_type = field.transform.result_type(source_type)
+            result_type = transforms[field_id].result_type(source_type)
             name = field.name
             while name_to_field_id.setdefault(name, field_id) != field_id:
                 name = f"{name}_{field_id}"

@@ -17,10 +17,12 @@
 
 import uuid
 from collections.abc import Generator
+from datetime import datetime
 from pathlib import PosixPath
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
@@ -28,9 +30,10 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table import TableProperties
 from pyiceberg.table.inspect import InspectTable, _readable_bound
 from pyiceberg.table.snapshots import Snapshot
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import BucketTransform, IdentityTransform, MonthTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     DoubleType,
@@ -401,6 +404,33 @@ def test_inspect_after_reusing_partition_field_name(catalog: InMemoryCatalog, co
         [data_file["partition"] for data_file in tbl.inspect.entries()["data_file"].to_pylist()],
     ):
         assert sorted(partitions, key=lambda partition: partition["place"] is not None) == expected
+
+
+@pytest.mark.parametrize("format_version", ["1", "2"])
+def test_inspect_after_removing_partition_field(catalog: InMemoryCatalog, format_version: str) -> None:
+    data = pa.table({"name": ["a"], "created": [datetime(2020, 1, 15)]})
+    tbl = catalog.create_table(
+        "default.removed_partition_field", data.schema, properties={TableProperties.FORMAT_VERSION: format_version}
+    )
+    with tbl.update_spec() as update:
+        update.add_field("name", BucketTransform(4), "name_bucket")
+        update.add_field("created", MonthTransform(), "created_month")
+    tbl.append(data)
+    before = tbl.inspect.files()["partition"]
+    with tbl.update_spec() as update:
+        update.remove_field("name_bucket")
+        update.remove_field("created_month")
+    tbl.append(data)
+
+    expected = [{"name_bucket": None, "created_month": None}, *before.to_pylist()]
+    for partitions in (
+        tbl.inspect.files()["partition"],
+        tbl.inspect.all_files()["partition"],
+        tbl.inspect.partitions()["partition"],
+        pc.struct_field(tbl.inspect.entries()["data_file"], "partition"),
+    ):
+        assert partitions.type == before.type
+        assert sorted(partitions.to_pylist(), key=lambda partition: partition["name_bucket"] is not None) == expected
 
 
 @pytest.mark.parametrize("field_type, arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
