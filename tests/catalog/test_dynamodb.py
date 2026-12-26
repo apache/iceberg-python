@@ -458,6 +458,36 @@ def test_rename_table_to_existing_table(
 
 
 @mock_aws
+@pytest.mark.parametrize("error_code", ["TransactionCanceledException", "ThrottlingException"])
+def test_rename_table_wraps_dynamodb_errors(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    error_code: str,
+) -> None:
+    identifier = (database_name, table_name)
+    new_identifier = (database_name, f"{table_name}_new")
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+
+    # The cancellation has no CancellationReasons, which are optional
+    # from_code returns a plain ClientError for the codes that the botocore version does not know
+    error = test_catalog.dynamodb.exceptions.from_code(error_code)(
+        {"Error": {"Code": error_code, "Message": "try again"}}, "TransactWriteItems"
+    )
+    with (
+        mock.patch.object(test_catalog.dynamodb, "transact_write_items", side_effect=error),
+        pytest.raises(GenericDynamoDbError, match="try again"),
+    ):
+        test_catalog.rename_table(identifier, new_identifier)
+
+
+@mock_aws
 def test_fail_on_rename_table_with_missing_required_params(_bucket_initialize: None, database_name: str, table_name: str) -> None:
     new_database_name = f"{database_name}_new"
     new_table_name = f"{table_name}_new"

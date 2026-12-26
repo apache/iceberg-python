@@ -19,6 +19,7 @@ from time import time
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import boto3
+from botocore.exceptions import ClientError
 from typing_extensions import override
 
 from pyiceberg.catalog import (
@@ -404,8 +405,9 @@ class DynamoDbCatalog(MetastoreCatalog):
                 ]
             )
         except self.dynamodb.exceptions.TransactionCanceledException as e:
-            # The reasons are in the order of the transaction's items
-            delete_reason, put_reason = (reason.get("Code") for reason in e.response["CancellationReasons"])
+            # The reasons are optional, and in the order of the transaction's items
+            reasons = e.response.get("CancellationReasons")
+            delete_reason, put_reason = (reason.get("Code") for reason in reasons) if reasons else (None, None)
             if put_reason == "ConditionalCheckFailed":
                 raise TableAlreadyExistsError(f"Table {to_database_name}.{to_table_name} already exists") from e
             if delete_reason == "ConditionalCheckFailed":
@@ -420,6 +422,11 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
+        except ClientError as e:
+            # Older botocore versions have no ThrottlingException on the DynamoDB client
+            if e.response["Error"]["Code"] == "ThrottlingException":
+                raise GenericDynamoDbError(_exception_message(e)) from e
+            raise
 
         return self.load_table(to_identifier)
 
