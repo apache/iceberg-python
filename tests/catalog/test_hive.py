@@ -1098,7 +1098,7 @@ def test_rename_table_from_does_not_exists() -> None:
     with pytest.raises(NoSuchTableError) as exc_info:
         catalog.rename_table(("default", "does_not_exists"), ("default", "new_table"))
 
-    assert "Table does not exist: does_not_exists" in str(exc_info.value)
+    assert "Table does not exist: default.does_not_exists" in str(exc_info.value)
 
 
 def test_rename_table_to_namespace_does_not_exists(hive_table: HiveTable) -> None:

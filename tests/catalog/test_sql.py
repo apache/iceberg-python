@@ -468,6 +468,15 @@ def test_rename_table_ignores_view_rows(warehouse: Path) -> None:
         assert row[0] == "VIEW"
 
 
+def test_rename_missing_table_error_names_the_namespace(warehouse: Path) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+
+        # Like load_table and drop_table, the error gives the full identifier
+        with pytest.raises(NoSuchTableError, match=r"Table does not exist: ns\.missing$"):
+            catalog.rename_table(("ns", "missing"), ("ns", "renamed"))
+
+
 def test_migration_to_v1_with_property_set(warehouse: Path, create_v0_db: Callable[[str], Engine]) -> None:
     uri = f"sqlite:///{warehouse.as_posix()}/test-v1-migrate"
     engine = create_v0_db(uri)

@@ -860,7 +860,7 @@ class HiveCatalog(MetastoreCatalog):
                     environment_context=EnvironmentContext(properties={DO_NOT_UPDATE_STATS: DO_NOT_UPDATE_STATS_DEFAULT}),
                 )
         except NoSuchObjectException as e:
-            raise NoSuchTableError(f"Table does not exist: {from_table_name}") from e
+            raise NoSuchTableError(f"Table does not exist: {from_database_name}.{from_table_name}") from e
         except InvalidOperationException as e:
             # A destination that is not an Iceberg table passes table_exists() and is refused here
             if f"new table {to_database_name}.{to_table_name} already exists".lower() in str(e).lower():
