@@ -356,9 +356,10 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         Args:
             path: The path to the column.
+            default_value: The new default value of the column, or None to remove it.
 
         Returns:
-            The UpdateSchema with the delete operation staged.
+            The UpdateSchema with the default value update staged.
         """
         self._set_column_default_value(path, default_value)
 
@@ -666,6 +667,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         Args:
             path: The path to the field.
+            before_path: The path to the field to move before.
 
         Returns:
             The UpdateSchema with the move operation staged.
@@ -700,6 +702,7 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         Args:
             path: The path to the field.
+            after_name: The path to the field to move after.
 
         Returns:
             The UpdateSchema with the move operation staged.
