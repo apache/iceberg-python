@@ -2414,6 +2414,7 @@ def _to_requested_schema(
     allow_timestamp_tz_mismatch: bool = False,
     format_model: FileFormatModel | None = None,
     allow_binary_as_geospatial: bool = False,
+    use_write_default: bool = False,
 ) -> pa.RecordBatch:
     if not requested_schema.fields:
         # A struct array without fields has length 0, so keep the rows of the batch instead
@@ -2431,6 +2432,7 @@ def _to_requested_schema(
             allow_timestamp_tz_mismatch=allow_timestamp_tz_mismatch,
             format_model=format_model,
             allow_binary_as_geospatial=allow_binary_as_geospatial,
+            use_write_default=use_write_default,
         ),
         ArrowAccessor(file_schema),
     )
@@ -2472,6 +2474,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     _allow_timestamp_tz_mismatch: bool
     _format_model: FileFormatModel | None
     _allow_binary_as_geospatial: bool
+    _use_write_default: bool
 
     def __init__(
         self,
@@ -2482,6 +2485,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         allow_timestamp_tz_mismatch: bool = False,
         format_model: FileFormatModel | None = None,
         allow_binary_as_geospatial: bool = False,
+        use_write_default: bool = False,
     ) -> None:
         if include_field_ids and format_model is None:
             raise ValueError("format_model is required when include_field_ids=True")
@@ -2497,6 +2501,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         # PyArrow reads these columns as plain binary when it cannot decode the Parquet logical type, e.g. without
         # geoarrow-types. Allowed for reading (aligns with Java); disallowed for writing, and not a promotion in the spec.
         self._allow_binary_as_geospatial = allow_binary_as_geospatial
+        # Writes fill omitted fields with the write default, reads with the initial default
+        self._use_write_default = use_write_default
 
     def _cast_if_needed(self, field: NestedField, values: pa.Array) -> pa.Array:
         file_field = self._file_schema.find_field(field.field_id)
@@ -2615,6 +2621,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         field_arrays: list[pa.Array] = []
         fields: list[pa.Field] = []
         for field, field_array in zip(struct.fields, field_results, strict=True):
+            default = field.write_default if self._use_write_default else field.initial_default
             if field_array is not None:
                 array = self._cast_if_needed(field, field_array)
                 field_arrays.append(array)
@@ -2632,14 +2639,14 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
                 )
                 fields.append(self._construct_field(field, arrow_type))
-            elif field.optional or field.initial_default is not None:
-                # When an optional field is added, or when a required field with a non-null initial default is added
+            elif field.optional or default is not None:
+                # When an optional field is added, or when a required field with a non-null default is added
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
-                if field.initial_default is None:
+                if default is None:
                     field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
                     field_arrays.append(
-                        pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                        pa.repeat(pa.scalar(default, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
                     )
                 fields.append(self._construct_field(field, arrow_type))
             else:
@@ -3675,6 +3682,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
                 downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
                 include_field_ids=True,
                 format_model=format_model,
+                use_write_default=True,
             )
             for batch in task.record_batches
         ]

@@ -1520,6 +1520,8 @@ class _SanitizeColumnsVisitor(SchemaVisitor[IcebergType | None]):
             field_type=field_result,
             doc=field.doc,
             required=field.required,
+            initial_default=field.initial_default,
+            write_default=field.write_default,
         )
 
     def struct(self, struct: StructType, field_results: builtins.list[IcebergType | None]) -> IcebergType | None:
