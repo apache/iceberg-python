@@ -57,7 +57,16 @@ from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import Record, TableVersion
-from pyiceberg.types import DoubleType, FloatType, IntegerType, ListType, LongType, NestedField, StructType
+from pyiceberg.types import (
+    DoubleType,
+    FloatType,
+    IntegerType,
+    ListType,
+    LongType,
+    NestedField,
+    StringType,
+    StructType,
+)
 from tests.encryption.memory_kms import MemoryKeyManagementClient
 
 
@@ -1967,3 +1976,49 @@ def test_write_manifest_list_v3_rejects_unknown_row_counts() -> None:
         ) as writer,
     ):
         writer.add_manifests([manifest])
+
+
+def _entry_with_partition(partition: Record) -> ManifestEntry:
+    return ManifestEntry.from_args(
+        status=ManifestEntryStatus.ADDED,
+        snapshot_id=1,
+        data_file=DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path="s3://bucket/data/file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition=partition,
+            record_count=100,
+            file_size_in_bytes=1024,
+        ),
+    )
+
+
+# The source column of "category" (field 1) has been dropped, so its partition type is unknown
+DROPPED_SOURCE_SCHEMA = Schema(NestedField(2, "region", StringType(), False))
+DROPPED_SOURCE_SPEC = PartitionSpec(
+    PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+    PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="region"),
+)
+
+
+def test_write_manifest_skips_unknown_partition_field(tmp_path: Path) -> None:
+    io = load_file_io()
+    for format_version in (1, 2, 3):
+        path = str(tmp_path / f"manifest-v{format_version}.avro")
+        with write_manifest(
+            format_version=format_version,
+            spec=DROPPED_SOURCE_SPEC,
+            schema=DROPPED_SOURCE_SCHEMA,
+            output_file=io.new_output(path),
+            snapshot_id=1,
+            avro_compression="null",
+        ) as writer:
+            writer.add_entry(_entry_with_partition(Record(None, "y")))
+            manifest = writer.to_manifest_file()
+
+        with open(path, "rb") as f:
+            data_file_schema = next(field for field in fastavro.reader(f).writer_schema["fields"] if field["name"] == "data_file")
+        partition_schema = next(field for field in data_file_schema["type"]["fields"] if field["name"] == "partition")
+        assert [field["name"] for field in partition_schema["type"]["fields"]] == ["region"]
+
+        assert manifest.fetch_manifest_entry(io)[0].data_file.partition == Record(None, "y")
