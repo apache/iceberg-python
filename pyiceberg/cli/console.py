@@ -17,6 +17,7 @@
 # pylint: disable=broad-except,redefined-builtin,redefined-outer-name
 import logging
 from collections.abc import Callable
+from datetime import datetime
 from functools import wraps
 from typing import (
     Any,
@@ -48,8 +49,7 @@ def catch_exception() -> Callable:  # type: ignore
                 ctx = click.get_current_context(silent=True)
                 if ctx is None:
                     raise
-                _, output = _catalog_and_output(ctx)
-                output.exception(e)
+                ctx.obj["output"].exception(e)
                 ctx.exit(1)
 
         return wrapper
@@ -106,24 +106,18 @@ def run(
     else:
         ctx.obj["output"] = JsonOutput(verbose=verbose)
 
-    if ctx.invoked_subcommand == "version":
-        return
-
-    try:
-        ctx.obj["catalog"] = load_catalog(catalog, **properties)
-    except Exception as e:
-        ctx.obj["output"].exception(e)
-        ctx.exit(1)
-
-    if not isinstance(ctx.obj["catalog"], Catalog):
-        ctx.obj["output"].exception(
-            ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
-        )
-        ctx.exit(1)
+    # The catalog is loaded when a command first needs it, so that --help works without one
+    ctx.obj["catalog_name"] = catalog
+    ctx.obj["catalog_properties"] = properties
 
 
 def _catalog_and_output(ctx: Context) -> tuple[Catalog, Output]:
-    """Small helper to set the types."""
+    """Return the catalog, loading it on first use, and the output."""
+    if "catalog" not in ctx.obj:
+        loaded = load_catalog(ctx.obj["catalog_name"], **ctx.obj["catalog_properties"])
+        if not isinstance(loaded, Catalog):
+            raise ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
+        ctx.obj["catalog"] = loaded
     return ctx.obj["catalog"], ctx.obj["output"]
 
 
@@ -314,7 +308,7 @@ def drop() -> None:
 @click.option("--purge", is_flag=True, help="Request that the catalog purge all table files.", default=False)
 @click.pass_context
 @catch_exception()
-def table(ctx: Context, identifier: str, purge: bool) -> None:  # noqa: F811
+def table(ctx: Context, identifier: str, purge: bool) -> None:
     """Drop a table."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -342,7 +336,7 @@ def namespace(ctx: Context, identifier: str) -> None:  # noqa: F811
 @click.argument("identifier")
 @click.pass_context
 @catch_exception()
-def view(ctx: Context, identifier: str) -> None:  # noqa: F811
+def view(ctx: Context, identifier: str) -> None:
     """Drop a view."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -528,6 +522,55 @@ def list_refs(ctx: Context, identifier: str, type: str, verbose: bool) -> None:
     ]
 
     output.describe_refs(relevant_refs)
+
+
+class _IsoDateTime(click.ParamType):
+    name = "datetime"
+
+    def convert(self, value: Any, param: click.Parameter | None, ctx: Context | None) -> datetime:
+        try:
+            return datetime.fromisoformat(value)
+        except (ValueError, TypeError):
+            return self.fail(f"'{value}' is not a valid ISO-8601 datetime.", param, ctx)
+
+
+@run.command("expire-snapshots")
+@click.argument("identifier")
+@click.option(
+    "--snapshot-id",
+    "snapshot_ids",
+    type=int,
+    multiple=True,
+    help="Snapshot ID to expire. May be passed multiple times.",
+)
+@click.option(
+    "--older-than",
+    "older_than",
+    type=_IsoDateTime(),
+    help="Expire all unprotected snapshots with a timestamp older than this ISO-8601 datetime.",
+)
+@click.pass_context
+@catch_exception()
+def expire_snapshots(
+    ctx: Context,
+    identifier: str,
+    snapshot_ids: tuple[int, ...],
+    older_than: datetime | None,
+) -> None:
+    """Expire snapshots on a table."""
+    if not snapshot_ids and older_than is None:
+        raise click.UsageError("Must provide at least one of --snapshot-id or --older-than.")
+
+    catalog, output = _catalog_and_output(ctx)
+    table = catalog.load_table(identifier)
+
+    with table.maintenance.expire_snapshots() as expire:
+        if snapshot_ids:
+            expire.by_ids([*snapshot_ids])
+        if older_than is not None:
+            expire.older_than(older_than)
+
+    output.text(f"Expired snapshots on {identifier}")
 
 
 def _retention_properties(ref: SnapshotRef, table_properties: dict[str, str]) -> dict[str, str]:

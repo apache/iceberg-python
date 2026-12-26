@@ -204,9 +204,11 @@ def test_parquet_writer_closes_output_stream_on_construction_failure(
     file_path = str(tmp_path / "test.parquet")
     writer = ParquetFormatModel().create_writer(PyArrowFileIO().new_output(file_path), table_schema_simple, {})
 
-    with patch("pyiceberg.io.pyarrow.pq.ParquetWriter", side_effect=RuntimeError("simulated failure")):
-        with pytest.raises(RuntimeError, match="simulated failure"):
-            writer.write(arrow_table_simple)
+    with (
+        patch("pyiceberg.io.pyarrow.pq.ParquetWriter", side_effect=RuntimeError("simulated failure")),
+        pytest.raises(RuntimeError, match="simulated failure"),
+    ):
+        writer.write(arrow_table_simple)
 
     assert writer._writer is None
     assert writer._fos is None
