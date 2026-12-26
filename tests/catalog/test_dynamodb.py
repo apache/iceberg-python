@@ -24,6 +24,7 @@ from moto import mock_aws
 
 if TYPE_CHECKING:
     from mypy_boto3_dynamodb.client import DynamoDBClient
+    from mypy_boto3_s3.client import S3Client
 
 from pyiceberg.catalog import METADATA_LOCATION, PREVIOUS_METADATA_LOCATION, TABLE_TYPE, _get_aws_session_with_assumed_role
 from pyiceberg.catalog.dynamodb import (
@@ -38,6 +39,7 @@ from pyiceberg.catalog.dynamodb import (
 )
 from pyiceberg.exceptions import (
     CommitFailedException,
+    CommitStateUnknownException,
     GenericDynamoDbError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
@@ -320,7 +322,12 @@ def test_commit_table(
 
 @mock_aws
 def test_commit_table_detects_concurrent_update(
-    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+    _s3: "S3Client",
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
 ) -> None:
     identifier = (database_name, table_name)
     test_catalog = DynamoDbCatalog(
@@ -344,11 +351,14 @@ def test_commit_table_detects_concurrent_update(
         )
         return staged
 
-    with mock.patch.object(test_catalog, "_update_and_stage_table", side_effect=stage_while_another_writer_commits):
-        with pytest.raises(CommitFailedException, match="concurrent update detected"):
-            table.transaction().set_properties(key="value").commit_transaction()
+    with (
+        mock.patch.object(test_catalog, "_update_and_stage_table", side_effect=stage_while_another_writer_commits),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        table.transaction().set_properties(key="value").commit_transaction()
 
     assert test_catalog.load_table(identifier).metadata_location == original_location
+    assert _metadata_files(_s3, database_name, table_name) == {original_location}
 
 
 @mock_aws
@@ -424,11 +434,172 @@ def test_commit_table_item_without_version(
         ExpressionAttributeNames={"#version": DYNAMODB_COL_VERSION},
     )
 
-    with mock.patch.object(test_catalog, "_write_metadata") as write_metadata:
-        with pytest.raises(CommitFailedException, match="has no v attribute"):
-            table.transaction().set_properties(key="value").commit_transaction()
+    with (
+        mock.patch.object(test_catalog, "_write_metadata") as write_metadata,
+        pytest.raises(CommitFailedException, match="has no v attribute"),
+    ):
+        table.transaction().set_properties(key="value").commit_transaction()
     # The check runs before any metadata is written
     write_metadata.assert_not_called()
+
+
+@mock_aws
+def test_commit_table_removes_property_named_like_catalog_attribute(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    reserved = (TABLE_TYPE, METADATA_LOCATION, PREVIOUS_METADATA_LOCATION)
+    table = test_catalog.create_table(identifier, table_schema_simple, properties=dict.fromkeys(reserved, "custom"))
+    original_location = table.metadata_location
+
+    with table.transaction() as transaction:
+        transaction.remove_properties(*reserved)
+
+    loaded = test_catalog.load_table(identifier)
+    assert not loaded.properties.keys() & set(reserved)
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix(TABLE_TYPE)] == {"S": "ICEBERG"}
+    assert item[_add_property_prefix(METADATA_LOCATION)] == {"S": loaded.metadata_location}
+    assert item[_add_property_prefix(PREVIOUS_METADATA_LOCATION)] == {"S": original_location}
+
+
+def _metadata_files(s3: "S3Client", database_name: str, table_name: str) -> set[str]:
+    response = s3.list_objects_v2(Bucket=BUCKET_NAME, Prefix=f"{database_name}.db/{table_name}/metadata/")
+    return {f"s3://{BUCKET_NAME}/{obj['Key']}" for obj in response.get("Contents", []) if obj["Key"].endswith(".json")}
+
+
+def _condition_failure_after_retry(test_catalog: DynamoDbCatalog) -> Exception:
+    return test_catalog.dynamodb.exceptions.ConditionalCheckFailedException(
+        {"Error": {"Code": "ConditionalCheckFailedException"}, "ResponseMetadata": {"RetryAttempts": 1}},
+        "UpdateItem",
+    )
+
+
+@mock_aws
+def test_commit_table_applied_despite_error(
+    _s3: "S3Client",
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    """The first attempt is applied but its response is lost, so the client's retry fails the version condition."""
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    original_location = table.metadata_location
+    update_item = test_catalog.dynamodb.update_item
+
+    def lose_response(**kwargs: Any) -> None:
+        update_item(**kwargs)
+        raise _condition_failure_after_retry(test_catalog)
+
+    with mock.patch.object(test_catalog.dynamodb, "update_item", side_effect=lose_response):
+        table.transaction().set_properties(key="value").commit_transaction()
+
+    loaded = test_catalog.load_table(identifier)
+    assert loaded.properties["key"] == "value"
+    assert loaded.metadata_location == table.metadata_location
+    assert _metadata_files(_s3, database_name, table_name) == {original_location, loaded.metadata_location}
+
+
+@mock_aws
+def test_commit_table_cleans_up_metadata_after_failure(
+    _s3: "S3Client",
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    original_location = table.metadata_location
+
+    for error, message in (
+        (_condition_failure_after_retry(test_catalog), "concurrent update detected"),
+        (ConnectionError("connection lost"), "due to unexpected exception"),
+    ):
+        with (
+            mock.patch.object(test_catalog.dynamodb, "update_item", side_effect=error),
+            pytest.raises(CommitFailedException, match=message),
+        ):
+            table.transaction().set_properties(key="value").commit_transaction()
+
+        assert test_catalog.load_table(identifier).metadata_location == original_location
+        assert _metadata_files(_s3, database_name, table_name) == {original_location}
+
+
+@mock_aws
+def test_commit_table_keeps_metadata_when_outcome_is_unknown(
+    _s3: "S3Client",
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    original_location = table.metadata_location
+
+    with (
+        mock.patch.object(test_catalog.dynamodb, "update_item", side_effect=ConnectionError("connection lost")),
+        mock.patch.object(test_catalog, "load_table", side_effect=ConnectionError("still down")),
+        pytest.raises(CommitStateUnknownException, match=r"connection lost.*still down"),
+    ):
+        table.transaction().set_properties(key="value").commit_transaction()
+
+    metadata_files = _metadata_files(_s3, database_name, table_name)
+    assert original_location in metadata_files
+    assert len(metadata_files) == 2
+
+
+@mock_aws
+def test_create_table_transaction_conflict_cleans_up_metadata(
+    _s3: "S3Client",
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    transaction = test_catalog.create_table_transaction(identifier, table_schema_simple)
+    write_metadata = test_catalog._write_metadata
+
+    def write_while_another_writer_creates(*args: Any, **kwargs: Any) -> None:
+        write_metadata(*args, **kwargs)
+        with mock.patch.object(test_catalog, "_write_metadata", write_metadata):
+            test_catalog.create_table(identifier, table_schema_simple)
+
+    with (
+        mock.patch.object(test_catalog, "_write_metadata", side_effect=write_while_another_writer_creates),
+        pytest.raises(TableAlreadyExistsError),
+    ):
+        transaction.commit_transaction()
+
+    assert _metadata_files(_s3, database_name, table_name) == {test_catalog.load_table(identifier).metadata_location}
 
 
 @mock_aws
