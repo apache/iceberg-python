@@ -121,7 +121,7 @@ class SortOrder(IcebergBaseModel):
       fields (List[SortField]): The fields how the table is sorted.
 
     Keyword Args:
-      order_id (int): An unique id of the sort-order of a table.
+      order_id (int): A unique id of the sort-order of a table.
     """
 
     order_id: int = Field(alias="order-id", default=INITIAL_SORT_ORDER_ID)
