@@ -487,6 +487,25 @@ def test_upsert_with_duplicate_rows_in_table(catalog: Catalog) -> None:
         _ = tbl.upsert(df)
 
 
+@pytest.mark.parametrize("inhabitants", [45505, 45019])  # differs from both rows, and equal to one of them
+def test_upsert_with_duplicate_rows_in_different_files(catalog: Catalog, inhabitants: int) -> None:
+    schema = pa.schema([pa.field("city", pa.string()), pa.field("inhabitants", pa.int32())])
+    tbl = catalog.create_table("default.test_upsert_with_duplicate_rows_in_different_files", schema)
+    rows = [{"city": "Drachten", "inhabitants": 45019}, {"city": "Drachten", "inhabitants": 44000}]
+    for row in rows:
+        tbl.append(pa.Table.from_pylist([row], schema=schema))
+
+    df = pa.Table.from_pylist([{"city": "Drachten", "inhabitants": inhabitants}], schema=schema)
+    with pytest.raises(ValueError, match="Target table has duplicate rows, aborting upsert"):
+        tbl.upsert(df, join_cols=["city"])
+
+    # Only inserting does not touch the duplicates
+    df = pa.concat_tables([df, pa.Table.from_pylist([{"city": "Berlin", "inhabitants": 3432000}], schema=schema)])
+    result = tbl.upsert(df, join_cols=["city"], when_matched_update_all=False)
+    assert_upsert_result(result, expected_updated=0, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow()["inhabitants"].to_pylist()) == [44000, 45019, 3432000]
+
+
 def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
     identifier = "default.test_upsert_without_identifier_fields"
     _drop_table(catalog, identifier)
