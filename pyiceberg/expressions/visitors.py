@@ -202,12 +202,12 @@ def _(obj: Or, visitor: BooleanExpressionVisitor[T]) -> T:
 
 
 def bind(schema: Schema, expression: BooleanExpression, case_sensitive: bool) -> BooleanExpression:
-    """Travers over an expression to bind the predicates to the schema.
+    """Traverse over an expression to bind the predicates to the schema.
 
     Args:
       schema (Schema): A schema to use when binding the expression.
       expression (BooleanExpression): An expression containing UnboundPredicates that can be bound.
-      case_sensitive (bool): Whether to consider case when binding a reference to a field in a schema, defaults to True.
+      case_sensitive (bool): Whether to consider case when binding a reference to a field in a schema.
 
     Raises:
         TypeError: In the case a predicate is already bound.
@@ -220,7 +220,7 @@ class BindVisitor(BooleanExpressionVisitor[BooleanExpression]):
 
     Args:
       schema (Schema): A schema to use when binding the expression.
-      case_sensitive (bool): Whether to consider case when binding a reference to a field in a schema, defaults to True.
+      case_sensitive (bool): Whether to consider case when binding a reference to a field in a schema.
 
     Raises:
         TypeError: In the case a predicate is already bound.
@@ -1211,6 +1211,7 @@ def expression_to_plain_format(
 
     Args:
         expressions: Expression in Disjunctive Normal Form.
+        cast_int_to_datetime: Whether to convert microsecond literals of timestamp and timestamptz fields to datetime.
 
     Returns:
         Formatter filter compatible with Dask and PyArrow.

@@ -1154,6 +1154,9 @@ class Transaction:
 
         Args:
             file_paths: The list of full file paths to be added as data files to the table
+            snapshot_properties: Custom properties to be added to the snapshot summary
+            check_duplicate_files: Whether to fail if any of the files is already referenced by the table
+            branch: Branch Reference to run the add files operation
 
         Raises:
             FileNotFoundError: If the file does not exist.
@@ -2077,6 +2080,9 @@ class Table:
 
         Args:
             file_paths: The list of full file paths to be added as data files to the table
+            snapshot_properties: Custom properties to be added to the snapshot summary
+            check_duplicate_files: Whether to fail if any of the files is already referenced by the table
+            branch: Branch Reference to run the add files operation
 
         Raises:
             FileNotFoundError: If the file does not exist.
