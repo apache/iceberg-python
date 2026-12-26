@@ -2408,6 +2408,28 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
 
 
+def test_add_files_after_removing_partition_field(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    data = pa.table({"category": ["a", "b"], "id": [5, 5]})
+    tbl = catalog.create_table(
+        f"default.add_files_removed_partition_field_{catalog.name}",
+        data.schema,
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with tbl.update_spec() as update:
+        update.add_identity("category").add_identity("id")
+    with tbl.update_spec() as update:
+        update.remove_field("category")
+
+    file_path = f"{tmp_path}/data.parquet"
+    pq.write_table(data, file_path)
+    tbl.add_files([file_path])
+
+    # A V1 table keeps the removed field as a void field
+    assert [task.file.partition for task in tbl.scan().plan_files()] == [Record(None, 5)]
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
+
+
 def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
     import pyarrow.parquet as pq
 
