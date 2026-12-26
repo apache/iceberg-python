@@ -502,7 +502,7 @@ def test_upsert_with_duplicate_rows_in_different_files(catalog: Catalog, inhabit
     # Only inserting does not touch the duplicates
     df = pa.concat_tables([df, pa.Table.from_pylist([{"city": "Berlin", "inhabitants": 3432000}], schema=schema)])
     result = tbl.upsert(df, join_cols=["city"], when_matched_update_all=False)
-    assert result == UpsertResult(rows_updated=0, rows_inserted=1)
+    assert_upsert_result(result, expected_updated=0, expected_inserted=1)
     assert sorted(tbl.scan().to_arrow()["inhabitants"].to_pylist()) == [44000, 45019, 3432000]
 
 
