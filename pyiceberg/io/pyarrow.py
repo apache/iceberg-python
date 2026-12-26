@@ -3103,17 +3103,17 @@ class _NanValueCountVisitor(SchemaWithPartnerVisitor[pa.Array, None]):
 
 
 def _nan_value_counts_from_arrow(
-    table: pa.Table, schema: Schema, stats_columns: dict[int, StatisticsCollector]
+    batches: Iterable[pa.RecordBatch], schema: Schema, stats_columns: dict[int, StatisticsCollector]
 ) -> dict[int, int]:
     """Count the non-null NaN values of the float and double columns, including nested fields.
 
     PyArrow does not expose the NaN count of a Parquet column statistic, so the counts are taken
-    from the data before it is written. Float and double fields inside structs, list elements,
+    from the data itself. Float and double fields inside structs, list elements,
     and map keys and values are counted as well. Columns that cannot be counted are left out,
     which only means the file cannot be pruned on NaN counts.
 
     Args:
-        table (pyarrow.Table): The data that is written to the file.
+        batches (Iterable[pyarrow.RecordBatch]): The data of the file, visited one batch at a time.
         schema (Schema): The Iceberg schema of the file.
         stats_columns (dict[int, StatisticsCollector]): The statistics gathering plan.
 
@@ -3130,7 +3130,7 @@ def _nan_value_counts_from_arrow(
 
     visitor = _NanValueCountVisitor(nan_field_ids)
     accessor = _ArrowVisibleValuesAccessor(schema)
-    for batch in table.to_batches():
+    for batch in batches:
         visit_with_partner(schema, batch, visitor, accessor)
 
     return visitor.nan_value_counts
@@ -3333,7 +3333,7 @@ class ParquetFormatWriter(FileFormatWriter):
                 raise
             self._fos = fos
         self._writer.write(table, row_group_size=self._row_group_size)
-        for field_id, count in _nan_value_counts_from_arrow(table, self._file_schema, self._stats_columns).items():
+        for field_id, count in _nan_value_counts_from_arrow(table.to_batches(), self._file_schema, self._stats_columns).items():
             self._nan_value_counts[field_id] = self._nan_value_counts.get(field_id, 0) + count
 
     def close(self) -> DataFileStatistics:
@@ -3610,7 +3610,8 @@ def _partition_source_nan_value_counts(
     """Count the NaN values of the float and double partition source columns of a Parquet file.
 
     Parquet statistics leave out NaN, so the partition value of these columns cannot be inferred
-    from the file metadata alone. Only the top-level columns that hold such a source are read.
+    from the file metadata alone. Only the top-level columns that hold such a source are read,
+    in batches to bound the memory use.
     """
     table_schema = table_metadata.schema()
     source_ids = set()
@@ -3630,8 +3631,8 @@ def _partition_source_nan_value_counts(
     if not columns:
         return {}
     with input_file.open() as input_stream:
-        table = pq.read_table(cast(IO[Any], input_stream), columns=columns)
-    return _nan_value_counts_from_arrow(table, file_schema, {field_id: stats_columns[field_id] for field_id in source_ids})
+        batches = pq.ParquetFile(cast(IO[Any], input_stream)).iter_batches(columns=columns)
+        return _nan_value_counts_from_arrow(batches, file_schema, {field_id: stats_columns[field_id] for field_id in source_ids})
 
 
 def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:

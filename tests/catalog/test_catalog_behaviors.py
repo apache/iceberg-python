@@ -2156,6 +2156,33 @@ def test_add_files_infers_nan_partition_value(catalog: Catalog, metrics: str) ->
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == ([] if metrics == "none" else [1, 2])
 
 
+def test_add_files_counts_nan_values_across_batches(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(NestedField(1, "value", DoubleType(), required=False))
+    partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="value"))
+    identifier = f"default.add_files_nan_batches_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    def write_file(name: str, values: list[float]) -> str:
+        file_path = f"{tbl.location()}/data/{name}.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(pa.table({"value": pa.array(values, type=pa.float64())}), fos)
+        return file_path
+
+    # More rows than one PyArrow batch, which holds 65,536 rows by default
+    nans = [float("nan")] * 70_000
+    tbl.add_files([write_file("nan", nans)])
+    data_file = tbl.inspect.files().to_pylist()[0]
+    assert math.isnan(data_file["partition"]["value"])
+    assert dict(data_file["nan_value_counts"]) == {1: 70_000}
+
+    # The only NaN is in the last batch
+    with pytest.raises(ValueError, match="there are more than one partition values"):
+        tbl.add_files([write_file("ones_and_nan", [1.0] * 70_000 + [float("nan")])])
+
+
 def test_add_files_without_partition_source_column(catalog: Catalog) -> None:
     import pyarrow.parquet as pq
 
