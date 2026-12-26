@@ -24,14 +24,18 @@ from typing_extensions import override
 from pyiceberg.catalog import (
     BOTOCORE_SESSION,
     ICEBERG,
+    METADATA,
     METADATA_LOCATION,
     PREVIOUS_METADATA_LOCATION,
     TABLE_TYPE,
     MetastoreCatalog,
     PropertiesUpdateSummary,
     _get_aws_session_with_assumed_role,
+    delete_files,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
+    CommitStateUnknownException,
     ConditionalCheckFailedException,
     GenericDynamoDbError,
     NamespaceAlreadyExistsError,
@@ -110,6 +114,12 @@ DYNAMODB_ROLE_SESSION_NAME = "dynamodb.role-session-name"
 
 def _exception_message(exception: Any) -> str:
     return getattr(exception, "message", str(exception))
+
+
+def _was_retried(exception: Exception) -> bool:
+    """Return whether the client retried the failed request, so that an earlier attempt may have been applied."""
+    response = getattr(exception.__cause__, "response", {})
+    return response.get("ResponseMetadata", {}).get("RetryAttempts") != 0
 
 
 class DynamoDbCatalog(MetastoreCatalog):
@@ -282,8 +292,80 @@ class DynamoDbCatalog(MetastoreCatalog):
         Raises:
             NoSuchTableError: If a table with the given identifier does not exist.
             CommitFailedException: Requirement not met, or a conflict with a concurrent commit.
+            CommitStateUnknownException: If it cannot be determined whether the commit was applied.
         """
-        raise NotImplementedError
+        table_identifier = table.name()
+        database_name, table_name = self.identifier_to_database_and_table(table_identifier, NoSuchTableError)
+
+        current_item: dict[str, Any] | None
+        current_table: Table | None
+        try:
+            current_item = self._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+            current_table = self._convert_dynamo_table_item_to_iceberg_table(dynamo_table_item=current_item)
+        except NoSuchTableError:
+            current_item = None
+            current_table = None
+
+        if current_item is not None and current_table is not None:
+            # Like Java's checkMetadataLocation, the table being committed must be based on the current metadata,
+            # and everything is checked before new metadata is written
+            if table.metadata_location != current_table.metadata_location:
+                raise CommitFailedException(
+                    f"Cannot commit {database_name}.{table_name} because base metadata location "
+                    f"'{table.metadata_location}' is not same as the current DynamoDb location "
+                    f"'{current_table.metadata_location}'"
+                )
+            if DYNAMODB_COL_VERSION not in current_item:
+                raise CommitFailedException(
+                    f"Cannot commit {database_name}.{table_name}: the DynamoDb item has no {DYNAMODB_COL_VERSION} attribute"
+                )
+
+        updated_staged_table = self._update_and_stage_table(current_table, table_identifier, requirements, updates)
+        if current_table and updated_staged_table.metadata == current_table.metadata:
+            # no changes, do nothing
+            return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
+        if current_item is None:
+            # A staged create, as from create_table_transaction
+            self._ensure_namespace_exists(database_name=database_name)
+        self._write_metadata(
+            metadata=updated_staged_table.metadata,
+            io=updated_staged_table.io,
+            metadata_path=updated_staged_table.metadata_location,
+        )
+
+        try:
+            if current_item is not None and current_table is not None:
+                self._update_table_item(
+                    current_item=current_item,
+                    current_table=current_table,
+                    properties=updated_staged_table.properties,
+                    metadata_location=updated_staged_table.metadata_location,
+                )
+            else:
+                item = _get_create_table_item(
+                    database_name=database_name,
+                    table_name=table_name,
+                    properties=updated_staged_table.properties,
+                    metadata_location=updated_staged_table.metadata_location,
+                )
+                self._put_dynamo_item(item=item, condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})")
+        except Exception as e:
+            condition_failed = isinstance(e, ConditionalCheckFailedException)
+            # Like Java, only a condition failure without retries is conclusive. Any other error can hide a commit
+            # that was applied, and a retry fails the condition when an earlier attempt already changed the item.
+            if (condition_failed and not _was_retried(e)) or not self._is_committed(
+                database_name, table_name, updated_staged_table.metadata_location, e
+            ):
+                delete_files(updated_staged_table.io, {updated_staged_table.metadata_location}, METADATA)
+                if not condition_failed:
+                    raise CommitFailedException(f"Cannot commit {database_name}.{table_name} due to unexpected exception") from e
+                if current_item is None:
+                    raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists") from e
+                raise CommitFailedException(f"Cannot commit {database_name}.{table_name}: concurrent update detected") from e
+
+        return CommitTableResponse(
+            metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
+        )
 
     @override
     def load_table(self, identifier: str | Identifier) -> Table:
@@ -686,6 +768,83 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.put_item(TableName=self.dynamodb_table_name, Item=item, ConditionExpression=condition_expression)
         except self.dynamodb.exceptions.ConditionalCheckFailedException as e:
             raise ConditionalCheckFailedException(f"Condition expression check failed: {condition_expression} - {item}") from e
+        except (
+            self.dynamodb.exceptions.ProvisionedThroughputExceededException,
+            self.dynamodb.exceptions.RequestLimitExceeded,
+            self.dynamodb.exceptions.InternalServerError,
+            self.dynamodb.exceptions.ResourceNotFoundException,
+            self.dynamodb.exceptions.ItemCollectionSizeLimitExceededException,
+            self.dynamodb.exceptions.TransactionConflictException,
+        ) as e:
+            raise GenericDynamoDbError(_exception_message(e)) from e
+
+    def _is_committed(self, database_name: str, table_name: str, metadata_location: str, commit_error: Exception) -> bool:
+        """Return whether the table's current or previous metadata includes the metadata location of a failed commit.
+
+        Raises:
+            CommitStateUnknownException: If the table cannot be loaded. The new metadata file must then be kept.
+        """
+        try:
+            table = self.load_table((database_name, table_name))
+        except Exception as e:
+            raise CommitStateUnknownException(
+                f"Cannot determine whether the commit to {database_name}.{table_name} was applied: "
+                f"{commit_error}; failed to load the table: {e}"
+            ) from commit_error
+        return metadata_location == table.metadata_location or any(
+            entry.metadata_file == metadata_location for entry in table.metadata.metadata_log
+        )
+
+    def _update_table_item(
+        self, current_item: dict[str, Any], current_table: Table, properties: Properties, metadata_location: str
+    ) -> None:
+        """Update the table item of a commit in place, like Java, so that attributes the commit does not own are kept.
+
+        The table properties are set, and those the commit removed are removed. The update only succeeds if the
+        item's version is unchanged since it was read, so a concurrent commit makes this one fail instead of
+        being overwritten.
+        """
+        attributes: dict[str, dict[str, str]] = {
+            **{_add_property_prefix(key): {"S": value} for key, value in properties.items()},
+            _add_property_prefix(TABLE_TYPE): {"S": ICEBERG.upper()},
+            _add_property_prefix(METADATA_LOCATION): {"S": metadata_location},
+            _add_property_prefix(PREVIOUS_METADATA_LOCATION): {"S": current_table.metadata_location},
+            DYNAMODB_COL_VERSION: {"S": str(uuid.uuid4())},
+            DYNAMODB_COL_UPDATED_AT: {"N": str(round(time() * 1000))},
+        }
+        # A removed table property can share its name with an attribute the catalog sets, which must stay
+        removed = [attribute for key in current_table.properties if (attribute := _add_property_prefix(key)) not in attributes]
+
+        names = {"#version": DYNAMODB_COL_VERSION}
+        values: dict[str, Any] = {":version": current_item[DYNAMODB_COL_VERSION]}
+        set_parts = []
+        for idx, (attribute, value) in enumerate(attributes.items()):
+            names[f"#k{idx}"] = attribute
+            values[f":v{idx}"] = value
+            set_parts.append(f"#k{idx} = :v{idx}")
+        remove_parts = []
+        for idx, attribute in enumerate(removed):
+            names[f"#r{idx}"] = attribute
+            remove_parts.append(f"#r{idx}")
+        update_expression = f"SET {', '.join(set_parts)}" + (f" REMOVE {', '.join(remove_parts)}" if remove_parts else "")
+
+        condition_expression = "#version = :version"
+        try:
+            self.dynamodb.update_item(
+                TableName=self.dynamodb_table_name,
+                Key={
+                    DYNAMODB_COL_IDENTIFIER: current_item[DYNAMODB_COL_IDENTIFIER],
+                    DYNAMODB_COL_NAMESPACE: current_item[DYNAMODB_COL_NAMESPACE],
+                },
+                UpdateExpression=update_expression,
+                ConditionExpression=condition_expression,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except self.dynamodb.exceptions.ConditionalCheckFailedException as e:
+            raise ConditionalCheckFailedException(
+                f"Condition expression check failed: {condition_expression} - {current_item[DYNAMODB_COL_IDENTIFIER]}"
+            ) from e
         except (
             self.dynamodb.exceptions.ProvisionedThroughputExceededException,
             self.dynamodb.exceptions.RequestLimitExceeded,
