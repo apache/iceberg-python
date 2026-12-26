@@ -24,6 +24,7 @@ import os
 import threading
 from collections.abc import Callable
 from functools import lru_cache
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -37,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -50,6 +51,8 @@ from pyiceberg.io import (
     ADLS_CONNECTION_STRING,
     ADLS_CREDENTIAL,
     ADLS_SAS_TOKEN,
+    ADLS_SHARED_KEY_ACCOUNT_KEY,
+    ADLS_SHARED_KEY_ACCOUNT_NAME,
     ADLS_TENANT_ID,
     ADLS_TOKEN,
     AWS_ACCESS_KEY_ID,
@@ -67,14 +70,18 @@ from pyiceberg.io import (
     GCS_SESSION_KWARGS,
     GCS_TOKEN,
     GCS_TOKEN_EXPIRES_AT_MS,
+    GCS_USER_PROJECT,
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
+    REMOTE_SIGNING_CONFIG,
+    REMOTE_SIGNING_ENDPOINT,
     S3_ACCESS_KEY_ID,
     S3_ANONYMOUS,
     S3_CONNECT_TIMEOUT,
     S3_ENDPOINT,
     S3_FORCE_VIRTUAL_ADDRESSING,
+    S3_PATH_STYLE_ACCESS,
     S3_PROFILE_NAME,
     S3_PROXY_URI,
     S3_REGION,
@@ -87,16 +94,20 @@ from pyiceberg.io import (
     S3_SIGNER_ENDPOINT_DEFAULT,
     S3_SIGNER_URI,
     S3_SSE_KMS_KEY_ID,
+    SIGNER_ENDPOINT,
+    SIGNER_URI,
     FileIO,
     InputFile,
     InputStream,
     OutputFile,
     OutputStream,
     _is_local_path,
+    _resolve_s3_properties,
 )
 from pyiceberg.typedef import Properties
 from pyiceberg.types import strtobool
 from pyiceberg.utils.datetime import millis_to_datetime
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import get_first_property_value, get_header_properties, property_as_bool
 
 logger = logging.getLogger(__name__)
@@ -122,15 +133,59 @@ class S3V4RestSigner(S3RequestSigner):
     """An S3 request signer that uses an external REST signing service to sign requests."""
 
     _session: requests.Session
+    _signer_url: str
+    _remote_signing_config: RemoteSigningConfig
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
         self._session = requests.Session()
+        # The signer calls the catalog, so it needs the same TLS settings.
+        if ssl_config := self.properties.get(SSL):
+            if not isinstance(ssl_config, dict):
+                raise ValueError(f"`{SSL}` must be a mapping, got: {type(ssl_config).__name__}")
+            _apply_ssl_config(self._session, ssl_config)
+
+        base_uri = self._deprecated_signer_property(
+            (S3_SIGNER_URI, SIGNER_URI), "Remove it, so that the signer uses the catalog URI."
+        )
+        if base_uri is None:
+            base_uri = self.properties.get(URI)
+        if base_uri is None:
+            raise ValueError(f"S3 signer service URI is required. Set {URI}.")
+
+        endpoint = self._deprecated_signer_property(
+            (S3_SIGNER_ENDPOINT, SIGNER_ENDPOINT), "Remove it, so that the signer uses the signing endpoint of the table."
+        )
+        if endpoint is None:
+            endpoint = self.properties.get(REMOTE_SIGNING_ENDPOINT)
+        if endpoint is None:
+            deprecation_message(
+                deprecated_in="0.13.0",
+                removed_in="0.14.0",
+                help_message=(
+                    f"The S3 signer endpoint is not set, so the signer uses the deprecated default {S3_SIGNER_ENDPOINT_DEFAULT}."
+                ),
+            )
+            endpoint = S3_SIGNER_ENDPOINT_DEFAULT
+
+        self._signer_url = _resolve_endpoint(base_uri, endpoint)
+
+        config = self.properties.get(REMOTE_SIGNING_CONFIG)
+        self._remote_signing_config = RemoteSigningConfig.model_validate_json(config) if config else RemoteSigningConfig()
+
+    def _deprecated_signer_property(self, keys: tuple[str, ...], help_message: str) -> str | None:
+        """Return the first deprecated signer property that is set."""
+        for key in keys:
+            if key in self.properties:
+                deprecation_message(
+                    deprecated_in="0.13.0",
+                    removed_in="0.14.0",
+                    help_message=f"The property {key} is deprecated. {help_message}",
+                )
+                return self.properties[key]
+        return None
 
     def __call__(self, request: "AWSRequest", operation_name: str | None = None, **_: Any) -> None:
-        signer_url = self.properties.get(S3_SIGNER_URI, self.properties[URI]).rstrip("/")  # type: ignore
-        signer_endpoint = self.properties.get(S3_SIGNER_ENDPOINT, S3_SIGNER_ENDPOINT_DEFAULT)
-
         signer_headers: dict[str, str] = {}
 
         auth_header: str | None = None
@@ -144,18 +199,23 @@ class S3V4RestSigner(S3RequestSigner):
 
         signer_headers.update(get_header_properties(self.properties))
         signer_headers["User-Agent"] = _user_agent()
+        # The headers from the catalog take precedence, as in the Java implementation.
+        signer_headers.update({key: ", ".join(values) for key, values in self._remote_signing_config.headers.items()})
 
         signer_body = {
             "method": request.method,
             "region": request.context["client_region"],
             "uri": request.url,
             "headers": {key: [val] for key, val in request.headers.items()},
+            "provider": "s3",
         }
+        if self._remote_signing_config.properties:
+            signer_body["properties"] = self._remote_signing_config.properties
         # The signing service needs the DeleteObjects body to authorize the keys being deleted
         if operation_name == "DeleteObjects":
             signer_body["body"] = request.body.decode("utf-8")
 
-        response = self._session.post(f"{signer_url}/{signer_endpoint.strip()}", headers=signer_headers, json=signer_body)
+        response = self._session.post(self._signer_url, headers=signer_headers, json=signer_body)
         try:
             response.raise_for_status()
             response_json = response.json()
@@ -168,6 +228,14 @@ class S3V4RestSigner(S3RequestSigner):
             request.headers.add_header(key, ", ".join(value))
 
         request.url = response_json["uri"]
+
+
+def _resolve_endpoint(base_uri: str, endpoint: str) -> str:
+    """Resolve an endpoint that is either an absolute URI or a path relative to the base URI."""
+    endpoint = endpoint.strip()
+    if endpoint.startswith(("http://", "https://")):
+        return endpoint
+    return f"{base_uri.rstrip('/')}/{endpoint.lstrip('/')}"
 
 
 SIGNERS: dict[str, type[S3RequestSigner]] = {"S3V4RestSigner": S3V4RestSigner}
@@ -215,11 +283,10 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
+    elif property_as_bool(properties, S3_PATH_STYLE_ACCESS, False):
+        config_kwargs["s3"] = {"addressing_style": "path"}
 
-    if s3_anonymous := properties.get(S3_ANONYMOUS):
-        anon = strtobool(s3_anonymous)
-    else:
-        anon = False
+    anon = strtobool(s3_anonymous) if (s3_anonymous := properties.get(S3_ANONYMOUS)) else False
 
     if server_side_encryption := properties.get(S3_SERVER_SIDE_ENCRYPTION):
         s3_additional_kwargs["ServerSideEncryption"] = server_side_encryption
@@ -227,7 +294,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     if sse_kms_key_id := properties.get(S3_SSE_KMS_KEY_ID):
         s3_additional_kwargs["SSEKMSKeyId"] = sse_kms_key_id
 
-    s3_fs_kwargs = {
+    s3_fs_kwargs: dict[str, Any] = {
         "anon": anon,
         "client_kwargs": client_kwargs,
         "config_kwargs": config_kwargs,
@@ -265,13 +332,21 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
+    requester_pays: bool | str
+    if properties.get(GCS_REQUESTER_PAYS) not in (None, ""):
+        requester_pays = property_as_bool(properties, GCS_REQUESTER_PAYS, False)
+    elif user_project := properties.get(GCS_USER_PROJECT):
+        requester_pays = user_project
+    else:
+        requester_pays = False
+
     return GCSFileSystem(
         project=properties.get(GCS_PROJECT_ID),
         access=properties.get(GCS_ACCESS, "full_control"),
         token=token,
         consistency=properties.get(GCS_CONSISTENCY, "none"),
         cache_timeout=properties.get(GCS_CACHE_TIMEOUT),
-        requester_pays=property_as_bool(properties, GCS_REQUESTER_PAYS, False),
+        requester_pays=requester_pays,
         session_kwargs=json.loads(properties.get(GCS_SESSION_KWARGS, "{}")),
         endpoint_url=properties.get(GCS_SERVICE_HOST),
         default_location=properties.get(GCS_DEFAULT_LOCATION),
@@ -286,7 +361,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     from azure.core.credentials import AccessToken
     from azure.core.credentials_async import AsyncTokenCredential
 
-    account_name = properties.get(ADLS_ACCOUNT_NAME)
+    account_name = get_first_property_value(properties, ADLS_ACCOUNT_NAME, ADLS_SHARED_KEY_ACCOUNT_NAME)
     sas_token = properties.get(ADLS_SAS_TOKEN)
 
     for key, per_account_sas_token in {
@@ -301,6 +376,14 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     if hostname and account_name is None:
         account_name = hostname.split(".")[0]
 
+    account_host = properties.get(ADLS_ACCOUNT_HOST)
+    if hostname and (endpoint := properties.get(f"{ADLS_CONNECTION_STRING}.{hostname}")):
+        # Java's adls.connection-string.<host> holds the endpoint for that host, not an Azure connection string
+        parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+        if parsed.scheme != "https" or parsed.path.strip("/"):
+            raise ValueError(f"The fsspec ADLS FileIO only supports https endpoints without a path, got: {endpoint}")
+        account_host = parsed.netloc
+
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
 
@@ -314,23 +397,38 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
             expires_on = int(time.time()) + self._DEFAULT_EXPIRY_SECONDS
             return AccessToken(self._token, expires_on)
 
-    if token := properties.get(ADLS_TOKEN):
-        credential = StaticTokenCredential(token)
-    else:
-        credential = properties.get(ADLS_CREDENTIAL)  # type: ignore
+        async def close(self) -> None:
+            pass
 
-    return AzureBlobFileSystem(
-        connection_string=properties.get(ADLS_CONNECTION_STRING),
-        credential=credential,
-        account_name=account_name,
-        account_key=properties.get(ADLS_ACCOUNT_KEY),
-        sas_token=sas_token,
-        tenant_id=properties.get(ADLS_TENANT_ID),
-        client_id=properties.get(ADLS_CLIENT_ID),
-        client_secret=properties.get(ADLS_CLIENT_SECRET),
-        account_host=properties.get(ADLS_ACCOUNT_HOST),
-        anon=properties.get(ADLS_ANON),
-    )
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: TracebackType | None = None,
+        ) -> None:
+            pass
+
+    credential = StaticTokenCredential(token) if (token := properties.get(ADLS_TOKEN)) else properties.get(ADLS_CREDENTIAL)
+
+    # adlfs resolves DefaultAzureCredential only when anon is False, and treats any other
+    # non-None value as truthy, so a string from the config has to be parsed first.
+    adls_anon: bool | None = None
+    if properties.get(ADLS_ANON) not in (None, ""):
+        adls_anon = property_as_bool(properties, ADLS_ANON, False)
+
+    azure_kwargs: dict[str, Any] = {
+        "connection_string": properties.get(ADLS_CONNECTION_STRING),
+        "credential": credential,
+        "account_name": account_name,
+        "account_key": get_first_property_value(properties, ADLS_ACCOUNT_KEY, ADLS_SHARED_KEY_ACCOUNT_KEY),
+        "sas_token": sas_token,
+        "tenant_id": properties.get(ADLS_TENANT_ID),
+        "client_id": properties.get(ADLS_CLIENT_ID),
+        "client_secret": properties.get(ADLS_CLIENT_SECRET),
+        "account_host": account_host,
+        "anon": adls_anon,
+    }
+    return AzureBlobFileSystem(**azure_kwargs)
 
 
 def _hf(properties: Properties) -> AbstractFileSystem:
@@ -350,6 +448,8 @@ SCHEME_TO_FS: dict[str, Callable[..., AbstractFileSystem]] = {
     "s3n": _s3,
     "abfs": _adls,
     "abfss": _adls,
+    "wasb": _adls,
+    "wasbs": _adls,
     "gs": _gs,
     "gcs": _gs,
     "hf": _hf,
@@ -376,14 +476,14 @@ class FsspecInputFile(InputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def open(self, seekable: bool = True) -> InputStream:
@@ -423,14 +523,14 @@ class FsspecOutputFile(OutputFile):
         object_info = self._fs.info(self.location)
         if "Size" in object_info:
             return object_info["Size"]
-        elif "size" in object_info:
+        if "size" in object_info:
             return object_info["size"]
         raise RuntimeError(f"Cannot retrieve object info: {self.location}")
 
     @override
     def exists(self) -> bool:
         """Check whether the location exists."""
-        return self._fs.lexists(self.location)
+        return self._fs.exists(self.location)
 
     @override
     def create(self, overwrite: bool = False) -> OutputStream:
@@ -468,7 +568,7 @@ class FsspecFileIO(FileIO):
 
     def __init__(self, properties: Properties):
         self._scheme_to_fs: dict[str, Callable[..., AbstractFileSystem]] = dict(SCHEME_TO_FS)
-        super().__init__(properties=properties)
+        super().__init__(properties=_resolve_s3_properties(properties))
 
     def _init_transient(self) -> None:
         super()._init_transient()
@@ -511,10 +611,7 @@ class FsspecFileIO(FileIO):
                 OutputFile instance is provided, the location attribute for that instance is used as the location
                 to delete.
         """
-        if isinstance(location, (InputFile, OutputFile)):
-            str_location = location.location  # Use InputFile or OutputFile location
-        else:
-            str_location = location
+        str_location = location.location if isinstance(location, (InputFile, OutputFile)) else location
 
         uri = urlparse(str_location)
         fs = self._get_fs_from_uri(uri, str_location)

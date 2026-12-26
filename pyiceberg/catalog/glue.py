@@ -16,6 +16,7 @@
 #  under the License.
 
 
+import builtins
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -61,11 +62,10 @@ from pyiceberg.io import (
     AWS_ROLE_SESSION_NAME,
     AWS_SECRET_ACCESS_KEY,
     AWS_SESSION_TOKEN,
-    FileIO,
 )
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema, SchemaVisitor, visit
-from pyiceberg.serializers import FromInputFile, ToOutputFile
+from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
     Table,
@@ -98,7 +98,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
-from pyiceberg.utils.properties import get_first_property_value, property_as_bool
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -131,6 +131,10 @@ GLUE_SKIP_ARCHIVE_DEFAULT = True
 # Configure an alternative endpoint of the Glue service for GlueCatalog to access.
 # This could be used to use GlueCatalog with any glue-compatible metastore service that has a different endpoint
 GLUE_CATALOG_ENDPOINT = "glue.endpoint"
+
+# Property that sets the Glue description of tables and namespaces. "Description" is the legacy key.
+GLUE_DESCRIPTION = "comment"
+GLUE_DESCRIPTION_LEGACY = "Description"
 
 ICEBERG_FIELD_ID = "iceberg.field.id"
 ICEBERG_FIELD_OPTIONAL = "iceberg.field.optional"
@@ -202,7 +206,7 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
     def schema(self, schema: Schema, struct_result: str) -> str:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[str]) -> str:
+    def struct(self, struct: StructType, field_results: builtins.list[str]) -> str:
         return f"struct<{','.join(field_results)}>"
 
     def field(self, field: NestedField, field_result: str) -> str:
@@ -222,8 +226,14 @@ class _IcebergSchemaToGlueType(SchemaVisitor[str]):
         return GLUE_PRIMITIVE_TYPES[primitive_type]
 
 
-def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
+def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = None) -> list["ColumnTypeDef"]:
     results: dict[str, ColumnTypeDef] = {}
+    # Keep comments set on the Glue columns, as Java's IcebergToGlueConverter does
+    glue_comments = {
+        column["Name"]: column["Comment"]
+        for column in (glue_table or {}).get("StorageDescriptor", {}).get("Columns", [])
+        if "Comment" in column
+    }
 
     def _append_to_results(field: NestedField, is_current: bool) -> None:
         if field.name in results:
@@ -241,8 +251,11 @@ def _to_columns(metadata: TableMetadata) -> list["ColumnTypeDef"]:
                 },
             },
         )
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
+        elif field.name in glue_comments:
+            results[field.name]["Comment"] = glue_comments[field.name]
 
     if current_schema := metadata.schema_by_id(metadata.current_schema_id):
         for field in current_schema.columns:
@@ -277,15 +290,39 @@ def _construct_table_input(
             prev_metadata_properties=prev_metadata_properties,
         ),
         "StorageDescriptor": {
-            "Columns": _to_columns(metadata),
+            "Columns": _to_columns(metadata, glue_table),
             "Location": metadata.location,
         },
     }
 
-    if "Description" in properties:
-        table_input["Description"] = properties["Description"]
+    if (description := _description_from_properties(properties)) is not None:
+        table_input["Description"] = description
+    elif (
+        glue_table is not None
+        and "Description" in glue_table
+        and not (prev_metadata_properties and _description_from_properties(prev_metadata_properties) is not None)
+    ):
+        # Keep a description set outside PyIceberg unless the previous table properties removed it.
+        table_input["Description"] = glue_table["Description"]
 
     return table_input
+
+
+def _description_from_properties(properties: Properties) -> str | None:
+    if GLUE_DESCRIPTION in properties:
+        return properties[GLUE_DESCRIPTION]
+    return properties.get(GLUE_DESCRIPTION_LEGACY)
+
+
+def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
+    # "Description" is the legacy key for the Glue description, map it to "comment"
+    updates = dict(updates)
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
+    return updates, removals
 
 
 def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef") -> "TableInputTypeDef":
@@ -315,11 +352,13 @@ def _construct_rename_table_input(to_table_name: str, glue_table: "TableTypeDef"
 
 def _construct_database_input(database_name: str, properties: Properties) -> "DatabaseInputTypeDef":
     database_input: DatabaseInputTypeDef = {"Name": database_name}
+    if (description := _description_from_properties(properties)) is not None:
+        database_input["Description"] = description
     parameters = {}
     for k, v in properties.items():
-        if k == "Description":
-            database_input["Description"] = v
-        elif k == LOCATION:
+        if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
+            continue
+        if k == LOCATION:
             database_input["LocationUri"] = v
         else:
             parameters[k] = v
@@ -355,6 +394,9 @@ class GlueCatalog(MetastoreCatalog):
             name: Name to identify the catalog.
             client: An optional boto3 glue client.
             properties: Properties for glue client construction and configuration.
+
+        Raises:
+            ValueError: If no client is given and glue.max-retries is a non-empty string that is not an integer.
         """
         super().__init__(name, **properties)
 
@@ -386,7 +428,7 @@ class GlueCatalog(MetastoreCatalog):
                 endpoint_url=properties.get(GLUE_CATALOG_ENDPOINT),
                 config=Config(
                     retries={
-                        "max_attempts": properties.get(GLUE_MAX_RETRIES, MAX_RETRIES),
+                        "max_attempts": property_as_int(properties, GLUE_MAX_RETRIES, MAX_RETRIES),
                         "mode": retry_mode_prop_value if retry_mode_prop_value in EXISTING_RETRY_MODES else STANDARD_RETRY_MODE,
                     }
                 ),
@@ -482,10 +524,6 @@ class GlueCatalog(MetastoreCatalog):
         federated = database.get("FederatedDatabase", {})
         return federated.get("ConnectionType", "") == GLUE_CONNECTION_S3_TABLES
 
-    @staticmethod
-    def _write_metadata_no_exist_check(metadata: TableMetadata, io: FileIO, metadata_path: str) -> None:
-        ToOutputFile.table_metadata(metadata, io.new_output(metadata_path), overwrite=True)
-
     def _create_table_s3tables(
         self,
         identifier: str | Identifier,
@@ -544,8 +582,7 @@ class GlueCatalog(MetastoreCatalog):
             )
 
             # Write metadata and update the Glue table with the metadata pointer.
-            # Skip the exist check before writing; S3 Tables doesn't support ListObjectsV2.
-            self._write_metadata_no_exist_check(staged_table.metadata, staged_table.io, staged_table.metadata_location)
+            self._write_metadata(staged_table.metadata, staged_table.io, staged_table.metadata_location)
             table_input = _construct_table_input(
                 table_name, staged_table.metadata_location, staged_table.metadata.properties, staged_table.metadata
             )
@@ -566,7 +603,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
@@ -664,10 +703,11 @@ class GlueCatalog(MetastoreCatalog):
             raise NotImplementedError("`overwrite` isn't supported")
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
-        properties = EMPTY_DICT
         io = self._load_file_io(location=metadata_location)
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
+        # only the description, Glue limits the length of parameter keys and values
+        properties = {k: v for k, v in metadata.properties.items() if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY)}
         table_input = _construct_table_input(table_name, metadata_location, properties, metadata)
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
         return self.load_table(identifier=identifier)
@@ -709,11 +749,7 @@ class GlueCatalog(MetastoreCatalog):
         if current_table and updated_staged_table.metadata == current_table.metadata:
             # no changes, do nothing
             return CommitTableResponse(metadata=current_table.metadata, metadata_location=current_table.metadata_location)
-        # S3 Tables managed storage doesn't support ListObjectsV2, so skip the exist check.
-        write_metadata = (
-            self._write_metadata_no_exist_check if self._is_s3tables_database(database_name) else self._write_metadata
-        )
-        write_metadata(
+        self._write_metadata(
             metadata=updated_staged_table.metadata,
             io=updated_staged_table.io,
             metadata_path=updated_staged_table.metadata_location,
@@ -896,10 +932,7 @@ class GlueCatalog(MetastoreCatalog):
             first_table = table_list[0]
             if self.__is_iceberg_table(first_table):
                 raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains Iceberg tables")
-            else:
-                raise NamespaceNotEmptyError(
-                    f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables"
-                )
+            raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables")
         self.glue.delete_database(Name=database_name)
 
     @override
@@ -983,8 +1016,9 @@ class GlueCatalog(MetastoreCatalog):
         properties = dict(database.get("Parameters", {}))
         if "LocationUri" in database:
             properties["location"] = database["LocationUri"]
+        # The Glue description takes precedence over a "comment" parameter written by older versions.
         if "Description" in database:
-            properties["Description"] = database["Description"]
+            properties[GLUE_DESCRIPTION] = database["Description"]
 
         return properties
 
@@ -1002,8 +1036,10 @@ class GlueCatalog(MetastoreCatalog):
         Raises:
             NoSuchNamespaceError: If a namespace with the given name does not exist， or identifier is invalid.
             ValueError: If removals and updates have overlapping keys.
+            ValueError: If updates set comment and Description to different values.
         """
         current_properties = self.load_namespace_properties(namespace=namespace)
+        updates, removals = _normalize_description_keys(updates, removals)
         properties_update_summary, updated_properties = self._get_updated_props_and_update_summary(
             current_properties=current_properties, removals=removals, updates=updates
         )
@@ -1015,6 +1051,17 @@ class GlueCatalog(MetastoreCatalog):
 
     @override
     def create_view(
+        self,
+        identifier: str | Identifier,
+        schema: Union[Schema, "pa.Schema"],
+        view_version: ViewVersion,
+        location: str | None = None,
+        properties: Properties = EMPTY_DICT,
+    ) -> View:
+        raise NotImplementedError
+
+    @override
+    def replace_view(
         self,
         identifier: str | Identifier,
         schema: Union[Schema, "pa.Schema"],

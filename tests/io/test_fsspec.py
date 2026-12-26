@@ -21,7 +21,9 @@ import pickle
 import tempfile
 import threading
 import uuid
+import warnings
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -34,9 +36,9 @@ from botocore.credentials import Credentials
 from fsspec.implementations.local import LocalFileSystem
 from fsspec.spec import AbstractFileSystem
 from google.oauth2.credentials import Credentials as GoogleCredentials
-from requests_mock import Mocker
+from requests_mock import ANY, Mocker
 
-from pyiceberg.catalog.rest import _user_agent
+from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import fsspec
@@ -66,6 +68,25 @@ def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: Fsspe
             pytest.fail("Failed to write to file without parent directory")
 
 
+@pytest.mark.parametrize("as_uri", [False, True], ids=["path", "file-uri"])
+def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tmp_path: Path, as_uri: bool) -> None:
+    """Test that exists() and create(overwrite=False) work for local paths with and without the file scheme"""
+    file_path = tmp_path / "foo.txt"
+    location = file_path.as_uri() if as_uri else str(file_path)
+
+    assert not fsspec_fileio.new_input(location).exists()
+    assert not fsspec_fileio.new_output(location).exists()
+
+    with fsspec_fileio.new_output(location).create() as f:
+        f.write(b"foo")
+
+    assert fsspec_fileio.new_input(location).exists()
+    assert fsspec_fileio.new_output(location).exists()
+    with pytest.raises(FileExistsError):
+        fsspec_fileio.new_output(location).create(overwrite=False)
+    assert file_path.read_bytes() == b"foo"
+
+
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
     """Test that filesystem instances are cached per-thread by `FsspecFileIO.get_fs`"""
     fs_instances: list[AbstractFileSystem] = []
@@ -76,8 +97,7 @@ def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) 
         start_work_event.wait()
 
         # Call twice to ensure caching within the same thread
-        for _ in range(2):
-            fs_instances.append(fsspec_fileio.get_fs("file"))
+        fs_instances.extend(fsspec_fileio.get_fs("file") for _ in range(2))
 
     threads = [threading.Thread(target=get_fs, args=[start_work_event]) for start_work_event in start_work_events]
 
@@ -205,15 +225,15 @@ def test_fsspec_read_specified_bytes_for_file(fsspec_fileio: FsspecFileIO) -> No
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio.delete(input_file)
 
@@ -370,6 +390,103 @@ def test_fsspec_s3_session_properties_force_virtual_addressing(
         )
 
 
+@pytest.mark.parametrize("http_client", ["apache", "urlconnection"])
+def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
+    session_properties: Properties = {
+        "s3.path-style-access": "false",
+        "http-client.proxy-endpoint": "http://proxy:8080",
+        "http-client.type": http_client,
+        f"http-client.{http_client}.connection-timeout-ms": "1500",
+        f"http-client.{http_client}.socket-timeout-ms": "2500",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        config_kwargs = mock_s3fs.call_args.kwargs["config_kwargs"]
+        assert config_kwargs["s3"] == {"addressing_style": "virtual"}
+        assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
+        assert config_kwargs["connect_timeout"] == 1.5
+        assert config_kwargs["read_timeout"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("force_virtual_addressing", "addressing_style"),
+    [(None, "path"), ("true", "virtual"), ("false", "path")],
+)
+def test_fsspec_s3_path_style_access(force_virtual_addressing: str | None, addressing_style: str) -> None:
+    session_properties: Properties = {"s3.path-style-access": "true", "s3.region": "us-east-1"}
+    if force_virtual_addressing is not None:
+        session_properties["s3.force-virtual-addressing"] = force_virtual_addressing
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        assert mock_s3fs.call_args.kwargs["config_kwargs"]["s3"] == {"addressing_style": addressing_style}
+
+
+@pytest.mark.parametrize(
+    ("sse_type", "server_side_encryption", "kms_key_id"),
+    [
+        ("s3", "AES256", None),
+        ("kms", "aws:kms", "test-key"),
+        ("dsse-kms", "aws:kms:dsse", "test-key"),
+        ("none", None, None),
+    ],
+)
+def test_fsspec_s3_accepts_java_sse_type(sse_type: str, server_side_encryption: str | None, kms_key_id: str | None) -> None:
+    session_properties: Properties = {
+        "s3.sse.type": sse_type,
+        "s3.sse.key": "test-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs.get("s3_additional_kwargs", {})
+        assert additional_kwargs.get("ServerSideEncryption") == server_side_encryption
+        assert additional_kwargs.get("SSEKMSKeyId") == kms_key_id
+
+
+def test_fsspec_s3_native_sse_takes_precedence_over_java_sse_type() -> None:
+    session_properties: Properties = {
+        "s3.sse.type": "kms",
+        "s3.sse.key": "java-key",
+        "s3.server-side-encryption": "AES256",
+        "s3.sse-kms-key-id": "native-key",
+        "s3.endpoint": "http://localhost:9000",
+        "s3.access-key-id": "admin",
+        "s3.secret-access-key": "password",
+        "s3.region": "us-east-1",
+        "s3.session-token": "s3.session-token",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        additional_kwargs = mock_s3fs.call_args.kwargs["s3_additional_kwargs"]
+        assert additional_kwargs["ServerSideEncryption"] == "AES256"
+        assert additional_kwargs["SSEKMSKeyId"] == "native-key"
+
+
+def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
+    with pytest.raises(ValueError, match=r"Unsupported s3.sse.type: custom"):
+        FsspecFileIO(properties={"s3.sse.type": "custom"})
+
+
 def test_fsspec_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",
@@ -459,6 +576,14 @@ def test_fsspec_s3_encryption_additional_kwargs_partial() -> None:
 
         call_kwargs = mock_s3fs.call_args.kwargs
         assert call_kwargs["s3_additional_kwargs"] == {"ServerSideEncryption": "AES256"}
+
+
+def test_fsspec_registers_legacy_adls_schemes(fsspec_fileio: FsspecFileIO) -> None:
+    """Test that the legacy wasb and wasbs schemes use the ADLS filesystem."""
+    for scheme in ("wasb", "wasbs"):
+        with mock.patch("pyiceberg.io.fsspec._adls", return_value=mock.sentinel.fs) as adls:
+            assert fsspec_fileio.get_fs(scheme, "account.blob.core.windows.net") is mock.sentinel.fs
+            adls.assert_called_once_with(fsspec_fileio.properties, "account.blob.core.windows.net")
 
 
 @pytest.mark.adls
@@ -552,15 +677,15 @@ def test_fsspec_read_specified_bytes_for_file_adls(adls_fsspec_fileio: FsspecFil
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     adls_fsspec_fileio.delete(input_file)
 
@@ -676,6 +801,36 @@ def test_adls_account_name_sas_token_extraction() -> None:
         )
 
 
+def test_fsspec_adls_accepts_java_shared_key_properties() -> None:
+    session_properties: Properties = {
+        "adls.auth.shared-key.account.name": "testaccount",
+        "adls.auth.shared-key.account.key": "test-key",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "testaccount"
+        assert client_kwargs["account_key"] == "test-key"
+
+
+def test_fsspec_adls_native_shared_key_properties_take_precedence() -> None:
+    session_properties: Properties = {
+        "adls.account-name": "native",
+        "adls.account-key": "native-secret",
+        "adls.auth.shared-key.account.name": "java",
+        "adls.auth.shared-key.account.key": "java-secret",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(location="abfss://tests/file.parquet")
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "native"
+        assert client_kwargs["account_key"] == "native-secret"
+
+
 def test_adls_account_name_extracted_from_uri_hostname() -> None:
     """Test that account_name is extracted from the ABFSS URI hostname when not in properties."""
     session_properties: Properties = {
@@ -704,6 +859,68 @@ def test_adls_account_name_extracted_from_uri_hostname() -> None:
             account_host=None,
             anon=None,
         )
+
+
+def test_fsspec_adls_accepts_java_connection_string_endpoint() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "connectionaccount"
+        assert client_kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+        assert client_kwargs["connection_string"] is None
+
+
+def test_fsspec_adls_connection_string_endpoint_without_scheme() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://connectionaccount.dfs.core.windows.net",
+        "https://connectionaccount.dfs.core.windows.net/devstoreaccount1",
+    ],
+)
+def test_fsspec_adls_connection_string_endpoint_rejects_unsupported_endpoints(endpoint: str) -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": endpoint,
+    }
+
+    with pytest.raises(ValueError, match="only supports https endpoints without a path"):
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+
+def test_fsspec_adls_connection_string_must_match_the_host() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_host"] is None
+        assert client_kwargs["connection_string"] is None
 
 
 def test_adls_account_name_resolved_per_location() -> None:
@@ -765,6 +982,35 @@ def test_adls_account_name_not_overridden_when_in_properties() -> None:
         )
 
 
+def test_adls_anon_parsed_as_bool() -> None:
+    """Test that adls.anon reaches adlfs as a bool, and stays None so adlfs can resolve the credential itself."""
+    cases: list[tuple[Properties, bool | None]] = [
+        ({}, None),
+        ({"adls.anon": ""}, None),
+        ({"adls.anon": "true"}, True),
+        ({"adls.anon": "false"}, False),
+        ({"adls.anon": True}, True),
+        ({"adls.anon": False}, False),
+    ]
+
+    for anon_properties, expected_anon in cases:
+        with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+            adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", **anon_properties})
+
+            adls_fileio.new_input(location="abfss://tests/foo.parquet")
+
+            assert mock_adlfs.call_args.kwargs["anon"] is expected_anon, anon_properties
+
+
+def test_adls_anon_rejects_invalid_value() -> None:
+    """Test that a non-boolean adls.anon raises instead of being passed to adlfs as a truthy string."""
+    with mock.patch("adlfs.AzureBlobFileSystem"):
+        adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
+
+        with pytest.raises(ValueError, match=r"adls.anon"):
+            adls_fileio.new_input(location="abfss://tests/foo.parquet")
+
+
 def test_fsspec_gcs_token_with_expiry() -> None:
     """Test that a GCS token with an expiry is passed to gcsfs as google-auth credentials."""
     properties: Properties = {"gcs.oauth2.token": "token", "gcs.oauth2.token-expires-at": "1700000000000"}
@@ -786,6 +1032,28 @@ def test_fsspec_gcs_token_without_expiry() -> None:
         FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
 
     assert mock_gcsfs.call_args.kwargs["token"] == "token"
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_requester_pays"),
+    [
+        ({}, False),
+        ({"gcs.requester-pays": "true"}, True),
+        ({"gcs.requester-pays": "false"}, False),
+        ({"gcs.user-project": "my-billing-project"}, "my-billing-project"),
+        ({"gcs.user-project": ""}, False),
+        ({"gcs.requester-pays": ""}, False),
+        ({"gcs.requester-pays": "", "gcs.user-project": "my-billing-project"}, "my-billing-project"),
+        ({"gcs.requester-pays": "false", "gcs.user-project": "my-billing-project"}, False),
+        ({"gcs.requester-pays": "true", "gcs.user-project": "my-billing-project"}, True),
+    ],
+)
+def test_fsspec_gcs_user_project_property(properties: Properties, expected_requester_pays: bool | str) -> None:
+    """Test that gcs.user-project falls back to gcsfs requester_pays with native-key precedence."""
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    assert mock_gcsfs.call_args.kwargs["requester_pays"] == expected_requester_pays
 
 
 @pytest.mark.gcs
@@ -875,15 +1143,15 @@ def test_fsspec_read_specified_bytes_for_file_gcs(fsspec_fileio_gcs: FsspecFileI
     input_file = fsspec_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio_gcs.delete(input_file)
 
@@ -1013,7 +1281,14 @@ def test_s3_registers_the_signer_on_the_session(requests_mock: Mocker) -> None:
     )
 
     with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
-        fsspec._s3({"s3.signer": "S3V4RestSigner", "uri": TEST_URI, "s3.endpoint": "http://localhost:9000"})
+        fsspec._s3(
+            {
+                "s3.signer": "S3V4RestSigner",
+                "uri": TEST_URI,
+                "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+                "s3.endpoint": "http://localhost:9000",
+            }
+        )
 
     session = mock_s3fs.call_args.kwargs["session"]
     request = _sign_with_session(session, "https://bucket/object")
@@ -1037,7 +1312,14 @@ def test_s3_registers_the_signer_per_session(requests_mock: Mocker) -> None:
     sessions = []
     with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
         for signer_uri, _ in signers:
-            fsspec._s3({"s3.signer": "S3V4RestSigner", "uri": signer_uri, "s3.endpoint": "http://localhost:9000"})
+            fsspec._s3(
+                {
+                    "s3.signer": "S3V4RestSigner",
+                    "uri": signer_uri,
+                    "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+                    "s3.endpoint": "http://localhost:9000",
+                }
+            )
             sessions.append(mock_s3fs.call_args.kwargs["session"])
 
     assert sessions[0] is not sessions[1]
@@ -1087,7 +1369,14 @@ def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "header.X-Custom-Header": "value"})
+    signer = S3V4RestSigner(
+        properties={
+            "token": "abc",
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "header.X-Custom-Header": "value",
+        }
+    )
     signer(request)
 
     assert request.url == new_uri
@@ -1115,6 +1404,7 @@ def test_s3v4_rest_signer(requests_mock: Mocker) -> None:
         "X-Custom-Header": "value",
     }
     assert requests_mock.last_request.headers["User-Agent"] == _user_agent()
+    assert requests_mock.last_request.json()["provider"] == "s3"
 
 
 def test_s3v4_rest_signer_replaces_existing_headers(requests_mock: Mocker) -> None:
@@ -1145,7 +1435,7 @@ def test_s3v4_rest_signer_replaces_existing_headers(requests_mock: Mocker) -> No
     )
     request.context = {"client_region": "us-west-2"}
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"})
     signer(request)
 
     assert request.headers.get_all("x-amz-content-sha256") == ["UNSIGNED-PAYLOAD"]
@@ -1173,7 +1463,12 @@ def test_s3v4_rest_signer_write_read_delete(request: pytest.FixtureRequest, requ
 
     requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json=sign)
     fileio = FsspecFileIO(
-        properties={"s3.endpoint": request.config.getoption("--s3.endpoint"), "s3.signer": "S3V4RestSigner", "uri": TEST_URI}
+        properties={
+            "s3.endpoint": request.config.getoption("--s3.endpoint"),
+            "s3.signer": "S3V4RestSigner",
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+        }
     )
     filename = str(uuid.uuid4())
     location = f"s3://warehouse/{filename}"
@@ -1232,7 +1527,7 @@ def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "s3.signer.endpoint": endpoint})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": endpoint})
     signer(request)
 
     assert request.url == new_uri
@@ -1258,6 +1553,125 @@ def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
         ),
         "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
     }
+
+
+def _head_request() -> AWSRequest:
+    request = AWSRequest(method="HEAD", url="https://bucket/object", headers={}, data=b"")
+    request.context = {"client_region": "us-west-2"}
+    return request
+
+
+def test_s3v4_rest_signer_resolves_the_signing_url(requests_mock: Mocker) -> None:
+    requests_mock.post(ANY, json={"uri": "https://bucket/object", "headers": {}})
+    deprecated = "Deprecated in 0.13.0, will be removed in 0.14.0. The property"
+    remove_uri = "is deprecated. Remove it, so that the signer uses the catalog URI."
+    remove_endpoint = "is deprecated. Remove it, so that the signer uses the signing endpoint of the table."
+    table_endpoint = "v1/namespaces/db/tables/t/sign"
+    cases: list[tuple[Properties, str, list[str]]] = [
+        # The signing endpoint of the table, which the REST catalog sets.
+        ({"uri": "https://catalog", "rest.remote-signing.endpoint": table_endpoint}, f"https://catalog/{table_endpoint}", []),
+        # The deprecated signer.uri replaces the catalog URI, as in the Java implementation.
+        (
+            {"uri": "https://catalog", "signer.uri": "https://signer", "rest.remote-signing.endpoint": table_endpoint},
+            f"https://signer/{table_endpoint}",
+            [f"{deprecated} signer.uri {remove_uri}"],
+        ),
+        # The deprecated signer.endpoint replaces the signing endpoint of the table.
+        (
+            {"uri": "https://catalog", "signer.endpoint": "v1/sign", "rest.remote-signing.endpoint": table_endpoint},
+            "https://catalog/v1/sign",
+            [f"{deprecated} signer.endpoint {remove_endpoint}"],
+        ),
+        # The s3.signer.* properties take precedence over the signer.* properties.
+        (
+            {
+                "uri": "https://catalog",
+                "signer.uri": "https://signer",
+                "signer.endpoint": "v1/sign",
+                "s3.signer.uri": "https://legacy-signer",
+                "s3.signer.endpoint": "v1/legacy/sign",
+            },
+            "https://legacy-signer/v1/legacy/sign",
+            [f"{deprecated} s3.signer.uri {remove_uri}", f"{deprecated} s3.signer.endpoint {remove_endpoint}"],
+        ),
+        # No endpoint properties. The signer uses the deprecated default endpoint.
+        (
+            {"uri": "https://catalog"},
+            "https://catalog/v1/aws/s3/sign",
+            [
+                "Deprecated in 0.13.0, will be removed in 0.14.0. "
+                "The S3 signer endpoint is not set, so the signer uses the deprecated default v1/aws/s3/sign."
+            ],
+        ),
+        # An absolute endpoint does not use the base URI.
+        (
+            {"uri": "https://catalog", "signer.endpoint": "https://signer/v1/sign"},
+            "https://signer/v1/sign",
+            [f"{deprecated} signer.endpoint {remove_endpoint}"],
+        ),
+        # One slash joins the base URI and the endpoint path.
+        (
+            {"uri": "https://catalog/", "rest.remote-signing.endpoint": f"/{table_endpoint}"},
+            f"https://catalog/{table_endpoint}",
+            [],
+        ),
+    ]
+
+    for properties, expected_url, expected_warnings in cases:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            signer = S3V4RestSigner(properties=properties)
+        assert [str(warning.message) for warning in caught] == expected_warnings
+
+        signer(_head_request())
+        assert requests_mock.last_request.url == expected_url
+
+
+def test_s3v4_rest_signer_requires_a_uri() -> None:
+    with pytest.raises(ValueError, match=r"^S3 signer service URI is required\. Set uri\.$"):
+        S3V4RestSigner(properties={"rest.remote-signing.endpoint": "v1/aws/s3/sign"})
+
+
+def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker) -> None:
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    config = RemoteSigningConfig(properties={"key": "value"}, headers={"X-Custom-Header": ["a", "b"]})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "rest.remote-signing.config": config.model_dump_json(),
+            "header.X-Custom-Header": "from-catalog-properties",
+        }
+    )
+
+    signer(_head_request())
+
+    # The headers from the remote signing config take precedence over the header.* properties.
+    assert requests_mock.last_request.headers["X-Custom-Header"] == "a, b"
+    assert requests_mock.last_request.json()["properties"] == {"key": "value"}
+
+
+def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
+    signer = S3V4RestSigner(
+        properties={
+            "uri": TEST_URI,
+            "rest.remote-signing.endpoint": "v1/aws/s3/sign",
+            "ssl": {"cabundle": "/ca.pem", "client": {"cert": "/cert.pem", "key": "/key.pem"}},
+        }
+    )
+
+    signer(_head_request())
+
+    assert requests_mock.last_request.verify == "/ca.pem"
+    assert requests_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_s3v4_rest_signer_rejects_a_non_dict_ssl() -> None:
+    with pytest.raises(ValueError, match=r"^`ssl` must be a mapping, got: str$"):
+        S3V4RestSigner(properties={"uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign", "ssl": "/ca.pem"})
 
 
 def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
@@ -1288,14 +1702,14 @@ def test_s3v4_rest_signer_forbidden(requests_mock: Mocker) -> None:
         "retries": {"attempt": 1, "invocation-id": "75d143fb-0219-439b-872c-18213d1c8d54"},
     }
 
-    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI})
+    signer = S3V4RestSigner(properties={"token": "abc", "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"})
     with pytest.raises(SignError) as exc_info:
         signer(request)
 
     assert (
         "Failed to sign request 401: {'method': 'HEAD', 'region': 'us-west-2', "
         "'uri': 'https://bucket/metadata/snap-8048355899640248710-1-a5c8ea2d-aa1f-48e8-89f4-1fa69db8c742.avro', "
-        "'headers': {'User-Agent': ['Botocore/1.27.59 Python/3.10.7 Darwin/21.5.0']}}" in str(exc_info.value)
+        "'headers': {'User-Agent': ['Botocore/1.27.59 Python/3.10.7 Darwin/21.5.0']}, 'provider': 's3'}" in str(exc_info.value)
     )
 
 
@@ -1340,7 +1754,9 @@ def test_s3v4_rest_signer_uses_auth_manager(requests_mock: Mocker) -> None:
 
     auth_manager = DummyAuthManager()
 
-    signer = S3V4RestSigner(properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI})
+    signer = S3V4RestSigner(
+        properties={AUTH_MANAGER: auth_manager, "uri": TEST_URI, "rest.remote-signing.endpoint": "v1/aws/s3/sign"}
+    )
     signer(request)
 
     assert auth_manager.calls == 1

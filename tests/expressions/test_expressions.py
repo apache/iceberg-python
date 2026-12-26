@@ -19,6 +19,7 @@
 import copy
 import pickle
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
 
@@ -62,21 +63,25 @@ from pyiceberg.expressions import (
     StartsWith,
     UnboundPredicate,
 )
-from pyiceberg.expressions.literals import Literal, literal
-from pyiceberg.expressions.visitors import _from_byte_buffer
+from pyiceberg.expressions.literals import FloatLiteral, Literal, TimeLiteral, TimestampLiteral, literal
+from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
     StructType,
+    TimeType,
 )
 
 
@@ -285,6 +290,21 @@ def test_in_to_eq() -> None:
     assert In("x", (34.56,)) == EqualTo("x", 34.56)
 
 
+def test_in_not_in_with_iterator() -> None:
+    # One-shot iterables must not be consumed twice: __new__ materializes the
+    # literals to decide on collapsing, __init__ must reuse that set
+    assert In("x", (i for i in [1, 2])) == In("x", [1, 2])
+    assert NotIn("x", (i for i in [1, 2])) == NotIn("x", [1, 2])
+    assert In("x", iter([1, 2, 3])) == In("x", [1, 2, 3])
+    assert In("x", filter(None, [1, 2])) == In("x", [1, 2])
+    assert In("x", values=(i for i in [1, 2])) == In("x", [1, 2])
+    assert In("x", (i for i in [1, 1])) == EqualTo("x", 1)
+    assert NotIn("x", iter([])) == AlwaysTrue()
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
+    assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
+
+
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
     bound = BoundIn(BoundReference(table_schema_simple.find_field(1), table_schema_simple.accessor_for_field(1)), set())
     assert bound == AlwaysFalse()
@@ -307,6 +327,49 @@ def test_empty_bind_not_in(table_schema_simple: Schema) -> None:
 def test_bind_starts_with_out_of_range_literal(table_schema_simple: Schema, expression: BooleanExpression, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         expression.bind(table_schema_simple)
+
+
+def test_bind_in_out_of_range_literals() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    # Out-of-range literals are dropped, they must not match the type max/min
+    assert In("x", {2147483648, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert In("x", {-2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+    # All literals out of range: nothing can match an In, everything matches a NotIn
+    assert In("x", {2147483648, 2147483649}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {2147483648, -2147483649}).bind(schema) == AlwaysTrue()
+    # A single out-of-range literal binds through the EqualTo path
+    assert In("x", {2147483648}).bind(schema) == AlwaysFalse()
+    assert NotIn("x", {-2147483649}).bind(schema) == AlwaysTrue()
+    # Mixed above-max and below-min with a valid value
+    assert In("x", {2147483648, -2147483649, 5}).bind(schema) == BoundEqualTo(ref, literal(5))
+    assert NotIn("x", {2147483648, -2147483649, 5}).bind(schema) == BoundNotEqualTo(ref, literal(5))
+
+    # The legitimate max/min must survive next to an out-of-range literal:
+    # the AboveMax/BelowMin sentinel carries the same value, so filtering
+    # after building a set would drop both.
+    assert In("x", {2147483647, 2147483648}).bind(schema) == BoundEqualTo(ref, literal(2147483647))
+    assert In("x", {-2147483648, -2147483649}).bind(schema) == BoundEqualTo(ref, literal(-2147483648))
+
+    # Not(In(...)): both the bind-then-rewrite and rewrite-then-bind paths
+    # must end up at the same bound expression
+    expr = Not(In("x", {2147483648, 1}))
+    assert rewrite_not(bind(schema, expr, True)) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, rewrite_not(expr), True) == BoundNotEqualTo(ref, literal(1))
+    assert bind(schema, Not(In("x", {2147483648, 2147483649})), True) == AlwaysTrue()
+
+
+def test_bind_in_out_of_range_literals_long_and_float() -> None:
+    long_schema = Schema(NestedField(1, "x", LongType(), required=False))
+    long_ref = BoundReference(long_schema.find_field(1), long_schema.accessor_for_field(1))
+    assert In("x", {9223372036854775808, 5}).bind(long_schema) == BoundEqualTo(long_ref, literal(5))
+    assert In("x", {9223372036854775808, 9223372036854775809}).bind(long_schema) == AlwaysFalse()
+    assert NotIn("x", {-9223372036854775809, -9223372036854775810}).bind(long_schema) == AlwaysTrue()
+
+    float_schema = Schema(NestedField(1, "x", FloatType(), required=False))
+    float_ref = BoundReference(float_schema.find_field(1), float_schema.accessor_for_field(1))
+    assert In("x", {1e40, 1.5}).bind(float_schema) == BoundEqualTo(float_ref, FloatLiteral(1.5))
 
 
 def test_bind_not_in_equal_term(table_schema_simple: Schema) -> None:
@@ -644,7 +707,7 @@ def test_reduce(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
         (Not(AlwaysFalse()), AlwaysTrue()),
     ],
 )
-def test_base_AlwaysTrue_base_AlwaysFalse(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
+def test_base_always_true_base_always_false(lhs: BooleanExpression, rhs: BooleanExpression) -> None:
     assert lhs == rhs
 
 
@@ -707,8 +770,8 @@ def term(field: NestedField, accessor: Accessor) -> BoundReference:
 
 def test_bound_reference(field: NestedField, accessor: Accessor) -> None:
     bound_ref = BoundReference(field=field, accessor=accessor)
-    assert str(bound_ref) == f"BoundReference(field={repr(field)}, accessor={repr(accessor)})"
-    assert repr(bound_ref) == f"BoundReference(field={repr(field)}, accessor={repr(accessor)})"
+    assert str(bound_ref) == f"BoundReference(field={field!r}, accessor={accessor!r})"
+    assert repr(bound_ref) == f"BoundReference(field={field!r}, accessor={accessor!r})"
     assert bound_ref == eval(repr(bound_ref))
     assert bound_ref == pickle.loads(pickle.dumps(bound_ref))
 
@@ -732,8 +795,8 @@ def test_and() -> None:
     # Some syntactic sugar
     assert and_ == null & nan
 
-    assert str(and_) == f"And(left={str(null)}, right={str(nan)})"
-    assert repr(and_) == f"And(left={repr(null)}, right={repr(nan)})"
+    assert str(and_) == f"And(left={null!s}, right={nan!s})"
+    assert repr(and_) == f"And(left={null!r}, right={nan!r})"
     assert and_ == eval(repr(and_))
     assert and_ == pickle.loads(pickle.dumps(and_))
 
@@ -749,6 +812,23 @@ def test_and_serialization() -> None:
     assert BooleanExpression.model_validate_json(json_repr) == expr
 
 
+@pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        EqualTo("f", float("inf")),
+        NotEqualTo("f", float("-inf")),
+        LessThan("f", float("inf")),
+        GreaterThan("f", float("-inf")),
+        In("f", [float("inf"), float("-inf")]),
+    ],
+)
+def test_infinity_serialization(expr: BooleanExpression, field_type: PrimitiveType) -> None:
+    schema = Schema(NestedField(1, "f", field_type))
+    deserialized = BooleanExpression.model_validate_json(expr.model_dump_json())
+    assert bind(schema, deserialized, case_sensitive=True) == bind(schema, expr, case_sensitive=True)
+
+
 def test_or() -> None:
     null = IsNull(Reference("a"))
     nan = IsNaN(Reference("b"))
@@ -757,8 +837,8 @@ def test_or() -> None:
     # Some syntactic sugar
     assert or_ == null | nan
 
-    assert str(or_) == f"Or(left={str(null)}, right={str(nan)})"
-    assert repr(or_) == f"Or(left={repr(null)}, right={repr(nan)})"
+    assert str(or_) == f"Or(left={null!s}, right={nan!s})"
+    assert repr(or_) == f"Or(left={null!r}, right={nan!r})"
     assert or_ == eval(repr(or_))
     assert or_ == pickle.loads(pickle.dumps(or_))
 
@@ -779,8 +859,8 @@ def test_or_serialization() -> None:
 def test_not() -> None:
     null = IsNull(Reference("a"))
     not_ = Not(null)
-    assert str(not_) == f"Not(child={str(null)})"
-    assert repr(not_) == f"Not(child={repr(null)})"
+    assert str(not_) == f"Not(child={null!s})"
+    assert repr(not_) == f"Not(child={null!r})"
     assert not_ == eval(repr(not_))
     assert not_ == pickle.loads(pickle.dumps(not_))
 
@@ -789,6 +869,65 @@ def test_not_json_serialization_and_deserialization() -> None:
     not_expr = Not(GreaterThan("a", 22))
     json_str = not_expr.model_dump_json()
     assert json_str == """{"type":"not","child":{"term":"a","type":"gt","value":22}}"""
+
+
+def test_time_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for micros, iso in [
+        (0, "00:00:00"),
+        (36930000000, "10:15:30"),
+        (36930123456, "10:15:30.123456"),
+        (86399999999, "23:59:59.999999"),
+    ]:
+        json_str = EqualTo("time", TimeLiteral(micros)).model_dump_json()
+        assert json_str == f'{{"term":"time","type":"eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundEqualTo)
+        assert bound.literal == TimeLiteral(micros)
+
+
+def test_time_filter_rejects_zone_offsets() -> None:
+    schema = Schema(NestedField(1, "time", TimeType()))
+    for value in ("12:00:00Z", "12:00:00+00:00", "12:00:00+02:00", "12:00:00.123456-05:00"):
+        with pytest.raises(ValueError, match=r"Could not convert .* into a time"):
+            EqualTo("time", value).bind(schema)
+
+
+def test_timestamptz_literal_json_round_trip(table_schema_with_all_types: Schema) -> None:
+    for value, iso in [
+        (datetime(2024, 1, 1, tzinfo=UTC), "2024-01-01T00:00:00+00:00"),
+        (datetime(2017, 8, 18, 7, 21, 1, 919234, tzinfo=timezone(timedelta(hours=-7))), "2017-08-18T14:21:01.919234+00:00"),
+    ]:
+        json_str = GreaterThanOrEqual("timestamptz", value).model_dump_json()
+        assert json_str == f'{{"term":"timestamptz","type":"gt-eq","value":"{iso}"}}'
+
+        bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+        assert isinstance(bound, BoundGreaterThanOrEqual)
+        assert bound.literal == literal(value)
+
+
+def test_datetime_json_round_trip_on_timestamp_column(table_schema_with_all_types: Schema) -> None:
+    predicate = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1, tzinfo=UTC))
+
+    # Binding directly drops the zone
+    bound = bind(table_schema_with_all_types, predicate, case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert type(bound.literal) is TimestampLiteral
+    assert bound.literal.value == 1704067200000000
+
+    # The JSON keeps the +00:00 offset, which a timestamp value must not include
+    json_str = predicate.model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00+00:00"}'
+    with pytest.raises(ValueError) as exc_info:
+        bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert str(exc_info.value) == "Zone offset provided, but not expected: 2024-01-01T00:00:00+00:00"
+
+    # A naive datetime still round-trips
+    json_str = GreaterThanOrEqual("timestamp", datetime(2024, 1, 1)).model_dump_json()
+    assert json_str == '{"term":"timestamp","type":"gt-eq","value":"2024-01-01T00:00:00"}'
+    bound = bind(table_schema_with_all_types, BooleanExpression.model_validate_json(json_str), case_sensitive=True)
+    assert isinstance(bound, BoundGreaterThanOrEqual)
+    assert bound.literal == TimestampLiteral(1704067200000000)
 
 
 def test_always_true() -> None:
@@ -820,23 +959,23 @@ def test_bound_reference_field_property() -> None:
 
 def test_bound_is_null(term: BoundReference) -> None:
     bound_is_null = BoundIsNull(term)
-    assert str(bound_is_null) == f"BoundIsNull(term={str(term)})"
-    assert repr(bound_is_null) == f"BoundIsNull(term={repr(term)})"
+    assert str(bound_is_null) == f"BoundIsNull(term={term!s})"
+    assert repr(bound_is_null) == f"BoundIsNull(term={term!r})"
     assert bound_is_null == eval(repr(bound_is_null))
 
 
 def test_bound_is_not_null(term: BoundReference) -> None:
     bound_not_null = BoundNotNull(term)
-    assert str(bound_not_null) == f"BoundNotNull(term={str(term)})"
-    assert repr(bound_not_null) == f"BoundNotNull(term={repr(term)})"
+    assert str(bound_not_null) == f"BoundNotNull(term={term!s})"
+    assert repr(bound_not_null) == f"BoundNotNull(term={term!r})"
     assert bound_not_null == eval(repr(bound_not_null))
 
 
 def test_is_null() -> None:
     ref = Reference("a")
     is_null = IsNull(ref)
-    assert str(is_null) == f"IsNull(term={str(ref)})"
-    assert repr(is_null) == f"IsNull(term={repr(ref)})"
+    assert str(is_null) == f"IsNull(term={ref!s})"
+    assert repr(is_null) == f"IsNull(term={ref!r})"
     assert is_null == eval(repr(is_null))
     assert is_null == pickle.loads(pickle.dumps(is_null))
     pred = IsNull(term="foo")
@@ -848,8 +987,8 @@ def test_is_null() -> None:
 def test_not_null() -> None:
     ref = Reference("a")
     non_null = NotNull(ref)
-    assert str(non_null) == f"NotNull(term={str(ref)})"
-    assert repr(non_null) == f"NotNull(term={repr(ref)})"
+    assert str(non_null) == f"NotNull(term={ref!s})"
+    assert repr(non_null) == f"NotNull(term={ref!r})"
     assert non_null == eval(repr(non_null))
     assert non_null == pickle.loads(pickle.dumps(non_null))
     pred = NotNull(term="foo")
@@ -865,8 +1004,8 @@ def test_bound_is_nan(accessor: Accessor) -> None:
         accessor=accessor,
     )
     bound_is_nan = BoundIsNaN(term)
-    assert str(bound_is_nan) == f"BoundIsNaN(term={str(term)})"
-    assert repr(bound_is_nan) == f"BoundIsNaN(term={repr(term)})"
+    assert str(bound_is_nan) == f"BoundIsNaN(term={term!s})"
+    assert repr(bound_is_nan) == f"BoundIsNaN(term={term!r})"
     assert bound_is_nan == eval(repr(bound_is_nan))
     assert bound_is_nan == pickle.loads(pickle.dumps(bound_is_nan))
 
@@ -878,8 +1017,8 @@ def test_bound_is_not_nan(accessor: Accessor) -> None:
         accessor=accessor,
     )
     bound_not_nan = BoundNotNaN(term)
-    assert str(bound_not_nan) == f"BoundNotNaN(term={str(term)})"
-    assert repr(bound_not_nan) == f"BoundNotNaN(term={repr(term)})"
+    assert str(bound_not_nan) == f"BoundNotNaN(term={term!s})"
+    assert repr(bound_not_nan) == f"BoundNotNaN(term={term!r})"
     assert bound_not_nan == eval(repr(bound_not_nan))
     assert bound_not_nan == pickle.loads(pickle.dumps(bound_not_nan))
 
@@ -887,8 +1026,8 @@ def test_bound_is_not_nan(accessor: Accessor) -> None:
 def test_is_nan() -> None:
     ref = Reference("a")
     is_nan = IsNaN(ref)
-    assert str(is_nan) == f"IsNaN(term={str(ref)})"
-    assert repr(is_nan) == f"IsNaN(term={repr(ref)})"
+    assert str(is_nan) == f"IsNaN(term={ref!s})"
+    assert repr(is_nan) == f"IsNaN(term={ref!r})"
     assert is_nan == eval(repr(is_nan))
     assert is_nan == pickle.loads(pickle.dumps(is_nan))
     json_repr = '{"term":"a","type":"is-nan"}'
@@ -899,8 +1038,8 @@ def test_is_nan() -> None:
 def test_not_nan() -> None:
     ref = Reference("a")
     not_nan = NotNaN(ref)
-    assert str(not_nan) == f"NotNaN(term={str(ref)})"
-    assert repr(not_nan) == f"NotNaN(term={repr(ref)})"
+    assert str(not_nan) == f"NotNaN(term={ref!s})"
+    assert repr(not_nan) == f"NotNaN(term={ref!r})"
     assert not_nan == eval(repr(not_nan))
     assert not_nan == pickle.loads(pickle.dumps(not_nan))
     json_repr = '{"term":"a","type":"not-nan"}'
@@ -910,16 +1049,16 @@ def test_not_nan() -> None:
 
 def test_bound_in(term: BoundReference) -> None:
     bound_in = BoundIn(term, {literal("a"), literal("b"), literal("c")})
-    assert str(bound_in) == f"BoundIn({str(term)}, {{a, b, c}})"
-    assert repr(bound_in) == f"BoundIn({repr(term)}, {{literal('a'), literal('b'), literal('c')}})"
+    assert str(bound_in) == f"BoundIn({term!s}, {{a, b, c}})"
+    assert repr(bound_in) == f"BoundIn({term!r}, {{literal('a'), literal('b'), literal('c')}})"
     assert bound_in == eval(repr(bound_in))
     assert bound_in == pickle.loads(pickle.dumps(bound_in))
 
 
 def test_bound_not_in(term: BoundReference) -> None:
     bound_not_in = BoundNotIn(term, {literal("a"), literal("b"), literal("c")})
-    assert str(bound_not_in) == f"BoundNotIn({str(term)}, {{a, b, c}})"
-    assert repr(bound_not_in) == f"BoundNotIn({repr(term)}, {{literal('a'), literal('b'), literal('c')}})"
+    assert str(bound_not_in) == f"BoundNotIn({term!s}, {{a, b, c}})"
+    assert repr(bound_not_in) == f"BoundNotIn({term!r}, {{literal('a'), literal('b'), literal('c')}})"
     assert bound_not_in == eval(repr(bound_not_in))
     assert bound_not_in == pickle.loads(pickle.dumps(bound_not_in))
 
@@ -930,8 +1069,8 @@ def test_in() -> None:
     json_repr = unbound_in.model_dump_json()
     assert json_repr.startswith('{"term":"a","type":"in","values":[')
     assert BooleanExpression.model_validate_json(json_repr) == unbound_in
-    assert str(unbound_in) == f"In({str(ref)}, {{a, b, c}})"
-    assert repr(unbound_in) == f"In({repr(ref)}, {{literal('a'), literal('b'), literal('c')}})"
+    assert str(unbound_in) == f"In({ref!s}, {{a, b, c}})"
+    assert repr(unbound_in) == f"In({ref!r}, {{literal('a'), literal('b'), literal('c')}})"
     assert unbound_in == eval(repr(unbound_in))
     assert unbound_in == pickle.loads(pickle.dumps(unbound_in))
 
@@ -942,56 +1081,56 @@ def test_not_in() -> None:
     json_repr = not_in.model_dump_json()
     assert not_in.model_dump_json().startswith('{"term":"a","type":"not-in","values":')
     assert BooleanExpression.model_validate_json(json_repr) == not_in
-    assert str(not_in) == f"NotIn({str(ref)}, {{a, b, c}})"
-    assert repr(not_in) == f"NotIn({repr(ref)}, {{literal('a'), literal('b'), literal('c')}})"
+    assert str(not_in) == f"NotIn({ref!s}, {{a, b, c}})"
+    assert repr(not_in) == f"NotIn({ref!r}, {{literal('a'), literal('b'), literal('c')}})"
     assert not_in == eval(repr(not_in))
     assert not_in == pickle.loads(pickle.dumps(not_in))
 
 
 def test_bound_equal_to(term: BoundReference) -> None:
     bound_equal_to = BoundEqualTo(term, literal("a"))
-    assert str(bound_equal_to) == f"BoundEqualTo(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_equal_to) == f"BoundEqualTo(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_equal_to) == f"BoundEqualTo(term={term!s}, literal=literal('a'))"
+    assert repr(bound_equal_to) == f"BoundEqualTo(term={term!r}, literal=literal('a'))"
     assert bound_equal_to == eval(repr(bound_equal_to))
     assert bound_equal_to == pickle.loads(pickle.dumps(bound_equal_to))
 
 
 def test_bound_not_equal_to(term: BoundReference) -> None:
     bound_not_equal_to = BoundNotEqualTo(term, literal("a"))
-    assert str(bound_not_equal_to) == f"BoundNotEqualTo(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_not_equal_to) == f"BoundNotEqualTo(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_not_equal_to) == f"BoundNotEqualTo(term={term!s}, literal=literal('a'))"
+    assert repr(bound_not_equal_to) == f"BoundNotEqualTo(term={term!r}, literal=literal('a'))"
     assert bound_not_equal_to == eval(repr(bound_not_equal_to))
     assert bound_not_equal_to == pickle.loads(pickle.dumps(bound_not_equal_to))
 
 
 def test_bound_greater_than_or_equal_to(term: BoundReference) -> None:
     bound_greater_than_or_equal_to = BoundGreaterThanOrEqual(term, literal("a"))
-    assert str(bound_greater_than_or_equal_to) == f"BoundGreaterThanOrEqual(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_greater_than_or_equal_to) == f"BoundGreaterThanOrEqual(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_greater_than_or_equal_to) == f"BoundGreaterThanOrEqual(term={term!s}, literal=literal('a'))"
+    assert repr(bound_greater_than_or_equal_to) == f"BoundGreaterThanOrEqual(term={term!r}, literal=literal('a'))"
     assert bound_greater_than_or_equal_to == eval(repr(bound_greater_than_or_equal_to))
     assert bound_greater_than_or_equal_to == pickle.loads(pickle.dumps(bound_greater_than_or_equal_to))
 
 
 def test_bound_greater_than(term: BoundReference) -> None:
     bound_greater_than = BoundGreaterThan(term, literal("a"))
-    assert str(bound_greater_than) == f"BoundGreaterThan(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_greater_than) == f"BoundGreaterThan(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_greater_than) == f"BoundGreaterThan(term={term!s}, literal=literal('a'))"
+    assert repr(bound_greater_than) == f"BoundGreaterThan(term={term!r}, literal=literal('a'))"
     assert bound_greater_than == eval(repr(bound_greater_than))
     assert bound_greater_than == pickle.loads(pickle.dumps(bound_greater_than))
 
 
 def test_bound_less_than(term: BoundReference) -> None:
     bound_less_than = BoundLessThan(term, literal("a"))
-    assert str(bound_less_than) == f"BoundLessThan(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_less_than) == f"BoundLessThan(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_less_than) == f"BoundLessThan(term={term!s}, literal=literal('a'))"
+    assert repr(bound_less_than) == f"BoundLessThan(term={term!r}, literal=literal('a'))"
     assert bound_less_than == eval(repr(bound_less_than))
     assert bound_less_than == pickle.loads(pickle.dumps(bound_less_than))
 
 
 def test_bound_less_than_or_equal(term: BoundReference) -> None:
     bound_less_than_or_equal = BoundLessThanOrEqual(term, literal("a"))
-    assert str(bound_less_than_or_equal) == f"BoundLessThanOrEqual(term={str(term)}, literal=literal('a'))"
-    assert repr(bound_less_than_or_equal) == f"BoundLessThanOrEqual(term={repr(term)}, literal=literal('a'))"
+    assert str(bound_less_than_or_equal) == f"BoundLessThanOrEqual(term={term!s}, literal=literal('a'))"
+    assert repr(bound_less_than_or_equal) == f"BoundLessThanOrEqual(term={term!r}, literal=literal('a'))"
     assert bound_less_than_or_equal == eval(repr(bound_less_than_or_equal))
     assert bound_less_than_or_equal == pickle.loads(pickle.dumps(bound_less_than_or_equal))
 
@@ -1415,3 +1554,26 @@ _assert_literal_predicate_type(NotIn("a", ("a", "b", "c")))
 assert_type(In("a", ("a", "b", "c")), In)
 assert_type(In("a", (1, 2, 3)), In)
 assert_type(NotIn("a", ("a", "b", "c")), NotIn)
+
+
+def test_bind_binary_and_fixed_predicates_after_json_round_trip() -> None:
+    schema = Schema(NestedField(1, "b", BinaryType()), NestedField(2, "x", FixedType(3)))
+    predicates: list[BooleanExpression] = [
+        EqualTo("b", b"\x00\xff"),
+        NotIn("b", [b"", b"abc"]),
+        LessThan("x", b"abc"),
+        In("x", [b"abc", b"def"]),
+    ]
+    for predicate in predicates:
+        restored = BooleanExpression.model_validate_json(predicate.model_dump_json())
+        assert bind(schema, restored, case_sensitive=True) == bind(schema, predicate, case_sensitive=True)
+
+
+@pytest.mark.parametrize("field_type", [BinaryType(), FixedType(1)])
+@pytest.mark.parametrize("predicate_type", [StartsWith, NotStartsWith])
+def test_bind_starts_with_string_on_binary_is_not_hex_decoded(
+    predicate_type: type[StartsWith] | type[NotStartsWith], field_type: PrimitiveType
+) -> None:
+    schema = Schema(NestedField(1, "b", field_type))
+    with pytest.raises(TypeError, match="Cannot convert StringLiteral"):
+        bind(schema, predicate_type("b", "00"), case_sensitive=True)
