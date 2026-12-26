@@ -141,21 +141,33 @@ def test_missing_literal_error(expression: str, message: str) -> None:
 def test_in() -> None:
     assert In("foo", {5, 6, 7}) == parser.parse("foo in (5, 6, 7)")
     assert In("foo", {"a", "b", "c"}) == parser.parse("foo IN ('a', 'b', 'c')")
+    assert In("foo", [LongLiteral(1), DecimalLiteral(Decimal("2.5"))]) == parser.parse("foo in (1, 2.5)")
+    assert In("foo", [DecimalLiteral(Decimal("2.5")), LongLiteral(1), LongLiteral(-3)]) == parser.parse("foo IN (2.5, 1, -3)")
 
 
 def test_in_different_types() -> None:
     with pytest.raises(ParseException):
         parser.parse("foo in (5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo in (2.5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo in (5, true)")
 
 
 def test_not_in() -> None:
     assert NotIn("foo", {5, 6, 7}) == parser.parse("foo not in (5, 6, 7)")
     assert NotIn("foo", {"a", "b", "c"}) == parser.parse("foo NOT IN ('a', 'b', 'c')")
+    assert NotIn("foo", [LongLiteral(1), DecimalLiteral(Decimal("2.5"))]) == parser.parse("foo not in (1, 2.5)")
+    assert NotIn("foo", [DecimalLiteral(Decimal("2.5")), LongLiteral(1)]) == parser.parse("foo NOT IN (2.5, 1)")
 
 
 def test_not_in_different_types() -> None:
     with pytest.raises(ParseException):
         parser.parse("foo not in (5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo not in (2.5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo not in (5, false)")
 
 
 def test_simple_and() -> None:

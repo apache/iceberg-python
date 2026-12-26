@@ -122,9 +122,7 @@ decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
 literal_set = Group(
-    (DelimitedList(string) | DelimitedList(decimal) | DelimitedList(integer) | DelimitedList(boolean)).set_name(
-        "a non-empty list of literals"
-    )
+    (DelimitedList(string) | DelimitedList(decimal | integer) | DelimitedList(boolean)).set_name("a non-empty list of literals")
 )
 
 
