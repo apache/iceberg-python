@@ -284,6 +284,9 @@ class PyArrowFile(InputFile, OutputFile):
 
     Args:
         location (str): A URI or a path to a local file.
+        path (str): The path of the file within the filesystem, as parsed from the location.
+        fs (FileSystem): The pyarrow filesystem used to open the file.
+        buffer_size (int): The buffer size in bytes used when opening input and output streams. Defaults to 1 MB.
 
     Attributes:
         location(str): The URI or path to a local file for a PyArrowFile instance.
@@ -3170,9 +3173,8 @@ def compute_statistics_plan(
     columns of order-preserving partition fields are forced to full metrics.
 
     Args:
-        table_properties (from pyiceberg.table.metadata.TableMetadata): The Iceberg table metadata properties.
-            They are required to compute the mapping of column position to iceberg schema type id. It's also
-            used to set the mode for column metrics collection
+        schema (Schema): The Iceberg schema of the data being written.
+        table_properties (dict[str, str]): The Iceberg table properties, used to set the mode for column metrics collection.
         sort_order: The table's sort order, used to promote the metrics of its source columns.
         partition_spec: The table's partition spec, used to promote the metrics of its source columns.
     """
