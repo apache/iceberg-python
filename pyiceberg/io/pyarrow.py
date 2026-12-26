@@ -2162,6 +2162,8 @@ def _task_to_record_batches(
                 allow_timestamp_tz_mismatch=True,
                 allow_binary_as_geospatial=True,
             )
+            if "dictionary_columns" in format_kwargs:
+                result_batch = _encode_dictionary_columns(result_batch, dictionary_columns)
             if row_id_index is not None and positions is not None:
                 result_batch = _assign_row_ids(result_batch, row_id_index, positions, task.file.first_row_id)
             if last_updated_index is not None:
@@ -2169,6 +2171,18 @@ def _task_to_record_batches(
                     result_batch, last_updated_index, task.file.first_row_id, task.data_sequence_number
                 )
             yield result_batch
+
+
+def _encode_dictionary_columns(batch: pa.RecordBatch, dictionary_columns: tuple[str, ...]) -> pa.RecordBatch:
+    """Encode the requested dictionary columns that are still plain arrays.
+
+    PyArrow finds them by their name in the file, which misses a column that was added or renamed after the file was written.
+    """
+    for index, field in enumerate(batch.schema):
+        if field.name in dictionary_columns and field.type in (pa.string(), pa.large_string(), pa.binary(), pa.large_binary()):
+            encoded = batch.column(index).dictionary_encode()
+            batch = batch.set_column(index, field.with_type(encoded.type), encoded)
+    return batch
 
 
 def _assign_row_ids(batch: pa.RecordBatch, row_id_index: int, positions: pa.Array, first_row_id: int | None) -> pa.RecordBatch:
