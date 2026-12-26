@@ -2248,6 +2248,25 @@ def test_overwrite_adds_one_entry_to_history(catalog: Catalog) -> None:
         assert [entry.snapshot_id for entry in tbl.history()] == [append.snapshot_id, overwrite.snapshot_id]
 
 
+def test_append_record_batch_reader_after_removing_partition_field(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.append_record_batch_reader_removed_partition_field_{catalog.name}"
+    reader, total_rows = _simple_record_batch_reader()
+    tbl = catalog.create_table(identifier=identifier, schema=reader.schema, properties={TableProperties.FORMAT_VERSION: "1"})
+    with tbl.update_spec() as update:
+        update.add_identity("foo")
+    with tbl.update_spec() as update:
+        update.remove_field("foo")
+
+    # A V1 table keeps the removed field as a void field
+    tbl.append(reader)
+
+    assert len(tbl.scan().to_arrow()) == total_rows
+    data_file = next(iter(tbl.scan().plan_files())).file
+    assert data_file.partition == Record(None)
+    assert "foo=" not in data_file.file_path
+
+
 def test_append_record_batch_reader_to_partitioned_table_raises(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_record_batch_reader_partitioned_{catalog.name}"

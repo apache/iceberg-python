@@ -160,7 +160,8 @@ class PartitionSpec(IcebergBaseModel):
         return f"PartitionSpec({fields}spec_id={self.spec_id})"
 
     def is_unpartitioned(self) -> bool:
-        return not self.fields
+        """Return whether the spec has no fields other than the void fields that V1 tables keep for removed fields."""
+        return all(isinstance(field.transform, VoidTransform) for field in self.fields)
 
     @property
     def last_assigned_field_id(self) -> int:
