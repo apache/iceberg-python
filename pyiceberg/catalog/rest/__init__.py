@@ -29,6 +29,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum, StrEnum
+from http import HTTPStatus
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -649,6 +650,9 @@ class _IdempotencyKeyLifetimeRetry(Retry):
         return new_retry
 
     def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        ctx = _RETRY_CONTEXT.get()
+        if status_code == HTTPStatus.REQUEST_TIMEOUT and ctx is not None and ctx.has_idempotency_key:
+            return self._is_method_retryable(method)
         if super().is_retry(method, status_code, has_retry_after=has_retry_after):
             return True
         # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
