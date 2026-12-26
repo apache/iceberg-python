@@ -100,7 +100,11 @@ def timestamp_to_micros(timestamp_str: str) -> int:
 
 def time_str_to_nanos(time_str: str) -> int:
     """Convert an ISO-8601 formatted time to nanoseconds from midnight."""
-    return time_to_nanos(time.fromisoformat(time_str))
+    nanos = time_to_nanos(time.fromisoformat(time_str))
+    # time.fromisoformat truncates the fractional seconds to microseconds.
+    if match := re.match(r"T?[\d:]+[.,]\d{6}(\d{1,3})", time_str):
+        nanos += int(match.group(1).ljust(3, "0"))
+    return nanos
 
 
 def time_to_nanos(t: time) -> int:

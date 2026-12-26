@@ -115,7 +115,17 @@ def test_time_str_to_micros_rejects_zone_offsets() -> None:
             time_str_to_micros(value)
 
 
-@pytest.mark.parametrize("time_str, nanos", [("00:00:00+00:00", 0), ("20:21:44.375612-05:00", 73304375612000)])
+@pytest.mark.parametrize(
+    "time_str, nanos",
+    [
+        ("00:00:00+00:00", 0),
+        ("20:21:44.375612-05:00", 73304375612000),
+        ("00:00:00.0000001", 100),
+        ("00:00:00.00000012", 120),
+        ("00:00:00.000000001", 1),
+        ("23:59:59.999999999-05:00", 86_399_999_999_999),
+    ],
+)
 def test_time_str_to_nanos(time_str: str, nanos: int) -> None:
     assert nanos == time_str_to_nanos(time_str)
 
