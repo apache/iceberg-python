@@ -19,13 +19,19 @@ from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
-from google.api_core.exceptions import Conflict, NotFound
+from google.api_core.exceptions import BadRequest, Conflict, NotFound
 from google.cloud.bigquery import Dataset, DatasetReference, Table, TableReference
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
 from pytest_mock import MockFixture
 
 from pyiceberg.catalog.bigquery_metastore import ICEBERG_TABLE_TYPE_VALUE, TABLE_TYPE_PROP, BigQueryMetastoreCatalog
-from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchIcebergTableError, NoSuchNamespaceError, NoSuchTableError
+from pyiceberg.exceptions import (
+    NamespaceAlreadyExistsError,
+    NamespaceNotEmptyError,
+    NoSuchIcebergTableError,
+    NoSuchNamespaceError,
+    NoSuchTableError,
+)
 from pyiceberg.schema import Schema
 
 
@@ -239,6 +245,30 @@ def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
     args, _ = client_mock.delete_dataset.call_args
     assert isinstance(args[0], Dataset)
     assert args[0].dataset_id == gcp_dataset_name
+
+
+def test_drop_non_empty_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_dataset.side_effect = BadRequest(
+        f"Dataset my-project:{gcp_dataset_name} is still in use", errors=[{"reason": "resourceInUse"}]
+    )
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NamespaceNotEmptyError, match=f"^Namespace {gcp_dataset_name} is not empty$"):
+        catalog.drop_namespace(gcp_dataset_name)
+
+
+def test_drop_namespace_other_bad_request(mocker: MockFixture, gcp_dataset_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_dataset.side_effect = BadRequest("Invalid dataset ID", errors=[{"reason": "invalid"}])
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(BadRequest, match="Invalid dataset ID"):
+        catalog.drop_namespace(gcp_dataset_name)
 
 
 def test_create_namespace_already_exists(mocker: MockFixture, gcp_dataset_name: str) -> None:

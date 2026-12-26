@@ -24,13 +24,14 @@ from google.cloud.bigquery import Client, Dataset, DatasetReference, TableRefere
 from google.cloud.bigquery import Table as BQTable
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
 from google.cloud.bigquery.schema import SerDeInfo, StorageDescriptor
-from google.cloud.exceptions import Conflict
+from google.cloud.exceptions import BadRequest, Conflict
 from google.oauth2 import service_account
 from typing_extensions import override
 
 from pyiceberg.catalog import WAREHOUSE_LOCATION, MetastoreCatalog, PropertiesUpdateSummary
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NamespaceNotEmptyError,
     NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
@@ -263,6 +264,11 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.delete_dataset(dataset)
         except NotFound as e:
             raise NoSuchNamespaceError(f"Namespace {namespace} does not exist.") from e
+        except BadRequest as e:
+            # BigQuery reports a dataset that still has tables as in use, which Java maps to the same error
+            if any(error.get("reason") == "resourceInUse" for error in e.errors):
+                raise NamespaceNotEmptyError(f"Namespace {database_name} is not empty") from e
+            raise
 
     @override
     def list_tables(self, namespace: str | Identifier) -> list[Identifier]:
