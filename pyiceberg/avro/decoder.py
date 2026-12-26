@@ -61,8 +61,7 @@ class BinaryDecoder(ABC):
             b = ord(self.read(1))
             n |= (b & 0x7F) << shift
             shift += 7
-        datum = (n >> 1) ^ -(n & 1)
-        return datum
+        return (n >> 1) ^ -(n & 1)
 
     def read_ints(self, count: int) -> tuple[int, ...]:
         """Read a list of integers."""
@@ -159,7 +158,7 @@ class StreamingBinaryDecoder(BinaryDecoder):
                 # If we read everything, we return directly
                 # otherwise we'll continue to fetch the rest
                 return data_read
-            elif read_len <= 0:
+            if read_len <= 0:
                 raise EOFError(f"EOF: read {read_len} bytes")
             data.append(data_read)
             n_remaining -= read_len

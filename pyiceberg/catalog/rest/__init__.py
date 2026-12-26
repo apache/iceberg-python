@@ -23,11 +23,17 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
 from enum import Enum, StrEnum
+from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Self,
     TypedDict,
     cast,
 )
@@ -38,6 +44,8 @@ from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
+from urllib3.connectionpool import ConnectionPool
+from urllib3.exceptions import MaxRetryError, ResponseError
 from urllib3.util.retry import Retry
 
 from pyiceberg import __version__
@@ -48,7 +56,6 @@ from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     AuthManagerFactory,
     LegacyOAuth2AuthManager,
-    OAuth2AuthManager,
 )
 from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
@@ -134,8 +141,17 @@ from pyiceberg.table.update import (
     ViewRequirement,
     ViewUpdate,
 )
-from pyiceberg.typedef import EMPTY_DICT, UTF8, IcebergBaseModel, Identifier, NullableList, NullableProperties, Properties
-from pyiceberg.types import transform_dict_value_to_str
+from pyiceberg.typedef import (
+    EMPTY_DICT,
+    UTF8,
+    IcebergBaseModel,
+    Identifier,
+    NullableList,
+    NullableProperties,
+    Properties,
+    StringProperties,
+    TableVersion,
+)
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
     get_header_properties,
@@ -148,6 +164,7 @@ from pyiceberg.view.metadata import ViewMetadata, ViewVersion
 
 if TYPE_CHECKING:
     import pyarrow as pa
+    from urllib3.response import BaseHTTPResponse
 
 logger = logging.getLogger(__name__)
 
@@ -450,12 +467,7 @@ class CreateTableRequest(IcebergBaseModel):
     partition_spec: PartitionSpec | None = Field(alias="partition-spec")
     write_order: SortOrder | None = Field(alias="write-order")
     stage_create: bool = Field(alias="stage-create", default=False)
-    properties: dict[str, str] = Field(default_factory=dict)
-
-    # validators
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class CreateViewRequest(IcebergBaseModel):
@@ -463,11 +475,7 @@ class CreateViewRequest(IcebergBaseModel):
     location: str | None = Field()
     view_schema: Schema = Field(alias="schema")
     view_version: ViewVersion = Field(alias="view-version")
-    properties: Properties = Field(default_factory=dict)
-
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class RegisterTableRequest(IcebergBaseModel):
@@ -524,7 +532,12 @@ class NamespaceResponse(IcebergBaseModel):
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
     removed: list[str] = Field()
     updated: list[str] = Field()
-    missing: list[str] = Field()
+    # optional and nullable in the REST spec; servers may omit it when nothing is missing
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("missing", mode="before")
+    def missing_null_to_empty(cls, missing: list[str] | None) -> list[str]:
+        return missing if missing is not None else []
 
 
 class ListTableResponseEntry(IcebergBaseModel):
@@ -550,6 +563,106 @@ class ListViewsResponse(IcebergBaseModel):
 _PLANNING_RESPONSE_ADAPTER = TypeAdapter(PlanningResponse)
 
 
+_TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
+
+
+@dataclass(frozen=True, slots=True)
+class _RetryContext:
+    has_idempotency_key: bool = False
+    idempotency_key_deadline: float | None = None
+
+    @classmethod
+    def for_request(
+        cls,
+        request: PreparedRequest,
+        idempotency_key_lifetime: timedelta | None,
+    ) -> _RetryContext:
+        has_idempotency_key = IDEMPOTENCY_KEY_HEADER in request.headers
+        deadline = None
+        if has_idempotency_key and idempotency_key_lifetime is not None:
+            deadline = time.monotonic() + idempotency_key_lifetime.total_seconds()
+        return cls(has_idempotency_key=has_idempotency_key, idempotency_key_deadline=deadline)
+
+
+# Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
+_RETRY_CONTEXT: ContextVar[_RetryContext | None] = ContextVar("_RETRY_CONTEXT", default=None)
+
+
+@contextmanager
+def _retry_context(ctx: _RetryContext | None) -> Generator[None, None, None]:
+    token = _RETRY_CONTEXT.set(ctx)
+    try:
+        yield
+    finally:
+        _RETRY_CONTEXT.reset(token)
+
+
+def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
+    """Parse the ISO-8601 `idempotency-key-lifetime` advertised by the server.
+
+    Returns None (no bound) when the value is missing or malformed, following the Java client.
+    A zero or negative lifetime is returned as zero, which disables retries of keyed requests.
+    """
+    if lifetime is None:
+        return None
+    try:
+        parsed = _TIMEDELTA_ADAPTER.validate_python(lifetime)
+    except ValueError:
+        logger.warning("Ignoring malformed idempotency-key lifetime: %s", lifetime)
+        return None
+    return max(parsed, timedelta(0))
+
+
+class _IdempotencyKeyLifetimeRetry(Retry):
+    """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
+
+    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
+    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
+    since the request never reached the server.
+    """
+
+    def _is_method_retryable(self, method: str) -> bool:
+        ctx = _RETRY_CONTEXT.get()
+        if method.upper() == "POST" and ctx is not None and not ctx.has_idempotency_key:
+            return False
+        return super()._is_method_retryable(method)
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: ConnectionPool | None = None,
+        _stacktrace: TracebackType | None = None,
+    ) -> Self:
+        new_retry = super().increment(method, url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace)
+        ctx = _RETRY_CONTEXT.get()
+        deadline = ctx.idempotency_key_deadline if ctx is not None else None
+        if deadline is not None and time.monotonic() + new_retry._max_sleep(response) >= deadline:
+            # Same as running out of retries: urllib3 returns the last response (raise_on_status=False)
+            # so `_handle_non_200_response` raises the typed error, or re-raises the connection error.
+            reason = error or ResponseError(f"next retry would exceed the {IDEMPOTENCY_KEY_HEADER} lifetime")
+            raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
+        return new_retry
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if super().is_retry(method, status_code, has_retry_after=has_retry_after):
+            return True
+        # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
+        # still retry on 429, or on 503 when a Retry-After header is present.
+        return bool(self.total) and (status_code == 429 or (status_code == 503 and has_retry_after))
+
+    def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
+        """Upper bound of what `Retry.sleep` will wait before the next attempt."""
+        if self.respect_retry_after_header and response is not None and (retry_after := self.get_retry_after(response)):
+            return retry_after
+        # No jitter is configured, so this is exactly what the next backoff will be.
+        return self.get_backoff_time()
+
+
 class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     """HTTPAdapter that applies a default per-request timeout.
 
@@ -558,36 +671,49 @@ class _RetryTimeoutHTTPAdapter(HTTPAdapter):
     The adapter applies `self._timeout` whenever a per-call timeout is not set.
     """
 
-    def __init__(self, timeout: float | None = None, max_retries: Retry | int = DEFAULT_RETRIES) -> None:
+    # HTTPAdapter pickles only the attributes listed in `__attrs__`.
+    __attrs__ = [*HTTPAdapter.__attrs__, "_timeout", "_idempotency_key_lifetime"]  # noqa: RUF012
+
+    def __init__(
+        self,
+        timeout: float | None = None,
+        max_retries: Retry | int = DEFAULT_RETRIES,
+        idempotency_key_lifetime: timedelta | None = None,
+    ) -> None:
         self._timeout = timeout
+        self._idempotency_key_lifetime = idempotency_key_lifetime
         super().__init__(max_retries=max_retries)
 
     def send(
         self,
         request: PreparedRequest,
         stream: bool = False,
-        timeout: None | float | tuple[float | None, float | None] = None,
+        timeout: float | tuple[float | None, float | None] | None = None,
         verify: bool | str = True,
-        cert: None | bytes | str | tuple[bytes | str, bytes | str] = None,
+        cert: bytes | str | tuple[bytes | str, bytes | str] | None = None,
         proxies: Mapping[str, str] | None = None,
     ) -> Response:
         if timeout is None:
             timeout = self._timeout
-        return super().send(
-            request,
-            stream=stream,
-            timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
-            verify=verify,
-            cert=cast(str | tuple[str, str] | None, cert),
-            proxies=cast(dict[str, str] | None, proxies),
-        )
+        with _retry_context(_RetryContext.for_request(request, self._idempotency_key_lifetime)):
+            return super().send(
+                request,
+                stream=stream,
+                timeout=cast(float | tuple[float, float] | tuple[float, None] | None, timeout),
+                verify=verify,
+                cert=cast(str | tuple[str, str] | None, cert),
+                proxies=cast(dict[str, str] | None, proxies),
+            )
 
 
-def _create_connection_adapter(properties: Properties, retry_post: bool = False) -> _RetryTimeoutHTTPAdapter | None:
+def _create_connection_adapter(
+    properties: Properties, retry_post: bool = False, idempotency_key_lifetime: timedelta | None = None
+) -> _RetryTimeoutHTTPAdapter | None:
     """Build a connection adapter from the optional `rest.client.*` properties.
 
     Returns None when no connection properties are supplied, leaving the default
     Session behavior unchanged. POST requests are retried only when `retry_post` is set.
+    Retries of requests carrying an Idempotency-Key stop before `idempotency_key_lifetime` elapses.
     Raises ValueError on invalid input.
     """
     connection_timeout_ms = property_as_int(properties, REST_CLIENT_CONNECTION_TIMEOUT_MS)
@@ -610,14 +736,15 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
         return None
 
     # requests uses a single timeout and cannot split connect vs socket, so follow the Java client
-    # and sum the two (milliseconds), flooring to whole seconds.
+    # and sum the two (milliseconds), converted to fractional seconds.
     timeout: float | None = None
     if connection_timeout_ms is not None or socket_timeout_ms is not None:
-        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) // 1000
+        timeout = ((connection_timeout_ms or 0) + (socket_timeout_ms or 0)) / 1000
 
     return _RetryTimeoutHTTPAdapter(
         timeout=timeout,
-        max_retries=Retry(
+        idempotency_key_lifetime=idempotency_key_lifetime,
+        max_retries=_IdempotencyKeyLifetimeRetry(
             # `retries` and `backoff_factor` fall back to a no-op Retry when unset, so a user can
             # configure only one without having to specify the rest of the policy.
             total=retries if retries is not None else DEFAULT_RETRIES,
@@ -633,6 +760,17 @@ def _create_connection_adapter(properties: Properties, retry_post: bool = False)
     )
 
 
+def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
+    """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
+    if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
+        session.verify = ssl_ca_bundle
+    if ssl_client := ssl_config.get(CLIENT):
+        if all(k in ssl_client for k in (CERT, KEY)):
+            session.cert = (ssl_client[CERT], ssl_client[KEY])
+        elif ssl_client_cert := ssl_client.get(CERT):
+            session.cert = ssl_client_cert
+
+
 class RestCatalog(Catalog):
     uri: str
     _session: Session
@@ -640,6 +778,7 @@ class RestCatalog(Catalog):
     _supported_endpoints: set[Endpoint]
     _namespace_separator: str
     _idempotency_enabled: bool = False
+    _idempotency_key_lifetime: timedelta | None = None
 
     def __init__(self, name: str, **properties: str):
         """Rest Catalog.
@@ -656,13 +795,28 @@ class RestCatalog(Catalog):
         self._fetch_config()
         self._session = self._create_session()
 
+    def _create_token_session(self) -> Session:
+        """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
+        session = Session()
+        if (connection_adapter := _create_connection_adapter(self.properties)) is not None:
+            session.mount("http://", connection_adapter)
+            session.mount("https://", connection_adapter)
+        session.headers["User-Agent"] = _user_agent()
+        if ssl_config := self.properties.get(SSL):
+            _apply_ssl_config(session, ssl_config)
+        return session
+
     def _create_session(self) -> Session:
         """Create a request session with provided catalog configuration."""
         session = Session()
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
-        if (connection_adapter := _create_connection_adapter(self.properties, self._idempotency_enabled)) is not None:
+        if (
+            connection_adapter := _create_connection_adapter(
+                self.properties, self._idempotency_enabled, self._idempotency_key_lifetime
+            )
+        ) is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
 
@@ -671,13 +825,7 @@ class RestCatalog(Catalog):
 
         # Sets the client side and server side SSL cert verification, if provided as properties.
         if ssl_config := self.properties.get(SSL):
-            if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-                session.verify = ssl_ca_bundle
-            if ssl_client := ssl_config.get(CLIENT):
-                if all(k in ssl_client for k in (CERT, KEY)):
-                    session.cert = (ssl_client[CERT], ssl_client[KEY])
-                elif ssl_client_cert := ssl_client.get(CERT):
-                    session.cert = ssl_client_cert
+            _apply_ssl_config(session, ssl_config)
 
         if auth_config := self.properties.get(AUTH):
             auth_type = auth_config.get("type")
@@ -692,11 +840,10 @@ class RestCatalog(Catalog):
             if auth_type != CUSTOM and auth_impl:
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
+            if auth_type == "oauth2" and "session" not in auth_type_config:
+                auth_type_config = {**auth_type_config, "session": self._create_token_session()}
+
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
-            if isinstance(self._auth_manager, OAuth2AuthManager):
-                # The token request is not sent through the session, so it needs the SSL settings explicitly
-                self._auth_manager.token_provider.verify = session.verify
-                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -722,9 +869,8 @@ class RestCatalog(Catalog):
 
         best_match: StorageCredential | None = None
         for cred in storage_credentials:
-            if location.startswith(cred.prefix):
-                if best_match is None or len(cred.prefix) > len(best_match.prefix):
-                    best_match = cred
+            if location.startswith(cred.prefix) and (best_match is None or len(cred.prefix) > len(best_match.prefix)):
+                best_match = cred
 
         return best_match.config if best_match else {}
 
@@ -933,19 +1079,21 @@ class RestCatalog(Catalog):
         self, identifier: str | Identifier, response: PlanCompleted, fallback_residual: BooleanExpression
     ) -> list[FileScanTask]:
         """Expand a completed plan response into FileScanTask objects, including pagination."""
-        tasks: list[FileScanTask] = []
-
         # Collect tasks from initial response
-        for task in response.file_scan_tasks:
-            tasks.append(FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual))
+        tasks: list[FileScanTask] = [
+            FileScanTask.from_rest_response(task, response.delete_files, fallback_residual=fallback_residual)
+            for task in response.file_scan_tasks
+        ]
 
         # Fetch and collect from additional batches
         pending_tasks = deque(response.plan_tasks)
         while pending_tasks:
             plan_task = pending_tasks.popleft()
             batch = self._fetch_scan_tasks(identifier, plan_task)
-            for task in batch.file_scan_tasks:
-                tasks.append(FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual))
+            tasks.extend(
+                FileScanTask.from_rest_response(task, batch.delete_files, fallback_residual=fallback_residual)
+                for task in batch.file_scan_tasks
+            )
             pending_tasks.extend(batch.plan_tasks)
 
         return tasks
@@ -1096,8 +1244,7 @@ class RestCatalog(Catalog):
 
         if url := self.properties.get(OAUTH2_SERVER_URI):
             return url
-        else:
-            return self.url(Endpoints.get_token, prefixed=False)
+        return self.url(Endpoints.get_token, prefixed=False)
 
     def _warn_oauth_tokens_deprecation(self) -> None:
         has_oauth_server_uri = OAUTH2_SERVER_URI in self.properties
@@ -1141,8 +1288,12 @@ class RestCatalog(Catalog):
         if warehouse_location := self.properties.get(WAREHOUSE_LOCATION):
             params[WAREHOUSE_LOCATION] = warehouse_location
 
-        with self._create_session() as session:
-            response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        try:
+            with self._create_session() as session:
+                response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        finally:
+            self._close_auth_manager()
+            self._auth_manager = None
         try:
             response.raise_for_status()
         except HTTPError as exc:
@@ -1158,6 +1309,7 @@ class RestCatalog(Catalog):
         self.uri = config[URI]
 
         self._idempotency_enabled = config_response.idempotency_key_lifetime is not None
+        self._idempotency_key_lifetime = _parse_idempotency_key_lifetime(config_response.idempotency_key_lifetime)
 
         # Determine supported endpoints
         endpoints = config_response.endpoints
@@ -1217,7 +1369,12 @@ class RestCatalog(Catalog):
         identifier_tuple = self._identifier_to_validated_tuple(identifier)
         return {"namespace": identifier_tuple[:-1], "name": identifier_tuple[-1]}
 
-    def _response_to_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Table:
+    def _response_to_table(
+        self,
+        identifier_tuple: tuple[str, ...],
+        table_response: TableResponse,
+        referenced_by: Sequence[Identifier] | None = None,
+    ) -> Table:
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_config = self._resolve_storage_credentials(
             table_response.storage_credentials, table_response.metadata_location
@@ -1238,6 +1395,7 @@ class RestCatalog(Catalog):
             catalog=self,
             config=table_response.config,
             labels=table_response.labels,
+            referenced_by=referenced_by,
         )
 
     def _response_to_staged_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> StagedTable:
@@ -1314,7 +1472,10 @@ class RestCatalog(Catalog):
         self._check_endpoint(Capability.V1_CREATE_TABLE)
         iceberg_schema = self._convert_schema_if_needed(
             schema,
-            int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),  # type: ignore
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
         )
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
         fresh_partition_spec = assign_fresh_partition_spec_ids(partition_spec, iceberg_schema, fresh_schema)
@@ -1400,6 +1561,7 @@ class RestCatalog(Catalog):
         properties: Properties = EMPTY_DICT,
     ) -> View:
         self._check_endpoint(Capability.V1_CREATE_VIEW)
+        view_version.validate_representations()
         iceberg_schema = self._convert_schema_if_needed(schema)
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
 
@@ -1631,9 +1793,12 @@ class RestCatalog(Catalog):
             else:
                 raise ValueError("Invalid snapshot-loading-mode: {}")
 
+        validated_referenced_by = (
+            tuple(self._identifier_to_validated_tuple(view) for view in referenced_by) if referenced_by else None
+        )
         response = self._session.get(
             self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
-            params=self._read_params(params, referenced_by),
+            params=self._read_params(params, validated_referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1641,7 +1806,9 @@ class RestCatalog(Catalog):
             _handle_non_200_response(exc, {404: NoSuchTableError})
 
         table_response = TableResponse.model_validate_json(response.text)
-        return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
+        return self._response_to_table(
+            self.identifier_to_tuple(identifier), table_response, referenced_by=validated_referenced_by
+        )
 
     @retry(**_RETRY_ARGS)
     def _load_credentials(
@@ -1717,17 +1884,6 @@ class RestCatalog(Catalog):
             _handle_non_200_response(exc, {404: NoSuchTableError, 409: TableAlreadyExistsError})
 
         return self.load_table(to_identifier)
-
-    def _remove_catalog_name_from_table_request_identifier(self, table_request: CommitTableRequest) -> CommitTableRequest:
-        if table_request.identifier.namespace.root[0] == self.name:
-            return table_request.model_copy(
-                update={
-                    "identifier": TableIdentifier(
-                        namespace=table_request.identifier.namespace.root[1:], name=table_request.identifier.name
-                    )
-                }
-            )
-        return table_request
 
     @retry(**_RETRY_ARGS)
     @override
@@ -1820,14 +1976,17 @@ class RestCatalog(Catalog):
         table_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
         table_request = CommitTableRequest(identifier=table_identifier, requirements=requirements, updates=updates)
 
-        headers = self._session.headers
+        headers = self._mutation_headers()
+        # A table token is request-local only. Session.auth still wins, so this
+        # does not replace basic, google, or custom AuthManagers. A table-scoped
+        # session, matching Java's OAuth2Manager.tableSession, is a follow-up.
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
-            headers={**headers, **self._mutation_headers()},
+            headers=headers,
         )
         try:
             response.raise_for_status()
@@ -1961,7 +2120,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -1996,7 +2155,7 @@ class RestCatalog(Catalog):
 
         if response.status_code == 404:
             return False
-        elif response.status_code in (200, 204):
+        if response.status_code in (200, 204):
             return True
 
         try:
@@ -2030,7 +2189,7 @@ class RestCatalog(Catalog):
         )
         if response.status_code == 404:
             return False
-        elif response.status_code in [200, 204]:
+        if response.status_code in [200, 204]:
             return True
 
         try:
@@ -2100,9 +2259,14 @@ class RestCatalog(Catalog):
         except HTTPError as exc:
             _handle_non_200_response(exc, {404: NoSuchViewError, 409: ViewAlreadyExistsError})
 
+    def _close_auth_manager(self) -> None:
+        if callable(close := getattr(self._auth_manager, "close", None)):
+            close()
+
     def close(self) -> None:
         """Close the catalog and release Session connection adapters.
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
         self._session.close()
+        self._close_auth_manager()
