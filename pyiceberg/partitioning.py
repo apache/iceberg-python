@@ -311,7 +311,8 @@ class PartitionSpec(IcebergBaseModel):
             source_type = source_field.field_type
             if not source_type.is_primitive:
                 raise ValidationError(f"Cannot partition by non-primitive source field: {source_field}")
-            if not field.transform.can_transform(source_type):
+            # Like Java, a transform this version does not know is assumed valid for its source
+            if not isinstance(field.transform, UnknownTransform) and not field.transform.can_transform(source_type):
                 raise ValidationError(
                     f"Invalid source field {source_field.name} with type {source_type} " + f"for transform: {field.transform}"
                 )

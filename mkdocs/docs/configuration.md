@@ -79,7 +79,7 @@ Iceberg tables support table properties to configure table behavior.
 
 | Key                                      | Options                            | Default                    | Description                                                                                                                                          |
 |------------------------------------------|------------------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy}`  | zstd                       | Sets the Parquet compression codec.                                                                                                                  |
+| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy,lz4,brotli}` | zstd                       | Sets the Parquet compression codec. PyArrow writes `LZ4_RAW` when `lz4` is selected.                                                                 |
 | `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg                                                                           |
 | `write.parquet.row-group-limit`          | Number of rows                     | 1048576                    | The upper bound of the number of entries within a single row group                                                                                   |
 | `write.parquet.page-size-bytes`          | Size in bytes                      | 1MB                        | Set a target threshold for the approximate encoded size of data pages within a column chunk                                                          |
@@ -189,7 +189,7 @@ For the FileIO there are several configuration options available:
 | http-client.urlconnection.connection-timeout-ms  | 60000 | Java-compatible alias for `s3.connect-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
 | http-client.urlconnection.socket-timeout-ms      | 60000 | Java-compatible alias for `s3.request-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
 | s3.force-virtual-addressing | False                      | Whether to use virtual addressing of buckets. If true, then virtual addressing is always enabled. If false, then virtual addressing is only enabled if endpoint_override is empty. This can be used for non-AWS backends that only support virtual hosted-style access. |
-| s3.path-style-access        | False                      | Java-compatible inverse of `s3.force-virtual-addressing`. When true, virtual addressing is not forced, so path-style access is used with a custom `s3.endpoint`.                                                                                                       |
+| s3.path-style-access        | False                      | When true, `FsspecFileIO` uses path-style access unless `s3.force-virtual-addressing` is true, and `PyArrowFileIO` uses it only with a custom `s3.endpoint`.                                                                                                         |
 | s3.retry-strategy-impl      | None                       | Ability to set a custom S3 retry strategy. A full path to a class needs to be given that extends the [S3RetryStrategy](https://github.com/apache/arrow/blob/639201bfa412db26ce45e73851432018af6c945e/python/pyarrow/_s3fs.pyx#L110) base class.                         |
 | s3.anonymous                | True                       | Configure whether to use anonymous connection. If False (default), uses key/secret if configured or boto's credential resolver.                                                                                                                                         |
 | s3.server-side-encryption   | aws:kms                    | Configure server-side encryption (e.g. `AES256` or `aws:kms`). Only supported by `FsspecFileIO`.                                                                                                                                     |
@@ -201,7 +201,7 @@ For the FileIO there are several configuration options available:
 
 <!-- markdown-link-check-enable-->
 
-The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. `http-client.type` selects which timeout keys are applied, matching Java.
+The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. One exception: with `FsspecFileIO`, `s3.force-virtual-addressing=false` does not turn off the path-style access set by `s3.path-style-access=true`, since false only means virtual addressing is not forced. `http-client.type` selects which timeout keys are applied, matching Java.
 
 Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
 
@@ -269,6 +269,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 | gcs.consistency             | md5                 | Configure the check method when writing files. Must be one of 'none', 'size', or 'md5'                                                                                                                                                              |
 | gcs.cache-timeout           | 60                  | Configure the cache expiration time in seconds for object metadata cache                                                                                                                                                                            |
 | gcs.requester-pays          | False               | Configure whether to use requester-pays requests                                                                                                                                                                                                    |
+| gcs.user-project            | my-billing-project  | Configure the user project billed for requester-pays requests, used when `gcs.requester-pays` is not set explicitly.                                                                                                                                |
 | gcs.session-kwargs          | {}                  | Configure a dict of parameters to pass on to aiohttp.ClientSession; can contain, for example, proxy settings.                                                                                                                                       |
 | gcs.service.host            | <http://0.0.0.0:4443> | Configure an alternative endpoint for the GCS FileIO to access (format protocol://host:port) If not given, defaults to the value of environment variable "STORAGE_EMULATOR_HOST"; if that is not set either, will use the standard Google endpoint. |
 | gcs.default-bucket-location | US                  | Configure the default location where buckets are created, like 'US' or 'EUROPE-WEST3'.                                                                                                                                                              |
@@ -396,6 +397,18 @@ instead be written to: (note the absence of `category=orders`)
 s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
 ```
 
+#### Data Path Outside the Table Location
+
+When `write.data.path` is outside the table location, for example a bucket shared by several tables, the names of the
+table location's parent directory and of the table location follow the hash, as in the Java implementation, so that
+the files of each table stay under their own prefix. For example, a table located at `s3://bucket/ns/table`, partitioned
+over a string column `category`, with `write.data.path` set to `s3://data-bucket`, might have a data file with location:
+(note `ns/table` after the binary directories)
+
+```txt
+s3://data-bucket/0101/0110/1001/10110010/ns/table/category=orders/00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
+```
+
 ### Loading a Custom Location Provider
 
 Similar to FileIO, a custom `LocationProvider` may be provided for a table by concretely subclassing the abstract base
@@ -493,9 +506,10 @@ only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP statu
 `502`, `503`, `504`. Other failures are not retried.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
-`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry. Retries of a
-keyed request stop once the next attempt would land after the advertised lifetime, since the server may no
-longer recognize the key.
+`Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for
+each retry. A `POST` without the key is not retried, except on `429`, or on `503` with a `Retry-After` header.
+Retries of a keyed request stop once the next attempt would land after the advertised lifetime, since the
+server may no longer recognize the key.
 
 #### Headers in REST Catalog
 

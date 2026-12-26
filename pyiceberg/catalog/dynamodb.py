@@ -453,11 +453,15 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         Returns:
             List[Identifier]: list of table identifiers.
+
+        Raises:
+            NoSuchNamespaceError: If a namespace with the given name does not exist, or the identifier is invalid.
         """
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
 
         paginator = self.dynamodb.get_paginator("query")
 
+        table_identifiers = []
         try:
             page_iterator = paginator.paginate(
                 TableName=self.dynamodb_table_name,
@@ -469,6 +473,14 @@ class DynamoDbCatalog(MetastoreCatalog):
                     }
                 },
             )
+            for page in page_iterator:
+                for item in page["Items"]:
+                    _dict = _convert_dynamo_item_to_regular_dict(item)
+                    identifier_col = _dict[DYNAMODB_COL_IDENTIFIER]
+                    if identifier_col == DYNAMODB_NAMESPACE:
+                        continue
+
+                    table_identifiers.append(self.identifier_to_tuple(identifier_col))
         except (
             self.dynamodb.exceptions.ProvisionedThroughputExceededException,
             self.dynamodb.exceptions.RequestLimitExceeded,
@@ -477,15 +489,9 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
-        table_identifiers = []
-        for page in page_iterator:
-            for item in page["Items"]:
-                _dict = _convert_dynamo_item_to_regular_dict(item)
-                identifier_col = _dict[DYNAMODB_COL_IDENTIFIER]
-                if identifier_col == DYNAMODB_NAMESPACE:
-                    continue
-
-                table_identifiers.append(self.identifier_to_tuple(identifier_col))
+        if not table_identifiers:
+            # GSI queries are eventually consistent, so check the namespace with a consistent read
+            self._ensure_namespace_exists(database_name=database_name)
 
         return table_identifiers
 
@@ -504,6 +510,7 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         paginator = self.dynamodb.get_paginator("query")
 
+        database_identifiers = []
         try:
             page_iterator = paginator.paginate(
                 TableName=self.dynamodb_table_name,
@@ -515,6 +522,11 @@ class DynamoDbCatalog(MetastoreCatalog):
                     }
                 },
             )
+            for page in page_iterator:
+                for item in page["Items"]:
+                    _dict = _convert_dynamo_item_to_regular_dict(item)
+                    namespace_col = _dict[DYNAMODB_COL_NAMESPACE]
+                    database_identifiers.append(self.identifier_to_tuple(namespace_col))
         except (
             self.dynamodb.exceptions.ProvisionedThroughputExceededException,
             self.dynamodb.exceptions.RequestLimitExceeded,
@@ -522,13 +534,6 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
-
-        database_identifiers = []
-        for page in page_iterator:
-            for item in page["Items"]:
-                _dict = _convert_dynamo_item_to_regular_dict(item)
-                namespace_col = _dict[DYNAMODB_COL_NAMESPACE]
-                database_identifiers.append(self.identifier_to_tuple(namespace_col))
 
         return database_identifiers
 
