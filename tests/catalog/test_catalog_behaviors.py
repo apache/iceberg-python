@@ -2466,31 +2466,30 @@ def test_add_files_infers_nan_partition_value(catalog: Catalog, metrics: str) ->
     tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec, properties=properties)
     cannot_infer = "Cannot infer partition value from parquet metadata .*Partition Field: value"
 
-    if metrics == "none":
-        # Without value counts, nothing proves that the column holds only NaN
-        with pytest.raises(ValueError, match=cannot_infer):
-            tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
-        assert tbl.scan().to_arrow().num_rows == 0
-    else:
-        # Parquet bounds leave out NaN, so the NaN partition must not be taken for NULL
-        tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
-        assert math.isnan(tbl.inspect.files().to_pylist()[0]["partition"]["value"])
-        assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [1, 2]
-        assert tbl.scan(row_filter="value is null").to_arrow().num_rows == 0
+    # Parquet bounds leave out NaN, so the NaN partition must not be taken for NULL
+    tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
+    assert math.isnan(tbl.inspect.files().to_pylist()[0]["partition"]["value"])
+    assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [1, 2]
+    assert tbl.scan(row_filter="value is null").to_arrow().num_rows == 0
 
-    # NaN and another value, or NaN and NULL, are two partition values. Missing bounds, as with the counts metrics mode
-    # or a file without statistics, do not prove a single value either.
+    # NaN and another value, or NaN and NULL, are two partition values
     mixed_files: list[tuple[str, list[float | None]]] = [
         ("one_and_nan", [1.0, float("nan")]),
         ("nan_and_null", [float("nan"), None]),
     ]
-    if metrics != "default":
+    if metrics == "no_statistics":
+        # Missing bounds do not prove a single value either
         mixed_files.append(("ones", [1.0, 1.0]))
     for name, values in mixed_files:
         with pytest.raises(ValueError, match=cannot_infer):
             tbl.add_files([write_file(tbl, name, [3, 4], values)])
 
-    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == ([] if metrics == "none" else [1, 2])
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2]
+
+    if metrics != "no_statistics":
+        # Partition source columns keep their bounds whatever the metrics mode
+        tbl.add_files([write_file(tbl, "ones", [3, 4], [1.0, 1.0])])
+        assert sorted(tbl.scan(row_filter="value = 1.0").to_arrow()["id"].to_pylist()) == [3, 4]
 
 
 def test_add_files_counts_nan_values_across_batches(catalog: Catalog) -> None:

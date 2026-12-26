@@ -84,8 +84,8 @@ class DataFileStatistics:
 
         if not has_bounds:
             # Parquet bounds leave out NaN, so a column holding only NaN has none. Bounds are also missing when the
-            # metrics mode keeps none or the file has no statistics, so only the value count, which includes NULL and
-            # NaN, proves that the column holds only NaN.
+            # file has no statistics, so only the value count, which includes NULL and NaN, proves that the column holds
+            # only NaN.
             if has_nans and value_count == self.nan_value_counts[source_id]:
                 return transform_func(float("nan"))
             raise ValueError(
