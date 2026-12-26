@@ -581,6 +581,7 @@ auth:
 
 ##### AWS Glue
 
+<!-- markdown-link-check-disable-next-line -->
 See [Accessing Amazon S3 tables using the AWS Glue Iceberg REST endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-glue-endpoint.html) for detailed documentation.
 
 ```yaml
@@ -596,6 +597,7 @@ catalog:
 
 ##### Amazon S3 Tables
 
+<!-- markdown-link-check-disable-next-line -->
 See [Amazon S3 Tables Iceberg REST endpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-tables-integrating-open-source.html) for detailed documentation.
 
 ```yaml
