@@ -56,7 +56,7 @@ from pyiceberg.manifest import (
     ManifestEntryStatus,
     ManifestFile,
 )
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
+from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.delete_file_index import DeleteFileIndex
 from pyiceberg.table.inspect import InspectTable
@@ -1442,12 +1442,10 @@ class CreateTableTransaction(Transaction):
             SetCurrentSchemaUpdate(schema_id=-1),
         )
 
-        spec: PartitionSpec = table_metadata.spec()
-        if spec.is_unpartitioned():
-            self._updates += (AddPartitionSpecUpdate(spec=UNPARTITIONED_PARTITION_SPEC),)
-        else:
-            self._updates += (AddPartitionSpecUpdate(spec=spec),)
-        self._updates += (SetDefaultSpecUpdate(spec_id=-1),)
+        self._updates += (
+            AddPartitionSpecUpdate(spec=table_metadata.spec()),
+            SetDefaultSpecUpdate(spec_id=-1),
+        )
 
         sort_order: SortOrder | None = table_metadata.sort_order_by_id(table_metadata.default_sort_order_id)
         if sort_order is None or sort_order.is_unsorted:

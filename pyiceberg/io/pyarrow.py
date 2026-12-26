@@ -3701,7 +3701,8 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
             content=DataFileContent.DATA,
             file_path=file_path,
             file_format=file_format,
-            partition=task.partition_key.partition if task.partition_key else Record(),
+            # An unpartitioned V1 table can have void fields, which are always null
+            partition=task.partition_key.partition if task.partition_key else Record(*[None] * len(table_metadata.spec().fields)),
             file_size_in_bytes=len(fo),
             # After this has been fixed:
             # https://github.com/apache/iceberg-python/issues/271
