@@ -16,6 +16,7 @@
 #  under the License.
 import os
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -25,7 +26,13 @@ from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions,
 from pytest_mock import MockFixture
 
 from pyiceberg.catalog.bigquery_metastore import ICEBERG_TABLE_TYPE_VALUE, TABLE_TYPE_PROP, BigQueryMetastoreCatalog
-from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchIcebergTableError, NoSuchNamespaceError, NoSuchTableError
+from pyiceberg.exceptions import (
+    NamespaceAlreadyExistsError,
+    NoSuchIcebergTableError,
+    NoSuchNamespaceError,
+    NoSuchTableError,
+    TableAlreadyExistsError,
+)
 from pyiceberg.schema import Schema
 
 
@@ -54,7 +61,7 @@ def test_create_table_with_database_location(
     # Setup mocks for GCP.
     client_mock = MagicMock()
     client_mock.get_dataset.return_value = dataset_mock()
-    client_mock.get_table.return_value = table_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock()]
 
     # Setup mocks for GCS.
     file_mock = MagicMock()
@@ -74,13 +81,28 @@ def test_create_table_with_database_location(
     assert table.name() == identifier
 
 
+def test_create_table_already_exists(
+    mocker: MockFixture, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str, tmp_path: Path
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = native_table_mock()
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(TableAlreadyExistsError, match=f"^Table {gcp_dataset_name}.{table_name} already exists$"):
+        catalog.create_table((gcp_dataset_name, table_name), table_schema_nested, location=f"file://{tmp_path}")
+
+    assert not list(tmp_path.iterdir())
+
+
 def test_drop_table_with_database_location(
     mocker: MockFixture, _bucket_initialize: None, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str
 ) -> None:
     # Setup mocks for GCP.
     client_mock = MagicMock()
     client_mock.get_dataset.return_value = dataset_mock()
-    client_mock.get_table.return_value = table_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock(), table_mock()]
 
     # Setup mocks for GCS.
     file_mock = MagicMock()

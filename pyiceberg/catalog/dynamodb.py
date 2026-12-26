@@ -220,6 +220,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         )
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
+        self._check_table_does_not_exist(identifier)
 
         location = self._resolve_table_location(location, database_name, table_name)
         provider = load_location_provider(table_location=location, table_properties=properties)

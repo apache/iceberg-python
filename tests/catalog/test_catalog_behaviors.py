@@ -132,6 +132,20 @@ def test_create_table_raises_error_when_table_already_exists(
         catalog.create_table(test_table_identifier, table_schema_nested)
 
 
+def test_create_table_leaves_no_metadata_file_when_table_already_exists(
+    catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_nested)
+    metadata_file = Path(table.metadata_location[len("file://") :])
+
+    with pytest.raises(TableAlreadyExistsError):
+        catalog.create_table(test_table_identifier, table_schema_nested)
+    catalog.create_table_if_not_exists(test_table_identifier, table_schema_nested)
+
+    assert list(metadata_file.parent.iterdir()) == [metadata_file]
+
+
 def test_create_table_transaction_raises_error_when_table_already_exists(
     catalog: Catalog, test_table_identifier: Identifier, table_schema_nested: Schema
 ) -> None:
