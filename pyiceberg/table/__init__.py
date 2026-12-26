@@ -24,12 +24,12 @@ import time
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -63,7 +63,12 @@ from pyiceberg.table.inspect import InspectTable
 from pyiceberg.table.labels import Labels
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.table.maintenance import MaintenanceTable
-from pyiceberg.table.metadata import INITIAL_SEQUENCE_NUMBER, TableMetadata
+from pyiceberg.table.metadata import (
+    INITIAL_SEQUENCE_NUMBER,
+    TableMetadata,
+    TableMetadataV2,
+    TableMetadataV3,
+)
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
@@ -316,7 +321,7 @@ class Transaction:
             return self._table.metadata
         return update_table_metadata(self._table.metadata, self._updates)
 
-    def __enter__(self) -> Transaction:
+    def __enter__(self) -> Self:
         """Start a transaction to update the table."""
         return self
 
@@ -353,7 +358,7 @@ class Transaction:
         existing_requirements = {_requirement_key(requirement) for requirement in self._requirements}
         for new_requirement in requirements:
             if _requirement_key(new_requirement) not in existing_requirements:
-                self._requirements = self._requirements + (new_requirement,)
+                self._requirements = (*self._requirements, new_requirement)
 
         return self
 
@@ -383,6 +388,12 @@ class Transaction:
         Returns:
             The alter table builder.
         """
+        if updates := self._upgrade_table_version_updates(format_version):
+            return self._apply(updates)
+
+        return self
+
+    def _upgrade_table_version_updates(self, format_version: int) -> tuple[TableUpdate, ...]:
         if format_version not in {1, 2}:
             raise ValueError(f"Unsupported table format version: {format_version}")
 
@@ -390,14 +401,17 @@ class Transaction:
             raise ValueError(f"Cannot downgrade v{self.table_metadata.format_version} table to v{format_version}")
 
         if format_version > self.table_metadata.format_version:
-            return self._apply((UpgradeFormatVersionUpdate(format_version=format_version),))
+            return (UpgradeFormatVersionUpdate(format_version=format_version),)
 
-        return self
+        return ()
 
     def set_properties(self, properties: Properties = EMPTY_DICT, **kwargs: Any) -> Transaction:
         """Set properties.
 
         When a property is already set, it will be overwritten.
+
+        Setting the `format-version` property upgrades the table to that format
+        version instead of storing it as a property.
 
         Args:
             properties: The properties set on the table.
@@ -408,8 +422,20 @@ class Transaction:
         """
         if properties and kwargs:
             raise ValueError("Cannot pass both properties and kwargs")
-        updates = properties or kwargs
-        return self._apply((SetPropertiesUpdate(updates=updates),))
+        updates = dict(properties or kwargs)
+        table_updates: tuple[TableUpdate, ...] = ()
+        if TableProperties.FORMAT_VERSION in updates:
+            if (format_version := property_as_int(updates, TableProperties.FORMAT_VERSION)) is None:
+                raise ValueError(
+                    f"Invalid table property {TableProperties.FORMAT_VERSION}: {updates[TableProperties.FORMAT_VERSION]!r}"
+                )
+            table_updates += self._upgrade_table_version_updates(format_version)
+            del updates[TableProperties.FORMAT_VERSION]
+        if updates:
+            table_updates += (SetPropertiesUpdate(updates=updates),)
+        if table_updates:
+            return self._apply(table_updates)
+        return self
 
     def _set_ref_snapshot(
         self,
@@ -578,7 +604,9 @@ class Transaction:
             format_version=self.table_metadata.format_version,
         )
 
-        return arrow_data.read_all() if read_into_memory else arrow_data
+        if read_into_memory and isinstance(arrow_data, pa.RecordBatchReader):
+            return arrow_data.read_all()
+        return arrow_data
 
     def append(
         self,
@@ -840,7 +868,7 @@ class Transaction:
 
         A delete may produce zero or more snapshots based on the operation:
 
-            - DELETE: In case existing Parquet files can be dropped completely.
+            - DELETE: In case existing Parquet files can be dropped completely, also when a rewrite leaves no rows.
             - OVERWRITE: In case existing Parquet files need to be rewritten to drop rows that match the delete filter.
 
         Args:
@@ -985,7 +1013,7 @@ class Transaction:
             An UpsertResult class (contains details of rows updated and inserted)
         """
         try:
-            import pyarrow as pa  # noqa: F401
+            import pyarrow as pa
             import pyarrow.compute as pc
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
@@ -1004,6 +1032,13 @@ class Transaction:
 
         if len(join_cols) == 0:
             raise ValueError("Join columns could not be found, please set identifier-field-ids or pass in explicitly.")
+
+        if not case_sensitive:
+            # The join columns select columns of the dataframe, which carry the names of the table schema
+            schema = self.table_metadata.schema()
+            join_cols = [
+                schema.find_column_name(schema.find_field(col, case_sensitive=False).field_id) or col for col in join_cols
+            ]
 
         if not when_matched_update_all and not when_not_matched_insert_all:
             raise ValueError("no upsert options selected...exiting")
@@ -1501,6 +1536,7 @@ class Table:
     config: dict[str, str]
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
+    _referenced_by: tuple[Identifier, ...] | None
 
     def __init__(
         self,
@@ -1512,6 +1548,7 @@ class Table:
         config: dict[str, str] = EMPTY_DICT,
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
+        referenced_by: Sequence[Identifier] | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1521,6 +1558,7 @@ class Table:
         self.config = config
         self._kms_client = kms_client
         self.labels = labels if labels is not None else Labels()
+        self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
 
     @property
@@ -1573,7 +1611,12 @@ class Table:
         Returns:
             An updated instance of the same Iceberg table
         """
-        fresh = self.catalog.load_table(self._identifier)
+        from pyiceberg.catalog.rest import RestCatalog
+
+        if self._referenced_by and isinstance(self.catalog, RestCatalog):
+            fresh = self.catalog.load_table(self._identifier, referenced_by=self._referenced_by)
+        else:
+            fresh = self.catalog.load_table(self._identifier)
         self._check_uuid(self.metadata, fresh.metadata)
         self.metadata = fresh.metadata
         self.io = fresh.io
@@ -1657,6 +1700,7 @@ class Table:
 
         The incremental append scan returns the rows added by append snapshots in a snapshot
         range that match the provided row_filter, projected onto the table's current schema.
+        Non-append snapshots in the range are skipped, so this is not a changelog scan.
 
         Args:
             from_snapshot_id_exclusive:
@@ -1749,7 +1793,9 @@ class Table:
 
     @property
     def last_sequence_number(self) -> int:
-        return self.metadata.last_sequence_number
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+            return self.metadata.last_sequence_number
+        return INITIAL_SEQUENCE_NUMBER
 
     def current_snapshot(self) -> Snapshot | None:
         """Get the current snapshot for this table, or None if there is no current snapshot."""
@@ -2101,7 +2147,7 @@ class Table:
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Table class."""
         return (
             self.name() == other.name() and self.metadata == other.metadata and self.metadata_location == other.metadata_location
@@ -2116,8 +2162,7 @@ class Table:
         partition_str = f"partition by: [{', '.join(field.name for field in self.spec().fields if self.spec())}]"
         sort_order_str = f"sort order: [{', '.join(str(field) for field in self.sort_order().fields if self.sort_order())}]"
         snapshot_str = f"snapshot: {str(self.current_snapshot()) if self.current_snapshot() else 'null'}"
-        result_str = f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
-        return result_str
+        return f"{table_name}(\n  {schema_str}\n),\n{partition_str},\n{sort_order_str},\n{snapshot_str}"
 
     def to_daft(self) -> daft.DataFrame:
         """Read a Daft DataFrame lazily from this Iceberg table.
@@ -2176,10 +2221,13 @@ class StaticTable(Table):
         content = lines[0] if lines else ""
         if content.endswith((".metadata.json", ".metadata.json.gz")):
             return f"{metadata_dir}/{content}"
-        elif content.isnumeric():
-            return f"{metadata_dir}/v{content}.metadata.json"
-        else:
-            return f"{metadata_dir}/{content}.metadata.json"
+        if content.isnumeric():
+            # Like Java's HadoopTableOperations, the version's file may be gzip compressed, possibly with the legacy name
+            candidates = [
+                f"{metadata_dir}/v{content}{suffix}" for suffix in (".metadata.json", ".gz.metadata.json", ".metadata.json.gz")
+            ]
+            return next((candidate for candidate in candidates if io.new_input(candidate).exists()), candidates[0])
+        return f"{metadata_dir}/{content}.metadata.json"
 
     @classmethod
     def from_metadata(cls, metadata_location: str, properties: Properties = EMPTY_DICT) -> StaticTable:
@@ -2251,9 +2299,6 @@ def _parse_row_filter(expr: str | BooleanExpression) -> BooleanExpression:
     return parser.parse(expr) if isinstance(expr, str) else expr
 
 
-A = TypeVar("A", bound="BaseScan", covariant=True)
-
-
 class BaseScan(ABC):
     """A base class for all table scans."""
 
@@ -2283,6 +2328,8 @@ class BaseScan(ABC):
         self.selected_fields = selected_fields
         self.case_sensitive = case_sensitive
         self.options = options
+        if limit is not None and limit < 0:
+            raise ValueError(f"Limit must be non-negative, got: {limit}")
         self.limit = limit
         self.encryption_manager = encryption_manager
 
@@ -2292,7 +2339,7 @@ class BaseScan(ABC):
     @abstractmethod
     def to_arrow(self) -> pa.Table: ...
 
-    def update(self: A, **overrides: Any) -> A:
+    def update(self, **overrides: Any) -> Self:
         """Create a copy of this table scan with updated fields."""
         from inspect import signature
 
@@ -2303,15 +2350,23 @@ class BaseScan(ABC):
 
         return type(self)(**{**kwargs, **overrides})
 
-    def select(self: A, *field_names: str) -> A:
+    def select(self, *field_names: str) -> Self:
         if "*" in self.selected_fields:
             return self.update(selected_fields=field_names)
-        return self.update(selected_fields=tuple(set(self.selected_fields).intersection(set(field_names))))
+        if "*" in field_names:
+            # "*" keeps the current selection under the narrowing semantics of chained select
+            return self.update(selected_fields=self.selected_fields)
 
-    def filter(self: A, expr: str | BooleanExpression) -> A:
+        def key(name: str) -> str:
+            return name if self.case_sensitive else name.lower()
+
+        requested = {key(name) for name in field_names}
+        return self.update(selected_fields=tuple(name for name in dict.fromkeys(self.selected_fields) if key(name) in requested))
+
+    def filter(self, expr: str | BooleanExpression) -> Self:
         return self.update(row_filter=And(self.row_filter, _parse_row_filter(expr)))
 
-    def with_case_sensitive(self: A, case_sensitive: bool = True) -> A:
+    def with_case_sensitive(self, case_sensitive: bool = True) -> Self:
         return self.update(case_sensitive=case_sensitive)
 
     def to_pandas(self, **kwargs: Any) -> pd.DataFrame:
@@ -2358,9 +2413,6 @@ class BaseScan(ABC):
             result = result.to_frame()
 
         return result
-
-
-S = TypeVar("S", bound="TableScan", covariant=True)
 
 
 class TableScan(BaseScan):
@@ -2423,7 +2475,7 @@ class TableScan(BaseScan):
 
         return project_schema(current_schema, self.selected_fields, self.case_sensitive, self.table_metadata.format_version)
 
-    def use_ref(self: S, name: str) -> S:
+    def use_ref(self, name: str) -> Self:
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
@@ -2801,9 +2853,6 @@ class DataScan(TableScan):
         return res if self.limit is None else min(res, self.limit)
 
 
-IAS = TypeVar("IAS", bound="IncrementalAppendScan", covariant=True)
-
-
 class IncrementalAppendScan(BaseScan):
     """An incremental scan of a table's data that accumulates appended data between two snapshots.
 
@@ -2868,15 +2917,15 @@ class IncrementalAppendScan(BaseScan):
         self.from_snapshot_inclusive = from_snapshot_inclusive
         self.to_snapshot_id = to_snapshot_id
 
-    def from_snapshot_id_exclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_exclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (exclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=False)
 
-    def from_snapshot_id_inclusive(self: IAS, from_snapshot_id: int) -> IAS:
+    def from_snapshot_id_inclusive(self, from_snapshot_id: int) -> Self:
         """Return a copy of this scan that starts (inclusively) from the given snapshot ID."""
         return self.update(from_snapshot_id=from_snapshot_id, from_snapshot_inclusive=True)
 
-    def to_snapshot_id_inclusive(self: IAS, to_snapshot_id: int) -> IAS:
+    def to_snapshot_id_inclusive(self, to_snapshot_id: int) -> Self:
         """Return a copy of this scan that ends (inclusively) at the given snapshot ID."""
         return self.update(to_snapshot_id=to_snapshot_id)
 

@@ -36,6 +36,7 @@ from pyiceberg.exceptions import (
     NamespaceNotEmptyError,
     NoSuchNamespaceError,
     NoSuchTableError,
+    NoSuchViewError,
     TableAlreadyExistsError,
     ValidationError,
 )
@@ -59,58 +60,65 @@ from tests.conftest import (
 )
 
 
-@pytest.fixture(scope="function")
-def memory_catalog(tmp_path: PosixPath) -> Generator[Catalog, None, None]:
+@pytest.fixture
+def memory_catalog(tmp_path: PosixPath, database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = InMemoryCatalog(
         "test.in_memory.catalog", **{WAREHOUSE: tmp_path.absolute().as_posix(), "test.key": "test.value"}
     )
     yield test_catalog
 
-    clean_up(test_catalog)
+    clean_up(test_catalog, database_name)
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
-def sqlite_catalog_memory(warehouse: Path) -> Generator[Catalog, None, None]:
-    test_catalog = SqlCatalog("sqlitememory", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}")
+@pytest.fixture
+def sqlite_catalog_memory(warehouse: Path, database_name: str) -> Generator[Catalog, None, None]:
+    test_catalog = SqlCatalog(
+        "sqlitememory", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{"jdbc.strict-mode": "true"}
+    )
 
     yield test_catalog
 
-    clean_up(test_catalog)
+    clean_up(test_catalog, database_name)
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
-def sqlite_catalog_file(warehouse: Path) -> Generator[Catalog, None, None]:
-    test_catalog = SqlCatalog("sqlitefile", uri=f"sqlite:////{warehouse}/sql-catalog.db", warehouse=f"file://{warehouse}")
+@pytest.fixture
+def sqlite_catalog_file(warehouse: Path, database_name: str) -> Generator[Catalog, None, None]:
+    test_catalog = SqlCatalog(
+        "sqlitefile",
+        uri=f"sqlite:////{warehouse}/sql-catalog.db",
+        warehouse=f"file://{warehouse}",
+        **{"jdbc.strict-mode": "true"},
+    )
 
     yield test_catalog
 
-    clean_up(test_catalog)
+    clean_up(test_catalog, database_name)
     test_catalog.close()
 
 
-@pytest.fixture(scope="function")
-def rest_catalog() -> Generator[Catalog, None, None]:
+@pytest.fixture
+def rest_catalog(database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = RestCatalog("rest", uri="http://localhost:8181")
 
     yield test_catalog
 
-    clean_up(test_catalog)
+    clean_up(test_catalog, database_name)
 
 
-@pytest.fixture(scope="function")
-def rest_test_catalog() -> Generator[Catalog, None, None]:
+@pytest.fixture
+def rest_test_catalog(database_name: str) -> Generator[Catalog, None, None]:
     if test_catalog_name := os.environ.get("PYICEBERG_TEST_CATALOG"):
         test_catalog = load_catalog(test_catalog_name)
         yield test_catalog
-        clean_up(test_catalog)
+        clean_up(test_catalog, database_name)
     else:
         pytest.skip("PYICEBERG_TEST_CATALOG environment variables not set")
 
 
-@pytest.fixture(scope="function")
-def hive_catalog() -> Generator[Catalog, None, None]:
+@pytest.fixture
+def hive_catalog(database_name: str) -> Generator[Catalog, None, None]:
     test_catalog = HiveCatalog(
         "test_hive_catalog",
         **{
@@ -121,7 +129,7 @@ def hive_catalog() -> Generator[Catalog, None, None]:
         },
     )
     yield test_catalog
-    clean_up(test_catalog)
+    clean_up(test_catalog, database_name)
 
 
 CATALOGS = [
@@ -470,7 +478,7 @@ def test_list_namespaces(test_catalog: Catalog, database_list: list[str]) -> Non
     db_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in db_list
-    assert len(test_catalog.list_namespaces(list(database_list)[0])) == 0
+    assert len(test_catalog.list_namespaces(next(iter(database_list)))) == 0
 
 
 @pytest.mark.integration
@@ -514,14 +522,14 @@ def test_update_namespace_properties(test_catalog: Catalog, database_name: str) 
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
 
 
 @pytest.mark.integration
@@ -618,7 +626,7 @@ def test_update_table_spec_conflict(test_catalog: Catalog, test_schema: Schema, 
         conflict_update.remove_field("id_bucket")
 
     with pytest.raises(
-        CommitFailedException, match="Requirement failed: default spec id has changed|default partition spec changed"
+        CommitFailedException, match=r"Requirement failed: default spec id has changed|default partition spec changed"
     ):
         update.commit()
 
@@ -789,6 +797,81 @@ def test_rest_create_view(
 
 
 @pytest.mark.integration
+def test_rest_replace_view(
+    rest_catalog: RestCatalog,
+    example_view_metadata_v1: dict[str, Any],
+    example_view_metadata_v1_multiple_versions: dict[str, Any],
+    database_name: str,
+    view_name: str,
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    new_view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    assert not rest_catalog.view_exists(identifier)
+
+    rest_catalog.create_view(identifier, new_view.schema(), new_view.current_version())
+    assert rest_catalog.view_exists(identifier)
+    assert rest_catalog.load_view(identifier).schema() == new_view.schema()
+
+    replaced_view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1_multiple_versions))
+    rest_catalog.replace_view(identifier, replaced_view.schema(), replaced_view.current_version())
+    assert rest_catalog.view_exists(identifier)
+    assert rest_catalog.load_view(identifier).schema() == replaced_view.schema()
+
+
+@pytest.mark.integration
+def test_rest_replace_view_reuse_version_id(
+    rest_catalog: RestCatalog, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+    rest_catalog.create_view(identifier, view.schema(), view.current_version())
+
+    representation = SQLViewRepresentation(type="sql", sql="SELECT 42", dialect="spark")
+    new_version = view.current_version().model_copy(update={"representations": [ViewRepresentation(root=representation)]})
+    assert new_version.version_id == 1
+    rest_catalog.replace_view(identifier, view.schema(), new_version)
+
+    current_version = rest_catalog.load_view(identifier).current_version()
+    assert current_version.version_id == 2
+    assert current_version.representations[0].root.sql == "SELECT 42"
+
+
+@pytest.mark.integration
+def test_rest_replace_nonexistent_view(
+    rest_catalog: RestCatalog, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    assert not rest_catalog.view_exists(identifier)
+
+    with pytest.raises(NoSuchViewError):
+        rest_catalog.replace_view(identifier, view.schema(), view.current_version())
+
+
+@pytest.mark.integration
+def test_rest_replace_view_with_table(
+    rest_catalog: RestCatalog, test_schema: Schema, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
+) -> None:
+    identifier = (database_name, view_name)
+
+    rest_catalog.create_namespace_if_not_exists(database_name)
+    rest_catalog.create_table(identifier, test_schema)
+
+    view = View(identifier, ViewMetadata.model_validate(example_view_metadata_v1))
+
+    with pytest.raises(TableAlreadyExistsError):
+        rest_catalog.replace_view(identifier, view.schema(), view.current_version())
+
+
+@pytest.mark.integration
 def test_rest_drop_view(
     rest_catalog: RestCatalog, example_view_metadata_v1: dict[str, Any], database_name: str, view_name: str
 ) -> None:
@@ -941,9 +1024,8 @@ def test_incompatible_partitioned_schema_evolution(
     table = test_catalog.create_table(identifier, test_schema, partition_spec=test_partition_spec)
     assert test_catalog.table_exists(identifier)
 
-    with pytest.raises(ValidationError):
-        with table.update_schema() as update:
-            update.delete_column("VendorID")
+    with pytest.raises(ValidationError), table.update_schema() as update:
+        update.delete_column("VendorID")
 
     # Assert column was not dropped
     assert "VendorID" in table.schema().column_names
@@ -995,9 +1077,8 @@ def test_incompatible_sorted_schema_evolution(
     table = test_catalog.create_table(identifier, test_schema, sort_order=test_sort_order)
     assert test_catalog.table_exists(identifier)
 
-    with pytest.raises(ValidationError):
-        with table.update_schema() as update:
-            update.delete_column("VendorID")
+    with pytest.raises(ValidationError), table.update_schema() as update:
+        update.delete_column("VendorID")
 
     assert table.schema() == Schema(
         NestedField(1, "VendorID", IntegerType(), False), NestedField(2, "tpep_pickup_datetime", TimestampType(), False)

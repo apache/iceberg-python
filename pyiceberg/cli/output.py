@@ -22,6 +22,7 @@ from typing import (
 from uuid import UUID
 
 from rich.console import Console
+from rich.table import Column
 from rich.table import Table as RichTable
 from rich.text import Text
 from rich.tree import Tree
@@ -83,9 +84,9 @@ class ConsoleOutput(Output):
     def __init__(self, **properties: Any) -> None:
         self.verbose = properties.get("verbose", False)
 
-    @property
-    def _table(self) -> RichTable:
-        return RichTable.grid(padding=(0, 2))
+    def _table(self, columns: int = 2) -> RichTable:
+        # Rich cuts off long values with an ellipsis by default, fold them onto the next line instead
+        return RichTable.grid(*(Column(overflow="fold") for _ in range(columns)), padding=(0, 2))
 
     def _console(self, *, stderr: bool = False, soft_wrap: bool = False) -> Console:
         # Keys, names, paths and other values rendered here come from catalogs
@@ -99,15 +100,11 @@ class ConsoleOutput(Output):
             self._console(stderr=True).print(ex)
 
     def identifiers(self, identifiers: list[Identifier]) -> None:
-        table = self._table
-        for identifier in identifiers:
-            table.add_row(".".join(identifier))
-
-        self._console().print(table)
+        self._console(soft_wrap=True).print("\n".join(".".join(identifier) for identifier in identifiers))
 
     def describe_table(self, table: Table) -> None:
         metadata = table.metadata
-        table_properties = self._table
+        table_properties = self._table()
 
         for key, value in metadata.properties.items():
             table_properties.add_row(key, value)
@@ -120,7 +117,7 @@ class ConsoleOutput(Output):
         for snapshot in metadata.snapshots:
             snapshot_tree.add(f"Snapshot {snapshot.snapshot_id}, schema {snapshot.schema_id}: {snapshot.manifest_list}")
 
-        output_table = self._table
+        output_table = self._table()
         output_table.add_row("Table format version", str(metadata.format_version))
         output_table.add_row("Metadata location", table.metadata_location)
         output_table.add_row("Table UUID", str(table.metadata.table_uuid))
@@ -135,7 +132,7 @@ class ConsoleOutput(Output):
 
     def describe_view(self, view: View) -> None:
         metadata = view.metadata
-        view_properties = self._table
+        view_properties = self._table()
         for key, value in metadata.properties.items():
             view_properties.add_row(key, value)
 
@@ -148,7 +145,7 @@ class ConsoleOutput(Output):
         for repr in current_version.representations:
             representations_tree.add(Text(f"{repr.root.dialect}: {repr.root.sql}"))
 
-        output_table = self._table
+        output_table = self._table()
         output_table.add_row("View format version", str(metadata.format_version))
         output_table.add_row("Metadata location", view.metadata_location)
         output_table.add_row("View UUID", str(metadata.view_uuid))
@@ -162,11 +159,10 @@ class ConsoleOutput(Output):
     def files(self, table: Table, history: bool) -> None:
         if history:
             snapshots = table.metadata.snapshots
+        elif snapshot := table.current_snapshot():
+            snapshots = [snapshot]
         else:
-            if snapshot := table.current_snapshot():
-                snapshots = [snapshot]
-            else:
-                snapshots = []
+            snapshots = []
 
         snapshot_tree = Tree(f"Snapshots: {'.'.join(table.name())}")
         io = table.io
@@ -185,7 +181,7 @@ class ConsoleOutput(Output):
         self._console().print(snapshot_tree)
 
     def describe_properties(self, properties: Properties) -> None:
-        output_table = self._table
+        output_table = self._table()
         for k, v in properties.items():
             output_table.add_row(k, v)
         self._console().print(output_table)
@@ -194,7 +190,7 @@ class ConsoleOutput(Output):
         self._console(soft_wrap=True).print(response)
 
     def schema(self, schema: Schema) -> None:
-        output_table = self._table
+        output_table = self._table(columns=3)
         for field in schema.fields:
             output_table.add_row(field.name, str(field.field_type), field.doc or "")
         self._console().print(output_table)
@@ -208,14 +204,11 @@ class ConsoleOutput(Output):
     def version(self, version: str) -> None:
         self._console().print(version)
 
-    def describe_refs(self, ref_details: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
+    def describe_refs(self, refs: list[tuple[str, SnapshotRefType, dict[str, str]]]) -> None:
         refs_table = RichTable(title="Snapshot Refs")
-        refs_table.add_column("Ref")
-        refs_table.add_column("Type")
-        refs_table.add_column("Max ref age ms")
-        refs_table.add_column("Min snapshots to keep")
-        refs_table.add_column("Max snapshot age ms")
-        for name, type, ref_detail in ref_details:
+        for header in ("Ref", "Type", "Max ref age ms", "Min snapshots to keep", "Max snapshot age ms"):
+            refs_table.add_column(header, overflow="fold")
+        for name, type, ref_detail in refs:
             refs_table.add_row(
                 name, type, ref_detail["max_ref_age_ms"], ref_detail["min_snapshots_to_keep"], ref_detail["max_snapshot_age_ms"]
             )
