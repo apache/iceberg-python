@@ -1415,8 +1415,28 @@ class Transaction:
         """Rebuild snapshot updates for retry by re-executing registered producers."""
         from pyiceberg.table.update import AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate
 
-        self._updates = tuple(u for u in self._updates if not isinstance(u, (AddSnapshotUpdate, SetSnapshotRefUpdate)))
-        self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
+        producer_snapshot_ids = {producer._snapshot_id for producer in self._snapshot_producers}
+        producer_branches = {
+            producer._target_branch for producer in self._snapshot_producers if producer._target_branch is not None
+        }
+
+        kept_updates: list[TableUpdate] = []
+        deferred_ref_updates: list[TableUpdate] = []
+        for update in self._updates:
+            if isinstance(update, AddSnapshotUpdate) and update.snapshot.snapshot_id in producer_snapshot_ids:
+                continue
+            if isinstance(update, SetSnapshotRefUpdate):
+                if update.ref_name in producer_branches and update.snapshot_id in producer_snapshot_ids:
+                    continue
+                if update.snapshot_id in producer_snapshot_ids:
+                    deferred_ref_updates.append(update)
+                    continue
+            kept_updates.append(update)
+
+        self._updates = tuple(kept_updates)
+        self._requirements = tuple(
+            r for r in self._requirements if not (isinstance(r, AssertRefSnapshotId) and r.ref in producer_branches)
+        )
 
         self._resolve_commit_windows()
         for producer in self._snapshot_producers:
@@ -1424,6 +1444,9 @@ class Transaction:
             producer._validate_concurrency()
             updates, requirements = producer._commit()
             self._stage(updates, requirements)
+
+        if deferred_ref_updates:
+            self._updates += tuple(deferred_ref_updates)
 
 
 class CreateTableTransaction(Transaction):
