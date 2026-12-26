@@ -755,43 +755,44 @@ status: int8 not null
 snapshot_id: int64 not null
 sequence_number: int64 not null
 file_sequence_number: int64 not null
-data_file: struct<content: int8 not null, file_path: string not null, file_format: string not null, partition: struct<> not null, record_count: int64 not null, file_size_in_bytes: int64 not null, column_sizes: map<int32, int64>, value_counts: map<int32, int64>, null_value_counts: map<int32, int64>, nan_value_counts: map<int32, int64>, lower_bounds: map<int32, binary>, upper_bounds: map<int32, binary>, key_metadata: binary, split_offsets: list<item: int64>, equality_ids: list<item: int32>, sort_order_id: int32> not null
+data_file: struct<content: int8 not null, file_path: string not null, file_format: string not null, spec_id: int32 not null, partition: struct<> not null, record_count: int64 not null, file_size_in_bytes: int64 not null, column_sizes: map<int32, int64>, value_counts: map<int32, int64>, null_value_counts: map<int32, int64>, nan_value_counts: map<int32, int64>, lower_bounds: map<int32, binary>, upper_bounds: map<int32, binary>, key_metadata: binary, split_offsets: list<item: int64>, equality_ids: list<item: int32>, sort_order_id: int32> not null
   child 0, content: int8 not null
   child 1, file_path: string not null
   child 2, file_format: string not null
-  child 3, partition: struct<> not null
-  child 4, record_count: int64 not null
-  child 5, file_size_in_bytes: int64 not null
-  child 6, column_sizes: map<int32, int64>
+  child 3, spec_id: int32 not null
+  child 4, partition: struct<> not null
+  child 5, record_count: int64 not null
+  child 6, file_size_in_bytes: int64 not null
+  child 7, column_sizes: map<int32, int64>
       child 0, entries: struct<key: int32 not null, value: int64> not null
           child 0, key: int32 not null
           child 1, value: int64
-  child 7, value_counts: map<int32, int64>
+  child 8, value_counts: map<int32, int64>
       child 0, entries: struct<key: int32 not null, value: int64> not null
           child 0, key: int32 not null
           child 1, value: int64
-  child 8, null_value_counts: map<int32, int64>
+  child 9, null_value_counts: map<int32, int64>
       child 0, entries: struct<key: int32 not null, value: int64> not null
           child 0, key: int32 not null
           child 1, value: int64
-  child 9, nan_value_counts: map<int32, int64>
+  child 10, nan_value_counts: map<int32, int64>
       child 0, entries: struct<key: int32 not null, value: int64> not null
           child 0, key: int32 not null
           child 1, value: int64
-  child 10, lower_bounds: map<int32, binary>
+  child 11, lower_bounds: map<int32, binary>
       child 0, entries: struct<key: int32 not null, value: binary> not null
           child 0, key: int32 not null
           child 1, value: binary
-  child 11, upper_bounds: map<int32, binary>
+  child 12, upper_bounds: map<int32, binary>
       child 0, entries: struct<key: int32 not null, value: binary> not null
           child 0, key: int32 not null
           child 1, value: binary
-  child 12, key_metadata: binary
-  child 13, split_offsets: list<item: int64>
+  child 13, key_metadata: binary
+  child 14, split_offsets: list<item: int64>
       child 0, item: int64
-  child 14, equality_ids: list<item: int32>
+  child 15, equality_ids: list<item: int32>
       child 0, item: int32
-  child 15, sort_order_id: int32
+  child 16, sort_order_id: int32
 readable_metrics: struct<city: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: string, upper_bound: string> not null, lat: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: double, upper_bound: double> not null, long: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: double, upper_bound: double> not null>
   child 0, city: struct<column_size: int64, value_count: int64, null_value_count: int64, nan_value_count: int64, lower_bound: string, upper_bound: string> not null
       child 0, column_size: int64
@@ -827,31 +828,33 @@ data_file: [
 ["s3://warehouse/default/cities/data/00000-0-80766b66-e558-4150-a5cf-85e4c609b9fe.parquet"]
   -- child 2 type: string
 ["PARQUET"]
-  -- child 3 type: struct<>
+  -- child 3 type: int32
+[0]
+  -- child 4 type: struct<>
     -- is_valid: all not null
-  -- child 4 type: int64
-[4]
   -- child 5 type: int64
+[4]
+  -- child 6 type: int64
 [1656]
-  -- child 6 type: map<int32, int64>
-[keys:[1,2,3]values:[140,135,135]]
   -- child 7 type: map<int32, int64>
-[keys:[1,2,3]values:[4,4,4]]
+[keys:[1,2,3]values:[140,135,135]]
   -- child 8 type: map<int32, int64>
-[keys:[1,2,3]values:[0,0,0]]
+[keys:[1,2,3]values:[4,4,4]]
   -- child 9 type: map<int32, int64>
+[keys:[1,2,3]values:[0,0,0]]
+  -- child 10 type: map<int32, int64>
 [keys:[]values:[]]
-  -- child 10 type: map<int32, binary>
-[keys:[1,2,3]values:[416D7374657264616D,8602B68311E34240,3A77BB5E9A9B5EC0]]
   -- child 11 type: map<int32, binary>
+[keys:[1,2,3]values:[416D7374657264616D,8602B68311E34240,3A77BB5E9A9B5EC0]]
+  -- child 12 type: map<int32, binary>
 [keys:[1,2,3]values:[53616E204672616E636973636F,F5BEF1B5678E4A40,304CA60A46651840]]
-  -- child 12 type: binary
+  -- child 13 type: binary
 [null]
-  -- child 13 type: list<item: int64>
+  -- child 14 type: list<item: int64>
 [[4]]
-  -- child 14 type: list<item: int32>
+  -- child 15 type: list<item: int32>
 [null]
-  -- child 15 type: int32
+  -- child 16 type: int32
 [null]]
 readable_metrics: [
   -- is_valid: all not null

@@ -381,6 +381,20 @@ def test_inspect_partitions_and_files_after_rename_field(catalog: InMemoryCatalo
     assert sorted(df["partition"]["p_renamed"] for df in entries["data_file"]) == ["a", "b", "c"]
 
 
+def test_inspect_entries_spec_id(catalog: InMemoryCatalog) -> None:
+    data = pa.table({"id": [1, 2], "p": ["a", "b"]})
+    tbl = catalog.create_table("default.entries_spec_id", data.schema)
+    tbl.append(data)
+    with tbl.update_spec() as update:
+        update.add_identity("p")
+    tbl.append(data)
+
+    data_files = tbl.inspect.entries()["data_file"].to_pylist()
+    # The file from before the spec change has a null partition too, only the spec ID tells the two specs apart
+    assert sorted((file["spec_id"], file["partition"]["p"]) for file in data_files) == [(0, None), (1, "a"), (1, "b")]
+    assert sorted(file["spec_id"] for file in data_files) == sorted(tbl.inspect.files()["spec_id"].to_pylist())
+
+
 @pytest.mark.parametrize("column", ["country", "population"])  # with the same type as region, and with another one
 def test_inspect_after_reusing_partition_field_name(catalog: InMemoryCatalog, column: str) -> None:
     data = pa.table({"region": ["south"], "country": ["br"], "population": pa.array([203], pa.int32())})
