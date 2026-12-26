@@ -454,7 +454,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
     def commit(self) -> None:
         self._transaction._register_snapshot_producer(self)
-        super().commit()
+        self._transaction._apply(*self._commit(), _producer=self)
 
     def _cleanup_uncommitted(self) -> None:
         """Delete manifest files and manifest lists from failed retry attempts."""
