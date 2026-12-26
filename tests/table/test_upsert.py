@@ -795,6 +795,36 @@ def test_upsert_with_nan_join_keys(catalog: Catalog, join_cols: list[str]) -> No
     assert [r["v"] for r in rows if r["k"] != r["k"]] == [9]
 
 
+def test_upsert_with_uuid_join_keys(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_uuid_join_keys"
+    ids = [bytes([i]) * 16 for i in range(3)]
+    uuid_schema = pa.schema([("k", pa.uuid()), ("j", pa.int64()), ("v", pa.int64())])
+    binary_schema = pa.schema([("k", pa.binary(16)), ("j", pa.int64()), ("v", pa.int64())])
+
+    # a frame can hold uuid values as arrow.uuid or as their 16 bytes
+    for frame_schema in (uuid_schema, binary_schema):
+        for join_cols in (["k"], ["k", "j"]):
+            _drop_table(catalog, identifier)
+            table = catalog.create_table(identifier, uuid_schema)
+            table.append(
+                pa.Table.from_pylist([{"k": ids[0], "j": 1, "v": 1}, {"k": ids[1], "j": 1, "v": 2}], schema=binary_schema).cast(
+                    frame_schema
+                )
+            )
+
+            # the first key is unchanged, the second is updated and the third is new
+            source = pa.Table.from_pylist(
+                [{"k": ids[0], "j": 1, "v": 1}, {"k": ids[1], "j": 1, "v": 9}, {"k": ids[2], "j": 1, "v": 3}],
+                schema=binary_schema,
+            ).cast(frame_schema)
+            result = table.upsert(source, join_cols=join_cols)
+            assert (result.rows_updated, result.rows_inserted) == (1, 1)
+
+            rows = table.scan().to_arrow().sort_by("v")
+            assert rows["k"].cast(pa.binary(16)).to_pylist() == [ids[0], ids[2], ids[1]]
+            assert rows["v"].to_pylist() == [1, 3, 9]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)
