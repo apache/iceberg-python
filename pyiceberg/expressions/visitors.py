@@ -1211,6 +1211,7 @@ def expression_to_plain_format(
 
     Args:
         expressions: Expression in Disjunctive Normal Form.
+        cast_int_to_datetime: Whether to convert microsecond literals of timestamp and timestamptz fields to datetime.
 
     Returns:
         Formatter filter compatible with Dask and PyArrow.
