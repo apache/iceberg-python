@@ -828,31 +828,33 @@ data_file: [
 ["s3://warehouse/default/cities/data/00000-0-80766b66-e558-4150-a5cf-85e4c609b9fe.parquet"]
   -- child 2 type: string
 ["PARQUET"]
-  -- child 3 type: struct<>
+  -- child 3 type: int32
+[0]
+  -- child 4 type: struct<>
     -- is_valid: all not null
-  -- child 4 type: int64
-[4]
   -- child 5 type: int64
+[4]
+  -- child 6 type: int64
 [1656]
-  -- child 6 type: map<int32, int64>
-[keys:[1,2,3]values:[140,135,135]]
   -- child 7 type: map<int32, int64>
-[keys:[1,2,3]values:[4,4,4]]
+[keys:[1,2,3]values:[140,135,135]]
   -- child 8 type: map<int32, int64>
-[keys:[1,2,3]values:[0,0,0]]
+[keys:[1,2,3]values:[4,4,4]]
   -- child 9 type: map<int32, int64>
+[keys:[1,2,3]values:[0,0,0]]
+  -- child 10 type: map<int32, int64>
 [keys:[]values:[]]
-  -- child 10 type: map<int32, binary>
-[keys:[1,2,3]values:[416D7374657264616D,8602B68311E34240,3A77BB5E9A9B5EC0]]
   -- child 11 type: map<int32, binary>
+[keys:[1,2,3]values:[416D7374657264616D,8602B68311E34240,3A77BB5E9A9B5EC0]]
+  -- child 12 type: map<int32, binary>
 [keys:[1,2,3]values:[53616E204672616E636973636F,F5BEF1B5678E4A40,304CA60A46651840]]
-  -- child 12 type: binary
+  -- child 13 type: binary
 [null]
-  -- child 13 type: list<item: int64>
+  -- child 14 type: list<item: int64>
 [[4]]
-  -- child 14 type: list<item: int32>
+  -- child 15 type: list<item: int32>
 [null]
-  -- child 15 type: int32
+  -- child 16 type: int32
 [null]]
 readable_metrics: [
   -- is_valid: all not null
