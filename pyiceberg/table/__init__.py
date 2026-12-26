@@ -313,6 +313,8 @@ class Transaction:
         self._updates = ()
         self._requirements = ()
         self._snapshot_producers: list[_SnapshotProducer[Any]] = []
+        self._producer_updates: dict[int, _SnapshotProducer[Any]] = {}
+        self._producer_requirements: set[int] = set()
         self._failed = False
 
     @property
@@ -334,6 +336,8 @@ class Transaction:
         self,
         updates: tuple[TableUpdate, ...],
         requirements: tuple[TableRequirement, ...] = (),
+        *,
+        _producer: _SnapshotProducer[Any] | None = None,
     ) -> Transaction:
         """Stage updates to the transaction state without committing to the catalog.
 
@@ -348,6 +352,9 @@ class Transaction:
             requirement.validate(self.table_metadata)
 
         self._updates += updates
+        if _producer is not None:
+            for update in updates:
+                self._producer_updates[id(update)] = _producer
 
         # For the requirements, it does not make sense to add a requirement more than once
         # For example, you cannot assert that the current schema has two different IDs.
@@ -359,6 +366,8 @@ class Transaction:
         for new_requirement in requirements:
             if _requirement_key(new_requirement) not in existing_requirements:
                 self._requirements = (*self._requirements, new_requirement)
+                if _producer is not None:
+                    self._producer_requirements.add(id(new_requirement))
 
         return self
 
@@ -370,9 +379,11 @@ class Transaction:
         self,
         updates: tuple[TableUpdate, ...],
         requirements: tuple[TableRequirement, ...] = (),
+        *,
+        _producer: _SnapshotProducer[Any] | None = None,
     ) -> Transaction:
         """Check if the requirements are met, and applies the updates to the metadata."""
-        self._stage(updates, requirements)
+        self._stage(updates, requirements, _producer=_producer)
 
         if self._autocommit:
             self.commit_transaction()
@@ -1369,6 +1380,8 @@ class Transaction:
 
         self._updates = ()
         self._requirements = ()
+        self._producer_updates = {}
+        self._producer_requirements = set()
 
         return self._table
 
@@ -1412,18 +1425,35 @@ class Transaction:
             producer._commit_window = windows[branch]
 
     def _rebuild_snapshot_updates(self) -> None:
-        """Rebuild snapshot updates for retry by re-executing registered producers."""
-        from pyiceberg.table.update import AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate
+        """Rebuild snapshot updates in original order while preserving non-producer updates and requirements."""
+        previous_updates = self._updates
+        previous_producer_updates = self._producer_updates
+        previous_producer_requirements = self._producer_requirements
 
-        self._updates = tuple(u for u in self._updates if not isinstance(u, (AddSnapshotUpdate, SetSnapshotRefUpdate)))
-        self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
+        self._updates = ()
+        self._requirements = tuple(r for r in self._requirements if id(r) not in previous_producer_requirements)
+        self._producer_updates = {}
+        self._producer_requirements = set()
 
         self._resolve_commit_windows()
+        rebuilt_producers: set[int] = set()
+        for update in previous_updates:
+            owner = previous_producer_updates.get(id(update))
+            if owner is None:
+                self._updates += (update,)
+            elif id(owner) not in rebuilt_producers:
+                rebuilt_producers.add(id(owner))
+                owner._refresh_for_retry()
+                owner._validate_concurrency()
+                updates, requirements = owner._commit()
+                self._stage(updates, requirements, _producer=owner)
+
         for producer in self._snapshot_producers:
-            producer._refresh_for_retry()
-            producer._validate_concurrency()
-            updates, requirements = producer._commit()
-            self._stage(updates, requirements)
+            if id(producer) not in rebuilt_producers:
+                producer._refresh_for_retry()
+                producer._validate_concurrency()
+                updates, requirements = producer._commit()
+                self._stage(updates, requirements, _producer=producer)
 
 
 class CreateTableTransaction(Transaction):
@@ -1480,6 +1510,8 @@ class CreateTableTransaction(Transaction):
 
         self._updates = ()
         self._requirements = ()
+        self._producer_updates = {}
+        self._producer_requirements = set()
 
         return self._table
 

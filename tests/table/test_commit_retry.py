@@ -2223,3 +2223,183 @@ def test_retry_with_two_writes_to_one_branch_succeeds(catalog: Catalog) -> None:
 
     rows = sorted(catalog.load_table("default.retry_two_writes_one_branch").scan().to_arrow()["x"].to_pylist())
     assert rows == [1, 5, 9]
+
+
+def test_retry_preserves_tag_on_existing_snapshot(catalog: Catalog) -> None:
+    """A commit retry preserves a non-producer tag update staged in the same transaction."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_preserves_tag", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    s1_snap = table.current_snapshot()
+    assert s1_snap is not None
+    s1 = s1_snap.snapshot_id
+
+    stale = catalog.load_table("default.retry_preserves_tag")
+    table.append(pa.table({"x": [2]}))
+
+    with stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        ManageSnapshots(transaction=tx).create_tag(s1, "v1").commit()
+
+    refreshed = catalog.load_table("default.retry_preserves_tag")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    assert refreshed.metadata.refs["v1"].snapshot_id == s1
+
+
+def test_retry_preserves_tag_on_transaction_added_snapshot(catalog: Catalog) -> None:
+    """A tag targeting a snapshot added in the same transaction stays ordered after AddSnapshotUpdate on retry."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_preserves_new_snapshot_tag", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+
+    stale = catalog.load_table("default.retry_preserves_new_snapshot_tag")
+    table.append(pa.table({"x": [2]}))
+
+    with stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        new_snap = tx.table_metadata.current_snapshot()
+        assert new_snap is not None
+        new_snapshot_id = new_snap.snapshot_id
+        ManageSnapshots(transaction=tx).create_tag(new_snapshot_id, "v2").commit()
+
+    refreshed = catalog.load_table("default.retry_preserves_new_snapshot_tag")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    assert refreshed.metadata.refs["v2"].snapshot_id == new_snapshot_id
+
+
+def test_retry_rejects_conflicting_concurrent_tag_creation(catalog: Catalog) -> None:
+    """Preserved AssertRefSnapshotId for a tag rejects retry when another writer created that tag."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_conflicting_tag", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    s1_snap = table.current_snapshot()
+    assert s1_snap is not None
+    s1 = s1_snap.snapshot_id
+
+    stale = catalog.load_table("default.retry_conflicting_tag")
+    table.append(pa.table({"x": [2]}))
+    s2_snap = table.current_snapshot()
+    assert s2_snap is not None
+    s2 = s2_snap.snapshot_id
+    table.manage_snapshots().create_tag(s2, "v1").commit()
+
+    with pytest.raises(CommitFailedException), stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        ManageSnapshots(transaction=tx).create_tag(s1, "v1").commit()
+
+    refreshed = catalog.load_table("default.retry_conflicting_tag")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2]
+    assert refreshed.metadata.refs["v1"].snapshot_id == s2
+
+
+def test_retry_rejects_remove_tag_moved_concurrently(catalog: Catalog) -> None:
+    """Preserved AssertRefSnapshotId for a removed tag rejects retry when another writer moved that tag."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_remove_moved_tag", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    s1_snap = table.current_snapshot()
+    assert s1_snap is not None
+    s1 = s1_snap.snapshot_id
+    table.manage_snapshots().create_tag(s1, "toremove").commit()
+
+    stale = catalog.load_table("default.retry_remove_moved_tag")
+    table.append(pa.table({"x": [2]}))
+    s2_snap = table.current_snapshot()
+    assert s2_snap is not None
+    s2 = s2_snap.snapshot_id
+    table.manage_snapshots().replace_tag("toremove", s2).commit()
+
+    with pytest.raises(CommitFailedException), stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        ManageSnapshots(transaction=tx).remove_tag("toremove").commit()
+
+    refreshed = catalog.load_table("default.retry_remove_moved_tag")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2]
+    assert refreshed.metadata.refs["toremove"].snapshot_id == s2
+
+
+def test_retry_keeps_ref_assertion_when_delete_producer_is_empty(catalog: Catalog) -> None:
+    """An empty delete producer does not own AssertRefSnapshotId staged by set_max_ref_age_ms."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_empty_delete_ref_age", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+
+    stale = catalog.load_table("default.retry_empty_delete_ref_age")
+    table.append(pa.table({"x": [2]}))
+
+    with pytest.raises(CommitFailedException), stale.transaction() as tx:
+        with pytest.warns(UserWarning, match="Delete operation did not match any records"):
+            tx.delete("x == 999")
+        ManageSnapshots(transaction=tx).set_max_ref_age_ms("main", 60_000).commit()
+
+    refreshed = catalog.load_table("default.retry_empty_delete_ref_age")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2]
+
+
+def test_retry_preserves_order_of_create_and_remove_tag(catalog: Catalog) -> None:
+    """create_tag followed by remove_tag on a transaction-added snapshot keeps its original order on retry."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_create_remove_tag_order", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+
+    stale = catalog.load_table("default.retry_create_remove_tag_order")
+    table.append(pa.table({"x": [2]}))
+
+    with stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        new_snap = tx.table_metadata.current_snapshot()
+        assert new_snap is not None
+        ManageSnapshots(transaction=tx).create_tag(new_snap.snapshot_id, "t").remove_tag("t").commit()
+
+    refreshed = catalog.load_table("default.retry_create_remove_tag_order")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+    assert "t" not in refreshed.metadata.refs
+
+
+def test_retry_preserves_order_across_multi_producer_and_replace_branch(catalog: Catalog) -> None:
+    """Non-producer replace_branch stays between producers on retry instead of reordering them."""
+    import pyarrow as pa
+
+    from pyiceberg.table.update.snapshot import ManageSnapshots
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.retry_multi_producer_replace_branch", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    old_snap = table.current_snapshot()
+    assert old_snap is not None
+    old_snapshot_id = old_snap.snapshot_id
+
+    stale = catalog.load_table("default.retry_multi_producer_replace_branch")
+    table.append(pa.table({"x": [2]}))
+
+    with stale.transaction() as tx:
+        tx.append(pa.table({"x": [3]}))
+        ManageSnapshots(transaction=tx).replace_branch("main", old_snapshot_id).commit()
+        tx.append(pa.table({"x": [4]}))
+
+    refreshed = catalog.load_table("default.retry_multi_producer_replace_branch")
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [1, 4]
