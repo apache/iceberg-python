@@ -559,7 +559,7 @@ def test_rename_table_does_not_exists(catalog: InMemoryCatalog) -> None:
     runner = CliRunner()
     result = runner.invoke(run, ["rename", "default.doesnotexist", "default.bar"])
     assert result.exit_code == 1
-    assert result.output == "Table does not exist: doesnotexist\n"
+    assert result.output == "Table does not exist: default.doesnotexist\n"
 
 
 def test_properties_get_table(catalog: InMemoryCatalog) -> None:
@@ -1108,7 +1108,7 @@ def test_json_rename_table_does_not_exists(catalog: InMemoryCatalog) -> None:
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "rename", "default.doesnotexist", "default.bar"])
     assert result.exit_code == 1
-    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: doesnotexist"}\n"""
+    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
 
 
 def test_json_properties_get_table(catalog: InMemoryCatalog) -> None:
