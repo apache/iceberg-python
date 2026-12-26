@@ -760,6 +760,18 @@ def _create_connection_adapter(
     )
 
 
+class _RestSession(Session):
+    """Session whose configured `verify` takes precedence over REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE."""
+
+    @override
+    def request(self, *args: Any, **kwargs: Any) -> Response:
+        # The environment overrides the `verify` of a session, but not the `verify` of a request (psf/requests#3829).
+        # An empty string is not passed, because it would turn verification off even if the environment has a CA bundle.
+        if self.verify != "":
+            kwargs.setdefault("verify", self.verify)
+        return super().request(*args, **kwargs)
+
+
 def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
     """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
     if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
@@ -808,7 +820,7 @@ class RestCatalog(Catalog):
 
     def _create_session(self) -> Session:
         """Create a request session with provided catalog configuration."""
-        session = Session()
+        session = _RestSession()
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
