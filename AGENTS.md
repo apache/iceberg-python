@@ -47,7 +47,7 @@ lives under `pyiceberg/`, organized by concern rather than by engine:
 ### Style & Typing
 
 - Formatting and linting are enforced by `ruff` via `prek` (pre-commit): line length **130**, double-quoted strings, isort with `pyiceberg`/`tests` as first-party. Run `make lint` — ruff autofixes most issues.
-- Full type annotations are required (`mypy` runs in strict mode: `disallow_untyped_defs`, `no_implicit_optional`, `warn_unused_ignores`). Avoid Any types.
+- Full type annotations are required (`ty` checks types via `make typecheck`, and Ruff's `ANN0`/`ANN2` rules enforce annotations). Avoid Any types.
 - Docstrings follow the project's pydocstyle config; one-line summaries on public functions. No personal pronouns in comments.
 - Use domain-specific exceptions from pyiceberg/exceptions.py for Iceberg-specific error conditions. For invalid arguments/values, ValueError is acceptable. Don't raise bare Exception.
 - Comments should be succinct and follow the same style of comments found in the rest of the codebase.
@@ -101,6 +101,7 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - **Integration tests (Spark/Docker):** `make test-integration` (rebuild with `make test-integration-rebuild`)
 - **Cloud storage suites:** `make test-s3` / `make test-adls` / `make test-gcs`
 - **Lint & format:** `make lint`
+- **Type check:** `make typecheck`
 - **Docs preview / build:** `make docs-serve` / `make docs-build`
 - **Clean build artifacts:** `make clean`
 - **Use a specific Python:** prefix with `PYTHON=3.12`, e.g. `PYTHON=3.12 make install`
@@ -112,7 +113,7 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - Keep the first version of a PR minimal; defer optimizations and edge cases to follow-ups.
 - Commit messages explain the *what* and *why*, not line-by-line implementation. Be as succinct as possible.
 - The Apache License header is required on every new source file (enforced by `./dev/check-license`).
-- Run `make lint` and `make test` before pushing; CI runs both plus the lockfile check.
+- Run `make lint`, `make typecheck`, and `make test` before pushing; CI runs all three plus the lockfile check.
 
 ## GitHub Write Approval
 

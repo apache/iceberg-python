@@ -288,18 +288,6 @@ filterwarnings = [
   "ignore:Series.values returning an ndarray that drops timezone information.*",
 ]
 
-[tool.mypy]
-mypy_path = "python"
-no_implicit_optional = true
-namespace_packages = false
-warn_redundant_casts = true
-warn_unreachable = true
-warn_unused_ignores = true
-disallow_any_generics = true
-disallow_untyped_defs = true
-implicit_reexport = false
-ignore_missing_imports = true
-
 [tool.ty.src]
 exclude = ["vendor/", "tests/"]
 
