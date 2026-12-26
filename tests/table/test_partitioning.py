@@ -280,8 +280,30 @@ def test_partition_from_path_unparsable_value() -> None:
     schema = Schema(NestedField(field_id=1, name="dt", field_type=DateType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"), spec_id=0)
 
-    # calendar string for a date column is not supported yet
-    assert spec._partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
+    for value in ("not-a-date", "2024-02-30", "19789"):
+        assert spec._partition_from_path(f"s3://bucket/table/data/dt={value}/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_date_and_time_types() -> None:
+    cases: list[tuple[PrimitiveType, str, int]] = [
+        (DateType(), "2024-03-07", 19789),
+        (DateType(), "1969-12-31", -1),
+        (TimeType(), "12:30:01.000001", 45_001_000_001),
+        (TimestampType(), "2024-03-07T12:30:01.000001", 1_709_814_601_000_001),
+        (TimestamptzType(), "2024-03-07T12:30:01.000001+00:00", 1_709_814_601_000_001),
+        (TimestampNanoType(), "2024-03-07T12:30:01.000000001", 1_709_814_601_000_000_001),
+        (TimestamptzNanoType(), "2024-03-07T12:30:01.000000001+00:00", 1_709_814_601_000_000_001),
+    ]
+    for field_type, path_value, expected in cases:
+        schema = Schema(NestedField(field_id=1, name="ts", field_type=field_type, required=False))
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="ts"))
+
+        assert spec._partition_from_path(f"s3://bucket/table/data/ts={path_value}/00000-0.parquet", schema) == Record(expected)
+        # The path that PyIceberg writes reads back as the same value
+        path = spec.partition_to_path(Record(expected), schema)
+        assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record(expected)
+        for null_value in ("", "__HIVE_DEFAULT_PARTITION__"):
+            assert spec._partition_from_path(f"s3://bucket/table/data/ts={null_value}/00000-0.parquet", schema) == Record(None)
 
 
 def test_partition_from_path_bucket_transform_unsupported() -> None:

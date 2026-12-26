@@ -24,7 +24,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Generator
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -63,6 +63,7 @@ from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransfor
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
     BooleanType,
+    DateType,
     DoubleType,
     FloatType,
     IntegerType,
@@ -2458,6 +2459,32 @@ def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
         tbl.add_files([write_file(tbl, "a_and_null", [5, 6], ["a", None])])
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
+
+
+def test_add_files_infers_date_partition_from_path(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "country", StringType(), required=False),
+        NestedField(3, "dt", DateType(), required=False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="country"),
+        PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="dt"),
+    )
+    identifier = f"default.add_files_date_path_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    # The file leaves out the partition columns, so their values can only come from the path
+    file_path = f"{tbl.location()}/data/country=US/dt=2024-03-07/data.parquet"
+    with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+        pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int32())}), fos)
+    tbl.add_files([file_path])
+
+    assert tbl.inspect.files()["partition"].to_pylist() == [{"country": "US", "dt": date(2024, 3, 7)}]
+    assert tbl.scan(row_filter="country = 'US' and dt = '2024-03-07'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
