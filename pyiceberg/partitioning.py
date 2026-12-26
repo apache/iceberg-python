@@ -65,6 +65,8 @@ from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, datetime_
 INITIAL_PARTITION_SPEC_ID = 0
 PARTITION_FIELD_ID_START: int = 1000
 
+_DATE_TIME_TYPES = (DateType, TimeType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType)
+
 
 def _url_encode(value: str) -> str:
     # Unlike quote_plus, java.net.URLEncoder leaves "*" as is and escapes "~"
@@ -241,7 +243,8 @@ class PartitionSpec(IcebergBaseModel):
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
         to another inference strategy.
         """
-        from pyiceberg.conversions import partition_to_py
+        from pyiceberg.conversions import HIVE_NULL, partition_to_py
+        from pyiceberg.expressions.literals import literal
 
         if self.is_unpartitioned():
             return None
@@ -277,15 +280,17 @@ class PartitionSpec(IcebergBaseModel):
                 return None
 
             value_str = unquote(raw_value)
+            value: Any
             try:
-                # An empty string is a real value for a string field, distinct from null
-                value = (
-                    partition_to_py(field_type.field_type, value_str)
-                    if value_str or isinstance(field_type.field_type, StringType)
-                    else None
-                )
+                if value_str == HIVE_NULL or (not value_str and not isinstance(field_type.field_type, StringType)):
+                    # An empty string is a real value for a string field, distinct from null
+                    value = None
+                elif isinstance(field_type.field_type, _DATE_TIME_TYPES):
+                    # Paths hold ISO-8601 strings, as written by partition_to_path
+                    value = literal(value_str).to(field_type.field_type).value
+                else:
+                    value = partition_to_py(field_type.field_type, value_str)
             except (ValueError, ArithmeticError):
-                # e.g. calendar strings for date/time types are not supported yet
                 return None
             values.append(value)
 
