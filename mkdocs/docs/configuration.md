@@ -138,6 +138,24 @@ These properties control conflict detection behavior during concurrent writes.
 | `write.delete.isolation-level`   | `{serializable,snapshot}`        | serializable | Isolation level for delete operations. Under `serializable`, concurrent appends to affected partitions cause `ValidationException`. Under `snapshot`, only conflicting deletes are rejected. |
 | `write.update.isolation-level`   | `{serializable,snapshot}`        | serializable | Isolation level for overwrite operations. Same semantics as `write.delete.isolation-level`.      |
 
+### Scan options
+
+Pass option values as strings in `table.scan()`.
+
+| Key                            | Options          | Default | Description                                                                 |
+| ------------------------------ | ---------------- | ------- | --------------------------------------------------------------------------- |
+| `read.residual-cache.max-size` | Positive integer | 128     | Maximum number of residual filters cached during client-side scan planning. |
+
+A residual filter is the part of the row filter that still needs to be evaluated against rows in a file after checking its partition.
+The following scan allows up to `256` cached entries.
+
+```python
+scan = table.scan(
+    row_filter="region = 'us-east-1' and amount > 100",
+    options={"read.residual-cache.max-size": "256"},
+)
+```
+
 ## FileIO
 
 Iceberg works with the concept of a FileIO which is a pluggable module for reading, writing, and deleting files. By default, PyIceberg will try to initialize the FileIO that's suitable for the scheme (`s3://`, `gs://`, etc.) and will use the first one that's installed.
