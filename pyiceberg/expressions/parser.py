@@ -122,9 +122,7 @@ decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))
 literal_set = Group(
-    (DelimitedList(string) | DelimitedList(decimal) | DelimitedList(integer) | DelimitedList(boolean)).set_name(
-        "a non-empty list of literals"
-    )
+    (DelimitedList(string) | DelimitedList(decimal | integer) | DelimitedList(boolean)).set_name("a non-empty list of literals")
 )
 
 
@@ -226,7 +224,10 @@ in_check = column + (not_in_op | IN)("op") + Suppress("(") + literal_set + Suppr
 
 @in_check.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
-    return NotIn(result.column, result[2]) if result[1].upper() == "NOT_IN" else In(result.column, result[2])
+    # Place decimals ahead of integers so SetPredicate deduplication keeps the decimal's
+    # scale and type checks regardless of whether an equal integer appeared first.
+    literals = sorted(result[2], key=lambda lit: not isinstance(lit, DecimalLiteral))
+    return NotIn(result.column, literals) if result[1].upper() == "NOT_IN" else In(result.column, literals)
 
 
 not_like_op = (NOT + LIKE).set_parse_action(lambda: "NOT_LIKE")

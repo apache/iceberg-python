@@ -25,6 +25,8 @@ from pyiceberg.expressions import (
     AlwaysTrue,
     And,
     BooleanExpression,
+    BoundIn,
+    BoundNotIn,
     EqualTo,
     GreaterThan,
     GreaterThanOrEqual,
@@ -43,7 +45,10 @@ from pyiceberg.expressions import (
     Reference,
     StartsWith,
 )
-from pyiceberg.expressions.literals import DecimalLiteral, LongLiteral, literal
+from pyiceberg.expressions.literals import DecimalLiteral, DoubleLiteral, FloatLiteral, LongLiteral, literal
+from pyiceberg.expressions.visitors import bind
+from pyiceberg.schema import Schema
+from pyiceberg.types import DecimalType, DoubleType, FloatType, LongType, NestedField
 
 
 def test_always_true() -> None:
@@ -141,21 +146,73 @@ def test_missing_literal_error(expression: str, message: str) -> None:
 def test_in() -> None:
     assert In("foo", {5, 6, 7}) == parser.parse("foo in (5, 6, 7)")
     assert In("foo", {"a", "b", "c"}) == parser.parse("foo IN ('a', 'b', 'c')")
+    assert In("foo", [LongLiteral(1), DecimalLiteral(Decimal("2.5"))]) == parser.parse("foo in (1, 2.5)")
+    assert In("foo", [DecimalLiteral(Decimal("2.5")), LongLiteral(1), LongLiteral(-3)]) == parser.parse("foo IN (2.5, 1, -3)")
 
 
 def test_in_different_types() -> None:
     with pytest.raises(ParseException):
         parser.parse("foo in (5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo in (2.5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo in (5, true)")
 
 
 def test_not_in() -> None:
     assert NotIn("foo", {5, 6, 7}) == parser.parse("foo not in (5, 6, 7)")
     assert NotIn("foo", {"a", "b", "c"}) == parser.parse("foo NOT IN ('a', 'b', 'c')")
+    assert NotIn("foo", [LongLiteral(1), DecimalLiteral(Decimal("2.5"))]) == parser.parse("foo not in (1, 2.5)")
+    assert NotIn("foo", [DecimalLiteral(Decimal("2.5")), LongLiteral(1)]) == parser.parse("foo NOT IN (2.5, 1)")
 
 
 def test_not_in_different_types() -> None:
     with pytest.raises(ParseException):
         parser.parse("foo not in (5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo not in (2.5, 'a')")
+    with pytest.raises(ParseException):
+        parser.parse("foo not in (5, false)")
+
+
+def test_bind_mixed_numeric_in_and_not_in() -> None:
+    schema = Schema(
+        NestedField(1, "d", DoubleType()),
+        NestedField(2, "f", FloatType()),
+        NestedField(3, "dec", DecimalType(10, 2)),
+        NestedField(4, "i", LongType()),
+    )
+
+    for op in ("in", "not in"):
+        bound_d = bind(schema, parser.parse(f"d {op} (1, 2.5)"), case_sensitive=True)
+        assert isinstance(bound_d, (BoundIn, BoundNotIn))
+        assert bound_d == bind(schema, parser.parse(f"d {op} (2.5, 1)"), case_sensitive=True)
+        assert bound_d.literals == {DoubleLiteral(1.0), DoubleLiteral(2.5)}
+
+        bound_f = bind(schema, parser.parse(f"f {op} (1, 2.5)"), case_sensitive=True)
+        assert isinstance(bound_f, (BoundIn, BoundNotIn))
+        assert bound_f == bind(schema, parser.parse(f"f {op} (2.5, 1)"), case_sensitive=True)
+        assert bound_f.literals == {FloatLiteral(1.0), FloatLiteral(2.5)}
+
+        bound_dec = bind(schema, parser.parse(f"dec {op} (1, 2.50)"), case_sensitive=True)
+        assert isinstance(bound_dec, (BoundIn, BoundNotIn))
+        assert bound_dec == bind(schema, parser.parse(f"dec {op} (2.50, 1)"), case_sensitive=True)
+        assert bound_dec.literals == {DecimalLiteral(Decimal("1.00")), DecimalLiteral(Decimal("2.50"))}
+
+        with pytest.raises(ValueError, match=r"Could not convert 2\.5 into a decimal"):
+            bind(schema, parser.parse(f"dec {op} (1, 2.5)"), case_sensitive=True)
+
+        # Equivalent integer and decimal literals must behave identically regardless of order.
+        for expr in (f"dec {op} (1, 1.0)", f"dec {op} (1.0, 1)"):
+            with pytest.raises(ValueError, match=r"Could not convert 1\.0 into a decimal"):
+                bind(schema, parser.parse(expr), case_sensitive=True)
+
+        assert bind(schema, parser.parse(f"dec {op} (1, 1.00)"), case_sensitive=True) == bind(
+            schema, parser.parse(f"dec {op} (1.00, 1)"), case_sensitive=True
+        )
+        assert bind(schema, parser.parse(f"i {op} (1, 1.0)"), case_sensitive=True) == bind(
+            schema, parser.parse(f"i {op} (1.0, 1)"), case_sensitive=True
+        )
 
 
 def test_simple_and() -> None:
