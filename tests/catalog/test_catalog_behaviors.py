@@ -312,6 +312,22 @@ def test_update_sort_order_default_null_order(
     catalog.drop_table(test_table_identifier)
 
 
+def test_reset_sort_order_to_unsorted_on_initially_sorted_table(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    initial_sort_order = SortOrder(SortField(source_id=1, transform=IdentityTransform()))
+    table = catalog.create_table(test_table_identifier, table_schema_simple, sort_order=initial_sort_order)
+    assert table.metadata.default_sort_order_id == 1
+
+    table.update_sort_order().commit()
+
+    loaded = catalog.load_table(test_table_identifier)
+    assert loaded.metadata.default_sort_order_id == 0
+    assert loaded.sort_order().is_unsorted
+    catalog.drop_table(test_table_identifier)
+
+
 def test_create_table_with_default_warehouse_location(
     warehouse: Path, catalog_with_warehouse: Catalog, table_schema_nested: Schema, test_table_identifier: Identifier
 ) -> None:
