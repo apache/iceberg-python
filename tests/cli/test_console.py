@@ -79,6 +79,26 @@ def test_version_does_not_load_catalog(mocker: MockFixture) -> None:
     mock_load_catalog.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["list", "--help"],
+        ["files", "--help"],
+        ["properties", "--help"],
+        ["properties", "get", "table", "--help"],
+    ],
+)
+def test_help_does_not_load_catalog(mocker: MockFixture, args: list[str]) -> None:
+    mock_load_catalog = mocker.patch("pyiceberg.cli.console.load_catalog", side_effect=Exception("should not be called"))
+
+    runner = CliRunner()
+    result = runner.invoke(run, args)
+
+    assert result.exit_code == 0
+    assert result.output.startswith("Usage: ")
+    mock_load_catalog.assert_not_called()
+
+
 def test_version_flag() -> None:
     runner = CliRunner()
     result = runner.invoke(run, ["--version"])
@@ -334,6 +354,40 @@ def test_schema_field_with_rich_markup_is_rendered_literally(catalog: InMemoryCa
 
     assert result.exit_code == 0
     assert result.output.count(markup) == 2
+
+
+def test_long_values_are_not_truncated(catalog: InMemoryCatalog) -> None:
+    long_name = "a" * 100 + "_end"
+    identifier = f"default.{long_name}"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": long_name})
+    table = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, long_name, LongType(), required=False, doc=long_name)),
+        properties={"key": long_name},
+    )
+
+    runner = CliRunner()
+    env = {"COLUMNS": "80"}
+
+    result = runner.invoke(run, ["list", "default"], env=env)
+    assert result.exit_code == 0
+    assert result.output == f"{identifier}\n"
+
+    for args in (
+        ["schema", identifier],
+        ["describe", identifier],
+        ["properties", "get", "table", identifier],
+        ["properties", "get", "namespace", "default"],
+    ):
+        result = runner.invoke(run, args, env=env)
+        assert result.exit_code == 0
+        assert "…" not in result.output, args
+
+    # A folded value is still complete
+    result = runner.invoke(run, ["properties", "get", "table", identifier], env=env)
+    assert "".join(result.output.split()) == f"key{long_name}"
+    result = runner.invoke(run, ["describe", identifier], env=env)
+    assert table.metadata_location in "".join(result.output.split())
 
 
 def test_spec(catalog: InMemoryCatalog) -> None:

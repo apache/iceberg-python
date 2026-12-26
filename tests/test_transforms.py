@@ -18,7 +18,7 @@
 # pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, getcontext
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -75,7 +75,7 @@ from pyiceberg.expressions.literals import (
     TimestampNanoLiteral,
     literal,
 )
-from pyiceberg.partitioning import _to_partition_representation
+from pyiceberg.partitioning import PartitionField, PartitionSpec, _to_partition_representation
 from pyiceberg.schema import Accessor
 from pyiceberg.transforms import (
     BucketTransform,
@@ -418,6 +418,8 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (TimeType(), 36775038194, "10:12:55.038194"),
         (TimestamptzType(), 1512151975038194, "2017-12-01T18:12:55.038194+00:00"),
         (TimestampType(), 1512151975038194, "2017-12-01T18:12:55.038194"),
+        (TimestampType(), 1512151975500000, "2017-12-01T18:12:55.5"),
+        (TimestamptzType(), 1512151975500000, "2017-12-01T18:12:55.5+00:00"),
         (TimestampNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789"),
         (TimestamptzNanoType(), 1512151975038194789, "2017-12-01T18:12:55.038194789+00:00"),
         (TimestampNanoType(), -1, "1969-12-31T23:59:59.999999999"),
@@ -425,11 +427,42 @@ def test_satisfies_order_of_method(transform: TimeTransform[Any], other_transfor
         (StringType(), "a/b/c=d", "a/b/c=d"),
         (DecimalType(9, 2), Decimal("-1.50"), "-1.50"),
         (FixedType(100), b"foo", "Zm9v"),
+        (FloatType(), 0.1, "0.1"),
+        (FloatType(), 0.10000000149011612, "0.1"),
+        (FloatType(), 1.100000023841858, "1.1"),
+        (FloatType(), 1.0e7, "1.0E7"),
+        (FloatType(), 1.0e6, "1000000.0"),
+        (FloatType(), 1.0e-4, "1.0E-4"),
+        (FloatType(), 1.401298464324817e-45, "1.4E-45"),
+        (FloatType(), 1.0e39, "Infinity"),
+        (FloatType(), -1.0e39, "-Infinity"),
+        (DoubleType(), 1.0e7, "1.0E7"),
+        (DoubleType(), 1.0e-3, "0.001"),
+        (DoubleType(), 1.0e-4, "1.0E-4"),
+        (DoubleType(), 1.0e16, "1.0E16"),
+        (DoubleType(), 1.0e23, "1.0E23"),
+        (DoubleType(), 5e-324, "4.9E-324"),
+        (DoubleType(), float("nan"), "NaN"),
+        (DoubleType(), float("inf"), "Infinity"),
+        (FloatType(), float("-inf"), "-Infinity"),
+        (FloatType(), -0.0, "-0.0"),
+        (DoubleType(), -0.0, "-0.0"),
     ],
 )
 def test_identity_human_string(type_var: PrimitiveType, value: Any, expected: str) -> None:
     identity = IdentityTransform()  # type: ignore
     assert identity.to_human_string(type_var, value) == expected
+
+
+def test_double_human_string_ignores_decimal_context() -> None:
+    identity = IdentityTransform()  # type: ignore
+    decimal_context = getcontext()
+    original_precision = decimal_context.prec
+    try:
+        decimal_context.prec = 10
+        assert identity.to_human_string(DoubleType(), 2.0**-24) == "5.960464477539063E-8"
+    finally:
+        decimal_context.prec = original_precision
 
 
 @pytest.mark.parametrize(
@@ -591,6 +624,22 @@ def test_bucket_transform_deserialize() -> None:
     assert transform == BucketTransform(num_buckets=22)
 
 
+def test_bucket_transform_rejects_non_positive_counts() -> None:
+    for count in (0, -1):
+        with pytest.raises(ValueError, match="Invalid number of buckets"):
+            BucketTransform(num_buckets=count)
+    with pytest.raises(ValueError, match="Invalid number of buckets"):
+        parse_transform("bucket[0]")
+
+
+def test_truncate_transform_rejects_non_positive_widths() -> None:
+    for width in (0, -1):
+        with pytest.raises(ValueError, match="Invalid truncate width"):
+            TruncateTransform(width=width)
+    with pytest.raises(ValueError, match="Invalid truncate width"):
+        parse_transform("truncate[0]")
+
+
 def test_bucket_transform_str() -> None:
     assert str(BucketTransform(num_buckets=22)) == "bucket[22]"
 
@@ -607,13 +656,30 @@ def test_unknown_transform_deserialize() -> None:
     transform = FauxModel.model_validate_json('"unknown"').root
     assert transform == UnknownTransform("unknown")
 
+    for value in ["bucket[16]foo", "truncate[16]foo", "bucketfoo"]:
+        assert FauxModel.model_validate_json(f'"{value}"').root == UnknownTransform(value)
+
 
 def test_unknown_transform_str() -> None:
     assert str(UnknownTransform("unknown")) == "unknown"
+    # The original name is kept, so that it is written back unchanged
+    assert str(UnknownTransform("zorder[3]")) == "zorder[3]"
 
 
 def test_unknown_transform_repr() -> None:
     assert repr(UnknownTransform("unknown")) == "UnknownTransform(transform='unknown')"
+
+
+def test_unknown_transform_equality() -> None:
+    # Like Java, unknown transforms are equal only if their original names are
+    assert UnknownTransform("zorder[3]") == UnknownTransform("zorder[3]")
+    assert hash(UnknownTransform("zorder[3]")) == hash(UnknownTransform("zorder[3]"))
+    assert UnknownTransform("zorder[3]") != UnknownTransform("other")
+    assert hash(UnknownTransform("zorder[3]")) != hash(UnknownTransform("other"))
+    assert UnknownTransform("zorder[3]") != IdentityTransform()
+    assert PartitionSpec(PartitionField(1, 1000, UnknownTransform("zorder[3]"), "p")) != PartitionSpec(
+        PartitionField(1, 1000, UnknownTransform("other"), "p")
+    )
 
 
 def test_void_transform_serialize() -> None:
@@ -1772,7 +1838,6 @@ def test_ymd_pyarrow_transforms(
             pa.chunked_array([pa.array([6, 2], type=pa.int32()), pa.array([5, 0], type=pa.int32())]),
             10,
         ),
-        (IntegerType(), pa.array([1, 2]), pa.array([6, 2], type=pa.int32()), 10),
     ],
 )
 def test_bucket_pyarrow_transforms(

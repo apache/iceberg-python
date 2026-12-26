@@ -97,8 +97,7 @@ def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) 
         start_work_event.wait()
 
         # Call twice to ensure caching within the same thread
-        for _ in range(2):
-            fs_instances.append(fsspec_fileio.get_fs("file"))
+        fs_instances.extend(fsspec_fileio.get_fs("file") for _ in range(2))
 
     threads = [threading.Thread(target=get_fs, args=[start_work_event]) for start_work_event in start_work_events]
 
@@ -226,15 +225,15 @@ def test_fsspec_read_specified_bytes_for_file(fsspec_fileio: FsspecFileIO) -> No
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio.delete(input_file)
 
@@ -415,6 +414,21 @@ def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
         assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
         assert config_kwargs["connect_timeout"] == 1.5
         assert config_kwargs["read_timeout"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("force_virtual_addressing", "addressing_style"),
+    [(None, "path"), ("true", "virtual"), ("false", "path")],
+)
+def test_fsspec_s3_path_style_access(force_virtual_addressing: str | None, addressing_style: str) -> None:
+    session_properties: Properties = {"s3.path-style-access": "true", "s3.region": "us-east-1"}
+    if force_virtual_addressing is not None:
+        session_properties["s3.force-virtual-addressing"] = force_virtual_addressing
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        assert mock_s3fs.call_args.kwargs["config_kwargs"]["s3"] == {"addressing_style": addressing_style}
 
 
 @pytest.mark.parametrize(
@@ -663,15 +677,15 @@ def test_fsspec_read_specified_bytes_for_file_adls(adls_fsspec_fileio: FsspecFil
     f = input_file.open()
 
     f.seek(0)
-    assert b"f" == f.read(1)
+    assert f.read(1) == b"f"
     f.seek(0)
-    assert b"fo" == f.read(2)
+    assert f.read(2) == b"fo"
     f.seek(1)
-    assert b"o" == f.read(1)
+    assert f.read(1) == b"o"
     f.seek(1)
-    assert b"oo" == f.read(2)
+    assert f.read(2) == b"oo"
     f.seek(0)
-    assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+    assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     adls_fsspec_fileio.delete(input_file)
 
@@ -847,6 +861,68 @@ def test_adls_account_name_extracted_from_uri_hostname() -> None:
         )
 
 
+def test_fsspec_adls_accepts_java_connection_string_endpoint() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_name"] == "connectionaccount"
+        assert client_kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+        assert client_kwargs["connection_string"] is None
+
+
+def test_fsspec_adls_connection_string_endpoint_without_scheme() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": "connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        assert mock_adlfs.call_args.kwargs["account_host"] == "connectionaccount.dfs.core.windows.net"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://connectionaccount.dfs.core.windows.net",
+        "https://connectionaccount.dfs.core.windows.net/devstoreaccount1",
+    ],
+)
+def test_fsspec_adls_connection_string_endpoint_rejects_unsupported_endpoints(endpoint: str) -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount.dfs.core.windows.net": endpoint,
+    }
+
+    with pytest.raises(ValueError, match="only supports https endpoints without a path"):
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+
+def test_fsspec_adls_connection_string_must_match_the_host() -> None:
+    session_properties: Properties = {
+        "adls.connection-string.connectionaccount": "https://connectionaccount.dfs.core.windows.net",
+    }
+
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=session_properties).new_input(
+            location="abfss://container@connectionaccount.dfs.core.windows.net/file.parquet"
+        )
+
+        client_kwargs = mock_adlfs.call_args.kwargs
+        assert client_kwargs["account_host"] is None
+        assert client_kwargs["connection_string"] is None
+
+
 def test_adls_account_name_resolved_per_location() -> None:
     """Two locations in different accounts must each get a filesystem for their own account."""
     session_properties: Properties = {"adls.tenant-id": "test-tenant-id"}
@@ -958,6 +1034,28 @@ def test_fsspec_gcs_token_without_expiry() -> None:
     assert mock_gcsfs.call_args.kwargs["token"] == "token"
 
 
+@pytest.mark.parametrize(
+    ("properties", "expected_requester_pays"),
+    [
+        ({}, False),
+        ({"gcs.requester-pays": "true"}, True),
+        ({"gcs.requester-pays": "false"}, False),
+        ({"gcs.user-project": "my-billing-project"}, "my-billing-project"),
+        ({"gcs.user-project": ""}, False),
+        ({"gcs.requester-pays": ""}, False),
+        ({"gcs.requester-pays": "", "gcs.user-project": "my-billing-project"}, "my-billing-project"),
+        ({"gcs.requester-pays": "false", "gcs.user-project": "my-billing-project"}, False),
+        ({"gcs.requester-pays": "true", "gcs.user-project": "my-billing-project"}, True),
+    ],
+)
+def test_fsspec_gcs_user_project_property(properties: Properties, expected_requester_pays: bool | str) -> None:
+    """Test that gcs.user-project falls back to gcsfs requester_pays with native-key precedence."""
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    assert mock_gcsfs.call_args.kwargs["requester_pays"] == expected_requester_pays
+
+
 @pytest.mark.gcs
 def test_fsspec_new_input_file_gcs(fsspec_fileio_gcs: FsspecFileIO) -> None:
     """Test creating a new input file from a fsspec file-io"""
@@ -1045,15 +1143,15 @@ def test_fsspec_read_specified_bytes_for_file_gcs(fsspec_fileio_gcs: FsspecFileI
     input_file = fsspec_fileio_gcs.new_input(location=location)
     with input_file.open() as f:
         f.seek(0)
-        assert b"f" == f.read(1)
+        assert f.read(1) == b"f"
         f.seek(0)
-        assert b"fo" == f.read(2)
+        assert f.read(2) == b"fo"
         f.seek(1)
-        assert b"o" == f.read(1)
+        assert f.read(1) == b"o"
         f.seek(1)
-        assert b"oo" == f.read(2)
+        assert f.read(2) == b"oo"
         f.seek(0)
-        assert b"foo" == f.read(999)  # test reading amount larger than entire content length
+        assert f.read(999) == b"foo"  # test reading amount larger than entire content length
 
     fsspec_fileio_gcs.delete(input_file)
 

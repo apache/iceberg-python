@@ -98,7 +98,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
-from pyiceberg.utils.properties import get_first_property_value, property_as_bool
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -251,6 +251,7 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
                 },
             },
         )
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
@@ -296,6 +297,13 @@ def _construct_table_input(
 
     if (description := _description_from_properties(properties)) is not None:
         table_input["Description"] = description
+    elif (
+        glue_table is not None
+        and "Description" in glue_table
+        and not (prev_metadata_properties and _description_from_properties(prev_metadata_properties) is not None)
+    ):
+        # Keep a description set outside PyIceberg unless the previous table properties removed it.
+        table_input["Description"] = glue_table["Description"]
 
     return table_input
 
@@ -309,9 +317,10 @@ def _description_from_properties(properties: Properties) -> str | None:
 def _normalize_description_keys(updates: Properties, removals: set[str] | None) -> tuple[Properties, set[str]]:
     # "Description" is the legacy key for the Glue description, map it to "comment"
     updates = dict(updates)
-    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None:
-        if updates.setdefault(GLUE_DESCRIPTION, legacy) != legacy:
-            raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
+    if (legacy := updates.pop(GLUE_DESCRIPTION_LEGACY, None)) is not None and updates.setdefault(
+        GLUE_DESCRIPTION, legacy
+    ) != legacy:
+        raise ValueError(f"Cannot set both {GLUE_DESCRIPTION} and {GLUE_DESCRIPTION_LEGACY} to different values")
     removals = {GLUE_DESCRIPTION if key == GLUE_DESCRIPTION_LEGACY else key for key in removals or set()}
     return updates, removals
 
@@ -349,7 +358,7 @@ def _construct_database_input(database_name: str, properties: Properties) -> "Da
     for k, v in properties.items():
         if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY):
             continue
-        elif k == LOCATION:
+        if k == LOCATION:
             database_input["LocationUri"] = v
         else:
             parameters[k] = v
@@ -385,6 +394,9 @@ class GlueCatalog(MetastoreCatalog):
             name: Name to identify the catalog.
             client: An optional boto3 glue client.
             properties: Properties for glue client construction and configuration.
+
+        Raises:
+            ValueError: If no client is given and glue.max-retries is a non-empty string that is not an integer.
         """
         super().__init__(name, **properties)
 
@@ -416,7 +428,7 @@ class GlueCatalog(MetastoreCatalog):
                 endpoint_url=properties.get(GLUE_CATALOG_ENDPOINT),
                 config=Config(
                     retries={
-                        "max_attempts": properties.get(GLUE_MAX_RETRIES, MAX_RETRIES),
+                        "max_attempts": property_as_int(properties, GLUE_MAX_RETRIES, MAX_RETRIES),
                         "mode": retry_mode_prop_value if retry_mode_prop_value in EXISTING_RETRY_MODES else STANDARD_RETRY_MODE,
                     }
                 ),
@@ -591,7 +603,9 @@ class GlueCatalog(MetastoreCatalog):
                 self.glue.delete_table(DatabaseName=database_name, Name=table_name)
             except Exception:
                 logger.warning(
-                    f"Failed to clean up S3 Tables table {database_name}.{table_name}",
+                    "Failed to clean up S3 Tables table %s.%s",
+                    database_name,
+                    table_name,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
                 )
             raise
@@ -689,10 +703,11 @@ class GlueCatalog(MetastoreCatalog):
             raise NotImplementedError("`overwrite` isn't supported")
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
-        properties = EMPTY_DICT
         io = self._load_file_io(location=metadata_location)
         file = io.new_input(metadata_location)
         metadata = FromInputFile.table_metadata(file)
+        # only the description, Glue limits the length of parameter keys and values
+        properties = {k: v for k, v in metadata.properties.items() if k in (GLUE_DESCRIPTION, GLUE_DESCRIPTION_LEGACY)}
         table_input = _construct_table_input(table_name, metadata_location, properties, metadata)
         self._create_glue_table(database_name=database_name, table_name=table_name, table_input=table_input)
         return self.load_table(identifier=identifier)
@@ -917,10 +932,7 @@ class GlueCatalog(MetastoreCatalog):
             first_table = table_list[0]
             if self.__is_iceberg_table(first_table):
                 raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains Iceberg tables")
-            else:
-                raise NamespaceNotEmptyError(
-                    f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables"
-                )
+            raise NamespaceNotEmptyError(f"Cannot drop namespace {database_name} because it still contains non-Iceberg tables")
         self.glue.delete_database(Name=database_name)
 
     @override

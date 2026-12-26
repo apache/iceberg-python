@@ -32,13 +32,16 @@ from pyiceberg.catalog.sql import (
     SqlCatalogBaseTable,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     NamespaceAlreadyExistsError,
+    NoSuchNamespaceError,
     NoSuchPropertyException,
     NoSuchTableError,
 )
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL
 from pyiceberg.schema import Schema
 from pyiceberg.types import NestedField, StringType, strtobool
+from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
 CATALOG_TABLES = [c.__tablename__ for c in SqlCatalogBaseTable.__subclasses__()]
 
@@ -415,6 +418,17 @@ def _insert_view_row(catalog: SqlCatalog, namespace: str, table_name: str) -> No
         conn.commit()
 
 
+def test_view_exists_detects_view_rows(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        catalog.create_table("ns.a_table", table_schema_simple)
+        _insert_view_row(catalog, "ns", "a_view")
+
+        assert catalog.view_exists("ns.a_view")
+        assert not catalog.view_exists("ns.a_table")
+        assert not catalog.view_exists("ns.missing")
+
+
 def test_load_table_ignores_view_rows(warehouse: Path) -> None:
     with SqlCatalog(name="test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         catalog.create_namespace("ns")
@@ -641,6 +655,84 @@ def test_create_and_load_table_on_v0_schema(v0_catalog: SqlCatalog) -> None:
     assert "iceberg_type" not in get_columns(v0_catalog.engine)
 
 
+def test_views_on_v0_schema(v0_catalog: SqlCatalog, table_schema_simple: Schema) -> None:
+    v0_catalog.create_namespace("ns")
+    view_version = ViewVersion(
+        schema_id=0,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+        default_namespace=("ns",),
+    )
+
+    calls: list[Callable[[], object]] = [
+        lambda: v0_catalog.create_view("ns.view", table_schema_simple, view_version),
+        lambda: v0_catalog.load_view("ns.view"),
+        lambda: v0_catalog.view_exists("ns.view"),
+        lambda: v0_catalog.list_views("ns"),
+        lambda: v0_catalog.drop_view("ns.view"),
+        lambda: v0_catalog.rename_view("ns.view", "ns.other"),
+        lambda: v0_catalog.register_view("ns.view", "s3://fake/metadata.json"),
+    ]
+    for call in calls:
+        with pytest.raises(NotImplementedError, match="schema_version='v1'"):
+            call()
+
+    v0_catalog.drop_namespace("ns")
+
+
+def test_create_view_writes_view_row(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        view = catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        # Same row layout as Java's JdbcViewOperations
+        with catalog.engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT metadata_location, previous_metadata_location, iceberg_type FROM iceberg_tables")
+            ).one()
+        assert tuple(row) == (view.metadata_location, None, "VIEW")
+
+
+def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
+    view_version = ViewVersion(
+        schema_id=0,
+        representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+        default_namespace=("missing",),
+    )
+
+    # Same default as Java's JdbcCatalog
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        table = catalog.create_table("missing_create.my_table", table_schema_simple)
+        assert table.metadata_location is not None
+        catalog.register_table("missing_register.my_table", table.metadata_location)
+        catalog.create_table_transaction("missing_txn.my_table", table_schema_simple).commit_transaction()
+        for namespace in ["missing_create", "missing_register", "missing_txn"]:
+            assert catalog.list_tables(namespace) == [(namespace, "my_table")]
+
+        view = catalog.create_view("missing_create.my_view", table_schema_simple, view_version)
+        assert view.metadata_location is not None
+        catalog.register_view("missing_register.my_view", view.metadata_location)
+        for namespace in ["missing_create", "missing_register"]:
+            assert catalog.list_views(namespace) == [(namespace, "my_view")]
+
+    for key in ["strict_mode", "jdbc.strict-mode"]:
+        with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", **{key: "true"}) as catalog:
+            calls: list[Callable[[], object]] = [
+                lambda: catalog.create_table("missing.my_table", table_schema_simple),
+                lambda: catalog.register_table("missing.my_table", "file:///fake/metadata.json"),
+                lambda: catalog.create_table_transaction("missing.my_table", table_schema_simple).commit_transaction(),
+                lambda: catalog.create_view("missing.my_view", table_schema_simple, view_version),
+                lambda: catalog.register_view("missing.my_view", "file:///fake/metadata.json"),
+            ]
+            for call in calls:
+                with pytest.raises(NoSuchNamespaceError):
+                    call()
+
+
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
     with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         catalog.create_namespace("ns", {"comment": "this is a test description"})
@@ -685,6 +777,66 @@ def test_create_namespace_concurrent_integrity_error(warehouse: Path) -> None:
 
         with pytest.raises(NamespaceAlreadyExistsError):
             catalog_1.create_namespace("concurrent_ns")
+    finally:
+        catalog_1.close()
+        catalog_2.close()
+
+
+def test_unregister_table(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("ns")
+        table = catalog.create_table("ns.my_table", table_schema_simple)
+        view_version = ViewVersion(
+            schema_id=0,
+            representations=[ViewRepresentation(SQLViewRepresentation(sql="SELECT 1", dialect="spark"))],
+            default_namespace=("ns",),
+        )
+        catalog.create_view("ns.my_view", table_schema_simple, view_version)
+
+        metadata_location, metadata = catalog.unregister_table("ns.my_table")
+        assert metadata_location == table.metadata_location
+        assert metadata == table.metadata
+        assert not catalog.table_exists("ns.my_table")
+        assert Path(metadata_location.removeprefix("file://")).exists()
+
+        assert catalog.register_table("ns.my_table", metadata_location).metadata == table.metadata
+
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.missing")
+        with pytest.raises(NoSuchTableError):
+            catalog.unregister_table("ns.my_view")
+        assert catalog.view_exists("ns.my_view")
+
+
+def test_unregister_table_concurrent_commit(warehouse: Path, table_schema_simple: Schema) -> None:
+    uri = f"sqlite:///{warehouse.as_posix()}/test-concurrent-unregister-table"
+    warehouse_uri = f"file://{warehouse}"
+    catalog_1 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    catalog_2 = SqlCatalog("test", uri=uri, warehouse=warehouse_uri)
+    try:
+        catalog_1.create_namespace("ns")
+        catalog_1.create_table("ns.my_table", table_schema_simple)
+        injected = False
+
+        @event.listens_for(catalog_1.engine, "before_cursor_execute")
+        def inject_concurrent_commit(
+            _conn: object,
+            _cursor: object,
+            statement: str,
+            _parameters: object,
+            _context: object,
+            _executemany: bool,
+        ) -> None:
+            nonlocal injected
+            if not injected and statement.startswith("DELETE FROM iceberg_tables"):
+                injected = True
+                with catalog_2.load_table("ns.my_table").transaction() as tx:
+                    tx.set_properties(key="value")
+
+        with pytest.raises(CommitFailedException, match="metadata location has changed"):
+            catalog_1.unregister_table("ns.my_table")
+        assert injected
+        assert catalog_1.load_table("ns.my_table").properties["key"] == "value"
     finally:
         catalog_1.close()
         catalog_2.close()

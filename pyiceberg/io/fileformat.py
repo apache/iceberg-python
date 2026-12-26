@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from types import TracebackType
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
     from pyiceberg.encryption.key_metadata import StandardKeyMetadata
     from pyiceberg.io.pyarrow import StatsAggregator
+    from pyiceberg.table.sorting import SortOrder
 
 
 @dataclass(frozen=True)
@@ -173,10 +175,8 @@ class FileFormatWriter(ABC):
     def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager, closing the writer and caching statistics."""
         if exc_type is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.close()
-            except Exception:
-                pass
             return
         self._result = self.close()
 
@@ -198,6 +198,8 @@ class FileFormatModel(Protocol):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> FileFormatWriter:
         """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
         ...
