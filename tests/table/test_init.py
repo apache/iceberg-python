@@ -4260,7 +4260,7 @@ def test_dynamic_partition_overwrite_all_void_partition_fields_raises(catalog: C
     with table.update_spec() as update:
         update.remove_field("category")
 
-    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table."):
+    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table"):
         table.dynamic_partition_overwrite(pa.table({"category": ["A"], "value": [1]}, schema=schema.as_arrow()))
 
 
@@ -4348,8 +4348,10 @@ def test_dynamic_partition_overwrite_after_remove_field_with_void_field_in_trans
         )
     )
 
-    table.update_spec().remove_field("q").commit()
-    table.transaction().upgrade_table_version(2).commit_transaction()
+    with table.update_spec() as update:
+        update.remove_field("q")
+    with table.transaction() as tx:
+        tx.upgrade_table_version(2)
 
     with table.transaction() as tx:
         tx.update_spec().remove_field("p").commit()
