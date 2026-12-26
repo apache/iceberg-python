@@ -3559,6 +3559,7 @@ class ParquetFormatWriter(FileFormatWriter):
         key_metadata: StandardKeyMetadata | None = None,
         sort_order: SortOrder | None = None,
         partition_spec: PartitionSpec | None = None,
+        stats_disabled_field_ids: set[int] | None = None,
     ) -> None:
         self._output_file = output_file
         self._file_schema = file_schema
@@ -3566,7 +3567,7 @@ class ParquetFormatWriter(FileFormatWriter):
         self._fos: OutputStream | None = None
         self._parquet_writer_kwargs = _get_parquet_writer_kwargs(properties)
         self._parquet_writer_kwargs["encryption_properties"] = _parquet_encryption_properties(key_metadata)
-        self._stats_disabled_field_ids = _parquet_stats_disabled_field_ids(file_schema, properties)
+        self._stats_disabled_field_ids = stats_disabled_field_ids or set()
         if self._stats_disabled_field_ids:
             self._parquet_writer_kwargs["write_statistics"] = _parquet_write_statistics(
                 file_schema, self._stats_disabled_field_ids
@@ -3632,8 +3633,11 @@ class ParquetFormatModel(FileFormatModel):
         key_metadata: StandardKeyMetadata | None = None,
         sort_order: SortOrder | None = None,
         partition_spec: PartitionSpec | None = None,
+        stats_disabled_field_ids: set[int] | None = None,
     ) -> ParquetFormatWriter:
-        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata, sort_order, partition_spec)
+        return ParquetFormatWriter(
+            output_file, file_schema, properties, key_metadata, sort_order, partition_spec, stats_disabled_field_ids
+        )
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         if include_field_ids:
@@ -3649,13 +3653,9 @@ def _metrics_properties_for_file_schema(properties: Properties, table_schema: Sc
     file_properties = dict(properties)
     for field_id in file_schema.field_ids:
         table_column_name = table_schema.find_column_name(field_id)
-        file_column_name = file_schema.find_column_name(field_id)
         if col_mode := properties.get(f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{table_column_name}"):
+            file_column_name = file_schema.find_column_name(field_id)
             file_properties[f"{TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX}.{file_column_name}"] = col_mode
-        stats_key = f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}.{table_column_name}"
-        if stats_key in properties and table_column_name != file_column_name:
-            file_properties.pop(stats_key, None)
-            file_properties[f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}.{file_column_name}"] = properties[stats_key]
     return file_properties
 
 
@@ -3670,6 +3670,8 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
     )
     format_model = FileFormatFactory.get(file_format)
     location_provider = load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+    # Resolved against the table schema, since the names in the file schema may be sanitized
+    stats_disabled_field_ids = _parquet_stats_disabled_field_ids(table_metadata.schema(), table_metadata.properties)
 
     def write_data_file(task: WriteTask) -> DataFile:
         table_schema = table_metadata.schema()
@@ -3706,6 +3708,7 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
             key_metadata=key_metadata,
             sort_order=table_metadata.sort_order(),
             partition_spec=table_metadata.spec(),
+            stats_disabled_field_ids=stats_disabled_field_ids,
         )
         with writer:
             writer.write(arrow_table)
@@ -3946,7 +3949,7 @@ ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
 
 
-def _parquet_stats_disabled_field_ids(file_schema: Schema, table_properties: Properties) -> set[int]:
+def _parquet_stats_disabled_field_ids(table_schema: Schema, table_properties: Properties) -> set[int]:
     """Resolve the write.parquet.stats-enabled.column.* properties to the field IDs of the leaf columns without statistics.
 
     As in Java, a property names a leaf column by its full Iceberg name (e.g. ``a.b``, ``tags.element``,
@@ -3956,8 +3959,8 @@ def _parquet_stats_disabled_field_ids(file_schema: Schema, table_properties: Pro
 
     prefix = f"{TableProperties.PARQUET_COLUMN_STATS_ENABLED_PREFIX}."
     # Only the canonical full name counts, not the short forms that Schema.find_field also accepts (points.lat)
-    leaf_ids = {pair.field_id for pair in pre_order_visit(file_schema, ID2ParquetPathVisitor())}
-    leaf_name_to_id = {file_schema.find_column_name(field_id): field_id for field_id in leaf_ids}
+    leaf_ids = {pair.field_id for pair in pre_order_visit(table_schema, ID2ParquetPathVisitor())}
+    leaf_name_to_id = {table_schema.find_column_name(field_id): field_id for field_id in leaf_ids}
     disabled_ids: set[int] = set()
     for key in table_properties:
         if not key.startswith(prefix):

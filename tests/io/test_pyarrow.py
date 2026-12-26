@@ -5431,6 +5431,7 @@ def test_column_stats_enabled_with_metrics_modes_and_missing_statistics(
     table.append(arrow_table)
     data_file = next(iter(table.scan().plan_files())).file
     # The deliberately disabled column is not reported and keeps its value count, without bounds or null count
+    # Java's footer fallback (ParquetMetrics) drops the value count too when there are no writer metrics
     assert "PyArrow statistics missing" not in caplog.text
     assert 2 in data_file.value_counts
     assert 2 not in data_file.null_value_counts and 2 not in data_file.lower_bounds
@@ -5557,6 +5558,21 @@ def test_column_stats_enabled_resolves_only_full_leaf_names(catalog: InMemoryCat
             if lat_path == "points.list.element.latitude" and lat_after is not None:
                 assert all(c.statistics is not None and c.statistics.has_min_max for c in chunks[lat_path]) is lat_after, case
         assert table.scan(row_filter="id >= 5").to_arrow().num_rows == 5, case
+
+    # Names are resolved before the file schema is sanitized, so a_x20b does not name the column "a b"
+    for case, (name, has_stats) in {"original_name": ("a b", False), "sanitized_name": ("a_x20b", True)}.items():
+        caplog.clear()
+        table = catalog.create_table(
+            f"default.test_stats_full_names_{case}", schema=schema, properties={f"{prefix}.{name}": "false"}
+        )
+        table.append(pa.Table.from_pylist(rows, schema=schema_to_pyarrow(table.schema(), include_field_ids=False)))
+        assert stats_by_column(table) == {
+            "id": True,
+            "points.list.element.lat": True,
+            "points.list.element.lon": True,
+            "a_x20b": has_stats,
+        }, case
+        assert (f"Skipping column statistics config for missing field: {name}" in caplog.text) is has_stats, case
 
 
 def test_column_stats_enabled_follows_schema_changes_and_write_paths(catalog: InMemoryCatalog) -> None:
