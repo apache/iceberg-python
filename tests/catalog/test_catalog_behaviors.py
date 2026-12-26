@@ -22,6 +22,7 @@ Consolidated behavior tests for InMemoryCatalog and SqlCatalog.
 import contextlib
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Generator
 from datetime import datetime, timedelta
@@ -2436,6 +2437,108 @@ def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
         tbl.add_files([write_file(tbl, "a_and_null", [5, 6], ["a", None])])
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("metrics", ["default", "counts", "none", "no_statistics"])
+def test_add_files_infers_nan_partition_value(catalog: Catalog, metrics: str) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+    arrow_schema = schema_to_pyarrow(iceberg_schema)
+
+    def write_file(tbl: Table, name: str, ids: list[int], values: list[float | None]) -> str:
+        file_path = f"{tbl.location()}/data/{name}.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(
+                pa.Table.from_pydict({"id": ids, "value": values}, schema=arrow_schema),
+                fos,
+                write_statistics=metrics != "no_statistics",
+            )
+        return file_path
+
+    identifier = f"default.add_files_nan_partition_{metrics}_{catalog.name}"
+    properties = {"write.metadata.metrics.default": metrics} if metrics in ("counts", "none") else {}
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec, properties=properties)
+    cannot_infer = "Cannot infer partition value from parquet metadata .*Partition Field: value"
+
+    # Parquet bounds leave out NaN, so the NaN partition must not be taken for NULL
+    tbl.add_files([write_file(tbl, "nan", [1, 2], [float("nan"), float("nan")])])
+    assert math.isnan(tbl.inspect.files().to_pylist()[0]["partition"]["value"])
+    assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [1, 2]
+    assert tbl.scan(row_filter="value is null").to_arrow().num_rows == 0
+
+    # NaN and another value, or NaN and NULL, are two partition values
+    mixed_files: list[tuple[str, list[float | None]]] = [
+        ("one_and_nan", [1.0, float("nan")]),
+        ("nan_and_null", [float("nan"), None]),
+    ]
+    if metrics == "no_statistics":
+        # Missing bounds do not prove a single value either
+        mixed_files.append(("ones", [1.0, 1.0]))
+    for name, values in mixed_files:
+        with pytest.raises(ValueError, match=cannot_infer):
+            tbl.add_files([write_file(tbl, name, [3, 4], values)])
+
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2]
+
+    if metrics != "no_statistics":
+        # Partition source columns keep their bounds whatever the metrics mode
+        tbl.add_files([write_file(tbl, "ones", [3, 4], [1.0, 1.0])])
+        assert sorted(tbl.scan(row_filter="value = 1.0").to_arrow()["id"].to_pylist()) == [3, 4]
+
+
+def test_add_files_counts_nan_values_across_batches(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(NestedField(1, "value", DoubleType(), required=False))
+    partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="value"))
+    identifier = f"default.add_files_nan_batches_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    def write_file(name: str, values: list[float]) -> str:
+        file_path = f"{tbl.location()}/data/{name}.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(pa.table({"value": pa.array(values, type=pa.float64())}), fos)
+        return file_path
+
+    # More rows than one PyArrow batch, which holds 65,536 rows by default
+    nans = [float("nan")] * 70_000
+    tbl.add_files([write_file("nan", nans)])
+    data_file = tbl.inspect.files().to_pylist()[0]
+    assert math.isnan(data_file["partition"]["value"])
+    assert dict(data_file["nan_value_counts"]) == {1: 70_000}
+
+    # The only NaN is in the last batch
+    with pytest.raises(ValueError, match="there are more than one partition values"):
+        tbl.add_files([write_file("ones_and_nan", [1.0] * 70_000 + [float("nan")])])
+
+
+def test_add_files_without_partition_source_column(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "value", DoubleType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="value"))
+    identifier = f"default.add_files_without_source_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    # The file leaves out the optional source column, so it belongs in the NULL partition
+    file_path = f"{tbl.location()}/data/without_value.parquet"
+    with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+        pq.write_table(pa.Table.from_pydict({"id": pa.array([1, 2], type=pa.int32())}), fos)
+    tbl.add_files([file_path])
+
+    assert tbl.inspect.files().to_pylist()[0]["partition"]["value"] is None
+    assert sorted(tbl.scan(row_filter="value IS NULL").to_arrow()["id"].to_pylist()) == [1, 2]
 
 
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
