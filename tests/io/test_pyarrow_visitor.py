@@ -47,7 +47,6 @@ from pyiceberg.io.pyarrow import (
     _expression_to_complementary_pyarrow,
     _geoarrow_crs_to_iceberg,
     _HasIds,
-    _NaNUnmentionedTermsCollector,
     _pyarrow_schema_ensure_large_types,
     _pyarrow_schema_ensure_small_types,
     _to_requested_schema,
@@ -1176,48 +1175,6 @@ def bound_eq_double_field(bound_reference_double: BoundReference) -> BoundEqualT
 @pytest.fixture
 def bound_is_null_double_field(bound_reference_double: BoundReference) -> BooleanExpression:
     return BoundIsNull(bound_reference_double)
-
-
-def test_collect_nan_unmentioned_terms(
-    bound_eq_str_field: BoundEqualTo,
-    bound_is_nan_float_field: BooleanExpression,
-    bound_is_null_double_field: BooleanExpression,
-) -> None:
-    bound_expr = And(
-        Or(And(bound_eq_str_field, bound_is_nan_float_field), bound_is_null_double_field), Not(bound_is_nan_float_field)
-    )
-    collector = _NaNUnmentionedTermsCollector()
-    collector.collect(bound_expr)
-    # double_field only appears in is_null, which already decides its NaN rows
-    assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
-        "string_field",
-    }
-    assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
-
-
-def test_collect_nan_unmentioned_terms_with_multiple_predicates_on_the_same_term(
-    bound_eq_str_field: BoundEqualTo,
-    bound_greater_than_float_field: BoundGreaterThan,
-    bound_is_nan_float_field: BooleanExpression,
-    bound_eq_double_field: BoundEqualTo,
-    bound_is_null_double_field: BooleanExpression,
-) -> None:
-    """Test a single term appears multiple places in the expression tree"""
-    bound_expr = And(
-        Or(
-            And(bound_eq_str_field, bound_greater_than_float_field),
-            And(bound_is_nan_float_field, bound_eq_double_field),
-            bound_greater_than_float_field,
-        ),
-        Not(bound_is_null_double_field),
-    )
-    collector = _NaNUnmentionedTermsCollector()
-    collector.collect(bound_expr)
-    assert {t.ref().field.name for t in collector.nan_unmentioned_bound_terms} == {
-        "string_field",
-        "double_field",
-    }
-    assert {t.ref().field.name for t in collector.is_nan_or_not_bound_terms} == {"float_field"}
 
 
 def test_expression_to_complementary_pyarrow(

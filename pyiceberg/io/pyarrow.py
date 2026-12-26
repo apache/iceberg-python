@@ -74,7 +74,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
+from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundTerm
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -1114,97 +1114,6 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return left_result | right_result
 
 
-class _NaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
-    # BoundTerms which have either is_nan or is_not_nan appearing at least once in the boolean expr.
-    is_nan_or_not_bound_terms: set[BoundTerm]
-    # The remaining BoundTerms appearing in the boolean expr.
-    nan_unmentioned_bound_terms: set[BoundTerm]
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.is_nan_or_not_bound_terms = set()
-        self.nan_unmentioned_bound_terms = set()
-
-    def _handle_explicit_is_nan_or_not(self, term: BoundTerm) -> None:
-        """Handle the predicate case where either is_nan or is_not_nan is included."""
-        if term in self.nan_unmentioned_bound_terms:
-            self.nan_unmentioned_bound_terms.remove(term)
-        self.is_nan_or_not_bound_terms.add(term)
-
-    def _handle_nan_unmentioned(self, term: BoundTerm) -> None:
-        """Handle the predicate case where neither is_nan or is_not_nan is included."""
-        if term not in self.is_nan_or_not_bound_terms:
-            self.nan_unmentioned_bound_terms.add(term)
-
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_is_nan(self, term: BoundTerm) -> None:
-        self._handle_explicit_is_nan_or_not(term)
-
-    def visit_not_nan(self, term: BoundTerm) -> None:
-        self._handle_explicit_is_nan_or_not(term)
-
-    # NaN is a non-null value, so a null check decides NaN rows by itself and does not mark the term as NaN unmentioned
-    def visit_is_null(self, term: BoundTerm) -> None:
-        return
-
-    def visit_not_null(self, term: BoundTerm) -> None:
-        return
-
-    def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_true(self) -> None:
-        return
-
-    def visit_false(self) -> None:
-        return
-
-    def visit_not(self, child_result: None) -> None:
-        return
-
-    def visit_and(self, left_result: None, right_result: None) -> None:
-        return
-
-    def visit_or(self, left_result: None, right_result: None) -> None:
-        return
-
-    def collect(
-        self,
-        expr: BooleanExpression,
-    ) -> None:
-        """Collect bound references categorized by NaN predicates.
-
-        Categorizes by having at least one is_nan or is_not_nan in the expr and the remaining.
-        """
-        boolean_expression_visit(expr, self)
-
-
 def expression_to_pyarrow(
     expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
 ) -> pc.Expression:
@@ -1251,22 +1160,10 @@ def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema
     Could not use expression_to_pyarrow(Not(expr)) to achieve this complementary effect because
     ~ in pyarrow.compute.Expression does not handle null: where expr evaluates to null, Not(expr) is null too
     and the row is dropped. Only the rows where expr is true are deleted, so null is read as false.
+    Not is rewritten first, as in a scan: for NaN, Not(x > 1) is true but the rewritten x <= 1 is false, and a
+    delete must use the same row predicate as a scan.
     """
-    collector = _NaNUnmentionedTermsCollector()
-    collector.collect(expr)
-
-    # Convert the set of terms to a sorted list so that layout of the expression to build is deterministic.
-    nan_unmentioned_bound_terms: list[BoundTerm] = sorted(
-        collector.nan_unmentioned_bound_terms, key=lambda term: term.ref().field.name
-    )
-
-    preserve_expr = ~pc.coalesce(cast(Any, expression_to_pyarrow(expr, schema)), cast(Any, pc.scalar(False)))
-    nan_expr: BooleanExpression = AlwaysFalse()
-    for term in nan_unmentioned_bound_terms:
-        nan_expr = Or(nan_expr, BoundIsNaN(term=term))
-    if nan_expr == AlwaysFalse():
-        return preserve_expr
-    return preserve_expr | expression_to_pyarrow(nan_expr, schema)
+    return ~pc.coalesce(cast(Any, expression_to_pyarrow(rewrite_not(expr), schema)), cast(Any, pc.scalar(False)))
 
 
 def _create_arrow_read_format(file_format: FileFormat, key_metadata: bytes | None, **kwargs: Any) -> ds.FileFormat:
