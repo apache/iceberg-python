@@ -87,16 +87,19 @@ def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tm
     assert file_path.read_bytes() == b"foo"
 
 
+@pytest.mark.s3
 def test_fsspec_delete_does_not_expand_glob(fsspec_fileio: FsspecFileIO) -> None:
     """Test delete removes only the named file when the name contains glob characters"""
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        for name in ("data-1.parquet", "data-2.parquet", "data-[12].parquet"):
-            with open(f"{tmpdirname}/{name}", "wb") as f:
-                f.write(b"foo")
+    prefix = f"s3://warehouse/{uuid.uuid4()}"
+    for name in ("data-1.parquet", "data-2.parquet", "data-[12].parquet"):
+        with fsspec_fileio.new_output(f"{prefix}/{name}").create() as f:
+            f.write(b"foo")
 
-        fsspec_fileio.delete(f"{tmpdirname}/data-[12].parquet")
+    fsspec_fileio.delete(f"{prefix}/data-[12].parquet")
 
-        assert sorted(os.listdir(tmpdirname)) == ["data-1.parquet", "data-2.parquet"]
+    assert not fsspec_fileio.new_input(f"{prefix}/data-[12].parquet").exists()
+    assert fsspec_fileio.new_input(f"{prefix}/data-1.parquet").exists()
+    assert fsspec_fileio.new_input(f"{prefix}/data-2.parquet").exists()
 
 
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
