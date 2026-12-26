@@ -168,6 +168,13 @@ To run the ADLS suite:
 make test-adls
 ```
 
+<!-- markdown-link-check-disable-next-line -->
+To run the [iceberg-verification](https://github.com/apache/iceberg-verification) fixtures, which are fetched at the commit pinned in the `Makefile`:
+
+```bash
+make test-verification
+```
+
 To pass additional arguments to pytest, you can use `PYTEST_ARGS`.
 
 ### Run pytest in verbose mode

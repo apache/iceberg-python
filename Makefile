@@ -16,7 +16,7 @@
 # under the License.
 .PHONY: help install install-uv check-license lint typecheck \
         test test-integration test-integration-setup test-integration-exec test-integration-cleanup test-integration-rebuild \
-        test-s3 test-adls test-gcs test-coverage coverage-report test test-notebook\
+        test-s3 test-adls test-gcs test-verification test-coverage coverage-report test test-notebook\
         docs-serve docs-build notebook notebook-infra \
         clean
 
@@ -30,6 +30,8 @@ PYTEST_ARGS ?= -v -x  # Override with e.g. PYTEST_ARGS="-vv --tb=short"
 COVERAGE ?= 0      # Set COVERAGE=1 to enable coverage: make test COVERAGE=1
 COVERAGE_FAIL_UNDER ?= 85  # Minimum coverage % to pass: make coverage-report COVERAGE_FAIL_UNDER=70
 KEEP_COMPOSE ?= 0  # Set KEEP_COMPOSE=1 to keep containers after integration tests
+ICEBERG_VERIFICATION_REF ?= 92e62c0a598741372a258c7b0c03f7960ea33c43  # apache/iceberg-verification commit
+ICEBERG_VERIFICATION_DIR ?= .iceberg-verification
 
 # Set Python argument for uv commands if PYTHON is specified
 ifneq ($(PYTHON),)
@@ -149,6 +151,14 @@ test-gcs: ## Run tests in tests/io/ marked with @pytest.mark.gcs
 	# Workaround documented by gcsfs:
 	# https://github.com/fsspec/gcsfs/blob/2026.6.0/docs/source/hns_buckets.rst#L99-L101
 	GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false uv run $(PYTHON_ARG) --extra gcsfs --extra pyarrow $(TEST_CMD) pytest tests/io/ -m gcs $(PYTEST_ARGS)
+
+test-verification: ## Run the apache/iceberg-verification fixtures at ICEBERG_VERIFICATION_REF
+	@if [ "$$(git -C $(ICEBERG_VERIFICATION_DIR) rev-parse HEAD 2>/dev/null)" != "$(strip $(ICEBERG_VERIFICATION_REF))" ]; then \
+		git init -q $(ICEBERG_VERIFICATION_DIR) && \
+		git -C $(ICEBERG_VERIFICATION_DIR) fetch -q --depth 1 https://github.com/apache/iceberg-verification.git $(ICEBERG_VERIFICATION_REF) && \
+		git -C $(ICEBERG_VERIFICATION_DIR) checkout -q --detach FETCH_HEAD; \
+	fi
+	ICEBERG_VERIFICATION_DIR=$(abspath $(ICEBERG_VERIFICATION_DIR)) $(TEST_RUNNER) pytest tests/test_verification_types.py $(PYTEST_ARGS)
 
 test-coverage: ## Run all tests with coverage and report
 	$(MAKE) COVERAGE=1 test test-integration test-s3 test-adls test-gcs
