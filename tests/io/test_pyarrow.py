@@ -3808,6 +3808,42 @@ def test_parse_location() -> None:
     check_results("s3://bucket/root/foo.txt", "s3", "bucket", "bucket/root/foo.txt")
 
 
+@pytest.mark.parametrize(
+    "location, expected",
+    [
+        ("file:///tmp/a#b/foo.txt", ("file", "", "/tmp/a#b/foo.txt")),
+        ("file:///tmp/a?b/foo.txt", ("file", "", "/tmp/a?b/foo.txt")),
+        ("hdfs://clusterA/root/a#b/foo.txt", ("hdfs", "clusterA", "/root/a#b/foo.txt")),
+        ("viewfs://clusterA/root/a?b#c/foo.txt", ("viewfs", "clusterA", "/root/a?b#c/foo.txt")),
+        # Empty "?" and "#" are kept too
+        ("file:///tmp/a?", ("file", "", "/tmp/a?")),
+        ("file:///tmp/a#", ("file", "", "/tmp/a#")),
+        ("file:///tmp/a?#b", ("file", "", "/tmp/a?#b")),
+        ("hdfs://clusterA/root/a?#", ("hdfs", "clusterA", "/root/a?#")),
+        ("file:/tmp/a#b", ("file", "", "/tmp/a#b")),
+        ("file://host/tmp/a#", ("file", "host", "host/tmp/a#")),
+        # Like Java's S3URI, object store locations still drop the query and fragment
+        ("s3://bucket/root/a#b/foo.txt", ("s3", "bucket", "bucket/root/a")),
+    ],
+)
+def test_parse_location_keeps_hash_and_question_mark_in_file_system_paths(location: str, expected: tuple[str, str, str]) -> None:
+    assert PyArrowFileIO.parse_location(location) == expected
+
+
+def test_write_read_file_in_directory_with_hash(tmp_path: Path) -> None:
+    """A table named "a#b" gets a location like this one, which must not be cut at the "#"."""
+    location = f"{(tmp_path / 'a#b').as_uri().replace('%23', '#')}/data.txt"
+    file_io = PyArrowFileIO()
+
+    with file_io.new_output(location).create() as f:
+        f.write(b"content")
+
+    assert (tmp_path / "a#b" / "data.txt").read_bytes() == b"content"
+    assert not (tmp_path / "a").exists()
+    with file_io.new_input(location).open() as f:
+        assert f.read() == b"content"
+
+
 @pytest.mark.parametrize("scheme", ["abfs", "abfss", "wasb", "wasbs"])
 def test_parse_location_adls_account_qualified(scheme: str) -> None:
     """The account must not leak into the path, PyArrow takes it on the filesystem instead."""

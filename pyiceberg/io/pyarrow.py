@@ -54,7 +54,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -419,6 +419,18 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
+def _file_system_path(location: str, uri: ParseResult) -> str:
+    """Return the path of a file system location, including what urlparse splits off as query and fragment.
+
+    Like Java's HadoopFileIO, "?" and "#" are part of a file or HDFS path, for example in a table named "a#b". The path
+    is taken from the location itself, since the ParseResult does not record an empty query or fragment.
+    """
+    path = location[len(uri.scheme) + 1 :]
+    if path.startswith("//"):
+        path = path[2 + len(uri.netloc) :]
+    return path
+
+
 class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
@@ -455,7 +467,7 @@ class PyArrowFileIO(FileIO):
             default_netloc = properties.get("DEFAULT_NETLOC", "")
             return default_scheme, default_netloc, os.path.abspath(location)
         if uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
+            return uri.scheme, uri.netloc, _file_system_path(location, uri)
         if uri.scheme in ADLS_SCHEMES and uri.username:
             # Azure locations are <container>@<account>.<host>/<path>. The account is
             # configured on the AzureFileSystem itself, which expects paths of the form
@@ -463,7 +475,9 @@ class PyArrowFileIO(FileIO):
             return uri.scheme, uri.netloc, f"{uri.username}{uri.path}"
         if uri.scheme == "file" and _is_local_path(uri.path[1:]):
             # On Windows, file:///C:/path parses to /C:/path, which is not a valid path
-            return uri.scheme, uri.netloc, uri.path[1:]
+            return uri.scheme, uri.netloc, _file_system_path(location, uri)[1:]
+        if uri.scheme == "file":
+            return uri.scheme, uri.netloc, f"{uri.netloc}{_file_system_path(location, uri)}"
         return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
     def _initialize_fs(self, scheme: str, netloc: str | None = None) -> FileSystem:
