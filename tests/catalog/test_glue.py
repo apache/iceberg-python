@@ -512,7 +512,15 @@ def test_rename_table_from_self_identifier(
     table = test_catalog.create_table(identifier, table_schema_nested)
     assert table.name() == identifier
     assert TABLE_METADATA_LOCATION_REGEX.match(table.metadata_location)
-    test_catalog.rename_table(table.name(), new_identifier)
+    delete_table = test_catalog.glue.delete_table
+
+    def retry_delete(**kwargs: Any) -> None:
+        delete_table(**kwargs)
+        if kwargs["Name"] == table_name:
+            delete_table(**kwargs)
+
+    with mock.patch.object(test_catalog.glue, "delete_table", side_effect=retry_delete):
+        test_catalog.rename_table(table.name(), new_identifier)
     new_table = test_catalog.load_table(new_identifier)
     assert new_table.name() == new_identifier
     # the metadata_location should not change
