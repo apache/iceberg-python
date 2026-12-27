@@ -461,6 +461,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             # Once staged, a snapshot may reference the files and the transaction decides when to delete them
             if not self._staged:
                 self._clean_all_uncommitted()
+                self._clear_cached_manifests()
             raise
 
     def _cleanup_uncommitted(self) -> None:
@@ -495,7 +496,6 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._uncommitted_manifests.clear()
         self._written_manifests.clear()
         self._written_manifest_lists.clear()
-        self._clear_cached_manifests()
 
     def _clear_cached_manifests(self) -> None:
         """Clear cached results that reference manifests written by this producer."""
