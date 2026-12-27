@@ -2561,7 +2561,8 @@ def test_delete_and_scan_in_signed_zero_identity_partitioned_table(catalog: Cata
     )
 
     assert sorted(tbl.scan(row_filter=In("f", [-0.0, 0.0, 5.0])).to_arrow()["id"].to_pylist()) == [1, 2, 3]
-    tbl.delete(NotIn("f", [-0.0, 0.0, 5.0]))
+    with pytest.warns(UserWarning, match="Delete operation did not match any records"):
+        tbl.delete(NotIn("f", [-0.0, 0.0, 5.0]))
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3]
 
 
