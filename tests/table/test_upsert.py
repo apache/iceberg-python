@@ -795,6 +795,34 @@ def test_upsert_with_nan_join_keys(catalog: Catalog, join_cols: list[str]) -> No
     assert [r["v"] for r in rows if r["k"] != r["k"]] == [9]
 
 
+@pytest.mark.parametrize(
+    "key_type, bits_type, nan_bits",
+    [(pa.float32(), pa.uint32(), 0x7FC00000), (pa.float64(), pa.uint64(), 0x7FF8000000000000)],
+)
+def test_upsert_with_nan_join_keys_of_different_bits(
+    catalog: Catalog, key_type: pa.DataType, bits_type: pa.DataType, nan_bits: int
+) -> None:
+    schema = pa.schema([("k", key_type), ("v", pa.int64())])
+
+    def nan_rows(bits: list[int], values: list[int]) -> pa.Table:
+        return pa.table([pa.array(bits, bits_type).view(key_type), pa.array(values, pa.int64())], schema=schema)
+
+    table = catalog.create_table("default.test_upsert_with_nan_join_keys_of_different_bits", schema)
+    table.append(nan_rows([nan_bits + 1], [1]))
+
+    # The row in the table is updated, although its NaN has other bits
+    result = table.upsert(nan_rows([nan_bits], [2]), join_cols=["k"])
+    assert_upsert_result(result, expected_updated=1, expected_inserted=0)
+    assert table.scan().to_arrow()["v"].to_pylist() == [2]
+
+    with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        table.upsert(nan_rows([nan_bits, nan_bits + 1], [3, 4]), join_cols=["k"])
+
+    table.overwrite(nan_rows([nan_bits, nan_bits + 1], [3, 4]))
+    with pytest.raises(ValueError, match="Target table has duplicate rows, aborting upsert"):
+        table.upsert(nan_rows([nan_bits], [5]), join_cols=["k"])
+
+
 def test_upsert_with_uuid_join_keys(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_uuid_join_keys"
     ids = [bytes([i]) * 16 for i in range(3)]
