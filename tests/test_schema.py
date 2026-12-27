@@ -64,6 +64,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    VectorType,
 )
 
 TEST_PRIMITIVE_TYPES = [
@@ -1216,6 +1217,9 @@ def test_identifier_fields_fails(table_schema_nested_with_struct_key_map: Schema
     with pytest.raises(ValueError) as exc_info:
         Schema(*table_schema_nested_with_struct_key_map.fields, schema_id=1, identifier_field_ids=[29])
     assert "Identifier field 29 invalid: must not be float or double field" in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="Identifier field 1 invalid: must not be a vector field"):
+        Schema(NestedField(1, "emb", VectorType("int32", 4), required=True), identifier_field_ids=[1])
 
     with pytest.raises(ValueError) as exc_info:
         Schema(*table_schema_nested_with_struct_key_map.fields, schema_id=1, identifier_field_ids=[23])

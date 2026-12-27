@@ -56,6 +56,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    VectorType,
     strtobool,
     transform_dict_value_to_str,
 )
@@ -1204,10 +1205,11 @@ def test_nested_field_geography_with_params_as_string() -> None:
         (GeometryType("EPSG:4326"), b"\x01\x01"),
         (GeographyType(), "POINT (30 10)"),
         (GeographyType("EPSG:4326", "karney"), b"\x01\x01"),
+        (VectorType("float32", 2), [1.0, 2.0]),
     ],
     ids=str,
 )
-def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes, key: str) -> None:
+def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes | list[float], key: str) -> None:
     error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
     # Both as constructed in Python and as loaded from JSON, where the type is a string
     for type_value in (field_type, str(field_type)):
@@ -1216,6 +1218,76 @@ def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, defaul
             NestedField.model_validate({**field, key: default})
 
         assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
+
+
+def test_vector_type() -> None:
+    type_var = VectorType("float32", 768)
+    assert type_var.element_type == "float32"
+    assert type_var.dimension == 768
+    assert str(type_var) == "vector(float32, 768)"
+    assert repr(type_var) == "VectorType(element_type='float32', dimension=768)"
+    assert type_var.minimum_format_version() == 4
+    assert type_var.is_primitive
+
+
+def test_vector_type_equality() -> None:
+    assert VectorType("int32", 8) == VectorType("int32", 8)
+    assert VectorType("INT32", 8) == VectorType("int32", 8)
+    assert hash(VectorType("int32", 8)) == hash(VectorType("int32", 8))
+    assert VectorType("int32", 8) != VectorType("int64", 8)
+    assert VectorType("int32", 8) != VectorType("int32", 16)
+    assert VectorType("int32", 8) != ListType(1, IntegerType(), element_required=True)
+
+
+def test_vector_type_pickle() -> None:
+    assert VectorType("float32", 768) == pickle.loads(pickle.dumps(VectorType("float32", 768)))
+
+
+def test_vector_type_serialization() -> None:
+    for element_type in ("int8", "int16", "int32", "int64", "float16", "float32", "float64"):
+        type_var = VectorType(element_type, 128)
+        assert type_var.model_dump_json() == f'"vector({element_type}, 128)"'
+        assert VectorType.model_validate_json(type_var.model_dump_json()) == type_var
+        assert IcebergType.model_validate(str(type_var)) == type_var
+
+
+def test_vector_type_deserialization() -> None:
+    for value, expected in (
+        ("vector(int32, 768)", VectorType("int32", 768)),
+        ("Vector(Float32, 3)", VectorType("float32", 3)),
+        ("vector(float32, 1)", VectorType("float32", 1)),
+        ("vector(INT8, 16)", VectorType("int8", 16)),
+        ("vector( float64 , 1536 )", VectorType("float64", 1536)),
+    ):
+        assert IcebergType.model_validate(value) == expected
+        assert NestedField.model_validate({"id": 1, "name": "emb", "type": value, "required": True}).field_type == expected
+
+
+def test_vector_type_deserialization_failure() -> None:
+    for value in (
+        "vector",
+        "vector()",
+        "vector(float32)",
+        "vector(float32, -1)",
+        "vector(float32, 3) trailing",
+        "vector(float32, \u0663)",
+    ):
+        with pytest.raises(ValidationError, match="Could not parse"):
+            IcebergType.model_validate(value)
+
+    with pytest.raises(ValidationError, match="Invalid vector element type: string"):
+        IcebergType.model_validate("vector(string, 3)")
+
+
+def test_vector_type_validation() -> None:
+    with pytest.raises(ValidationError, match="Invalid vector element type: float"):
+        VectorType("float", 3)
+
+    for dimension in (0, -1, 2**31):
+        with pytest.raises(ValidationError, match=f"Vector dimension must be between 1 and 2147483647: {dimension}"):
+            VectorType("float32", dimension)
+
+    assert VectorType("float32", 2**31 - 1).dimension == 2**31 - 1
 
 
 def test_decimal_precision_validation() -> None:

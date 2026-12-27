@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Generator
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -74,6 +75,7 @@ from pyiceberg.types import (
     TimestampNanoType,
     TimestampType,
     UnknownType,
+    VectorType,
 )
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
@@ -2322,6 +2324,30 @@ def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: i
         tbl.update_schema().add_column("u", UnknownType()).commit()
     with pytest.raises(ValueError, match=rf"Null type .* not supported in Iceberg format version {format_version}\."):
         tbl.update_schema().union_by_name(pa.schema([pa.field("u", pa.null())])).commit()
+
+    assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
+
+
+@pytest.mark.parametrize("format_version", [1, 2, 3])
+def test_rejects_v4_only_types(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.reject_v4_types_v{format_version}_{catalog.name}"
+    error = re.escape("vector(float32, 3) is only supported in 4 or higher")
+
+    with pytest.raises(ValueError, match=error):
+        catalog.create_table(
+            identifier=identifier,
+            schema=Schema(NestedField(1, "emb", VectorType("float32", 3), required=False)),
+            properties={"format-version": str(format_version)},
+        )
+
+    tbl = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False)),
+        properties={"format-version": str(format_version)},
+    )
+    with pytest.raises(ValueError, match=error):
+        tbl.update_schema().add_column("emb", VectorType("float32", 3)).commit()
 
     assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
 

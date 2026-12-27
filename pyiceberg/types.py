@@ -82,6 +82,11 @@ GEOGRAPHY_REGEX = re.compile(
     rf"geography\s*(?:\(\s*{_GEOSPATIAL_PARAMETER}\s*(?:,\s*{_GEOSPATIAL_PARAMETER}\s*)?\))?", re.IGNORECASE
 )
 
+VECTOR_REGEX = re.compile(r"vector\(\s*(\w+)\s*,\s*([0-9]+)\s*\)", re.IGNORECASE)
+_VECTOR_ELEMENT_TYPES = ("int8", "int16", "int32", "int64", "float16", "float32", "float64")
+# The spec only requires a positive dimension; Java and Parquet FINITE_VECTOR store it as a 32-bit int
+_MAX_VECTOR_DIMENSION = 2**31 - 1
+
 
 def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     if isinstance(decimal, str):
@@ -164,6 +169,13 @@ def _parse_geography_type(geography: Any) -> tuple[str, str]:
     return geography
 
 
+def _parse_vector_type(vector: str) -> tuple[str, int]:
+    matches = VECTOR_REGEX.fullmatch(vector.strip())
+    if matches:
+        return matches.group(1), int(matches.group(2))
+    raise ValidationError(f"Could not parse {vector} into a VectorType")
+
+
 def strtobool(val: str) -> bool:
     """Convert a string representation of truth to true (1) or false (0).
 
@@ -221,6 +233,9 @@ def _parse_primitive_type(v: str) -> PrimitiveType:
     if v.lstrip().lower().startswith("geography"):
         crs, algorithm = _parse_geography_type(v)
         return GeographyType(crs, algorithm)
+    if v.lstrip().lower().startswith("vector"):
+        element_type, dimension = _parse_vector_type(v)
+        return VectorType(element_type, dimension)
     raise ValueError(f"Type not recognized: {v}")
 
 
@@ -400,7 +415,7 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
 
         field_type = context.data.get("field_type")
         # The spec does not allow non-null defaults for these types
-        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType, VectorType)):
             raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
         return from_json(field_type, v)
     return None
@@ -1166,3 +1181,72 @@ class GeographyType(PrimitiveType):
     def minimum_format_version(self) -> TableVersion:
         """Geography type requires Iceberg format version 3."""
         return 3
+
+
+class VectorType(PrimitiveType):
+    """A fixed-length vector data type in Iceberg (v4+).
+
+    A vector contains exactly `dimension` non-null, finite elements of `element_type`.
+
+    Example:
+        >>> VectorType("float32", 768)
+        VectorType(element_type='float32', dimension=768)
+        >>> str(VectorType("float32", 768))
+        'vector(float32, 768)'
+        >>> VectorType("float32", 768) == VectorType("float32", 768)
+        True
+    """
+
+    root: tuple[str, int]
+
+    def __init__(self, element_type: str, dimension: int) -> None:
+        super().__init__(root=(element_type, dimension))
+
+    @field_validator("root")
+    @classmethod
+    def check_element_type_and_dimension(cls, root: tuple[str, int]) -> tuple[str, int]:
+        element_type, dimension = root
+        if element_type.lower() not in _VECTOR_ELEMENT_TYPES:
+            raise ValidationError(f"Invalid vector element type: {element_type}")
+        if not 1 <= dimension <= _MAX_VECTOR_DIMENSION:
+            raise ValidationError(f"Vector dimension must be between 1 and {_MAX_VECTOR_DIMENSION}: {dimension}")
+        return element_type.lower(), dimension
+
+    @model_serializer
+    def ser_model(self) -> str:
+        """Serialize the model to a string."""
+        return f"vector({self.element_type}, {self.dimension})"
+
+    @property
+    def element_type(self) -> str:
+        """Return the element type of the vector."""
+        return self.root[0]
+
+    @property
+    def dimension(self) -> int:
+        """Return the number of elements in the vector."""
+        return self.root[1]
+
+    def __repr__(self) -> str:
+        """Return the string representation of the VectorType class."""
+        return f"VectorType(element_type={self.element_type!r}, dimension={self.dimension})"
+
+    def __str__(self) -> str:
+        """Return the string representation."""
+        return f"vector({self.element_type}, {self.dimension})"
+
+    def __hash__(self) -> int:
+        """Return the hash of the tuple."""
+        return hash(self.root)
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        """Pickle the VectorType class."""
+        return self.element_type, self.dimension
+
+    def __eq__(self, other: object) -> bool:
+        """Compare to another object."""
+        return self.root == other.root if isinstance(other, VectorType) else False
+
+    def minimum_format_version(self) -> TableVersion:
+        """Vector type requires Iceberg format version 4."""
+        return 4

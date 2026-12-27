@@ -87,6 +87,7 @@ from pyiceberg.types import (
     TimestamptzType,
     TimeType,
     UUIDType,
+    VectorType,
 )
 from pyiceberg.utils import datetime
 from pyiceberg.utils.decimal import decimal_to_bytes, truncate_decimal
@@ -752,7 +753,7 @@ class IdentityTransform(Transform[S, S]):
         return lambda v: v
 
     def can_transform(self, source: IcebergType) -> bool:
-        return source.is_primitive and not isinstance(source, (GeographyType, GeometryType))
+        return source.is_primitive and not isinstance(source, (GeographyType, GeometryType, VectorType))
 
     def result_type(self, source: IcebergType) -> IcebergType:
         return source
