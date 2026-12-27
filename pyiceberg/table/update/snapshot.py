@@ -171,6 +171,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     _written_manifest_lists: list[str]
     _isolation_operation: Operation
     _retry_validator: Callable[[], None] | None
+    _staged: bool
 
     def __init__(
         self,
@@ -202,6 +203,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._commit_window = None
         self._isolation_operation: Operation = Operation.DELETE
         self._retry_validator = None
+        self._staged = False
 
     def _set_retry_validator(self, validator: Callable[[], None]) -> None:
         self._retry_validator = validator
@@ -352,7 +354,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     def _commit(self) -> UpdatesAndRequirements:
         requirements: tuple[TableRequirement, ...] = ()
         if self._target_branch is not None:
-            # Reject a stale parent before writing manifests. Staging checks it again after the write.
+            # Reject a stale parent early, although a delete may have rewritten manifests. Staging checks it again.
             parent = AssertRefSnapshotId(snapshot_id=self._parent_snapshot_id, ref=self._target_branch)
             parent.validate(self._transaction.table_metadata)
             requirements = (parent,)
@@ -453,7 +455,13 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)
 
     def commit(self) -> None:
-        self._transaction._apply(*self._commit(), snapshot_producer=self)
+        try:
+            self._transaction._apply(*self._commit(), snapshot_producer=self)
+        except Exception:
+            # Once staged, a snapshot may reference the files and the transaction decides when to delete them
+            if not self._staged:
+                self._clean_all_uncommitted()
+            raise
 
     def _cleanup_uncommitted(self) -> None:
         """Delete manifest files and manifest lists from failed retry attempts."""
@@ -487,9 +495,14 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         self._uncommitted_manifests.clear()
         self._written_manifests.clear()
         self._written_manifest_lists.clear()
+        self._clear_cached_manifests()
+
+    def _clear_cached_manifests(self) -> None:
+        """Clear cached results that reference manifests written by this producer."""
 
     def _refresh_for_retry(self) -> None:
         """Reset state for a retry attempt with refreshed metadata."""
+        self._clear_cached_manifests()
         self._uncommitted_manifests.extend(self._written_manifests)
         self._written_manifests.clear()
         self._parent_snapshot_id = self._current_branch_head_id()
@@ -773,9 +786,8 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
         """Indicate if any manifest-entries can be dropped."""
         return len(self._deleted_entries()) > 0
 
-    def _refresh_for_retry(self) -> None:
-        """Reset state for a retry attempt, clearing the cached delete computation."""
-        super()._refresh_for_retry()
+    def _clear_cached_manifests(self) -> None:
+        """Clear the cached delete computation."""
         # Clear @cached_property by removing it from the instance __dict__.
         # _compute_deletes depends on _parent_snapshot_id which changes on retry.
         if "_compute_deletes" in self.__dict__:
@@ -987,9 +999,8 @@ class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
         """To determine if we need to record any deleted entries."""
         return self._compute_overwrites[1]
 
-    def _refresh_for_retry(self) -> None:
-        """Reset state for a retry attempt, clearing the cached overwrite computation."""
-        super()._refresh_for_retry()
+    def _clear_cached_manifests(self) -> None:
+        """Clear the cached overwrite computation."""
         # _compute_overwrites depends on _parent_snapshot_id, which changes on retry.
         if "_compute_overwrites" in self.__dict__:
             del self.__dict__["_compute_overwrites"]

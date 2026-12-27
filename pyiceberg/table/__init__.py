@@ -372,6 +372,7 @@ class Transaction:
         """Check if the requirements are met, and applies the updates to the metadata."""
         self._stage(updates, requirements)
         if snapshot_producer is not None:
+            snapshot_producer._staged = True
             self._snapshot_producers.append(snapshot_producer)
 
         if self._autocommit:
