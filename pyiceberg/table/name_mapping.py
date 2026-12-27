@@ -106,11 +106,6 @@ class _IndexByName(NameMappingVisitor[dict[str, MappedField], dict[str, MappedFi
         return result
 
     def field(self, field: MappedField, field_result: dict[str, MappedField]) -> dict[str, MappedField]:
-        if not field.names:
-            return {}
-        if not field_result:
-            return dict.fromkeys(field.names, field)
-
         result: dict[str, MappedField] = {
             f"{field_name}.{key}": result_field for key, result_field in field_result.items() for field_name in field.names
         }

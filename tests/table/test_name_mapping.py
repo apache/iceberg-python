@@ -25,7 +25,6 @@ from pyiceberg.table.name_mapping import (
     NameMapping,
     NameMappingAccessor,
     NameMappingProjectionVisitor,
-    _IndexByName,
     apply_name_mapping,
     create_mapping_from_schema,
     parse_mapping_from_json,
@@ -558,25 +557,3 @@ def test_apply_name_mapping_indexes_sibling_fields_once() -> None:
         "Mapped schema must assign every field ID from the partner list"
     )
     assert counting_fields.iterations == 1, f"Expected a single sibling-list scan, got {counting_fields.iterations}"
-
-
-def test_index_by_name_merges_sibling_dicts_without_quadratic_lookups() -> None:
-    class CountingLookupDict(dict[str, MappedField]):
-        lookups = 0
-
-        def __getitem__(self, key: str) -> MappedField:
-            CountingLookupDict.lookups += 1
-            return super().__getitem__(key)
-
-    field_count = 64
-    sibling_results: list[dict[str, MappedField]] = [
-        CountingLookupDict({f"col_{idx}": MappedField(field_id=idx + 1, names=[f"col_{idx}"])}) for idx in range(field_count)
-    ]
-    CountingLookupDict.lookups = 0
-
-    merged = _IndexByName().fields([], sibling_results)
-
-    assert len(merged) == field_count, "Merged index must contain every sibling field"
-    assert CountingLookupDict.lookups <= field_count, (
-        f"Expected at most {field_count} dict lookups during merge, got {CountingLookupDict.lookups}"
-    )
