@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import json
+import re
 from typing import Any
 
 import pytest
@@ -22,7 +23,7 @@ from pytest_mock import MockerFixture
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.cli.output import ConsoleOutput, JsonOutput
-from pyiceberg.manifest import ManifestFile
+from pyiceberg.manifest import ManifestFile, write_manifest_list
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.refs import SnapshotRefType
@@ -62,10 +63,11 @@ def test_json_describe_refs_emits_one_object_per_ref(capsys: pytest.CaptureFixtu
 
 
 def test_files_history_reads_shared_manifest_once(
-    catalog: Catalog, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    catalog: Catalog, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import pyarrow as pa
 
+    monkeypatch.setenv("COLUMNS", "20")
     catalog.create_namespace("default")
     table = catalog.create_table("default.t", Schema(NestedField(1, "x", LongType())))
     for value in (1, 2):
@@ -73,7 +75,8 @@ def test_files_history_reads_shared_manifest_once(
 
     fetch = mocker.spy(ManifestFile, "fetch_manifest_entry")
     ConsoleOutput().files(table, history=True)
-    assert capsys.readouterr().out.count("Datafile:") == 3
+    # The narrow terminal splits the label, drop the line breaks and tree guides
+    assert re.sub(r"[^\w:]", "", capsys.readouterr().out).count("Datafile:") == 3
     assert fetch.call_count == 2
 
     fetch.reset_mock()
@@ -84,6 +87,27 @@ def test_files_history_reads_shared_manifest_once(
     assert len(second) == 2
     assert first[0] in second
     assert fetch.call_count == 2
+
+    # Tables cannot be upgraded to v3 yet, so rewrite a manifest list as v3 to assign a first_row_id to each manifest
+    snapshot = table.snapshots()[1]
+    manifests = snapshot.manifests(table.io)
+    with write_manifest_list(
+        format_version=3,
+        output_file=table.io.new_output(snapshot.manifest_list),
+        snapshot_id=snapshot.snapshot_id,
+        parent_snapshot_id=snapshot.parent_snapshot_id,
+        sequence_number=snapshot.sequence_number,
+        avro_compression="zstandard",
+        first_row_id=0,
+    ) as writer:
+        writer.add_manifests(manifests)
+    # The process-wide cache returns the same ManifestFile for a path, whatever its first_row_id
+    mocker.patch("pyiceberg.manifest._manifest_cache._cache", None)
+
+    fetch.reset_mock()
+    JsonOutput().files(table, history=True)
+    assert json.loads(capsys.readouterr().out) == snapshots
+    assert [call.args[0].first_row_id for call in fetch.call_args_list] == [None, 0, 1]
 
 
 def test_files_of_encrypted_table(table_v3_encrypted: Table, capsys: pytest.CaptureFixture[str]) -> None:

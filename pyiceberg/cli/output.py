@@ -17,12 +17,12 @@
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from functools import cache
 from typing import (
     Any,
 )
 from uuid import UUID
 
+from cachetools import cached
 from rich.console import Console
 from rich.table import Column
 from rich.table import Table as RichTable
@@ -43,8 +43,11 @@ def _file_path_reader(table: Table, history: bool) -> Callable[[ManifestFile], l
     def paths(manifest: ManifestFile) -> list[str]:
         return [entry.data_file.file_path for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)]
 
-    # A manifest can appear in many snapshots. ManifestFile hashes and compares by path.
-    return cache(paths) if history else paths
+    if not history:
+        return paths
+
+    # A manifest can appear in many snapshots, and their manifest lists can assign it a different first_row_id
+    return cached({}, key=lambda manifest: (manifest.manifest_path, manifest.first_row_id))(paths)
 
 
 class Output(ABC):
