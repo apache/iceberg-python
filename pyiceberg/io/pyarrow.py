@@ -2157,7 +2157,7 @@ def _decode_mixed_dictionary_columns(tables: list[pa.Table], dictionary_columns:
                     else field
                     for field in table.schema
                 ),
-                metadata=table.schema.metadata,
+                metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
             )
         )
         for table in tables
