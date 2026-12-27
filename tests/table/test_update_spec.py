@@ -36,8 +36,9 @@ def _partitioned_table(catalog: Catalog, format_version: str) -> Table:
     return table
 
 
-def test_stale_spec_cannot_reuse_partition_field_id(catalog: Catalog) -> None:
-    table = _partitioned_table(catalog, "2")
+@pytest.mark.parametrize("format_version", ["1", "2"])
+def test_stale_spec_cannot_reuse_partition_field_id(catalog: Catalog, format_version: str) -> None:
+    table = _partitioned_table(catalog, format_version)
     update = table.update_spec().add_identity("id")
     table.update_spec().add_identity("ts").commit()
 
