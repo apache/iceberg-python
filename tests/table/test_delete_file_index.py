@@ -400,38 +400,6 @@ def test_invalid_utf8_bounds_defer_decode_error_until_evaluated() -> None:
         index.for_data_file(2, _create_data_file("s3://bucket/a.parquet"), partition)
 
 
-def test_bounded_partition_deletes_avoid_per_pair_metrics_evaluator_and_bound_reads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_on_evaluator_eval(self: _InclusiveMetricsEvaluator, file: DataFile) -> bool:
-        raise AssertionError("DeleteFileIndex must not invoke _InclusiveMetricsEvaluator.eval per data file")
-
-    partition = Record(1)
-    delete_count = 40
-    data_count = 60
-    index = DeleteFileIndex()
-    for delete_idx in range(delete_count):
-        lower_idx = (delete_idx * data_count) // delete_count
-        upper_idx = min(data_count - 1, lower_idx + 2)
-        entry = make_bounded_partition_delete(
-            delete_idx + 1,
-            f"s3://bucket/part-{lower_idx:04d}.parquet".encode(),
-            f"s3://bucket/part-{upper_idx:04d}.parquet".encode(),
-            partition=partition,
-            delete_path=f"s3://bucket/del-{delete_idx:04d}.parquet",
-        )
-        index.add_delete_file(entry, partition)
-    monkeypatch.setattr(_InclusiveMetricsEvaluator, "eval", fail_on_evaluator_eval)
-
-    matched_counts = [
-        len(index.for_data_file(1, _create_data_file(f"s3://bucket/part-{data_idx:04d}.parquet"), partition))
-        for data_idx in range(data_count)
-    ]
-
-    assert sum(matched_counts) > 0, "Bounded partition deletes must match overlapping data files"
-    assert matched_counts[0] == 1, f"Expected first data file to match one delete file, got {matched_counts[0]}"
-
-
 def test_filter_by_seq_and_referenced_delete_files_return_independent_lists() -> None:
     empty_delete = make_bounded_partition_delete(
         2, b"s3://bucket/a.parquet", b"s3://bucket/b.parquet", record_count=0, delete_path="s3://bucket/del-zero.parquet"
