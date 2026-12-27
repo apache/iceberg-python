@@ -66,6 +66,19 @@ def _data_file_paths(table: Table) -> set[str]:
     return {task.file.file_path for task in table.scan().plan_files()}
 
 
+def test_stale_append_cannot_replace_newer_snapshot(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.t", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    append = table.transaction().update_snapshot().fast_append()
+    table.append(pa.table({"x": [2]}))
+
+    with pytest.raises(CommitFailedException, match="main has changed"):
+        append.commit()
+
+
 def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
     """Verify that CommitFailedException triggers retry for append operations."""
     catalog.create_namespace("default")

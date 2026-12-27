@@ -408,14 +408,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                 ),
             ),
-            (
-                AssertRefSnapshotId(
-                    snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
-                    if self._target_branch in self._transaction.table_metadata.refs
-                    else None,
-                    ref=self._target_branch,
-                ),
-            ),
+            (AssertRefSnapshotId(snapshot_id=self._parent_snapshot_id, ref=self._target_branch),),
         )
 
     @property
