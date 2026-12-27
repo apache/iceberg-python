@@ -19,7 +19,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from urllib.parse import urlparse
 
 import pyarrow.parquet as pq
 import pytest
@@ -28,6 +27,7 @@ from pytest_mock import MockerFixture
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import EqualTo
+from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
@@ -71,7 +71,8 @@ def _assert_only_live_manifests(table: Table) -> None:
     """Check that the manifests and manifest lists on disk are exactly those that the snapshots reference."""
     live = {snapshot.manifest_list for snapshot in table.snapshots()}
     live |= {manifest.manifest_path for snapshot in table.snapshots() for manifest in snapshot.manifests(table.io)}
-    metadata_path = Path(urlparse(table.location()).path) / "metadata"
+    _, _, table_path = PyArrowFileIO.parse_location(table.location())
+    metadata_path = Path(table_path) / "metadata"
     assert {path.name for path in metadata_path.glob("*.avro")} == {Path(path).name for path in live}
 
 
