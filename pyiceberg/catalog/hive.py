@@ -819,7 +819,6 @@ class HiveCatalog(MetastoreCatalog):
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
         try:
             with self._client as open_client:
-                # Hive also drops plain Hive tables, so check the table first.
                 self._validate_iceberg_table(self._fetch_hive_table(open_client, database_name, table_name))
                 open_client.drop_table(dbname=database_name, name=table_name, deleteData=False)
         except NoSuchObjectException as e:

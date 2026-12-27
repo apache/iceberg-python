@@ -832,7 +832,6 @@ class GlueCatalog(MetastoreCatalog):
             NoSuchPropertyException: When the table has no table_type, such as a plain Glue table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
-        # Glue also deletes plain Glue tables and views, so check the table first.
         self._validate_iceberg_table(self._get_glue_table(database_name, table_name))
         try:
             self.glue.delete_table(DatabaseName=database_name, Name=table_name)

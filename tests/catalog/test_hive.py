@@ -1269,6 +1269,17 @@ def test_drop_table_rejects_non_iceberg_table(
     catalog._client.__enter__().drop_table.assert_not_called()
 
 
+def test_drop_table_disappears_before_drop(hive_table: HiveTable) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().drop_table.side_effect = NoSuchObjectException(message="does_not_exists")
+
+    with pytest.raises(NoSuchTableError):
+        catalog.drop_table(("default", "table"))
+
+
 def test_drop_table_from_self_identifier(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
