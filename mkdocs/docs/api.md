@@ -580,7 +580,7 @@ PyIceberg will automatically detect which rows need to be updated, inserted or c
 
 ### Concurrent writes
 
-Several writers can commit to the same table at the same time. Iceberg uses optimistic concurrency: each writer prepares its changes against the table state it loaded, and the catalog only accepts the commit if the table has not changed in the meantime. If another writer committed first, the catalog rejects the commit with a `CommitFailedException`.
+Several writers can commit to the same table at the same time. Iceberg uses optimistic concurrency: each writer prepares its changes against the table state it loaded. The catalog checks the requirements of the commit against the current table state, and raises a `CommitFailedException` when one of them doesn't hold.
 
 What happens next depends on the operation:
 
@@ -617,10 +617,11 @@ except ValidationException:
     # blindly: reload the table and check whether the overwrite is still valid.
     raise
 except CommitFailedException:
-    # The table kept changing and the retries were exhausted. Nothing was committed,
-    # so it is safe to run the overwrite again against the latest table state.
-    tbl = catalog.load_table("default.cities")
-    tbl.overwrite(df, overwrite_filter=EqualTo("city", "Paris"))
+    # The table kept changing and the retries were exhausted. Do not run the overwrite
+    # again blindly: other writers may have committed rows in the meantime, and a new
+    # overwrite could replace them. Reload the table and check whether the overwrite
+    # is still valid before trying again.
+    raise
 ```
 
 To change the retry behavior for a table, set the properties on it:
