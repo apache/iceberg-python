@@ -18,8 +18,11 @@ import json
 from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
 
+from pyiceberg.catalog import Catalog
 from pyiceberg.cli.output import ConsoleOutput, JsonOutput
+from pyiceberg.manifest import ManifestFile
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
 from pyiceberg.table.refs import SnapshotRefType
@@ -56,6 +59,24 @@ def test_json_describe_refs_emits_one_object_per_ref(capsys: pytest.CaptureFixtu
             "max_ref_age_ms": "forever",
         }
     ]
+
+
+def test_files_history_reads_shared_manifest_once(
+    catalog: Catalog, mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.t", Schema(NestedField(1, "x", LongType())))
+    for value in (1, 2):
+        table.append(pa.table({"x": [value]}))
+
+    fetch = mocker.spy(ManifestFile, "fetch_manifest_entry")
+    for output in (ConsoleOutput(), JsonOutput()):
+        output.files(table, history=True)
+        assert capsys.readouterr().out.count(".parquet") == 3
+        assert fetch.call_count == 2
+        fetch.reset_mock()
 
 
 def test_files_of_encrypted_table(table_v3_encrypted: Table, capsys: pytest.CaptureFixture[str]) -> None:
