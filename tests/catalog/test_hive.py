@@ -1397,6 +1397,30 @@ def test_lock_request_uses_the_uid_of_a_user_without_a_name(unresolvable_user: s
     assert catalog._create_lock_request("database", "table").user == unresolvable_user
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("No module named 'pwd'"),  # Windows before Python 3.13
+        OSError("No username set in the environment"),  # Windows since Python 3.13
+    ],
+)
+def test_lock_request_fails_for_a_user_without_a_name_and_uid(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    monkeypatch.setattr(getpass, "getuser", MagicMock(side_effect=error))
+    monkeypatch.delattr(os, "getuid", raising=False)
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    with pytest.raises(OSError, match="Cannot determine the current user"):
+        catalog._create_lock_request("database", "table")
+
+
+def test_lock_request_uses_the_uid_when_the_pwd_module_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(getpass, "getuser", MagicMock(side_effect=ModuleNotFoundError("No module named 'pwd'")))
+    monkeypatch.setattr(os, "getuid", lambda: 12345, raising=False)
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    assert catalog._create_lock_request("database", "table").user == "12345"
+
+
 def test_create_database_rejects_owner_type_without_owner() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 

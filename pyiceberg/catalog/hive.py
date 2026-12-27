@@ -296,11 +296,17 @@ def _current_user() -> str:
 
     A user has no name when no environment variable sets it and the password database has no entry for the uid,
     as in a container that is started under an arbitrary uid.
+
+    Raises:
+        OSError: If the user has no name on a system without uids, such as Windows.
     """
     try:
         return getpass.getuser()
-    except (OSError, KeyError):  # KeyError before Python 3.13
-        return str(os.getuid()) if hasattr(os, "getuid") else "unknown"
+    except (ImportError, KeyError, OSError) as e:  # Before Python 3.13: KeyError, or ImportError on Windows
+        if not hasattr(os, "getuid"):
+            # A shared placeholder would mix up the owners and locks of different users
+            raise OSError("Cannot determine the current user: no username set in the environment") from e
+        return str(os.getuid())
 
 
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
