@@ -17,6 +17,7 @@
 import builtins
 import getpass
 import logging
+import os
 import socket
 import time
 from types import TracebackType
@@ -290,6 +291,18 @@ def _construct_parameters(
     return properties
 
 
+def _current_user() -> str:
+    """Return the name of the current user, or its uid when the user has no name.
+
+    A user has no name when no environment variable sets it and the password database has no entry for the uid,
+    as in a container that is started under an arbitrary uid.
+    """
+    try:
+        return getpass.getuser()
+    except (OSError, KeyError):  # KeyError before Python 3.13
+        return str(os.getuid()) if hasattr(os, "getuid") else "unknown"
+
+
 def _annotate_namespace(database: HiveDatabase, properties: Properties) -> HiveDatabase:
     if HIVE_METASTORE_DATABASE_OWNER_TYPE in properties and HIVE_METASTORE_DATABASE_OWNER not in properties:
         raise ValueError(f"{HIVE_METASTORE_DATABASE_OWNER_TYPE} requires {HIVE_METASTORE_DATABASE_OWNER}")
@@ -450,7 +463,7 @@ class HiveCatalog(MetastoreCatalog):
         return HiveTable(
             dbName=database_name,
             tableName=table_name,
-            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or getpass.getuser(),
+            owner=get_first_property_value(table.properties or {}, OWNER, HIVE_METASTORE_TABLE_OWNER) or _current_user(),
             createTime=current_time_millis // 1000,
             lastAccessTime=current_time_millis // 1000,
             sd=_construct_hive_storage_descriptor(
@@ -645,7 +658,7 @@ class HiveCatalog(MetastoreCatalog):
             isTransactional=True,
         )
 
-        lock_request: LockRequest = LockRequest(component=[lock_component], user=getpass.getuser(), hostname=socket.gethostname())
+        lock_request: LockRequest = LockRequest(component=[lock_component], user=_current_user(), hostname=socket.gethostname())
 
         return lock_request
 
@@ -884,7 +897,7 @@ class HiveCatalog(MetastoreCatalog):
         hive_database = _annotate_namespace(HiveDatabase(name=database_name, parameters=properties), properties)
         if hive_database.ownerName is None:
             # Java defaults the owner to the current user, see HiveCatalog#convertToDatabase
-            hive_database.ownerName = getpass.getuser()
+            hive_database.ownerName = _current_user()
             hive_database.ownerType = PrincipalType.USER
 
         try:
@@ -1038,7 +1051,7 @@ class HiveCatalog(MetastoreCatalog):
                         removed.add(key)
                 if HIVE_METASTORE_DATABASE_OWNER in removals:
                     # Java resets the owner to the current user, see HiveCatalog#convertToDatabase
-                    database.ownerName = getpass.getuser()
+                    database.ownerName = _current_user()
                     database.ownerType = PrincipalType.USER
                     removed.update(owner_keys)
             if updates:
