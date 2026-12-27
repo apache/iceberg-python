@@ -2996,19 +2996,25 @@ def test_request_session_with_ssl_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> 
     assert "Could not find a suitable TLS CA certificate bundle, invalid path: path_to_ca_bundle" in str(e.value)
 
 
-def test_ssl_ca_bundle_takes_precedence_over_environment(rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "ssl_config, verify",
+    [
+        pytest.param({"cabundle": "/catalog.pem"}, "/catalog.pem", id="path"),
+        pytest.param({"cabundle": False}, False, id="false"),
+        # The environment applies when the CA bundle is empty or not set
+        pytest.param({"cabundle": ""}, "/environment.pem", id="empty"),
+        pytest.param({}, "/environment.pem", id="not-set"),
+    ],
+)
+def test_ssl_ca_bundle_takes_precedence_over_environment(
+    rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch, ssl_config: dict[str, str | bool], verify: str | bool
+) -> None:
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment.pem")
     monkeypatch.setenv("CURL_CA_BUNDLE", "/environment.pem")
 
-    for ssl_config, verify in [
-        ({"cabundle": "/catalog.pem"}, "/catalog.pem"),
-        ({"cabundle": False}, False),
-        # The environment applies when the CA bundle is empty or not set
-        ({"cabundle": ""}, "/environment.pem"),
-        ({}, "/environment.pem"),
-    ]:
-        RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, ssl=ssl_config)  # type: ignore[arg-type]
-        assert rest_mock.last_request.verify == verify
+    RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, ssl=ssl_config)  # type: ignore[arg-type]
+
+    assert rest_mock.last_request.verify == verify
 
 
 def test_request_session_with_ssl_client_cert() -> None:
