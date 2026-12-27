@@ -124,7 +124,7 @@ class CommitWindow:
     @classmethod
     def resolve(cls, metadata: TableMetadata, base_id: int | None, branch: str | None) -> CommitWindow:
         """Resolve a CommitWindow from metadata, starting snapshot ID, and target branch."""
-        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch))
+        return cls(base_id=base_id, head=metadata.snapshot_by_name(branch) or metadata.current_snapshot())
 
     def is_empty(self) -> bool:
         """Return True if no concurrent commits occurred (validation can be skipped).
@@ -221,8 +221,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return branch
 
     def _current_branch_head_id(self) -> int | None:
-        """Return the snapshot id at the head of the target branch, or None if the branch has no snapshot."""
-        snapshot = self._transaction.table_metadata.snapshot_by_name(self._target_branch)
+        """Return the snapshot id at the head of the target branch, or the current snapshot id if the branch does not exist."""
+        table_metadata = self._transaction.table_metadata
+        snapshot = table_metadata.snapshot_by_name(self._target_branch) or table_metadata.current_snapshot()
         return snapshot.snapshot_id if snapshot else None
 
     def append_data_file(self, data_file: DataFile) -> _SnapshotProducer[U]:
