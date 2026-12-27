@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -55,7 +56,7 @@ from pyiceberg.types import (
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def catalog() -> Catalog:
     return load_catalog(
         "local",
@@ -69,17 +70,15 @@ def catalog() -> Catalog:
     )
 
 
-@pytest.fixture()
+@pytest.fixture
 def simple_table(catalog: Catalog, table_schema_simple: Schema) -> Table:
     return _create_table_with_schema(catalog, table_schema_simple)
 
 
 def _create_table_with_schema(catalog: Catalog, schema: Schema, properties: Properties = EMPTY_DICT) -> Table:
     tbl_name = "default.test_schema_evolution"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(tbl_name)
-    except NoSuchTableError:
-        pass
     return catalog.create_table(
         identifier=tbl_name,
         schema=schema,
@@ -124,9 +123,8 @@ def test_schema_evolution_nested_field(catalog: Catalog) -> None:
 
     assert tbl.schema() == schema
 
-    with pytest.raises(ValidationError) as exc_info:
-        with tbl.transaction() as tx:
-            tx.update_schema().update_column("foo", StringType()).commit()
+    with pytest.raises(ValidationError) as exc_info, tbl.transaction() as tx:
+        tx.update_schema().update_column("foo", StringType()).commit()
 
     assert "Cannot change column type: struct<2: bar: optional string> is not a primitive" in str(exc_info.value)
 
@@ -159,16 +157,18 @@ def test_schema_evolution_via_transaction(catalog: Catalog) -> None:
         NestedField(field_id=4, name="col_integer", field_type=IntegerType(), required=False),
     )
 
-    with pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 2, found 3"):
-        with tbl.transaction() as tx:
-            # Start a new update
-            schema_update = tx.update_schema()
+    with (
+        pytest.raises(CommitFailedException, match="Requirement failed: current schema id has changed: expected 2, found 3"),
+        tbl.transaction() as tx,
+    ):
+        # Start a new update
+        schema_update = tx.update_schema()
 
-            # Do a concurrent update
-            tbl.update_schema().add_column("col_long", LongType()).commit()
+        # Do a concurrent update
+        tbl.update_schema().add_column("col_long", LongType()).commit()
 
-            # stage another update in the transaction
-            schema_update.add_column("col_double", DoubleType()).commit()
+        # stage another update in the transaction
+        schema_update.add_column("col_double", DoubleType()).commit()
 
     assert tbl.schema() == Schema(
         NestedField(field_id=1, name="col_uuid", field_type=UUIDType(), required=False),
@@ -330,7 +330,7 @@ schema_nested = Schema(
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def nested_table(catalog: Catalog) -> Table:
     return _create_table_with_schema(catalog, schema_nested)
 
@@ -408,9 +408,8 @@ def test_delete_field_case_insensitive(simple_table: Table) -> None:
 
 @pytest.mark.integration
 def test_delete_identifier_fields(simple_table: Table) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        with simple_table.update_schema() as schema_update:
-            schema_update.delete_column("bar")
+    with pytest.raises(ValueError) as exc_info, simple_table.update_schema() as schema_update:
+        schema_update.delete_column("bar")
 
     assert "Cannot find identifier field bar. In case of deletion, update the identifier fields first." in str(exc_info)
 
@@ -434,9 +433,8 @@ def test_delete_identifier_fields_nested(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.delete_column("person")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.delete_column("person")
 
     assert "Cannot find identifier field person.name. In case of deletion, update the identifier fields first." in str(exc_info)
 
@@ -598,8 +596,6 @@ def test_update_types_case_insensitive(catalog: Catalog) -> None:
 
 
 allowed_promotions = [
-    (StringType(), BinaryType()),
-    (BinaryType(), StringType()),
     (IntegerType(), LongType()),
     (FloatType(), DoubleType()),
     (DecimalType(9, 2), DecimalType(18, 2)),
@@ -657,9 +653,8 @@ def test_disallowed_updates(from_type: PrimitiveType, to_type: PrimitiveType, ca
     )
 
     if from_type != to_type and (from_type, to_type) not in allowed_promotions:
-        with pytest.raises(ValidationError) as exc_info:
-            with tbl.update_schema() as schema_update:
-                schema_update.update_column("bar", to_type)
+        with pytest.raises(ValidationError) as exc_info, tbl.update_schema() as schema_update:
+            schema_update.update_column("bar", to_type)
 
         assert str(exc_info.value).startswith("Cannot change column type: bar:")
     else:
@@ -676,9 +671,8 @@ def test_rename_simple(simple_table: Table) -> None:
     with simple_table.update_schema() as schema_update:
         schema_update.rename_column("foo", "vo")
 
-    with simple_table.transaction() as txn:
-        with txn.update_schema() as schema_update:
-            schema_update.rename_column("bar", "var")
+    with simple_table.transaction() as txn, txn.update_schema() as schema_update:
+        schema_update.rename_column("bar", "var")
 
     assert simple_table.schema() == Schema(
         NestedField(field_id=1, name="vo", field_type=StringType(), required=False),
@@ -1100,9 +1094,8 @@ def test_add_required_column(catalog: Catalog) -> None:
         (BooleanType(), True, False),
         (IntegerType(), 123, 456),
         (LongType(), 123, 456),
-        (FloatType(), 19.25, 22.27),
+        (FloatType(), 19.25, 22.25),  # exact in float32, so it reads back unchanged
         (DoubleType(), 19.25, 22.27),
-        (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
         (DecimalType(10, 2), Decimal("19.25"), Decimal("22.27")),
         (StringType(), "abc", "def"),
         (DateType(), date(1990, 3, 1), date(1991, 3, 1)),
@@ -1185,10 +1178,12 @@ def test_add_required_column_case_insensitive(catalog: Catalog) -> None:
     schema_ = Schema(NestedField(field_id=1, name="id", field_type=BooleanType(), required=False))
     table = _create_table_with_schema(catalog, schema_)
 
-    with pytest.raises(ValueError, match="already exists: ID"):
-        with table.transaction() as txn:
-            with txn.update_schema(allow_incompatible_changes=True) as update:
-                update.case_sensitive(False).add_column(path="ID", field_type=IntegerType(), required=True)
+    with (
+        pytest.raises(ValueError, match="already exists: ID"),
+        table.transaction() as txn,
+        txn.update_schema(allow_incompatible_changes=True) as update,
+    ):
+        update.case_sensitive(False).add_column(path="ID", field_type=IntegerType(), required=True)
 
     new_schema = (
         UpdateSchema(transaction=table.transaction(), allow_incompatible_changes=True)
@@ -1430,9 +1425,8 @@ def test_delete_missing_column(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.delete_column("bar")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.delete_column("bar")
 
     assert "Could not find field with name bar, case_sensitive=True" in str(exc_info.value)
 
@@ -1446,10 +1440,9 @@ def test_add_delete_conflict(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.add_column("bar", BooleanType())
-            schema_update.delete_column("bar")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.add_column("bar", BooleanType())
+        schema_update.delete_column("bar")
     assert "Could not find field with name bar, case_sensitive=True" in str(exc_info.value)
 
     tbl = _create_table_with_schema(
@@ -1467,10 +1460,9 @@ def test_add_delete_conflict(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.add_column(("preferences", "feature3"), BooleanType())
-            schema_update.delete_column("preferences")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.add_column(("preferences", "feature3"), BooleanType())
+        schema_update.delete_column("preferences")
     assert "Cannot delete a column that has additions: preferences" in str(exc_info.value)
 
 
@@ -1483,9 +1475,8 @@ def test_rename_missing_column(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.rename_column("bar", "fail")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.rename_column("bar", "fail")
 
     assert "Could not find field with name bar, case_sensitive=True" in str(exc_info.value)
 
@@ -1499,10 +1490,9 @@ def test_rename_missing_conflicts(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.rename_column("foo", "bar")
-            schema_update.delete_column("foo")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.rename_column("foo", "bar")
+        schema_update.delete_column("foo")
 
     assert "Cannot delete a column that has updates: foo" in str(exc_info.value)
 
@@ -1513,10 +1503,9 @@ def test_rename_missing_conflicts(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.rename_column("foo", "bar")
-            schema_update.delete_column("bar")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.rename_column("foo", "bar")
+        schema_update.delete_column("bar")
 
     assert "Could not find field with name bar, case_sensitive=True" in str(exc_info.value)
 
@@ -1530,9 +1519,8 @@ def test_update_missing_column(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.update_column("bar", DateType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.update_column("bar", DateType())
 
     assert "Could not find field with name bar, case_sensitive=True" in str(exc_info.value)
 
@@ -1546,10 +1534,9 @@ def test_update_delete_conflict(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.update_column("foo", LongType())
-            schema_update.delete_column("foo")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.update_column("foo", LongType())
+        schema_update.delete_column("foo")
 
     assert "Cannot delete a column that has updates: foo" in str(exc_info.value)
 
@@ -1563,37 +1550,33 @@ def test_delete_update_conflict(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.delete_column("foo")
-            schema_update.update_column("foo", LongType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.delete_column("foo")
+        schema_update.update_column("foo", LongType())
 
     assert "Cannot update a column that will be deleted: foo" in str(exc_info.value)
 
 
 @pytest.mark.integration
 def test_delete_map_key(nested_table: Table) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as schema_update:
-            schema_update.delete_column("quux.key")
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema() as schema_update:
+        schema_update.delete_column("quux.key")
 
     assert "Cannot delete map keys" in str(exc_info.value)
 
 
 @pytest.mark.integration
 def test_add_field_to_map_key(nested_table: Table) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as schema_update:
-            schema_update.add_column(("quux", "key"), StringType())
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema() as schema_update:
+        schema_update.add_column(("quux", "key"), StringType())
 
     assert "Cannot add column 'key' to non-struct type: quux" in str(exc_info.value)
 
 
 @pytest.mark.integration
 def test_alter_map_key(nested_table: Table) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as schema_update:
-            schema_update.update_column(("quux", "key"), BinaryType())
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema(allow_incompatible_changes=True) as schema_update:
+        schema_update.update_column(("quux", "key"), BinaryType())
 
     assert "Cannot update map keys" in str(exc_info.value)
 
@@ -1608,9 +1591,8 @@ def test_update_map_key(catalog: Catalog) -> None:
             )
         ),
     )
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.update_column("m.key", LongType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.update_column("m.key", LongType())
 
     assert "Cannot update map keys: map<int, double>" in str(exc_info.value)
 
@@ -1624,12 +1606,14 @@ def test_update_added_column_doc(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.add_column("value", LongType())
-            schema_update.update_column("value", doc="a value")
+    with tbl.update_schema() as schema_update:
+        schema_update.add_column("value", LongType())
+        schema_update.update_column("value", doc="a value")
 
-    assert "Could not find field with name value, case_sensitive=True" in str(exc_info.value)
+    assert tbl.schema() == Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=True),
+        NestedField(field_id=2, name="value", field_type=LongType(), required=False, doc="a value"),
+    )
 
 
 @pytest.mark.integration
@@ -1641,10 +1625,9 @@ def test_update_deleted_column_doc(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.delete_column("foo")
-            schema_update.update_column("foo", doc="a value")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.delete_column("foo")
+        schema_update.update_column("foo", doc="a value")
 
     assert "Cannot update a column that will be deleted: foo" in str(exc_info.value)
 
@@ -2091,14 +2074,12 @@ def test_move_self_reference_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("foo", "foo")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("foo", "foo")
     assert "Cannot move foo before itself" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_after("foo", "foo")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_after("foo", "foo")
     assert "Cannot move foo after itself" in str(exc_info.value)
 
 
@@ -2111,19 +2092,16 @@ def test_move_missing_column_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_first("items")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_first("items")
     assert "Cannot move missing column: items" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("items", "id")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("items", "id")
     assert "Cannot move missing column: items" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_after("items", "data")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_after("items", "data")
     assert "Cannot move missing column: items" in str(exc_info.value)
 
 
@@ -2136,22 +2114,19 @@ def test_move_before_add_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_first("ts")
-            update.add_column("ts", TimestamptzType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_first("ts")
+        update.add_column("ts", TimestamptzType())
     assert "Cannot move missing column: ts" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("ts", "id")
-            update.add_column("ts", TimestamptzType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("ts", "id")
+        update.add_column("ts", TimestamptzType())
     assert "Cannot move missing column: ts" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_after("ts", "data")
-            update.add_column("ts", TimestamptzType())
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_after("ts", "data")
+        update.add_column("ts", TimestamptzType())
     assert "Cannot move missing column: ts" in str(exc_info.value)
 
 
@@ -2165,14 +2140,12 @@ def test_move_missing_reference_column_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("id", "items")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("id", "items")
     assert "Cannot move id before missing column: items" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_after("data", "items")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_after("data", "items")
     assert "Cannot move data after missing column: items" in str(exc_info.value)
 
 
@@ -2192,9 +2165,8 @@ def test_move_primitive_map_key_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("map.key", "map.value")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("map.key", "map.value")
     assert "Cannot move fields in non-struct type: map<string, string>" in str(exc_info.value)
 
 
@@ -2214,9 +2186,8 @@ def test_move_primitive_map_value_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("map.value", "map.key")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("map.value", "map.key")
     assert "Cannot move fields in non-struct type: map<string, struct<>>" in str(exc_info.value)
 
 
@@ -2239,9 +2210,8 @@ def test_move_top_level_between_structs_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("a", "struct.x")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("a", "struct.x")
     assert "Cannot move field a to a different struct" in str(exc_info.value)
 
 
@@ -2271,9 +2241,8 @@ def test_move_between_structs_fails(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update:
-            update.move_before("s2.x", "s1.a")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update:
+        update.move_before("s2.x", "s1.a")
 
     assert "Cannot move field s2.x to a different struct" in str(exc_info.value)
 
@@ -2424,48 +2393,41 @@ def test_set_identifier_field_fails_schema(catalog: Catalog) -> None:
         ),
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update_schema:
-            update_schema.set_identifier_fields("id")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update_schema:
+        update_schema.set_identifier_fields("id")
 
     assert "Identifier field 1 invalid: not a required field" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update_schema:
-            update_schema.set_identifier_fields("float")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update_schema:
+        update_schema.set_identifier_fields("float")
 
     assert "Identifier field 2 invalid: must not be float or double field" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update_schema:
-            update_schema.set_identifier_fields("double")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update_schema:
+        update_schema.set_identifier_fields("double")
 
     assert "Identifier field 3 invalid: must not be float or double field" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as update_schema:
-            update_schema.set_identifier_fields("unknown")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as update_schema:
+        update_schema.set_identifier_fields("unknown")
 
     assert "Cannot find identifier field unknown. In case of deletion, update the identifier fields first." in str(exc_info.value)
 
 
 @pytest.mark.integration
 def test_set_identifier_field_fails(nested_table: Table) -> None:
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as update_schema:
-            update_schema.set_identifier_fields("location")
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema() as update_schema:
+        update_schema.set_identifier_fields("location")
 
     assert "Identifier field 6 invalid: not a primitive type field" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as update_schema:
-            update_schema.set_identifier_fields("baz")
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema() as update_schema:
+        update_schema.set_identifier_fields("baz")
 
     assert "Identifier field 3 invalid: not a required field" in str(exc_info.value)
 
-    with pytest.raises(ValueError) as exc_info:
-        with nested_table.update_schema() as update_schema:
-            update_schema.set_identifier_fields("person.name")
+    with pytest.raises(ValueError) as exc_info, nested_table.update_schema() as update_schema:
+        update_schema.set_identifier_fields("person.name")
 
     assert "Identifier field 16 invalid: not a required field" in str(exc_info.value)
 
@@ -2515,9 +2477,8 @@ def test_delete_containing_nested_identifier_field_columns_fails(catalog: Catalo
         identifier_field_ids=[3],
     )
 
-    with pytest.raises(ValueError) as exc_info:
-        with tbl.update_schema() as schema_update:
-            schema_update.delete_column("out")
+    with pytest.raises(ValueError) as exc_info, tbl.update_schema() as schema_update:
+        schema_update.delete_column("out")
 
     assert "Cannot find identifier field out.nested. In case of deletion, update the identifier fields first." in str(exc_info)
 
@@ -2630,10 +2591,8 @@ def test_create_table_integrity_after_fresh_assignment(catalog: Catalog) -> None
     )
     sort_order = SortOrder(SortField(source_id=4, transform=IdentityTransform()))
     tbl_name = "default.test_create_integrity"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(tbl_name)
-    except NoSuchTableError:
-        pass
     tbl = catalog.create_table(identifier=tbl_name, schema=schema, partition_spec=partition_spec, sort_order=sort_order)
     expected_schema = Schema(
         NestedField(field_id=1, name="col_uuid", field_type=UUIDType(), required=False),

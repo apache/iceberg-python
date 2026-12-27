@@ -151,8 +151,75 @@ def test_object_location_provider_write_data_path() -> None:
     )
 
     assert (
-        provider.new_data_location("file.parquet") == "s3://table-location/custom/data/path/0010/1111/0101/11011101/file.parquet"
+        provider.new_data_location("file.parquet")
+        == "s3://table-location/custom/data/path/0010/1111/0101/11011101/table/file.parquet"
     )
+
+
+@pytest.mark.parametrize(
+    ["properties", "partition_key", "expected"],
+    [
+        ({}, None, "s3://shared/data/0010/1111/0101/11011101/db/tbl/file.parquet"),
+        ({}, PARTITION_KEY, "s3://shared/data/0101/1100/1101/01001011/db/tbl/string_field=example_string/file.parquet"),
+        # With partitioned paths disabled, the table context still separates the hash and the file name with "/"
+        (
+            {"write.object-storage.partitioned-paths": "false"},
+            PARTITION_KEY,
+            "s3://shared/data/0010/1111/0101/11011101/db/tbl/file.parquet",
+        ),
+    ],
+)
+def test_object_location_provider_shared_write_data_path(
+    properties: dict[str, str], partition_key: PartitionKey | None, expected: str
+) -> None:
+    provider = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://shared/data/",
+            **properties,
+        },
+    )
+
+    assert provider.new_data_location("file.parquet", partition_key) == expected
+
+
+@pytest.mark.parametrize(
+    ["table_location", "context"],
+    [
+        ("s3://warehouse/db/tbl", "db/tbl"),
+        # A table at the root of a bucket has no parent directory
+        ("s3://warehouse/tbl", "tbl"),
+        ("file:///warehouse/db/tbl", "db/tbl"),
+        ("file:///tbl", "tbl"),
+        ("file:/warehouse/db/tbl", "db/tbl"),
+        ("hdfs://namenode:8020/warehouse/db/tbl/", "db/tbl"),
+        # "#" and "?" are part of the path, not the start of a fragment or a query
+        ("s3://warehouse/db/tbl#a", "db/tbl#a"),
+        ("s3://warehouse/db#x/tbl", "db#x/tbl"),
+        ("s3://warehouse/db/tbl?a", "db/tbl?a"),
+        ("file:/warehouse/db?x/tbl", "db?x/tbl"),
+    ],
+)
+def test_object_location_provider_path_context(table_location: str, context: str) -> None:
+    provider = load_location_provider(
+        table_location=table_location,
+        table_properties={"write.object-storage.enabled": "true", TableProperties.WRITE_DATA_PATH: "s3://shared/data"},
+    )
+
+    assert provider.new_data_location("file.parquet") == f"s3://shared/data/0010/1111/0101/11011101/{context}/file.parquet"
+
+
+def test_object_location_provider_write_data_path_within_table_location() -> None:
+    provider = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl/custom",
+        },
+    )
+
+    assert provider.new_data_location("file.parquet") == "s3://warehouse/db/tbl/custom/0010/1111/0101/11011101/file.parquet"
 
 
 def test_simple_location_provider_write_data_path() -> None:

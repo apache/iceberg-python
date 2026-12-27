@@ -44,7 +44,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import DoubleType, FloatType, IntegerType, NestedField, StringType, TimestampType
+from pyiceberg.types import DoubleType, FloatType, IntegerType, NestedField, StringType, TimestampNanoType, TimestampType
 
 
 def test_identity_transform_residual() -> None:
@@ -180,7 +180,7 @@ def test_in_timestamp() -> None:
     date_20191202 = literal("2019-12-02T00:00:00").to(TimestampType()).value
 
     day = DayTransform().transform(TimestampType())
-    ts_day = day(date_20191201)  # type: ignore
+    ts_day = day(date_20191201)
 
     pred = In("ts", [date_20191202, date_20191201])
 
@@ -268,7 +268,7 @@ def test_not_in_timestamp() -> None:
     date_20191202 = literal("2019-12-02T00:00:00").to(TimestampType()).value
 
     day = DayTransform().transform(TimestampType())
-    ts_day = day(date_20191201)  # type: ignore
+    ts_day = day(date_20191201)
 
     pred = NotIn("ts", [date_20191202, date_20191201])
 
@@ -305,6 +305,17 @@ def test_not_starts_with() -> None:
     assert res_eval.residual_for(Record("abc")) == AlwaysFalse()
     assert res_eval.residual_for(Record("a")) == AlwaysFalse()
     assert res_eval.residual_for(Record("zoo")) == AlwaysTrue()
+
+
+def test_identity_timestamp_ns_residual() -> None:
+    schema = Schema(NestedField(1, "ts", TimestampNanoType(), required=False))
+    spec = PartitionSpec(PartitionField(1, 1001, IdentityTransform(), "ts"))
+    nanos = 1503066061919234567
+
+    predicate = GreaterThan("ts", "2017-08-18T14:21:01.919234567")
+    res_eval = residual_evaluator_of(spec=spec, expr=predicate, case_sensitive=True, schema=schema)
+    assert res_eval.residual_for(Record(nanos)) == AlwaysFalse()
+    assert res_eval.residual_for(Record(nanos + 1)) == AlwaysTrue()
 
 
 def test_null_partition_value_only_decides_null_checks() -> None:

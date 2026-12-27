@@ -62,11 +62,11 @@ You can mix and match optional dependencies depending on your needs:
 | gcsfs         | GCSFS as a FileIO implementation to interact with the object store        |
 | rest-sigv4    | Support for generating AWS SIGv4 authentication headers for REST Catalogs |
 | pyiceberg-core | Installs iceberg-rust powered core                                       |
-| datafusion    | Installs both PyArrow and Apache DataFusion                               |
 | hf            | Support for Hugging Face Hub                                              |
 | gcp-auth      | Support for Google Cloud authentication                                   |
 | entra-auth    | Support for Azure Entra authentication                                    |
 | encryption    | Support for table encryption                                              |
+| datasketches  | Support for reading Theta sketches from Puffin files                      |
 
 You either need to install `s3fs`, `adlfs`, `gcsfs`, or `pyarrow` to be able to fetch files from an object store.
 

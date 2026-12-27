@@ -15,10 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name,eval-used
+import gc
 import re
 import uuid
+import weakref
+from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import pyarrow as pa
@@ -27,8 +31,10 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
+from pyiceberg.expressions import AlwaysFalse
+from pyiceberg.io import FileIO
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -85,6 +91,12 @@ def test_serialize_summary() -> None:
     assert Summary(Operation.APPEND).model_dump_json() == """{"operation":"append"}"""
 
 
+def test_summary_set_operation() -> None:
+    summary = Summary(Operation.APPEND)
+    summary["operation"] = "delete"
+    assert summary.operation == Operation.DELETE
+
+
 def test_serialize_summary_with_properties() -> None:
     summary = Summary(Operation.APPEND, property="yes")
     assert summary.model_dump_json() == """{"operation":"append","property":"yes"}"""
@@ -131,6 +143,16 @@ def test_deserialize_summary_with_properties() -> None:
     summary = Summary.model_validate_json("""{"operation": "append", "property": "yes"}""")
     assert summary.operation == Operation.APPEND
     assert summary.additional_properties == {"property": "yes"}
+
+
+def test_summary_as_mapping() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3", "total-records": "3"})
+    assert list(summary) == ["operation", "added-records", "total-records"]
+    assert list(summary.keys()) == ["operation", "added-records", "total-records"]
+    assert dict(summary) == {"operation": Operation.APPEND, "added-records": "3", "total-records": "3"}
+    assert "added-records" in summary
+    assert "operation" in summary
+    assert "deleted-records" not in summary
 
 
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
@@ -245,6 +267,60 @@ def test_snapshot_summary_collector(table_schema_simple: Schema) -> None:
         "added-data-files": "1",
         "added-files-size": "1234",
         "added-records": "100",
+    }
+
+
+def test_snapshot_summary_collector_dv_content_size(table_schema_simple: Schema) -> None:
+    ssc = SnapshotSummaryCollector()
+    dv = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PUFFIN,
+        record_count=5,
+        file_size_in_bytes=1000,
+        content_offset=4,
+        content_size_in_bytes=20,
+        partition=Record(),
+    )
+    ssc.add_file(dv, schema=table_schema_simple)
+    ssc.remove_file(dv, schema=table_schema_simple)
+
+    summary = ssc.build()
+    assert summary["added-files-size"] == "20"
+    assert summary["removed-files-size"] == "20"
+
+
+def test_snapshot_summary_collector_dvs(table_schema_simple: Schema) -> None:
+    ssc = SnapshotSummaryCollector()
+    pos_delete = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PARQUET,
+        record_count=3,
+        file_size_in_bytes=10,
+        partition=Record(),
+    )
+    dv = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_format=FileFormat.PUFFIN,
+        record_count=5,
+        file_size_in_bytes=1000,
+        content_offset=4,
+        content_size_in_bytes=20,
+        partition=Record(),
+    )
+    ssc.add_file(pos_delete, schema=table_schema_simple)
+    ssc.add_file(dv, schema=table_schema_simple)
+    ssc.remove_file(dv, schema=table_schema_simple)
+
+    assert ssc.build() == {
+        "added-files-size": "30",
+        "removed-files-size": "20",
+        "added-delete-files": "2",
+        "removed-delete-files": "1",
+        "added-position-delete-files": "1",
+        "added-dvs": "1",
+        "removed-dvs": "1",
+        "added-position-deletes": "8",
+        "removed-position-deletes": "5",
     }
 
 
@@ -371,6 +447,33 @@ def test_merge_snapshot_summaries_empty() -> None:
             "total-equality-deletes": "0",
         },
     )
+
+
+def test_merge_snapshot_summaries_empty_previous_summary_writes_no_totals() -> None:
+    # A previous snapshot without a summary has no totals to build on (Java emits no total-* keys either)
+    actual = update_snapshot_summaries(
+        Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"}),
+        previous_summary={},
+    )
+    assert actual == Summary(Operation.APPEND, **{"added-data-files": "1", "added-records": "3"})
+
+
+def test_append_to_snapshot_without_summary_writes_no_totals(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    tbl = catalog.create_table("default.no_summary_parent", schema)
+    data = pa.table({"x": pa.array([1, 2, 3], pa.int32())}, schema=pa.schema([pa.field("x", pa.int32())]))
+    tbl.append(data)
+    assert tbl.current_snapshot().summary["total-records"] == "3"  # type: ignore
+
+    # The summary is optional in v1, so the parent snapshot may not have one
+    parent = tbl.metadata.snapshots[0].model_copy(update={"summary": None})
+    tbl.metadata = tbl.metadata.model_copy(update={"snapshots": [parent]})
+    tbl.append(data)
+
+    summary = tbl.current_snapshot().summary  # type: ignore
+    assert summary["added-records"] == "3"  # type: ignore
+    assert not any(key.startswith("total-") for key in summary.additional_properties)  # type: ignore
 
 
 def test_merge_snapshot_summaries_new_summary() -> None:
@@ -725,6 +828,26 @@ def test_append_snapshot_producer_uses_fast_append_when_manifest_merge_disabled(
     assert type(append) is _FastAppendFiles
 
 
+def test_overwrite_snapshot_producer_released_after_building_manifest_evaluator(table_v2: Table) -> None:
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        producer = table_v2.transaction().update_snapshot().overwrite()
+        spec_id = table_v2.spec().spec_id
+        partition_filters = producer.partition_filters
+        assert partition_filters[spec_id] is AlwaysFalse()
+        producer._build_manifest_evaluator(spec_id)
+        producer_ref = weakref.ref(producer)
+
+        del producer
+
+        assert producer_ref() is None
+        assert partition_filters[spec_id] is AlwaysFalse()
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
 @pytest.fixture
 def overwrite_table(catalog: Catalog, arrow_table_simple: pa.Table) -> Table:
     catalog.create_namespace("default")
@@ -797,13 +920,50 @@ def test_overwrite_replaces_existing_file(overwrite_table: Table, arrow_table_si
     original_file = next(iter(overwrite_table.scan().plan_files())).file
     replacement = _write_data_file(overwrite_table, arrow_table_simple.slice(0, 1))
 
-    with overwrite_table.transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(original_file)
-            overwrite.append_data_file(replacement)
+    with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(original_file)
+        overwrite.append_data_file(replacement)
 
     assert overwrite_table.scan().to_arrow()["foo"].to_pylist() == ["a"]
     assert _total_data_file_count(overwrite_table) == 1
+
+
+def test_overwrite_reads_each_parent_manifest_once(
+    catalog: Catalog, arrow_table_simple: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.overwrite_reads_each_parent_manifest_once", arrow_table_simple.schema)
+    for _ in range(3):
+        table.append(arrow_table_simple)
+
+    table = catalog.load_table(table.name())
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    data_manifests = {
+        manifest.manifest_path for manifest in snapshot.manifests(table.io) if manifest.content == ManifestContent.DATA
+    }
+    assert len(data_manifests) == 3
+
+    file_to_delete = next(iter(table.scan().plan_files())).file
+    reads: Counter[str] = Counter()
+    original_fetch = ManifestFile.fetch_manifest_entry
+
+    def counting_fetch(
+        self: ManifestFile,
+        io: FileIO,
+        discard_deleted: bool = True,
+        entry_filter: Callable[[ManifestEntry], bool] | None = None,
+    ) -> list[ManifestEntry]:
+        reads[self.manifest_path] += 1
+        return original_fetch(self, io, discard_deleted=discard_deleted, entry_filter=entry_filter)
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", counting_fetch)
+
+    with table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_to_delete)
+
+    assert set(reads) == data_manifests
+    assert set(reads.values()) == {1}
 
 
 def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: Catalog, overwrite_table: Table) -> None:
@@ -811,19 +971,20 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     stale_rows = overwrite_table.scan().to_arrow()
 
     # Delete the file before the replacement transaction begins
-    with catalog.load_table(overwrite_table.name()).transaction() as tx:
-        with tx.update_snapshot().overwrite() as overwrite:
-            overwrite.delete_data_file(stale_file)
+    with catalog.load_table(overwrite_table.name()).transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(stale_file)
 
     current = catalog.load_table(overwrite_table.name())
     replacement = _write_data_file(current, stale_rows)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with current.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
-                overwrite.append_data_file(replacement)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        current.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)
+        overwrite.append_data_file(replacement)
 
     metadata_path = Path(urlparse(current.location()).path) / "metadata"
     assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
@@ -833,6 +994,34 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     assert _total_data_file_count(committed) == 0
 
 
+def test_overwrite_missing_required_delete_does_not_leave_rewritten_manifest(
+    catalog: Catalog, arrow_table_simple: pa.Table
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.overwrite_missing_required_delete_does_not_leave_rewritten_manifest", arrow_table_simple.schema
+    )
+    kept_file = _write_data_file(table, arrow_table_simple)
+    deleted_file = _write_data_file(table, arrow_table_simple)
+    with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        append.append_data_file(kept_file)
+        append.append_data_file(deleted_file)
+
+    table = catalog.load_table(table.name())
+    missing_file = _write_data_file(table, arrow_table_simple)
+
+    with (
+        pytest.raises(ValidationException, match="Missing required files to delete"),
+        table.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(deleted_file)
+        overwrite.delete_data_file(missing_file)
+
+    metadata_path = Path(urlparse(table.location()).path) / "metadata"
+    assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
+
+
 def test_overwrite_rejects_explicit_delete_without_parent_snapshot(
     catalog: Catalog, overwrite_table: Table, arrow_table_simple: pa.Table
 ) -> None:
@@ -840,7 +1029,162 @@ def test_overwrite_rejects_explicit_delete_without_parent_snapshot(
     empty = catalog.create_table("default.empty", arrow_table_simple.schema)
     expected_error = re.escape(f"Missing required files to delete: {stale_file.file_path}")
 
-    with pytest.raises(ValidationException, match=expected_error):
-        with empty.transaction() as tx:
-            with tx.update_snapshot().overwrite() as overwrite:
-                overwrite.delete_data_file(stale_file)
+    with (
+        pytest.raises(ValidationException, match=expected_error),
+        empty.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(stale_file)
+
+
+def test_overwrite_drops_previous_deleted_only_manifests(overwrite_table: Table, arrow_table_simple: pa.Table) -> None:
+    for i in range(5):
+        current_files = [task.file for task in overwrite_table.scan().plan_files()]
+        replacement = _write_data_file(overwrite_table, arrow_table_simple.slice(i % len(arrow_table_simple), 1))
+
+        with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+            for data_file in current_files:
+                overwrite.delete_data_file(data_file)
+            overwrite.append_data_file(replacement)
+
+        snapshot = overwrite_table.current_snapshot()
+        assert snapshot is not None
+        manifests = snapshot.manifests(overwrite_table.io)
+        live_manifests = [m for m in manifests if m.has_added_files() or m.has_existing_files()]
+        deleted_only_manifests = [m for m in manifests if not (m.has_added_files() or m.has_existing_files())]
+
+        assert len(manifests) == 2
+        assert len(live_manifests) == 1
+        assert len(deleted_only_manifests) == 1
+        assert deleted_only_manifests[0].added_snapshot_id == snapshot.snapshot_id
+        assert _total_data_file_count(overwrite_table) == 1
+
+
+def test_overwrite_drops_deleted_only_manifests_across_partitions(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "part", StringType(), required=False),
+        NestedField(2, "val", IntegerType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="part"))
+    table = catalog.create_table("default.partitioned_overwrite", schema=schema, partition_spec=spec)
+
+    table.append(pa.table({"part": ["a", "b"], "val": pa.array([1, 2], type=pa.int32())}))
+
+    # Overwrite partition "a" -> leaves a deleted-only manifest for partition "a"
+    file_a = next(task.file for task in table.scan(row_filter="part == 'a'").plan_files())
+    new_a = _write_data_file(table, pa.table({"part": ["a"], "val": pa.array([10], type=pa.int32())}))
+    with table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_a)
+        overwrite.append_data_file(new_a)
+
+    # Overwrite partition "b" -> must drop partition "a"'s prior deleted-only manifest while keeping "a"'s live manifest
+    file_b = next(task.file for task in table.scan(row_filter="part == 'b'").plan_files())
+    new_b = _write_data_file(table, pa.table({"part": ["b"], "val": pa.array([20], type=pa.int32())}))
+    with table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_b)
+        overwrite.append_data_file(new_b)
+
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    manifests = snapshot.manifests(table.io)
+    deleted_only_manifests = [m for m in manifests if not (m.has_added_files() or m.has_existing_files())]
+
+    assert len(deleted_only_manifests) == 1
+    assert deleted_only_manifests[0].added_snapshot_id == snapshot.snapshot_id
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda r: r["part"]) == [
+        {"part": "a", "val": 10},
+        {"part": "b", "val": 20},
+    ]
+
+
+def test_overwrite_skips_reading_deleted_only_manifests(
+    overwrite_table: Table, arrow_table_simple: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_file = next(iter(overwrite_table.scan().plan_files())).file
+    second_file = _write_data_file(overwrite_table, arrow_table_simple.slice(0, 1))
+    with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(first_file)
+        overwrite.append_data_file(second_file)
+
+    first_snapshot = overwrite_table.current_snapshot()
+    assert first_snapshot is not None
+    deleted_only_paths = {
+        m.manifest_path
+        for m in first_snapshot.manifests(overwrite_table.io)
+        if not (m.has_added_files() or m.has_existing_files())
+    }
+    assert len(deleted_only_paths) == 1
+
+    fetched_paths: list[str] = []
+    original_fetch = ManifestFile.fetch_manifest_entry
+
+    def tracking_fetch(self: ManifestFile, *args: Any, **kwargs: Any) -> list[ManifestEntry]:
+        fetched_paths.append(self.manifest_path)
+        return original_fetch(self, *args, **kwargs)
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", tracking_fetch)
+
+    third_file = _write_data_file(overwrite_table, arrow_table_simple.slice(1, 1))
+    with overwrite_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(second_file)
+        overwrite.append_data_file(third_file)
+
+    assert deleted_only_paths.isdisjoint(fetched_paths)
+    assert overwrite_table.scan().to_arrow()["foo"].to_pylist() == ["b"]
+
+
+def test_manifest_list_receives_first_row_id_for_v3(table_v3: Table) -> None:
+    """The V3 manifest list writer requires first-row-id, so the producer has to supply it."""
+    from unittest import mock
+
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    txn = table_v3.transaction()
+    append = _FastAppendFiles(operation=Operation.APPEND, transaction=txn, io=table_v3.io)
+
+    with (
+        mock.patch("pyiceberg.table.update.snapshot.write_manifest_list") as writer,
+        mock.patch.object(_FastAppendFiles, "_manifests", return_value=[]),
+    ):
+        append._commit()
+
+    assert writer.call_args.kwargs["format_version"] == 3
+    assert writer.call_args.kwargs["first_row_id"] == table_v3.metadata.next_row_id
+
+
+def test_manifest_list_first_row_id_defaults_when_next_row_id_missing(table_v3: Table) -> None:
+    from unittest import mock
+
+    from pyiceberg.table.metadata import INITIAL_ROW_ID
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    table_v3.metadata = table_v3.metadata.model_copy(update={"next_row_id": None})
+    txn = table_v3.transaction()
+    append = _FastAppendFiles(operation=Operation.APPEND, transaction=txn, io=table_v3.io)
+
+    with (
+        mock.patch("pyiceberg.table.update.snapshot.write_manifest_list") as writer,
+        mock.patch.object(_FastAppendFiles, "_manifests", return_value=[]),
+    ):
+        append._commit()
+
+    assert writer.call_args.kwargs["first_row_id"] == INITIAL_ROW_ID
+
+
+def test_manifest_list_has_no_first_row_id_for_v2(table_v2: Table) -> None:
+    from unittest import mock
+
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    txn = table_v2.transaction()
+    append = _FastAppendFiles(operation=Operation.APPEND, transaction=txn, io=table_v2.io)
+
+    with (
+        mock.patch("pyiceberg.table.update.snapshot.write_manifest_list") as writer,
+        mock.patch.object(_FastAppendFiles, "_manifests", return_value=[]),
+    ):
+        append._commit()
+
+    assert writer.call_args.kwargs["format_version"] == 2
+    assert writer.call_args.kwargs["first_row_id"] is None

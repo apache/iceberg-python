@@ -111,6 +111,27 @@ def test_json_mapped_field_no_names_deserialization() -> None:
     assert MappedField(field_id=1, names=[]) == MappedField.model_validate_json(mapped_field_with_null_fields)
 
 
+def test_json_mapped_field_missing_names_defaults_to_empty() -> None:
+    name_mapping = parse_mapping_from_json(
+        '[{"field-id": 1, "fields": [{"field-id": 2, "names": ["b"]}]}, {"field-id": 3}, {"field-id": 4, "names": ["d"]}]'
+    )
+
+    assert name_mapping == NameMapping(
+        [
+            MappedField(field_id=1, fields=[MappedField(field_id=2, names=["b"])]),
+            MappedField(field_id=3, names=[]),
+            MappedField(field_id=4, names=["d"]),
+        ]
+    )
+    assert MappedField(field_id=3).names == []
+    assert str(name_mapping) == "[\n  ([] -> 1 ([b] -> 2))\n  ([] -> 3)\n  ([d] -> 4)\n]"
+    assert name_mapping.model_dump_json() == (
+        '[{"names":[],"field-id":1,"fields":[{"names":["b"],"field-id":2}]},{"names":[],"field-id":3},{"names":["d"],"field-id":4}]'
+    )
+    # A mapped field without names is not reachable by name, nor are its children
+    assert name_mapping._field_by_name == {"d": MappedField(field_id=4, names=["d"])}
+
+
 def test_json_mapped_field_no_field_id_deserialization() -> None:
     mapped_field = """{
         "names": []
@@ -299,6 +320,20 @@ def test_update_mapping_no_updates_or_adds(table_name_mapping_nested: NameMappin
     assert update_mapping(table_name_mapping_nested, {}, {}) == table_name_mapping_nested
 
 
+def test_update_mapping_does_not_modify_input(table_name_mapping_nested: NameMapping) -> None:
+    original = table_name_mapping_nested.model_copy(deep=True)
+
+    updated = update_mapping(
+        table_name_mapping_nested,
+        {1: NestedField(1, "foo_update", StringType(), True)},
+        {-1: [NestedField(18, "add_18", StringType(), True)]},
+    )
+
+    assert table_name_mapping_nested == original
+    assert updated != original
+    assert updated.root[0].names == ["foo", "foo_update"]
+
+
 def test_update_mapping(table_name_mapping_nested: NameMapping) -> None:
     updates = {1: NestedField(1, "foo_update", StringType(), True)}
     adds = {
@@ -357,47 +392,48 @@ def test_update_mapping(table_name_mapping_nested: NameMapping) -> None:
 
 
 def test_mapping_using_by_visitor(table_schema_nested: Schema, table_name_mapping_nested: NameMapping) -> None:
+    # Unassigned fields carry ID -1, the convention the PyArrow conversion path uses
     schema_without_ids = Schema(
-        NestedField(field_id=0, name="foo", field_type=StringType(), required=False),
-        NestedField(field_id=0, name="bar", field_type=IntegerType(), required=True),
-        NestedField(field_id=0, name="baz", field_type=BooleanType(), required=False),
+        NestedField(field_id=-1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=-1, name="bar", field_type=IntegerType(), required=True),
+        NestedField(field_id=-1, name="baz", field_type=BooleanType(), required=False),
         NestedField(
-            field_id=0,
+            field_id=-1,
             name="qux",
-            field_type=ListType(element_id=0, element_type=StringType(), element_required=True),
+            field_type=ListType(element_id=-1, element_type=StringType(), element_required=True),
             required=True,
         ),
         NestedField(
-            field_id=0,
+            field_id=-1,
             name="quux",
             field_type=MapType(
-                key_id=0,
+                key_id=-1,
                 key_type=StringType(),
-                value_id=0,
-                value_type=MapType(key_id=0, key_type=StringType(), value_id=0, value_type=IntegerType(), value_required=True),
+                value_id=-1,
+                value_type=MapType(key_id=-1, key_type=StringType(), value_id=-1, value_type=IntegerType(), value_required=True),
                 value_required=True,
             ),
             required=True,
         ),
         NestedField(
-            field_id=0,
+            field_id=-1,
             name="location",
             field_type=ListType(
-                element_id=0,
+                element_id=-1,
                 element_type=StructType(
-                    NestedField(field_id=0, name="latitude", field_type=FloatType(), required=False),
-                    NestedField(field_id=0, name="longitude", field_type=FloatType(), required=False),
+                    NestedField(field_id=-1, name="latitude", field_type=FloatType(), required=False),
+                    NestedField(field_id=-1, name="longitude", field_type=FloatType(), required=False),
                 ),
                 element_required=True,
             ),
             required=True,
         ),
         NestedField(
-            field_id=0,
+            field_id=-1,
             name="person",
             field_type=StructType(
-                NestedField(field_id=0, name="name", field_type=StringType(), required=False),
-                NestedField(field_id=0, name="age", field_type=IntegerType(), required=True),
+                NestedField(field_id=-1, name="name", field_type=StringType(), required=False),
+                NestedField(field_id=-1, name="age", field_type=IntegerType(), required=True),
             ),
             required=False,
         ),
@@ -408,7 +444,7 @@ def test_mapping_using_by_visitor(table_schema_nested: Schema, table_name_mappin
 def test_mapping_preserves_field_defaults() -> None:
     schema_without_ids = Schema(
         NestedField(
-            field_id=0,
+            field_id=-1,
             name="foo",
             field_type=StringType(),
             required=False,

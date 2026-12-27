@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import contextlib
 from typing import TYPE_CHECKING
 
 import pytest
@@ -33,10 +34,8 @@ if TYPE_CHECKING:
 def _create_table_with_schema(catalog: "Catalog", schema: "Schema") -> "Table":
     tbl_name = "default.test_table_statistics_operations"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(tbl_name)
-    except NoSuchTableError:
-        pass
     return catalog.create_table(identifier=tbl_name, schema=schema)
 
 
@@ -60,15 +59,13 @@ def test_manage_statistics(catalog: "Catalog", arrow_table_with_null: "pa.Table"
             properties={"prop-key": "prop-value"},
         )
 
-        statistics_file = StatisticsFile(
+        return StatisticsFile(
             snapshot_id=snapshot_id,
             statistics_path="s3://bucket/warehouse/stats.puffin",
             file_size_in_bytes=124,
             file_footer_size_in_bytes=27,
             blob_metadata=[blob_metadata],
         )
-
-        return statistics_file
 
     statistics_file_snap_1 = create_statistics_file(add_snapshot_id_1, "apache-datasketches-theta-v1")
     statistics_file_snap_2 = create_statistics_file(add_snapshot_id_2, "deletion-vector-v1")
@@ -84,9 +81,8 @@ def test_manage_statistics(catalog: "Catalog", arrow_table_with_null: "pa.Table"
 
     assert len(tbl.metadata.statistics) == 1
 
-    with tbl.transaction() as txn:
-        with txn.update_statistics() as update:
-            update.set_statistics(statistics_file_snap_1)
-            update.set_statistics(statistics_file_snap_2)
+    with tbl.transaction() as txn, txn.update_statistics() as update:
+        update.set_statistics(statistics_file_snap_1)
+        update.set_statistics(statistics_file_snap_2)
 
     assert len(tbl.metadata.statistics) == 2

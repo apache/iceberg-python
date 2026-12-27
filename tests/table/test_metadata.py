@@ -18,7 +18,7 @@
 
 import io
 import json
-from copy import copy
+from copy import copy, deepcopy
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -39,7 +39,14 @@ from pyiceberg.table.metadata import (
     new_table_metadata,
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.update import (
+    AddPartitionSpecUpdate,
+    AddSchemaUpdate,
+    SetCurrentSchemaUpdate,
+    SetDefaultSpecUpdate,
+    update_table_metadata,
+)
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import UTF8
 from pyiceberg.types import (
@@ -175,7 +182,7 @@ def test_updating_metadata(example_table_metadata_v2: dict[str, Any]) -> None:
 def test_serialize_v1(example_table_metadata_v1: dict[str, Any]) -> None:
     table_metadata = TableMetadataV1(**example_table_metadata_v1)
     table_metadata_json = table_metadata.model_dump_json()
-    expected = """{"location":"s3://bucket/test/location","table-uuid":"d20125c8-7284-442c-9aea-15fee620737c","last-updated-ms":1602638573874,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}],"current-schema-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{},"snapshots":[{"snapshot-id":1925,"timestamp-ms":1602638573822,"manifest-list":"s3://bucket/test/manifest-list"}],"snapshot-log":[],"metadata-log":[],"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,"refs":{},"statistics":[],"partition-statistics":[],"format-version":1,"schema":{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},"partition-spec":[{"name":"x","transform":"identity","source-id":1,"field-id":1000}]}"""
+    expected = """{"location":"s3://bucket/test/location","table-uuid":"d20125c8-7284-442c-9aea-15fee620737c","last-updated-ms":1602638573874,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}],"current-schema-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{},"snapshots":[{"snapshot-id":1925,"timestamp-ms":1602638573822,"manifest-list":"s3://bucket/test/manifest-list"}],"snapshot-log":[],"metadata-log":[],"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,"refs":{},"statistics":[],"partition-statistics":[],"format-version":1,"schema":{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},"partition-spec":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}"""
     assert table_metadata_json == expected
 
 
@@ -186,12 +193,15 @@ def test_serialize_v2(example_table_metadata_v2: dict[str, Any]) -> None:
 
 
 def test_serialize_v3(example_table_metadata_v3: dict[str, Any]) -> None:
-    # Writing will be part of https://github.com/apache/iceberg-python/issues/1551
+    table_metadata = TableMetadataV3(**example_table_metadata_v3).model_dump_json()
+    expected = """{"location":"s3://bucket/test/location","table-uuid":"9c12d441-03fe-4693-9a96-a0705ddf69c1","last-updated-ms":1602638573590,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true},{"id":4,"name":"u","type":"unknown","required":false},{"id":5,"name":"ns","type":"timestamp_ns","required":true},{"id":6,"name":"nstz","type":"timestamptz_ns","required":true}],"schema-id":1,"identifier-field-ids":[1,2]}],"current-schema-id":1,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{"read.split.target.size":"134217728"},"current-snapshot-id":3055729675574597004,"snapshots":[{"snapshot-id":3051729675574597004,"sequence-number":0,"timestamp-ms":1515100955770,"manifest-list":"s3://a/b/1.avro","summary":{"operation":"append"}},{"snapshot-id":3055729675574597004,"parent-snapshot-id":3051729675574597004,"sequence-number":1,"timestamp-ms":1555100955770,"manifest-list":"s3://a/b/2.avro","summary":{"operation":"append"},"schema-id":1}],"snapshot-log":[{"snapshot-id":3051729675574597004,"timestamp-ms":1515100955770},{"snapshot-id":3055729675574597004,"timestamp-ms":1555100955770}],"metadata-log":[{"metadata-file":"s3://bucket/.../v1.json","timestamp-ms":1515100}],"sort-orders":[{"order-id":3,"fields":[{"source-id":2,"transform":"identity","direction":"asc","null-order":"nulls-first"},{"source-id":3,"transform":"bucket[4]","direction":"desc","null-order":"nulls-last"}]}],"default-sort-order-id":3,"refs":{"test":{"snapshot-id":3051729675574597004,"type":"tag","max-ref-age-ms":10000000},"main":{"snapshot-id":3055729675574597004,"type":"branch"}},"statistics":[],"partition-statistics":[],"format-version":3,"last-sequence-number":34,"next-row-id":1}"""
+    assert table_metadata == expected
 
-    with pytest.raises(NotImplementedError) as exc_info:
-        _ = TableMetadataV3(**example_table_metadata_v3).model_dump_json()
 
-    assert "Writing V3 is not yet supported, see: https://github.com/apache/iceberg-python/issues/1551" in str(exc_info.value)
+def test_serialize_v3_round_trip(example_table_metadata_v3: dict[str, Any]) -> None:
+    table_metadata = TableMetadataV3(**example_table_metadata_v3)
+    reparsed = TableMetadataV3(**json.loads(table_metadata.model_dump_json()))
+    assert table_metadata == reparsed
 
 
 def test_migrate_v1_schemas(example_table_metadata_v1: dict[str, Any]) -> None:
@@ -523,6 +533,34 @@ def test_v1_writing_metadata(example_table_metadata_v1: dict[str, Any]) -> None:
     metadata_v1 = json.loads(metadata_v1_json)
 
     assert "last-sequence-number" not in metadata_v1
+
+
+def test_v1_writes_current_schema_and_partition_spec(example_table_metadata_v1: dict[str, Any]) -> None:
+    """
+    https://iceberg.apache.org/spec/#table-metadata-fields
+
+    Writing v1 metadata:
+        - The deprecated schema and partition-spec fields must hold the current schema and partition spec
+    """
+    table_metadata = TableMetadataV1(**example_table_metadata_v1)
+    new_schema = Schema(*table_metadata.schema().fields, NestedField(4, "w", LongType()), schema_id=1)
+    new_spec = PartitionSpec(PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="y"), spec_id=1)
+
+    updated_metadata = update_table_metadata(
+        table_metadata,
+        (
+            AddSchemaUpdate(schema_=new_schema),
+            SetCurrentSchemaUpdate(schema_id=-1),
+            AddPartitionSpecUpdate(spec=new_spec),
+            SetDefaultSpecUpdate(spec_id=-1),
+        ),
+    )
+    metadata_v1 = json.loads(updated_metadata.model_dump_json())
+
+    assert metadata_v1["current-schema-id"] == 1
+    assert metadata_v1["schema"] == metadata_v1["schemas"][1]
+    assert metadata_v1["default-spec-id"] == 1
+    assert metadata_v1["partition-spec"] == metadata_v1["partition-specs"][1]["fields"]
 
 
 def test_v1_metadata_for_v2(example_table_metadata_v1: dict[str, Any]) -> None:
@@ -898,12 +936,24 @@ def test_new_table_metadata_with_v3_schema() -> None:
         default_sort_order_id=1,
         refs={},
         format_version=3,
+        next_row_id=0,
     )
 
     assert actual.model_dump() == expected.model_dump()
+    assert json.loads(actual.model_dump_json())["next-row-id"] == 0
     assert actual.schemas == [expected_schema]
     assert actual.partition_specs == [expected_spec]
     assert actual.sort_orders == [expected_sort_order]
+
+
+def test_construct_v3_metadata_defaults_next_row_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    """Upgrading V2 metadata to V3 via _construct_without_validation initializes next-row-id to 0."""
+    v2_metadata = TableMetadataV2(**example_table_metadata_v2)
+    upgraded = TableMetadataUtil._construct_without_validation(v2_metadata.model_copy(update={"format_version": 3}))
+
+    assert isinstance(upgraded, TableMetadataV3)
+    assert upgraded.next_row_id == 0
+    assert json.loads(upgraded.model_dump_json())["next-row-id"] == 0
 
 
 @pytest.mark.parametrize(
@@ -1074,6 +1124,21 @@ def test_v3_metadata_with_encryption_keys_serializes_them(example_table_metadata
     ]
 
 
+def test_v3_metadata_encryption_keys_round_trip_through_json(example_table_metadata_v3: dict[str, Any]) -> None:
+    encryption_keys = [
+        {"key-id": "table-key-1", "encrypted-key-metadata": "a2V5", "properties": {"a": "b"}},
+        {"key-id": "table-key-2", "encrypted-key-metadata": "a2V5", "encrypted-by-id": "table-key-1"},
+    ]
+    table_metadata = TableMetadataUtil.parse_obj({**example_table_metadata_v3, "encryption-keys": encryption_keys})
+
+    serialized = table_metadata.model_dump_json()
+    assert json.loads(serialized)["encryption-keys"] == [
+        {"key-id": "table-key-1", "encrypted-key-metadata": "a2V5", "properties": {"a": "b"}},
+        {"key-id": "table-key-2", "encrypted-key-metadata": "a2V5", "encrypted-by-id": "table-key-1", "properties": {}},
+    ]
+    assert TableMetadataUtil.parse_raw(serialized) == table_metadata
+
+
 def test_specs_struct_resolves_dropped_partition_source_from_historical_schemas() -> None:
     initial_schema = Schema(
         NestedField(1, "id", LongType()),
@@ -1108,6 +1173,43 @@ def test_specs_struct_resolves_dropped_partition_source_from_historical_schemas(
     )
 
 
+@pytest.mark.parametrize(
+    ("spec_names", "expected_names"),
+    [
+        # The later field reuses the name of the removed one
+        ([{1000: "p"}, {1001: "p"}], ["p_1000", "p"]),
+        ([{1000: "p"}, {1001: "p"}, {1002: "p"}], ["p_1000", "p_1001", "p"]),
+        # The field that takes the name has the lower field ID
+        ([{1000: "p", 1001: "q"}, {1000: "q"}], ["q", "q_1001"]),
+        # The name is free again after the later field is renamed
+        ([{1000: "p"}, {1001: "p"}, {1001: "q"}], ["p", "q"]),
+        # Another field already has the new name
+        ([{1000: "p", 1002: "p_1000"}, {1001: "p", 1002: "p_1000"}], ["p_1000_1000", "p", "p_1000"]),
+    ],
+)
+def test_specs_struct_reused_partition_field_name(spec_names: list[dict[int, str]], expected_names: list[str]) -> None:
+    table_metadata = TableMetadataV2(
+        location="s3://bucket/test/location",
+        schemas=[Schema(*[NestedField(i, f"c{i}", StringType()) for i in range(3)], schema_id=0)],
+        current_schema_id=0,
+        partition_specs=[
+            PartitionSpec(
+                *[PartitionField(field_id - 1000, field_id, IdentityTransform(), name) for field_id, name in names.items()],
+                spec_id=spec_id,
+            )
+            for spec_id, names in enumerate(spec_names)
+        ],
+        default_spec_id=len(spec_names) - 1,
+        last_column_id=2,
+        last_partition_id=1002,
+    )
+
+    assert [field.name for field in table_metadata.specs_struct().fields] == expected_names
+    # A struct of a single spec keeps the names of that spec
+    for spec_id, names in enumerate(spec_names):
+        assert {field.field_id: field.name for field in table_metadata.specs_struct([spec_id]).fields} == names
+
+
 def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas() -> None:
     table_metadata = TableMetadataV2(
         location="s3://bucket/test/location",
@@ -1122,3 +1224,81 @@ def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas
     assert table_metadata.specs_struct() == StructType(
         NestedField(1000, "p", UnknownType(), required=False),
     )
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_greater_than_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"] + 1
+
+    with pytest.raises(ValidationError, match="Invalid snapshot with sequence number 35 greater than last sequence number 34"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_snapshot_sequence_number_equal_to_last_sequence_number(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["snapshots"][-1]["sequence-number"] = metadata["last-sequence-number"]
+
+    assert TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots[-1].sequence_number == 34
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_matches_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    current_snapshot_id = metadata["current-snapshot-id"]
+    metadata["refs"]["main"] = {"snapshot-id": current_snapshot_id, "type": "branch"}
+
+    assert TableMetadataUtil.parse_raw(json.dumps(metadata)).refs["main"].snapshot_id == current_snapshot_id
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_does_not_match_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    other_snapshot_id = metadata["snapshots"][0]["snapshot-id"]
+    assert other_snapshot_id != metadata["current-snapshot-id"]
+    metadata["refs"]["main"] = {"snapshot-id": other_snapshot_id, "type": "branch"}
+
+    with pytest.raises(
+        ValidationError,
+        match=f"Current snapshot ID does not match main branch \\({metadata['current-snapshot-id']} != {other_snapshot_id}\\)",
+    ):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+def test_main_branch_without_current_snapshot(example_fixture: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata["refs"]["main"] = {"snapshot-id": metadata["current-snapshot-id"], "type": "branch"}
+    metadata["current-snapshot-id"] = -1
+
+    with pytest.raises(ValidationError, match="Current snapshot is not set, but main branch exists"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v1)
+    for snapshot in metadata["snapshots"]:
+        snapshot.pop("sequence-number", None)
+
+    assert len(TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots) == len(metadata["snapshots"])
+
+
+def test_v1_sort_orders_default_and_model_construct(example_table_metadata_v1: dict[str, Any]) -> None:
+    assert TableMetadataV1.model_construct(last_column_id=-1, schema=Schema()).sort_orders == []
+
+    overrides: tuple[dict[str, Any], ...] = ({}, {"sort-orders": []}, {"sort-orders": None})
+    for override in overrides:
+        metadata = deepcopy(example_table_metadata_v1)
+        metadata.pop("sort-orders", None)
+        metadata.update(override)
+        parsed = TableMetadataUtil.parse_obj(metadata)
+        assert parsed.sort_orders == [UNSORTED_SORT_ORDER]
+
+
+def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v2)
+    metadata["schemas"][0]["fields"][0]["type"] = "bogus_type"
+
+    with pytest.raises(PydanticValidationError, match="bogus_type"):
+        TableMetadataUtil.parse_obj(metadata)

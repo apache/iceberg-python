@@ -70,3 +70,4 @@ def test_partitioned_write(tmp_path_factory: pytest.TempPathFactory, taxi_datase
         runs.append(elapsed)
 
     print(f"Average runtime of {round(statistics.mean(runs), 2)} seconds")
+    catalog.close()

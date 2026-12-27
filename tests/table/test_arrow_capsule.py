@@ -16,7 +16,7 @@
 # under the License.
 """Tests for Arrow PyCapsule stream input on writes and export from scans."""
 
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import PosixPath
 from typing import Any
 
@@ -52,10 +52,11 @@ class _ArrowStreamWrapper:
 
 
 @pytest.fixture
-def catalog(tmp_path: PosixPath) -> InMemoryCatalog:
+def catalog(tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     catalog = InMemoryCatalog("test.in_memory.catalog", warehouse=tmp_path.absolute().as_posix())
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 def _data(ids: list[int], regions: list[str], region_type: pa.DataType | None = None) -> pa.Table:

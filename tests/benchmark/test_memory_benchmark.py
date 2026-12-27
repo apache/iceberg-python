@@ -27,6 +27,7 @@ Run with: uv run pytest tests/benchmark/test_memory_benchmark.py -v -s -m benchm
 
 import gc
 import tracemalloc
+from collections.abc import Generator
 from datetime import UTC, datetime
 
 import pyarrow as pa
@@ -54,12 +55,13 @@ def generate_test_dataframe() -> pa.Table:
 
 
 @pytest.fixture
-def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> InMemoryCatalog:
+def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> Generator[InMemoryCatalog, None, None]:
     """Create an in-memory catalog for memory testing."""
     warehouse_path = str(tmp_path_factory.mktemp("warehouse"))
     catalog = InMemoryCatalog("memory_test", warehouse=f"file://{warehouse_path}")
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 @pytest.fixture(autouse=True)

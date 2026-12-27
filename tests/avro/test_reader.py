@@ -17,8 +17,10 @@
 # pylint:disable=protected-access
 import json
 from collections.abc import Callable
+from io import BytesIO
 
 import pytest
+from fastavro import schemaless_writer
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
@@ -57,6 +59,7 @@ from pyiceberg.types import (
     FloatType,
     IntegerType,
     LongType,
+    MapType,
     NestedField,
     StringType,
     StructType,
@@ -390,3 +393,35 @@ def test_read_not_struct_type(decoder_class: Callable[[bytes], BinaryDecoder]) -
         _ = StructReader(((0, IntegerReader()),), str, struct).read(decoder)  # type: ignore
 
     assert "Incompatible with StructProtocol: <class 'str'>" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_integer_key_maps(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    for key_type in (IntegerType(), LongType()):
+        for value_type, avro_value_type, value in (
+            (StringType(), "string", "one"),
+            (DoubleType(), "double", 1.5),
+            (BooleanType(), "boolean", True),
+            (IntegerType(), "int", 10),
+            (BinaryType(), "bytes", b"one"),
+        ):
+            for value_required in (True, False):
+                map_type = MapType(1, key_type, 2, value_type, value_required=value_required)
+                avro_schema = {
+                    "type": "array",
+                    "items": {
+                        "type": "record",
+                        "name": "entry",
+                        "fields": [
+                            {"name": "key", "type": str(key_type)},
+                            {"name": "value", "type": avro_value_type if value_required else ["null", avro_value_type]},
+                        ],
+                    },
+                }
+                values = {1: value, 2: value if value_required else None}
+                output = BytesIO()
+                schemaless_writer(output, avro_schema, [{"key": key, "value": val} for key, val in values.items()])
+
+                result = construct_reader(map_type).read(decoder_class(output.getvalue()))
+
+                assert dict(result) == values

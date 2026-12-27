@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=redefined-outer-name,arguments-renamed,fixme
-import importlib
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -56,7 +55,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.snapshots import Operation, Snapshot, Summary
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import Record, TableVersion
 from pyiceberg.types import DoubleType, FloatType, IntegerType, ListType, LongType, NestedField, StructType
 from tests.encryption.memory_kms import MemoryKeyManagementClient
@@ -426,7 +425,7 @@ def test_read_legacy_long_equality_ids(tmp_path: Path, monkeypatch: pytest.Monke
 
 def test_read_manifest_list(generated_manifest_file_file_v1: str) -> None:
     input_file = PyArrowFileIO().new_input(generated_manifest_file_file_v1)
-    manifest_list = list(read_manifest_list(input_file))[0]
+    manifest_list = next(iter(read_manifest_list(input_file)))
 
     assert manifest_list.manifest_length == 7989
     assert manifest_list.partition_spec_id == 0
@@ -480,7 +479,7 @@ def test_read_manifest_list_v3_fields(tmp_path: Path) -> None:
     ) as writer:
         writer.write_block([manifest])
 
-    read_manifest = list(read_manifest_list(io.new_input(path)))[0]
+    read_manifest = next(iter(read_manifest_list(io.new_input(path))))
     assert read_manifest.first_row_id == 34
 
 
@@ -711,16 +710,18 @@ def test_write_empty_manifest() -> None:
     with TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp_avro_file = tmpdir + "/test_write_manifest.avro"
 
-        with pytest.raises(ValueError, match="An empty manifest file has been written"):
-            with write_manifest(
+        with (
+            pytest.raises(ValueError, match="An empty manifest file has been written"),
+            write_manifest(
                 format_version=1,
                 spec=UNPARTITIONED_PARTITION_SPEC,
                 schema=test_schema,
                 output_file=io.new_output(tmp_avro_file),
                 snapshot_id=8744736658442914487,
                 avro_compression="deflate",
-            ) as _:
-                pass
+            ) as _,
+        ):
+            pass
 
 
 @pytest.mark.parametrize("format_version", [1, 2])
@@ -1453,6 +1454,25 @@ def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None
             assert summaries == [expected], (field_type, values)
 
 
+def test_construct_partition_summaries_void_non_primitive() -> None:
+    schema = Schema(NestedField(1, "s", StructType(NestedField(2, "x", IntegerType(), required=False)), required=False))
+    void_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="s_null"))
+
+    assert construct_partition_summaries(void_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    assert construct_partition_summaries(void_spec, schema, [Record(None)]) == [
+        PartitionFieldSummary.from_args(contains_null=True, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+
+    identity_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="s"))
+    assert construct_partition_summaries(identity_spec, schema, []) == [
+        PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=None, upper_bound=None)
+    ]
+    with pytest.raises(ValueError, match="Expected a primitive type for the partition field"):
+        construct_partition_summaries(identity_spec, schema, [Record(None)])
+
+
 def test_inherit_from_manifest_snapshot_id() -> None:
     entry = ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
@@ -1560,53 +1580,45 @@ def test_clear_manifest_cache() -> None:
 def test_manifest_cache_can_be_disabled_with_size_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that manifest-cache-size=0 disables caching."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "0")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 0
+    assert manifest_module._manifest_cache.maxsize == 0
+    assert len(manifest_module._manifest_cache) == 0
+
+    io = PyArrowFileIO()
+
+    with TemporaryDirectory() as tmp_dir:
+        list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
+
+        manifests_first_call = manifest_module._manifests(io, list_path)
+        manifests_second_call = manifest_module._manifests(io, list_path)
+
         assert len(manifest_module._manifest_cache) == 0
-
-        io = PyArrowFileIO()
-
-        with TemporaryDirectory() as tmp_dir:
-            list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="disabled", snapshot_id=1)
-
-            manifests_first_call = manifest_module._manifests(io, list_path)
-            manifests_second_call = manifest_module._manifests(io, list_path)
-
-            assert len(manifest_module._manifest_cache) == 0
-            assert manifests_first_call[0] is not manifests_second_call[0]
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert manifests_first_call[0] is not manifests_second_call[0]
 
 
 def test_manifest_cache_respects_positive_env_size(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that a positive manifest-cache-size enables a bounded cache."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "1")
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 1
+    assert manifest_module._manifest_cache.maxsize == 1
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
 
-            manifests_first_call = manifest_module._manifests(io, first_list_path)
-            manifests_second_call = manifest_module._manifests(io, first_list_path)
+        manifests_first_call = manifest_module._manifests(io, first_list_path)
+        manifests_second_call = manifest_module._manifests(io, first_list_path)
 
-            assert manifests_first_call[0] is manifests_second_call[0]
-            assert len(manifest_module._manifest_cache) == 1
+        assert manifests_first_call[0] is manifests_second_call[0]
+        assert len(manifest_module._manifest_cache) == 1
 
-            manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, second_list_path)
 
-            assert len(manifest_module._manifest_cache) == 1
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 1
 
 
 def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1617,47 +1629,341 @@ def test_manifest_cache_reads_size_from_configuration_file(monkeypatch: pytest.M
 
     monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
     monkeypatch.setenv("PYICEBERG_HOME", str(config_dir))
-    importlib.reload(manifest_module)
+    monkeypatch.setattr(manifest_module, "_manifest_cache", manifest_module._ManifestCache())
 
-    try:
-        assert manifest_module._manifest_cache.maxsize == 2
+    assert manifest_module._manifest_cache.maxsize == 2
 
-        io = PyArrowFileIO()
+    io = PyArrowFileIO()
 
-        with TemporaryDirectory() as tmp_dir:
-            first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
-            second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
-            third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
+    with TemporaryDirectory() as tmp_dir:
+        first_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="first", snapshot_id=1)
+        second_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="second", snapshot_id=2)
+        third_list_path = _create_test_manifest_list(manifest_module, io, tmp_dir, name="third", snapshot_id=3)
 
-            manifest_module._manifests(io, first_list_path)
-            manifest_module._manifests(io, second_list_path)
-            manifest_module._manifests(io, third_list_path)
+        manifest_module._manifests(io, first_list_path)
+        manifest_module._manifests(io, second_list_path)
+        manifest_module._manifests(io, third_list_path)
 
-            assert len(manifest_module._manifest_cache) == 2
-    finally:
-        monkeypatch.delenv("PYICEBERG_HOME", raising=False)
-        importlib.reload(manifest_module)
+        assert len(manifest_module._manifest_cache) == 2
 
 
 def test_invalid_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that invalid manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "not-an-int")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be an integer or left unset"):
+        manifest_module._ManifestCache()
 
 
 def test_negative_manifest_cache_size_raises_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that negative manifest-cache-size values raise a helpful error."""
     monkeypatch.setenv("PYICEBERG_MANIFEST_CACHE_SIZE", "-1")
 
-    try:
-        with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
-            importlib.reload(manifest_module)
-    finally:
-        monkeypatch.delenv("PYICEBERG_MANIFEST_CACHE_SIZE", raising=False)
-        importlib.reload(manifest_module)
+    with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
+        manifest_module._ManifestCache()
+
+
+@pytest.mark.parametrize("compression", ["null", "deflate"])
+def test_write_manifest_v3(compression: AvroCompressionCodec) -> None:
+    io = load_file_io()
+    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
+
+    v3_data_file = DataFile.from_args(
+        _table_format_version=3,
+        content=DataFileContent.DATA,
+        file_path="/data/file-v3.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=100,
+        file_size_in_bytes=1024,
+        column_sizes={1: 10},
+        value_counts={1: 100},
+        null_value_counts={1: 0},
+        split_offsets=[4],
+        sort_order_id=1,
+        first_row_id=1000,
+    )
+    v2_data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path="/data/file-v2.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=50,
+        file_size_in_bytes=512,
+    )
+
+    with TemporaryDirectory() as tmp_dir:
+        path = tmp_dir + "/manifest-v3.avro"
+        with write_manifest(
+            format_version=3,
+            spec=UNPARTITIONED_PARTITION_SPEC,
+            schema=test_schema,
+            output_file=io.new_output(path),
+            snapshot_id=25,
+            avro_compression=compression,
+        ) as writer:
+            writer.existing(
+                ManifestEntry.from_args(
+                    status=ManifestEntryStatus.EXISTING,
+                    snapshot_id=19,
+                    sequence_number=1,
+                    file_sequence_number=1,
+                    data_file=v3_data_file,
+                )
+            )
+            writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=v2_data_file))
+
+        _verify_metadata_with_fastavro(path, {"format-version": "3", "content": "data"})
+
+        with open(path, "rb") as f:
+            entries = list(fastavro.reader(f))
+
+        assert len(entries) == 2
+        assert entries[0]["data_file"]["first_row_id"] == 1000
+        assert entries[1]["data_file"]["first_row_id"] is None
+        for entry in entries:
+            for v3_field in ("first_row_id", "referenced_data_file", "content_offset", "content_size_in_bytes"):
+                assert v3_field in entry["data_file"]
+        assert entries[0]["data_file"]["sort_order_id"] == 1
+        assert entries[0]["data_file"]["split_offsets"] == [4]
+
+        # the V3 manifest must remain readable by the current reader
+        read_entries = writer.to_manifest_file().fetch_manifest_entry(io, discard_deleted=False)
+        assert len(read_entries) == 2
+        assert read_entries[0].status == ManifestEntryStatus.EXISTING
+        assert read_entries[0].data_file.file_path == "/data/file-v3.parquet"
+        assert read_entries[0].data_file.record_count == 100
+        assert read_entries[0].data_file.column_sizes == {1: 10}
+        assert read_entries[0].data_file.value_counts == {1: 100}
+        assert read_entries[0].data_file.sort_order_id == 1
+        assert read_entries[1].data_file.file_path == "/data/file-v2.parquet"
+        for read_entry in read_entries:
+            for v3_field in ("first_row_id", "referenced_data_file", "content_offset", "content_size_in_bytes"):
+                assert hasattr(read_entry.data_file, v3_field)
+
+
+def test_write_manifest_v3_round_trips_deletion_vector_fields() -> None:
+    """The V3-only referenced_data_file/content_offset/content_size_in_bytes fields must survive a
+    write/read round trip with their actual values, not just be present-but-empty on the reader.
+    """
+    io = load_file_io()
+    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
+
+    dv_data_file = DataFile.from_args(
+        _table_format_version=3,
+        content=DataFileContent.POSITION_DELETES,
+        file_path="/data/dv-1.puffin",
+        file_format=FileFormat.PUFFIN,
+        partition=Record(),
+        record_count=5,
+        file_size_in_bytes=256,
+        referenced_data_file="/data/file-v3.parquet",
+        content_offset=128,
+        content_size_in_bytes=64,
+    )
+
+    with TemporaryDirectory() as tmp_dir:
+        path = tmp_dir + "/manifest-v3-dv.avro"
+        # A DV in a data manifest is not valid metadata; this only round-trips the fields until a V3 delete manifest writer exists
+        with write_manifest(
+            format_version=3,
+            spec=UNPARTITIONED_PARTITION_SPEC,
+            schema=test_schema,
+            output_file=io.new_output(path),
+            snapshot_id=25,
+            avro_compression="null",
+        ) as writer:
+            writer.add(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=dv_data_file))
+
+        read_entries = writer.to_manifest_file().fetch_manifest_entry(io, discard_deleted=False)
+        assert len(read_entries) == 1
+        read_data_file = read_entries[0].data_file
+        assert read_data_file.referenced_data_file == "/data/file-v3.parquet"
+        assert read_data_file.content_offset == 128
+        assert read_data_file.content_size_in_bytes == 64
+
+
+@pytest.mark.parametrize("compression", ["null", "deflate"])
+def test_write_manifest_list_v3_assigns_first_row_id(compression: AvroCompressionCodec) -> None:
+    io = load_file_io()
+
+    def manifest(path: str, content: ManifestContent, first_row_id: int | None = None, **counts: int) -> ManifestFile:
+        args: dict[str, Any] = {
+            "manifest_path": path,
+            "manifest_length": 100,
+            "partition_spec_id": 0,
+            "content": content,
+            "sequence_number": 1,
+            "min_sequence_number": 1,
+            "added_snapshot_id": 25,
+            "added_files_count": 1,
+            "existing_files_count": 1,
+            "deleted_files_count": 0,
+            "added_rows_count": counts.get("added", 0),
+            "existing_rows_count": counts.get("existing", 0),
+            "deleted_rows_count": 0,
+        }
+        return ManifestFile.from_args(first_row_id=first_row_id, **args)
+
+    unassigned_data = manifest("/m1.avro", ManifestContent.DATA, added=100, existing=25)
+    preserved_data = manifest("/m2.avro", ManifestContent.DATA, first_row_id=77, added=10)
+    deletes = manifest("/m3.avro", ManifestContent.DELETES, added=10)
+    second_unassigned_data = manifest("/m4.avro", ManifestContent.DATA, added=5)
+
+    with TemporaryDirectory() as tmp_dir:
+        path = tmp_dir + "/manifest-list-v3.avro"
+        with write_manifest_list(
+            format_version=3,
+            output_file=io.new_output(path),
+            snapshot_id=25,
+            parent_snapshot_id=19,
+            sequence_number=2,
+            avro_compression=compression,
+            first_row_id=1000,
+        ) as writer:
+            writer.add_manifests([unassigned_data, preserved_data, deletes, second_unassigned_data])
+
+        # 1000 + (100 + 25) + (5): assigned manifests advance by added + existing rows
+        assert writer.next_row_id == 1130  # type: ignore[attr-defined]
+
+        _verify_metadata_with_fastavro(
+            path,
+            {
+                "snapshot-id": "25",
+                "parent-snapshot-id": "19",
+                "sequence-number": "2",
+                "first-row-id": "1000",
+                "format-version": "3",
+            },
+        )
+
+        with open(path, "rb") as f:
+            records = list(fastavro.reader(f))
+
+        assert [r["first_row_id"] for r in records] == [1000, 77, None, 1125]
+
+        # the V3 manifest list must remain readable by the current reader
+        read_back = list(read_manifest_list(io.new_input(path)))
+        assert [m.manifest_path for m in read_back] == ["/m1.avro", "/m2.avro", "/m3.avro", "/m4.avro"]
+        assert read_back[0].added_rows_count == 100
+        assert read_back[0].existing_rows_count == 25
+        assert read_back[2].content == ManifestContent.DELETES
+        # the reader must expose the assigned first_row_id values rather than dropping them, otherwise a
+        # V3 manifest list cannot round-trip through the reader
+        assert [m.first_row_id for m in read_back] == [1000, 77, None, 1125]
+
+        # re-writing the manifests read back from the V3 list must preserve their already-assigned
+        # first_row_id values instead of reassigning them
+        rewritten_path = tmp_dir + "/manifest-list-v3-rewritten.avro"
+        with write_manifest_list(
+            format_version=3,
+            output_file=io.new_output(rewritten_path),
+            snapshot_id=25,
+            parent_snapshot_id=19,
+            sequence_number=2,
+            avro_compression=compression,
+            first_row_id=2000,
+        ) as rewriter:
+            rewriter.add_manifests(read_back)
+
+        rewritten = list(read_manifest_list(io.new_input(rewritten_path)))
+        # data manifests keep their prior first_row_id; the delete manifest stays None
+        assert [m.first_row_id for m in rewritten] == [1000, 77, None, 1125]
+
+
+def _v3_manifest_file(path: str, content: ManifestContent, first_row_id: int | None = None) -> ManifestFile:
+    return ManifestFile.from_args(
+        manifest_path=path,
+        manifest_length=100,
+        partition_spec_id=0,
+        content=content,
+        sequence_number=1,
+        min_sequence_number=1,
+        added_snapshot_id=25,
+        added_files_count=1,
+        existing_files_count=0,
+        deleted_files_count=0,
+        added_rows_count=10,
+        existing_rows_count=0,
+        deleted_rows_count=0,
+        first_row_id=first_row_id,
+    )
+
+
+def _write_v3_manifest_list(path: str, manifests: list[ManifestFile]) -> None:
+    with write_manifest_list(
+        format_version=3,
+        output_file=load_file_io().new_output(path),
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        sequence_number=2,
+        avro_compression="null",
+        first_row_id=1000,
+    ) as writer:
+        writer.add_manifests(manifests)
+
+
+def test_write_manifest_list_v3_clears_first_row_id_on_delete_manifests() -> None:
+    deletes = _v3_manifest_file("/deletes.avro", ManifestContent.DELETES, first_row_id=77)
+
+    with TemporaryDirectory() as tmp_dir:
+        path = tmp_dir + "/manifest-list-v3.avro"
+        _write_v3_manifest_list(path, [deletes])
+
+        with open(path, "rb") as f:
+            records = list(fastavro.reader(f))
+
+    assert [r["first_row_id"] for r in records] == [None]
+
+
+def test_write_manifest_list_v3_does_not_mutate_input_manifests() -> None:
+    data = _v3_manifest_file("/data.avro", ManifestContent.DATA)
+
+    with TemporaryDirectory() as tmp_dir:
+        _write_v3_manifest_list(tmp_dir + "/manifest-list-v3.avro", [data])
+
+    assert data.first_row_id is None
+
+
+def test_write_manifest_list_v3_requires_first_row_id() -> None:
+    io = load_file_io()
+    with TemporaryDirectory() as tmp_dir, pytest.raises(ValueError, match="First-row-id is required for V3 tables"):
+        write_manifest_list(
+            format_version=3,
+            output_file=io.new_output(tmp_dir + "/manifest-list.avro"),
+            snapshot_id=25,
+            parent_snapshot_id=19,
+            sequence_number=2,
+            avro_compression="null",
+            first_row_id=None,
+        )
+
+
+def test_write_manifest_list_v3_rejects_unknown_row_counts() -> None:
+    io = load_file_io()
+    manifest = ManifestFile.from_args(
+        manifest_path="/m1.avro",
+        manifest_length=100,
+        partition_spec_id=0,
+        content=ManifestContent.DATA,
+        sequence_number=1,
+        min_sequence_number=1,
+        added_snapshot_id=25,
+        added_rows_count=None,
+        existing_rows_count=None,
+    )
+
+    with (
+        TemporaryDirectory() as tmp_dir,
+        pytest.raises(ValueError, match="unknown row counts"),
+        write_manifest_list(
+            format_version=3,
+            output_file=io.new_output(tmp_dir + "/manifest-list.avro"),
+            snapshot_id=25,
+            parent_snapshot_id=19,
+            sequence_number=2,
+            avro_compression="null",
+            first_row_id=1000,
+        ) as writer,
+    ):
+        writer.add_manifests([manifest])

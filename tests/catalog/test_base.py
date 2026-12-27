@@ -17,13 +17,18 @@
 # pylint:disable=redefined-outer-name
 
 
+import gc
+import logging
+import warnings
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PosixPath
+from unittest.mock import MagicMock
 
 import pytest
 from pytest_mock import MockerFixture
 
-from pyiceberg.catalog import Catalog, load_catalog
+from pyiceberg.catalog import Catalog, MetastoreCatalog, delete_data_files, load_catalog
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.schema import Schema
@@ -38,7 +43,8 @@ def catalog(tmp_path: PosixPath) -> Generator[Catalog, None, None]:
 
 
 def test_load_catalog_in_memory() -> None:
-    assert load_catalog("catalog", type="in-memory")
+    with load_catalog("catalog", type="in-memory") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
 
 
 def test_load_catalog_impl_not_full_path() -> None:
@@ -56,15 +62,16 @@ def test_load_catalog_impl_does_not_exist() -> None:
 
 
 def test_load_catalog_impl_from_config(mocker: MockerFixture) -> None:
-    mocker.patch(
-        "pyiceberg.catalog._ENV_CONFIG.get_catalog_config",
-        return_value={"py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog", "test.key": "test.value"},
-    )
+    mock_env_config = mocker.MagicMock()
+    mock_env_config.get_catalog_config.return_value = {
+        "py-catalog-impl": "pyiceberg.catalog.memory.InMemoryCatalog",
+        "test.key": "test.value",
+    }
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
-    catalog = load_catalog("catalog")
-
-    assert isinstance(catalog, InMemoryCatalog)
-    assert catalog.properties["test.key"] == "test.value"
+    with load_catalog("catalog") as catalog:
+        assert isinstance(catalog, InMemoryCatalog)
+        assert catalog.properties["test.key"] == "test.value"
 
 
 def test_load_catalog_has_type_and_impl() -> None:
@@ -101,3 +108,149 @@ class TestCatalogClose:
 
         # InMemoryCatalog inherits close from SqlCatalog, so engine should be disposed
         assert hasattr(cat, "engine")
+
+    def test_in_memory_catalog_cross_thread_use_and_close(self, tmp_path: PosixPath, caplog: pytest.LogCaptureFixture) -> None:
+        """An InMemoryCatalog created in a worker thread can be used and closed cleanly on the main thread."""
+        gc.collect()
+
+        def create_in_worker() -> InMemoryCatalog:
+            cat = InMemoryCatalog("test", warehouse=tmp_path.absolute().as_posix())
+            cat.create_namespace("ns")
+            return cat
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            catalog = executor.submit(create_in_worker).result()
+            assert executor.submit(catalog.list_namespaces).result() == [("ns",)]
+
+        assert catalog.list_namespaces() == [("ns",)]
+
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always", ResourceWarning)
+            with caplog.at_level(logging.ERROR, logger="sqlalchemy.pool"):
+                catalog.close()
+
+            pool_errors = [
+                (record.exc_info[0], str(record.exc_info[1]))
+                for record in caplog.records
+                if record.exc_info and record.exc_info[0] is not None and record.exc_info[1] is not None
+            ]
+            del catalog
+            gc.collect()
+
+        assert pool_errors == []
+        assert [str(w.message) for w in caught_warnings] == []
+
+
+class TestPurgeTableMissingManifests:
+    """Regression tests for skipping already-deleted manifests/manifest lists during purge."""
+
+    def test_delete_data_files_skips_missing_manifest(self, caplog: pytest.LogCaptureFixture) -> None:
+        io = MagicMock()
+
+        missing_manifest = MagicMock()
+        missing_manifest.manifest_path = "s3://bucket/missing-manifest.avro"
+        missing_manifest.fetch_manifest_entry.side_effect = FileNotFoundError("already removed")
+
+        live_entry = MagicMock()
+        live_entry.data_file.file_path = "s3://bucket/data-1.parquet"
+        live_manifest = MagicMock()
+        live_manifest.manifest_path = "s3://bucket/live-manifest.avro"
+        live_manifest.fetch_manifest_entry.return_value = [live_entry]
+
+        with caplog.at_level(logging.DEBUG, logger="pyiceberg.catalog"):
+            delete_data_files(io, [missing_manifest, live_manifest])
+
+        io.delete.assert_called_once_with("s3://bucket/data-1.parquet")
+        assert "s3://bucket/missing-manifest.avro" in caplog.text
+
+    def test_delete_data_files_propagates_non_file_not_found_error(self) -> None:
+        io = MagicMock()
+        denied_manifest = MagicMock()
+        denied_manifest.manifest_path = "s3://bucket/denied-manifest.avro"
+        denied_manifest.fetch_manifest_entry.side_effect = PermissionError("access denied")
+
+        with pytest.raises(PermissionError, match="access denied"):
+            delete_data_files(io, [denied_manifest])
+
+    def test_purge_table_skips_missing_manifest_list_and_deletes_remaining_files(
+        self, catalog: InMemoryCatalog, mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        io = MagicMock()
+        mocker.patch("pyiceberg.catalog.load_file_io", return_value=io)
+
+        missing_snapshot = MagicMock()
+        missing_snapshot.manifest_list = "s3://bucket/snap-missing.avro"
+        missing_snapshot.manifests.side_effect = FileNotFoundError("manifest list gone")
+
+        live_entry = MagicMock()
+        live_entry.data_file.file_path = "s3://bucket/data-live.parquet"
+        live_manifest = MagicMock()
+        live_manifest.manifest_path = "s3://bucket/manifest-live.avro"
+        live_manifest.fetch_manifest_entry.return_value = [live_entry]
+
+        live_snapshot = MagicMock()
+        live_snapshot.manifest_list = "s3://bucket/snap-live.avro"
+        live_snapshot.manifests.return_value = [live_manifest]
+
+        prev_log = MagicMock()
+        prev_log.metadata_file = "s3://bucket/v1.metadata.json"
+
+        table = MagicMock()
+        table.metadata_location = "s3://bucket/v2.metadata.json"
+        table.encryption_manager = None
+        table.metadata.snapshots = [missing_snapshot, live_snapshot]
+        table.metadata.metadata_log = [prev_log]
+        table.metadata.properties = {}
+
+        mocker.patch.object(catalog, "load_table", return_value=table)
+        drop_mock = mocker.patch.object(catalog, "drop_table")
+
+        with caplog.at_level(logging.DEBUG, logger="pyiceberg.catalog"):
+            catalog.purge_table(("db", "tbl"))
+
+        drop_mock.assert_called_once_with(("db", "tbl"))
+        deleted_paths = {call.args[0] for call in io.delete.call_args_list}
+        assert deleted_paths == {
+            "s3://bucket/data-live.parquet",
+            "s3://bucket/manifest-live.avro",
+            "s3://bucket/snap-live.avro",
+            "s3://bucket/v1.metadata.json",
+            "s3://bucket/v2.metadata.json",
+        }
+        assert "s3://bucket/snap-missing.avro" not in deleted_paths
+        assert "s3://bucket/snap-missing.avro" in caplog.text
+
+    def test_purge_table_propagates_non_file_not_found_manifest_list_error(
+        self, catalog: InMemoryCatalog, mocker: MockerFixture
+    ) -> None:
+        io = MagicMock()
+        mocker.patch("pyiceberg.catalog.load_file_io", return_value=io)
+
+        denied_snapshot = MagicMock()
+        denied_snapshot.manifest_list = "s3://bucket/snap-denied.avro"
+        denied_snapshot.manifests.side_effect = PermissionError("forbidden")
+
+        table = MagicMock()
+        table.metadata_location = "s3://bucket/v1.metadata.json"
+        table.encryption_manager = None
+        table.metadata.snapshots = [denied_snapshot]
+        table.metadata.metadata_log = []
+
+        mocker.patch.object(catalog, "load_table", return_value=table)
+        mocker.patch.object(catalog, "drop_table")
+
+        with pytest.raises(PermissionError, match="forbidden"):
+            catalog.purge_table(("db", "tbl"))
+
+
+@pytest.mark.parametrize(
+    "file_name, version",
+    [
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.gz.metadata.json", 1),
+        ("00001-6c97e413-d51b-4538-ac70-12fe2a85cb83.metadata.json.gz", 1),
+        ("v1.metadata.json", -1),
+    ],
+)
+def test_parse_metadata_version(file_name: str, version: int) -> None:
+    assert MetastoreCatalog._parse_metadata_version(f"s3://bucket/db/tb/metadata/{file_name}") == version
