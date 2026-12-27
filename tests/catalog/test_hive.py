@@ -1428,6 +1428,19 @@ def test_load_namespace_properties_includes_owner(hive_database: HiveDatabase) -
     }
 
 
+def test_load_namespace_properties_with_none_parameters(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.parameters = None
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    assert catalog.load_namespace_properties("default2") == {"location": database.locationUri}
+    assert database.parameters is None
+
+
 def test_load_namespace_properties_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1469,6 +1482,24 @@ def test_update_namespace_properties(hive_database: HiveDatabase) -> None:
             remote_dbname=None,
         ),
     )
+
+
+def test_update_namespace_properties_with_none_parameters(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.parameters = None
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+    catalog._client.__enter__().alter_database.return_value = None
+
+    assert catalog.update_namespace_properties(
+        namespace="default", removals={"does_not_exists"}, updates={"label": "core"}
+    ) == PropertiesUpdateSummary(removed=[], updated=["label"], missing=["does_not_exists"])
+
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.parameters == {"label": "core"}
 
 
 def test_update_namespace_properties_removes_owner(hive_database: HiveDatabase) -> None:
