@@ -72,11 +72,18 @@ def test_files_history_reads_shared_manifest_once(
         table.append(pa.table({"x": [value]}))
 
     fetch = mocker.spy(ManifestFile, "fetch_manifest_entry")
-    for output in (ConsoleOutput(), JsonOutput()):
-        output.files(table, history=True)
-        assert capsys.readouterr().out.count(".parquet") == 3
-        assert fetch.call_count == 2
-        fetch.reset_mock()
+    ConsoleOutput().files(table, history=True)
+    assert capsys.readouterr().out.count("Datafile:") == 3
+    assert fetch.call_count == 2
+
+    fetch.reset_mock()
+    JsonOutput().files(table, history=True)
+    snapshots = json.loads(capsys.readouterr().out)
+    first, second = (snapshot["manifests"] for snapshot in snapshots)
+    assert len(first) == 1
+    assert len(second) == 2
+    assert first[0] in second
+    assert fetch.call_count == 2
 
 
 def test_files_of_encrypted_table(table_v3_encrypted: Table, capsys: pytest.CaptureFixture[str]) -> None:
