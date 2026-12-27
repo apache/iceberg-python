@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -689,6 +690,20 @@ def test_plan_files_preserves_hex_bounds_and_key_metadata(
     assert tasks[0].file.upper_bounds == {1: b"\x02\x00\x00\x00", 2: bytes.fromhex(uuid_hex)}
     assert tasks[0].file.key_metadata == key_metadata_bytes
     assert [d.key_metadata for d in tasks[0].delete_files] == [delete_key_metadata_bytes]
+
+
+def test_rest_data_file_model_validate_json_hex_bounds() -> None:
+    payload = {
+        **_rest_data_file(),
+        "lower-bounds": {"keys": [1, 2], "values": ["01000000", "00112233445566778899AABBCCDDEEFF"]},
+        "upper-bounds": {"keys": [1, 2], "values": ["02000000", "00112233445566778899AABBCCDDEEFF"]},
+    }
+    data_file = RESTDataFile.model_validate_json(json.dumps(payload))
+
+    assert data_file.lower_bounds is not None
+    assert data_file.upper_bounds is not None
+    assert data_file.lower_bounds.to_dict() == {1: "01000000", 2: "00112233445566778899AABBCCDDEEFF"}
+    assert data_file.upper_bounds.to_dict() == {1: "02000000", 2: "00112233445566778899AABBCCDDEEFF"}
 
 
 def test_plan_scan_async_poll_completes(

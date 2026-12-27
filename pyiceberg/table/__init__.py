@@ -2561,6 +2561,7 @@ def _rest_file_to_data_file(rest_file: RESTContentFile, default_referenced_data_
         value_counts = rest_file.value_counts.to_dict() if rest_file.value_counts else None
         null_value_counts = rest_file.null_value_counts.to_dict() if rest_file.null_value_counts else None
         nan_value_counts = rest_file.nan_value_counts.to_dict() if rest_file.nan_value_counts else None
+        # Java's ContentFileParser serializes the bounds as map<int, binary>, so the values are hex strings
         lower_bounds = (
             {field_id: bytes.fromhex(value) for field_id, value in rest_file.lower_bounds.to_dict().items()}
             if rest_file.lower_bounds
