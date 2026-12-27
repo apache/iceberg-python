@@ -220,9 +220,9 @@ class OAuth2TokenProvider(_TransientStateMixin):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {400: OAuthError, 401: OAuthError})
+            _handle_non_200_response(exc, {400: OAuthError, 401: OAuthError}, is_oauth=True)
 
-        token_response = TokenResponse.model_validate_json(response.text)
+        token_response = TokenResponse.model_validate_json(response.text, context={"validate_token_type": True})
         expires_in = token_response.expires_in if token_response.expires_in is not None else self.expires_in
         if expires_in is None:
             raise ValueError(

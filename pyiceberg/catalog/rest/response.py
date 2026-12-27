@@ -16,9 +16,8 @@
 #  under the License.
 from http import HTTPStatus
 from json import JSONDecodeError
-from typing import Literal
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, ValidationInfo, field_validator
 from requests import HTTPError
 
 from pyiceberg.exceptions import (
@@ -45,9 +44,10 @@ class TokenResponse(IcebergBaseModel):
 
     @field_validator("token_type")
     @classmethod
-    def validate_token_type(cls, value: str) -> str:
+    def validate_token_type(cls, value: str, info: ValidationInfo) -> str:
         # Mirror Java's OAuthTokenResponse.validate() and RFC 6749 section 7.1 (case-insensitive token_type).
-        if value.lower() not in {"bearer", "n_a"}:
+        # Opt-in via validation context so LegacyOAuth2AuthManager keeps accepting non-bearer token_type values.
+        if info.context and info.context.get("validate_token_type") and value.lower() not in {"bearer", "n_a"}:
             raise ValueError(f'Unsupported token type: {value} (must be "bearer" or "N_A")')
         return value
 
@@ -63,9 +63,7 @@ class ErrorResponse(IcebergBaseModel):
 
 
 class OAuthErrorResponse(IcebergBaseModel):
-    error: Literal[
-        "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope"
-    ]
+    error: str
     error_description: str | None = None
     error_uri: str | None = None
 
@@ -80,7 +78,12 @@ def _error_type(exc: HTTPError) -> str | None:
         return None
 
 
-def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Exception]]) -> None:
+def _handle_non_200_response(
+    exc: HTTPError,
+    error_handler: dict[int, type[Exception]],
+    *,
+    is_oauth: bool = False,
+) -> None:
     exception: type[Exception]
 
     if exc.response is None:
@@ -117,7 +120,7 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
             except ValueError:
                 phrase = exc.response.reason or f"HTTP {code}"
             response = f"{exception.__name__}: RestError: {phrase}"
-        elif exception == OAuthError:
+        elif is_oauth or exception == OAuthError:
             # The OAuthErrorResponse has a different format
             error = OAuthErrorResponse.model_validate_json(exc.response.text)
             response = str(error.error)

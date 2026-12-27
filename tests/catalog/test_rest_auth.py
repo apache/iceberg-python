@@ -540,14 +540,40 @@ def test_oauth2_token_provider_maps_error_responses(requests_mock: Mocker) -> No
             "invalid_client: Bad credentials",
         ),
         (401, "", OAuthError, "OAuthError: RestError: Unauthorized"),
+        (
+            403,
+            json.dumps({"error": "unauthorized_client", "error_description": "Client not allowed"}),
+            ForbiddenError,
+            r"^unauthorized_client: Client not allowed$",
+        ),
         (403, "", ForbiddenError, "ForbiddenError: RestError: Forbidden"),
+        (
+            500,
+            json.dumps({"error": "server_error", "error_description": "Token backend failure"}),
+            ServerError,
+            r"^server_error: Token backend failure$",
+        ),
         (500, "", ServerError, "ServerError: RestError: Internal Server Error"),
+        (
+            503,
+            json.dumps({"error": "invalid_scope", "error_description": "Scope unavailable"}),
+            ServiceUnavailableError,
+            r"^invalid_scope: Scope unavailable$",
+        ),
         (503, "", ServiceUnavailableError, "ServiceUnavailableError: RestError: Service Unavailable"),
     ):
         requests_mock.post(token_url, text=body, status_code=status_code)
         provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
         with pytest.raises(expected_error, match=expected_match):
             provider.get_token()
+
+
+def test_legacy_oauth2_accepts_non_bearer_token_type(requests_mock: Mocker) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    requests_mock.post(token_url, json={"access_token": "legacy_tok", "token_type": "mac"})
+    session = requests.Session()
+    manager = LegacyOAuth2AuthManager(session=session, auth_url=token_url, credential="client:secret")
+    assert manager.auth_header() == "Bearer legacy_tok"
 
 
 class _AuthHeaderOnlyManager:
