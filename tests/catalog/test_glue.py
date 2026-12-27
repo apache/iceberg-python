@@ -470,6 +470,24 @@ def test_drop_table_from_self_identifier(
 
 
 @mock_aws
+def test_drop_non_iceberg_table(
+    _glue: boto3.client, _bucket_initialize: None, moto_endpoint_url: str, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": "EXTERNAL_TABLE", "Parameters": {"table_type": "noniceberg"}},
+    )
+
+    with pytest.raises(NoSuchIcebergTableError):
+        test_catalog.drop_table(identifier)
+
+    assert _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Name"] == table_name
+
+
+@mock_aws
 def test_drop_non_exist_table(_bucket_initialize: None, moto_endpoint_url: str, database_name: str, table_name: str) -> None:
     identifier = (database_name, table_name)
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
