@@ -37,6 +37,7 @@ from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError, HTTPError
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from requests_mock import Mocker
 
 import pyiceberg
@@ -3000,6 +3001,7 @@ def test_request_session_with_ssl_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> 
     "ssl_config, verify",
     [
         pytest.param({"cabundle": "/catalog.pem"}, "/catalog.pem", id="path"),
+        pytest.param({"cabundle": True}, DEFAULT_CA_BUNDLE_PATH, id="true"),
         pytest.param({"cabundle": False}, False, id="false"),
         # The environment applies when the CA bundle is empty or not set
         pytest.param({"cabundle": ""}, "/environment.pem", id="empty"),

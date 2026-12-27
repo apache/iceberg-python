@@ -42,6 +42,7 @@ from urllib.parse import quote, unquote, urlencode
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
 from urllib3.connectionpool import ConnectionPool
@@ -764,18 +765,19 @@ class _RestSession(Session):
     """Session whose configured `verify` takes precedence over REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE."""
 
     @override
-    def request(self, *args: Any, **kwargs: Any) -> Response:
+    def merge_environment_settings(self, url: Any, proxies: Any, stream: Any, verify: bool | str | None, cert: Any) -> Any:
         # The environment overrides the `verify` of a session, but not the `verify` of a request (psf/requests#3829).
         # An empty string is not passed, because it would turn verification off even if the environment has a CA bundle.
-        if self.verify != "":
-            kwargs.setdefault("verify", self.verify)
-        return super().request(*args, **kwargs)
+        if verify is None and self.verify != "":
+            verify = self.verify
+        return super().merge_environment_settings(url, proxies, stream, verify, cert)
 
 
 def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
     """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
     if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-        session.verify = ssl_ca_bundle
+        # The environment also overrides `verify=True`, so `true` becomes the path of the default CA bundle.
+        session.verify = DEFAULT_CA_BUNDLE_PATH if ssl_ca_bundle is True else ssl_ca_bundle
     if ssl_client := ssl_config.get(CLIENT):
         if all(k in ssl_client for k in (CERT, KEY)):
             session.cert = (ssl_client[CERT], ssl_client[KEY])
