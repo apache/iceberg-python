@@ -2440,6 +2440,33 @@ def test_create_view_404(
     assert "Namespace does not exist" in str(e.value)
 
 
+def test_create_view_404_other_error_type(rest_mock: Mocker, table_schema_simple: Schema) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/views",
+        json={
+            "error": {
+                "message": "Warehouse does not exist",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    with pytest.raises(RESTError, match="NotFoundException: Warehouse does not exist"):
+        RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).create_view(
+            identifier=("fokko", "fokko2"),
+            schema=table_schema_simple,
+            view_version=ViewVersion(
+                schema_id=1,
+                summary={"engine-name": "spark", "engineVersion": "3.3"},
+                representations=[{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}],
+                default_namespace=[],
+            ),
+        )
+
+
 def test_load_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
     rest_mock.get(
         f"{TEST_URI}v1/namespaces/fokko/views/view",

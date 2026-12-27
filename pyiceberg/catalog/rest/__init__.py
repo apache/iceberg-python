@@ -1587,7 +1587,10 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {404: NoSuchNamespaceError, 409: ViewAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: ViewAlreadyExistsError}
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
