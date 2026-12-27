@@ -21,6 +21,7 @@ import re
 import sys
 import uuid
 import warnings
+from collections.abc import Iterator
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -4398,3 +4399,27 @@ def test_manifest_compression_codec(catalog: Catalog) -> None:
         for path in [snapshot.manifest_list, *(m.manifest_path for m in snapshot.manifests(table.io))]:
             with table.io.new_input(path).open() as f:
                 assert fastavro.reader(f).codec == expected_codec
+
+
+def test_failed_overwrite_inside_transaction_does_not_commit_delete(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = catalog.create_table("default.failed_overwrite", schema=schema)
+    table.append(pa.table({"id": [1, 2]}, schema=schema.as_arrow()))
+
+    def batches() -> Iterator[pa.RecordBatch]:
+        yield pa.record_batch({"id": [3]}, schema=schema.as_arrow())
+        raise RuntimeError("stream failed")
+
+    reader = pa.RecordBatchReader.from_batches(schema.as_arrow(), batches())
+    with (
+        pytest.raises(RuntimeError, match="cannot be reused"),
+        table.transaction() as tx,
+        pytest.raises(RuntimeError, match="stream failed"),
+    ):
+        tx.overwrite(reader)
+
+    table.refresh()
+    assert table.scan().to_arrow().to_pydict() == {"id": [1, 2]}
