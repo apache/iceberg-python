@@ -350,6 +350,13 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
     def _commit(self) -> UpdatesAndRequirements:
+        requirements: tuple[TableRequirement, ...] = ()
+        if self._target_branch is not None:
+            # Reject a stale parent before writing manifests. Staging checks it again after the write.
+            parent = AssertRefSnapshotId(snapshot_id=self._parent_snapshot_id, ref=self._target_branch)
+            parent.validate(self._transaction.table_metadata)
+            requirements = (parent,)
+
         new_manifests = self._manifests()
         next_sequence_number = self._transaction.table_metadata.next_sequence_number()
 
@@ -408,7 +415,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                 ),
             ),
-            (AssertRefSnapshotId(snapshot_id=self._parent_snapshot_id, ref=self._target_branch),),
+            requirements,
         )
 
     @property
@@ -446,8 +453,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)
 
     def commit(self) -> None:
-        self._transaction._register_snapshot_producer(self)
-        super().commit()
+        self._transaction._apply(*self._commit(), snapshot_producer=self)
 
     def _cleanup_uncommitted(self) -> None:
         """Delete manifest files and manifest lists from failed retry attempts."""

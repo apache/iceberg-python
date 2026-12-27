@@ -72,11 +72,19 @@ def test_stale_append_cannot_replace_newer_snapshot(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.t", schema=_test_schema())
     table.append(pa.table({"x": [1]}))
-    append = table.transaction().update_snapshot().fast_append()
+    tx = table.transaction()
+    append = tx.update_snapshot().fast_append()
+    append.append_data_file(next(iter(table.scan().plan_files())).file)
     table.append(pa.table({"x": [2]}))
 
     with pytest.raises(CommitFailedException, match="main has changed"):
         append.commit()
+
+    # Force a retry of a later write. The rejected append must not be replayed.
+    tx.append(pa.table({"x": [3]}))
+    catalog.load_table("default.t").append(pa.table({"x": [4]}))
+    tx.commit_transaction()
+    assert sorted(table.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4]
 
 
 def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:
