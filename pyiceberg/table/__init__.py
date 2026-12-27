@@ -1168,6 +1168,7 @@ class Transaction:
         )
         return [entry.data_file for entry in entries]
 
+    @_fail_on_partial_staging
     def add_files(
         self,
         file_paths: list[str],
