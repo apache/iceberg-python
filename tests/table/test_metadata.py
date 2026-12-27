@@ -1218,22 +1218,28 @@ def test_specs_struct_keeps_type_of_removed_field_on_v1_table() -> None:
         schemas=[schema],
         current_schema_id=0,
         partition_specs=[
-            PartitionSpec(PartitionField(1, 1000, BucketTransform(4), "a_bucket"), spec_id=0),
+            PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "a"), spec_id=0),
+            PartitionSpec(PartitionField(1, 1000, BucketTransform(4), "a_bucket"), spec_id=1),
             PartitionSpec(
                 PartitionField(1, 1000, VoidTransform(), "a_renamed"),
                 PartitionField(2, 1001, VoidTransform(), "b_void"),
-                spec_id=1,
+                spec_id=2,
             ),
         ],
-        default_spec_id=1,
+        default_spec_id=2,
         last_column_id=2,
         last_partition_id=1001,
     )
 
-    assert table_metadata.specs_struct() == StructType(
-        NestedField(1000, "a_renamed", IntegerType(), required=False),
-        NestedField(1001, "b_void", StringType(), required=False),
-    )
+    # The type also comes from the earlier specs if only the last one is selected
+    for spec_ids in (None, [2]):
+        assert table_metadata.specs_struct(spec_ids) == StructType(
+            NestedField(1000, "a_renamed", IntegerType(), required=False),
+            NestedField(1001, "b_void", StringType(), required=False),
+        )
+    # The selected specs come first
+    assert table_metadata.specs_struct([0]) == StructType(NestedField(1000, "a", StringType(), required=False))
+    assert table_metadata.specs_struct([0, 2]).field(1000).field_type == StringType()
 
 
 def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas() -> None:

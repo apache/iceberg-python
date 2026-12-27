@@ -432,6 +432,15 @@ def test_inspect_after_removing_partition_field(catalog: InMemoryCatalog, format
         assert partitions.type == before.type
         assert sorted(partitions.to_pylist(), key=lambda partition: partition["name_bucket"] is not None) == expected
 
+    # The snapshot has only files of the last spec, which has void fields on V1 and no fields on V2
+    tbl.overwrite(data)
+    if format_version == "1":
+        partitions = tbl.inspect.partitions()["partition"]
+        assert partitions.type == before.type
+        assert partitions.to_pylist() == [{"name_bucket": None, "created_month": None}]
+    else:
+        assert "partition" not in tbl.inspect.partitions().column_names
+
 
 @pytest.mark.parametrize("field_type, arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
 def test_inspect_partitions_groups_float_partition_values(

@@ -336,18 +336,22 @@ class TableMetadataCommonFields(IcebergBaseModel):
         :return: A StructType that represents the combined PartitionSpecs of the table
         """
         selected_spec_ids = None if spec_ids is None else set(spec_ids)
+        selected_specs = [spec for spec in self.partition_specs if selected_spec_ids is None or spec.spec_id in selected_spec_ids]
 
         # Collect all the fields, ordered by the last spec that has them
         struct_fields: dict[int, PartitionField] = {}
+        for spec in selected_specs:
+            for field in spec.fields:
+                struct_fields.pop(field.field_id, None)
+                struct_fields[field.field_id] = field
+
+        # A V1 spec keeps a removed field as a void field, which must not replace the type of the written values.
+        # The last transform before that can be in a spec that is not selected, but the selected specs come first.
         transforms: dict[int, Transform[Any, Any]] = {}
-        for spec in self.partition_specs:
-            if selected_spec_ids is None or spec.spec_id in selected_spec_ids:
-                for field in spec.fields:
-                    struct_fields.pop(field.field_id, None)
-                    struct_fields[field.field_id] = field
-                    # A V1 spec keeps a removed field as a void field, which must not replace the type of the written values
-                    if field.field_id not in transforms or not isinstance(field.transform, VoidTransform):
-                        transforms[field.field_id] = field.transform
+        for spec in [*self.partition_specs, *selected_specs]:
+            for field in spec.fields:
+                if field.field_id not in transforms or not isinstance(field.transform, VoidTransform):
+                    transforms[field.field_id] = field.transform
 
         # A V2 spec leaves out removed fields, so a later field can have the same name. The latest field
         # keeps it, and the others get the name that UpdateSpec gives to a void field on a V1 table.
