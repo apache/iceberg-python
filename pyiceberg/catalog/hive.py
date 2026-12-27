@@ -969,7 +969,7 @@ class HiveCatalog(MetastoreCatalog):
         try:
             with self._client as open_client:
                 database = open_client.get_database(name=database_name)
-                properties = database.parameters
+                properties = dict(database.parameters or {})
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
@@ -1002,7 +1002,7 @@ class HiveCatalog(MetastoreCatalog):
         with self._client as open_client:
             try:
                 database = open_client.get_database(database_name)
-                parameters = database.parameters
+                parameters = dict(database.parameters or {})
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
 
