@@ -42,7 +42,7 @@ from pyiceberg.expressions.literals import literal
 from pyiceberg.expressions.visitors import ResidualVisitor, residual_evaluator_of
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, VoidTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, FloatType, IntegerType, NestedField, StringType, TimestampNanoType, TimestampType
 
@@ -155,6 +155,16 @@ def test_unpartitioned_residuals() -> None:
 
         residual_evaluator = residual_evaluator_of(UNPARTITIONED_PARTITION_SPEC, expr, True, schema=schema)
         assert residual_evaluator.residual_for(Record()) == expr
+
+
+def test_residuals_of_spec_with_only_void_fields() -> None:
+    schema = Schema(NestedField(1, "x", StringType(), required=False))
+    spec = PartitionSpec(PartitionField(1, 1000, VoidTransform(), "x"))
+
+    # The void field is always null, even if the column is not, so the whole filter is left
+    for expr in [IsNull("x"), NotNull("x"), Not(EqualTo("x", "a")), Or(IsNull("x"), StartsWith("x", "a"))]:
+        residual_evaluator = residual_evaluator_of(spec, expr, True, schema=schema)
+        assert residual_evaluator.residual_for(Record(None)) == expr
 
 
 def test_in() -> None:

@@ -2095,6 +2095,33 @@ def test_create_staged_table_200(
     assert actual_response == expected
 
 
+def test_create_staged_table_keeps_void_partition_fields(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+    example_table_metadata_no_snapshot_v1_rest_json: dict[str, Any],
+) -> None:
+    spec = {"spec-id": 0, "fields": [{"source-id": 1, "field-id": 1000, "transform": "void", "name": "id"}]}
+    example_table_metadata_no_snapshot_v1_rest_json["metadata"]["partition-spec"] = spec["fields"]
+    example_table_metadata_no_snapshot_v1_rest_json["metadata"]["partition-specs"] = [spec]
+    for path in ["tables", "tables/fokko2"]:
+        rest_mock.post(
+            f"{TEST_URI}v1/namespaces/fokko/{path}",
+            json=example_table_metadata_no_snapshot_v1_rest_json,
+            status_code=200,
+            request_headers=TEST_HEADERS,
+        )
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    catalog.create_table_transaction(
+        identifier=("fokko", "fokko2"),
+        schema=table_schema_simple,
+        partition_spec=PartitionSpec.model_validate(spec),
+    ).commit_transaction()
+
+    # The spec only has void fields, so the table is unpartitioned, but the fields are not dropped
+    updates = rest_mock.last_request.json()["updates"]
+    assert {"action": "add-spec", "spec": spec} in updates
+
+
 def test_create_staged_table_with_storage_credentials(
     rest_mock: Mocker,
     table_schema_simple: Schema,
