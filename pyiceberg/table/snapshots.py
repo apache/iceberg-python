@@ -233,6 +233,11 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
             return self.operation
         return self._additional_properties.get(key)
 
+    # Mapping.get only falls back to the default on a KeyError, which __getitem__ does not raise
+    def get(self, key: str, default: Any = None) -> Any:  # ty: ignore[incompatible-method-override]
+        """Return the value of the key, or the default if the key is not in the summary."""
+        return self[key] if key in self else default  # noqa: SIM401
+
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
         if key.lower() == "operation":

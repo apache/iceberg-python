@@ -155,6 +155,20 @@ def test_summary_as_mapping() -> None:
     assert "deleted-records" not in summary
 
 
+def test_summary_get() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3"})
+    assert summary.get("added-records", "0") == "3"
+    assert summary.get("operation", "unknown") == Operation.APPEND
+    assert summary.get("OPERATION", "unknown") == Operation.APPEND
+    assert summary.get("deleted-records", "0") == "0"
+    assert summary.get("deleted-records", default="0") == "0"
+    assert summary.get("deleted-records") is None
+
+    # A key that is present with a None value does not fall back to the default
+    summary["added-records"] = None
+    assert summary.get("added-records", "0") is None
+
+
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
     payload = (
         '{"snapshot-id": 25, "parent-snapshot-id": 19, "sequence-number": 200, "timestamp-ms": 1602638573590, '
