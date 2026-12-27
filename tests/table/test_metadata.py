@@ -1239,7 +1239,10 @@ def test_specs_struct_keeps_type_of_removed_field_on_v1_table() -> None:
         )
     # The selected specs come first
     assert table_metadata.specs_struct([0]) == StructType(NestedField(1000, "a", StringType(), required=False))
-    assert table_metadata.specs_struct([0, 2]).field(1000).field_type == StringType()
+    assert table_metadata.specs_struct([0, 2]) == StructType(
+        NestedField(1000, "a_renamed", StringType(), required=False),
+        NestedField(1001, "b_void", StringType(), required=False),
+    )
 
 
 def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas() -> None:
