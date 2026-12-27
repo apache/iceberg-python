@@ -153,6 +153,7 @@ def test_query_filter_only_nulls_partitioned(
     "part_col", ["int", "bool", "string", "string_long", "long", "float", "double", "date", "timestamptz", "timestamp", "binary"]
 )
 @pytest.mark.parametrize("format_version", [1, 2])
+@pytest.mark.xdist_group("partitioned_writes_appended_with_null")  # Separate group to balance xdist workers
 def test_query_filter_appended_null_partitioned(
     session_catalog: Catalog, spark: SparkSession, arrow_table_with_null: pa.Table, part_col: str, format_version: int
 ) -> None:
@@ -207,6 +208,7 @@ def test_query_filter_appended_null_partitioned(
     "format_version",
     [1, 2],
 )
+@pytest.mark.xdist_group("partitioned_writes_appended_with_null")  # Shares tables with the test above
 def test_query_filter_dynamic_partition_overwrite_null_partitioned(
     session_catalog: Catalog, spark: SparkSession, arrow_table_with_null: pa.Table, part_col: str, format_version: int
 ) -> None:
@@ -411,6 +413,7 @@ def test_dynamic_partition_overwrite_invalid_on_unpartitioned_table(
     "format_version",
     [1, 2],
 )
+@pytest.mark.xdist_group("partitioned_writes_evolve_to_identity")  # Separate group to balance xdist workers
 def test_dynamic_partition_overwrite_unpartitioned_evolve_to_identity_transform(
     spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table, part_col: str, format_version: int
 ) -> None:

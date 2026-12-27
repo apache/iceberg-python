@@ -115,6 +115,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if not any(marker.name in NON_UNIT_TEST_MARKERS for marker in item.iter_markers()):
             item.add_marker("unit")
+        # Keep modules together under --dist loadgroup since tests in a module share tables
+        if next(item.iter_markers("xdist_group"), None) is None:
+            item.add_marker(pytest.mark.xdist_group(item.nodeid.split("::")[0]))
 
 
 @pytest.fixture(autouse=True, scope="session")

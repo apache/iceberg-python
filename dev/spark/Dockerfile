@@ -29,12 +29,8 @@ ARG MAVEN_MIRROR=https://repo.maven.apache.org/maven2
 USER root
 WORKDIR ${SPARK_HOME}
 
-# Install curl and create directories
-RUN apt-get update -qq && \
-    apt-get install -qq -y --no-install-recommends curl && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/* && \
-    mkdir -p /home/iceberg/spark-events && \
+# The base image already ships curl
+RUN mkdir -p /home/iceberg/spark-events && \
     chown -R spark:spark /home/iceberg
 
 # Iceberg's Hive catalog uses the metastore client from the class path, and the bundled

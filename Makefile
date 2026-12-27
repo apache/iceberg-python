@@ -120,7 +120,8 @@ test-integration-setup: ## Start Docker services for integration tests
 	uv run $(PYTHON_ARG) --all-extras --no-extra hive-kerberos python dev/provision.py
 
 test-integration-exec: ## Run integration tests (excluding provision)
-	uv run $(PYTHON_ARG) --all-extras --no-extra hive-kerberos $(TEST_CMD) pytest tests/ -m integration $(PYTEST_ARGS)
+	@# Collecting all of tests/ imports every unit test module in each xdist worker
+	uv run $(PYTHON_ARG) --all-extras --no-extra hive-kerberos $(TEST_CMD) pytest tests/integration tests/table/test_snapshots.py -m integration $(PYTEST_ARGS)
 
 test-integration-cleanup: ## Clean up integration test environment
 	@if [ "${KEEP_COMPOSE}" != "1" ]; then \
