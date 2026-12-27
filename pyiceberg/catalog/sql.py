@@ -528,7 +528,7 @@ class SqlCatalog(MetastoreCatalog):
                         stmt = stmt.where(type_filter)
                     result = cast(CursorResult[Any], session.execute(stmt))
                     if result.rowcount < 1:
-                        raise NoSuchTableError(f"Table does not exist: {from_table_name}")
+                        raise NoSuchTableError(f"Table does not exist: {from_namespace}.{from_table_name}")
                 else:
                     try:
                         query = (
@@ -546,7 +546,7 @@ class SqlCatalog(MetastoreCatalog):
                         tbl.table_namespace = to_namespace
                         tbl.table_name = to_table_name
                     except NoResultFound as e:
-                        raise NoSuchTableError(f"Table does not exist: {from_table_name}") from e
+                        raise NoSuchTableError(f"Table does not exist: {from_namespace}.{from_table_name}") from e
                 session.commit()
             except IntegrityError as e:
                 raise TableAlreadyExistsError(f"Table {to_namespace}.{to_table_name} already exists") from e

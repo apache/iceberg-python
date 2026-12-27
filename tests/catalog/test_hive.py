@@ -1098,7 +1098,7 @@ def test_rename_table_from_does_not_exists() -> None:
     with pytest.raises(NoSuchTableError) as exc_info:
         catalog.rename_table(("default", "does_not_exists"), ("default", "new_table"))
 
-    assert "Table does not exist: does_not_exists" in str(exc_info.value)
+    assert "Table does not exist: default.does_not_exists" in str(exc_info.value)
 
 
 def test_rename_table_to_namespace_does_not_exists(hive_table: HiveTable) -> None:
@@ -1302,8 +1302,8 @@ def test_create_database() -> None:
             locationUri=None,
             parameters={"property": "true"},
             privileges=None,
-            ownerName=None,
-            ownerType=None,
+            ownerName=getpass.getuser(),
+            ownerType=PrincipalType.USER,
             catalogName=None,
             createTime=None,
             managedLocationUri=None,
@@ -1333,6 +1333,34 @@ def test_create_database_with_java_owner() -> None:
     assert called_database.ownerName == "javaberg"
     assert called_database.ownerType == PrincipalType.USER
     assert called_database.parameters == {"property": "true"}
+
+
+def test_create_database_with_java_owner_without_owner_type() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace("default", {"hive.metastore.database.owner": "javaberg"})
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == "javaberg"
+    assert called_database.ownerType is None
+    assert called_database.parameters == {}
+
+
+def test_create_database_defaults_owner_to_current_user() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace("default")
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == getpass.getuser()
+    assert called_database.ownerType == PrincipalType.USER
+    assert called_database.parameters == {}
 
 
 def test_create_database_rejects_owner_type_without_owner() -> None:

@@ -29,6 +29,7 @@ from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec, partition_record_value
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Properties, Record
 from pyiceberg.types import NestedField
 
@@ -56,6 +57,10 @@ class DataFileStatistics:
 
         source_field = schema.find_field(partition_field.source_id)
         iceberg_transform = partition_field.transform
+
+        if isinstance(iceberg_transform, VoidTransform):
+            # V1 tables keep a removed partition field as a void field, which is always null
+            return None
 
         if not iceberg_transform.preserves_order:
             raise ValueError(
