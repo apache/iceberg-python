@@ -26,6 +26,7 @@ from typing import (
 )
 
 import pytest
+from pydantic import ValidationError
 
 from pyiceberg.expressions.literals import (
     BinaryLiteral,
@@ -1308,6 +1309,12 @@ def test_literal_from_submicrosecond_timestamp() -> None:
         aligned = pd.Timestamp(-1000, unit="ns", tz=zone)
         assert type(literal(aligned)) is micro_literal
         assert literal(aligned).to(nano_type).value == -1000
+
+
+def test_literal_rejects_nat() -> None:
+    pd = pytest.importorskip("pandas")
+    with pytest.raises(ValidationError):
+        literal(pd.NaT)
 
 
 def test_literal_from_datetime() -> None:

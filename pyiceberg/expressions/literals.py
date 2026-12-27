@@ -56,6 +56,7 @@ from pyiceberg.types import (
 from pyiceberg.utils.datetime import (
     date_str_to_days,
     date_to_days,
+    datetime_to_micros,
     datetime_to_nanos,
     days_to_date,
     micros_to_days,
@@ -191,12 +192,12 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, Decimal):
         result = DecimalLiteral(value)
     elif isinstance(value, datetime):
-        nanos = datetime_to_nanos(value)
-        micros, remainder = divmod(nanos, 1000)
-        if remainder:
+        if getattr(value, "nanosecond", 0) > 0:
+            nanos = datetime_to_nanos(value)
             nanos = _check_nanos_range(nanos, nanos)
             result = TimestampNanoLiteral(nanos) if value.tzinfo is None else TimestamptzNanoLiteral(nanos)
         else:
+            micros = datetime_to_micros(value)
             result = TimestampLiteral(micros) if value.tzinfo is None else TimestamptzLiteral(micros)
     elif isinstance(value, date):
         result = DateLiteral(date_to_days(value))
