@@ -21,13 +21,22 @@ import datetime
 import uuid
 from collections.abc import Iterable
 from copy import copy
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_serializer, field_validator, model_serializer, model_validator
+from pydantic import (
+    AfterValidator,
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
-from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionSpec, assign_fresh_partition_spec_ids
+from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionField, PartitionSpec, assign_fresh_partition_spec_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table.name_mapping import NameMapping, parse_mapping_from_json
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -43,14 +52,13 @@ from pyiceberg.typedef import (
     EMPTY_DICT,
     IcebergBaseModel,
     IcebergRootModel,
+    IdIn,
     Properties,
+    StringProperties,
 )
-from pyiceberg.types import IcebergType, NestedField, StructType, UnknownType, transform_dict_value_to_str
+from pyiceberg.types import IcebergType, NestedField, StructType, UnknownType
 from pyiceberg.utils.config import Config
 from pyiceberg.utils.datetime import datetime_to_millis
-
-if TYPE_CHECKING:
-    from pydantic import SerializerFunctionWrapHandler
 
 CURRENT_SNAPSHOT_ID = "current-snapshot-id"
 CURRENT_SCHEMA_ID = "current-schema-id"
@@ -74,62 +82,52 @@ DEFAULT_SCHEMA_ID = 0
 SUPPORTED_TABLE_FORMAT_VERSION = 2
 
 
-def cleanup_snapshot_id(data: dict[str, Any]) -> dict[str, Any]:
-    """Run before validation."""
-    if CURRENT_SNAPSHOT_ID in data and data[CURRENT_SNAPSHOT_ID] == -1:
-        # We treat -1 and None the same, by cleaning this up
-        # in a pre-validator, we can simplify the logic later on
-        data[CURRENT_SNAPSHOT_ID] = None
-    return data
+def _serialize_legacy_snapshot_id(current_snapshot_id: int | None) -> int | None:
+    if current_snapshot_id is None and Config().get_bool("legacy-current-snapshot-id"):
+        return -1
+    return current_snapshot_id
 
 
-def check_schemas(table_metadata: TableMetadata) -> TableMetadata:
-    """Check if the current-schema-id is actually present in schemas."""
-    current_schema_id = table_metadata.current_schema_id
-
-    for schema in table_metadata.schemas:
-        if schema.schema_id == current_schema_id:
-            return table_metadata
-
-    raise ValidationError(f"current-schema-id {current_schema_id} can't be found in the schemas")
+LegacySnapshotId = Annotated[
+    int | None,
+    BeforeValidator(lambda v: None if v == -1 else v),
+    PlainSerializer(_serialize_legacy_snapshot_id, return_type=int | None),
+]
+"""Snapshot ID that normalizes legacy `-1` to `None` and optionally serializes `None` back to `-1`."""
 
 
-def check_partition_specs(table_metadata: TableMetadata) -> TableMetadata:
-    """Check if the default-spec-id is present in partition-specs."""
-    default_spec_id = table_metadata.default_spec_id
-
-    partition_specs: list[PartitionSpec] = table_metadata.partition_specs
-    for spec in partition_specs:
-        if spec.spec_id == default_spec_id:
-            return table_metadata
-
-    raise ValidationError(f"default-spec-id {default_spec_id} can't be found")
-
-
-def check_sort_orders(table_metadata: TableMetadata) -> TableMetadata:
-    """Check if the default_sort_order_id is present in sort-orders."""
-    default_sort_order_id: int = table_metadata.default_sort_order_id
-
-    if default_sort_order_id != UNSORTED_SORT_ORDER_ID:
-        sort_orders: list[SortOrder] = table_metadata.sort_orders
-        for sort_order in sort_orders:
-            if sort_order.order_id == default_sort_order_id:
-                return table_metadata
-
-        raise ValidationError(f"default-sort-order-id {default_sort_order_id} can't be found in {sort_orders}")
-    return table_metadata
+def _ensure_main_ref(refs: dict[str, SnapshotRef], info: ValidationInfo) -> dict[str, SnapshotRef]:
+    """Set the main branch if missing and verify it matches the current snapshot."""
+    current_snapshot_id = info.data.get("current_snapshot_id")
+    main_branch = refs.get(MAIN_BRANCH)
+    if current_snapshot_id is not None:
+        if main_branch is None:
+            return {
+                **refs,
+                MAIN_BRANCH: SnapshotRef(snapshot_id=current_snapshot_id, snapshot_ref_type=SnapshotRefType.BRANCH),
+            }
+        if main_branch.snapshot_id != current_snapshot_id:
+            raise ValidationError(
+                f"Current snapshot ID does not match main branch ({current_snapshot_id} != {main_branch.snapshot_id})"
+            )
+    elif main_branch is not None:
+        raise ValidationError(f"Current snapshot is not set, but main branch exists: {main_branch}")
+    return refs
 
 
-def check_snapshot_sequence_numbers(table_metadata: TableMetadataV2 | TableMetadataV3) -> TableMetadataV2 | TableMetadataV3:
+def _check_snapshot_sequence_numbers(last_sequence_number: int, info: ValidationInfo) -> int:
     """Check that no snapshot has a sequence number greater than last-sequence-number."""
-    for snapshot in table_metadata.snapshots:
+    for snapshot in info.data.get("snapshots", ()):
         sequence_number = snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER
-        if sequence_number > table_metadata.last_sequence_number:
+        if sequence_number > last_sequence_number:
             raise ValidationError(
                 f"Invalid snapshot with sequence number {sequence_number} greater than last sequence number "
-                f"{table_metadata.last_sequence_number}"
+                f"{last_sequence_number}"
             )
-    return table_metadata
+    return last_sequence_number
+
+
+LastSequenceNumber = Annotated[int, AfterValidator(_check_snapshot_sequence_numbers)]
 
 
 def construct_refs(table_metadata: TableMetadata) -> TableMetadata:
@@ -224,13 +222,13 @@ class TableMetadataCommonFields(IcebergBaseModel):
     partition specs for the table. This is used to ensure partition fields
     are always assigned an unused ID when evolving specs."""
 
-    properties: dict[str, str] = Field(default_factory=dict)
+    properties: StringProperties = Field(default_factory=dict)
     """A string to string map of table properties. This is used to
     control settings that affect reading and writing and is not intended
     to be used for arbitrary metadata. For example, commit.retry.num-retries
     is used to control the number of commit retries."""
 
-    current_snapshot_id: int | None = Field(alias="current-snapshot-id", default=None)
+    current_snapshot_id: LegacySnapshotId = Field(alias="current-snapshot-id", default=None)
     """ID of the current table snapshot."""
 
     snapshots: list[Snapshot] = Field(default_factory=list)
@@ -263,7 +261,8 @@ class TableMetadataCommonFields(IcebergBaseModel):
     writers, but is not used when reading because reads use the specs stored
      in manifest files."""
 
-    refs: dict[str, SnapshotRef] = Field(default_factory=dict)
+    # Depends on `current_snapshot_id` being declared above.
+    refs: Annotated[dict[str, SnapshotRef], AfterValidator(_ensure_main_ref)] = Field(default_factory=dict, validate_default=True)
     """A map of snapshot references.
     The map keys are the unique snapshot reference names in the table,
     and the map values are snapshot reference objects.
@@ -285,11 +284,6 @@ class TableMetadataCommonFields(IcebergBaseModel):
     with at most one partition statistics file. A writer can optionally
     write the partition statistics file during each write operation,
     or it can also be computed on demand."""
-
-    # validators
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
 
     def snapshot_by_id(self, snapshot_id: int) -> Snapshot | None:
         """Get the snapshot by snapshot_id."""
@@ -340,11 +334,19 @@ class TableMetadataCommonFields(IcebergBaseModel):
 
         :return: A StructType that represents the combined PartitionSpecs of the table
         """
-        specs = self.specs()
-        selected_specs = specs.values() if spec_ids is None else [specs[spec_id] for spec_id in spec_ids if spec_id in specs]
+        selected_spec_ids = None if spec_ids is None else set(spec_ids)
 
-        # Collect all the fields
-        struct_fields = {field.field_id: field for spec in selected_specs for field in spec.fields}
+        # Collect all the fields, ordered by the last spec that has them
+        struct_fields: dict[int, PartitionField] = {}
+        for spec in self.partition_specs:
+            if selected_spec_ids is None or spec.spec_id in selected_spec_ids:
+                for field in spec.fields:
+                    struct_fields.pop(field.field_id, None)
+                    struct_fields[field.field_id] = field
+
+        # A V2 spec leaves out removed fields, so a later field can have the same name. The latest field
+        # keeps it, and the others get the name that UpdateSpec gives to a void field on a V1 table.
+        name_to_field_id = {field.name: field.field_id for field in struct_fields.values()}
 
         nested_fields = []
         # Sort them by field_id in order to get a deterministic output
@@ -352,7 +354,10 @@ class TableMetadataCommonFields(IcebergBaseModel):
             field = struct_fields[field_id]
             source_type = self._resolve_field_type(field.source_id)
             result_type = field.transform.result_type(source_type)
-            nested_fields.append(NestedField(field_id=field.field_id, name=field.name, type=result_type, required=False))
+            name = field.name
+            while name_to_field_id.setdefault(name, field_id) != field_id:
+                name = f"{name}_{field_id}"
+            nested_fields.append(NestedField(field_id=field.field_id, name=name, type=result_type, required=False))
 
         return StructType(*nested_fields)
 
@@ -401,12 +406,6 @@ class TableMetadataCommonFields(IcebergBaseModel):
         """Get the sort order by sort_order_id."""
         return next((sort_order for sort_order in self.sort_orders if sort_order.order_id == sort_order_id), None)
 
-    @field_serializer("current_snapshot_id")
-    def serialize_current_snapshot_id(self, current_snapshot_id: int | None) -> int | None:
-        if current_snapshot_id is None and Config().get_bool("legacy-current-snapshot-id"):
-            return -1
-        return current_snapshot_id
-
     @field_serializer("snapshots")
     def serialize_snapshots(self, snapshots: list[Snapshot]) -> list[Snapshot]:
         # Snapshot field `sequence-number` should not be written for v1 metadata
@@ -429,7 +428,7 @@ def _generate_snapshot_id() -> int:
     return snapshot_id if snapshot_id >= 0 else snapshot_id * -1
 
 
-class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
+class TableMetadataV1(TableMetadataCommonFields):
     """Represents version 1 of the Table Metadata.
 
     More information about the specification:
@@ -442,117 +441,6 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     # When writing, we should stick to the same version that it was,
     # because bumping the version should be an explicit operation that is up
     # to the owner of the table.
-
-    @model_validator(mode="before")
-    def cleanup_snapshot_id(cls, data: dict[str, Any]) -> dict[str, Any]:
-        return cleanup_snapshot_id(data)
-
-    @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadata:
-        return construct_refs(self)
-
-    @model_validator(mode="before")
-    def set_v2_compatible_defaults(cls, data: dict[str, Any]) -> dict[str, Any]:
-        """Set default values to be compatible with the format v2.
-
-        Args:
-            data: The raw arguments when initializing a V1 TableMetadata.
-
-        Returns:
-            The TableMetadata with the defaults applied.
-        """
-        # When the schema doesn't have an ID
-        schema = data.get("schema")
-        if isinstance(schema, dict) and "schema_id" not in schema and "schema-id" not in schema:
-            schema["schema_id"] = DEFAULT_SCHEMA_ID
-
-        return data
-
-    @model_validator(mode="before")
-    def construct_schemas(cls, data: dict[str, Any]) -> dict[str, Any]:
-        """Convert the schema into schemas.
-
-        For V1 schemas is optional, and if they aren't set, we'll set them
-        in this validator. This was we can always use the schemas when reading
-        table metadata, and we don't have to worry if it is a v1 or v2 format.
-
-        Args:
-            data: The raw data after validation, meaning that the aliases are applied.
-
-        Returns:
-            The TableMetadata with the schemas set, if not provided.
-        """
-        if not data.get("schemas"):
-            schema = data["schema"]
-            data["schemas"] = [schema]
-        return data
-
-    @model_validator(mode="before")
-    def construct_partition_specs(cls, data: dict[str, Any]) -> dict[str, Any]:
-        """Convert the partition_spec into partition_specs.
-
-        For V1 partition_specs is optional, and if they aren't set, we'll set them
-        in this validator. This was we can always use the partition_specs when reading
-        table metadata, and we don't have to worry if it is a v1 or v2 format.
-
-        Args:
-            data: The raw data after validation, meaning that the aliases are applied.
-
-        Returns:
-            The TableMetadata with the partition_specs set, if not provided.
-        """
-        if not data.get(PARTITION_SPECS):
-            if data.get(PARTITION_SPEC) is not None:
-                # Promote the spec from partition-spec to partition-specs
-                fields = data[PARTITION_SPEC]
-                data[PARTITION_SPECS] = [{SPEC_ID: INITIAL_SPEC_ID, FIELDS: fields}]
-                data[DEFAULT_SPEC_ID] = INITIAL_SPEC_ID
-            elif data.get("partition_spec") is not None:
-                # Promote the spec from partition_spec to partition-specs
-                fields = data["partition_spec"]
-                data[PARTITION_SPECS] = [{SPEC_ID: INITIAL_SPEC_ID, FIELDS: fields}]
-                data[DEFAULT_SPEC_ID] = INITIAL_SPEC_ID
-            else:
-                data[PARTITION_SPECS] = [{"field-id": 0, "fields": ()}]
-
-        # In v1 the partition field ids were not tracked, but assigned sequentially from 1000 in each spec
-        for spec in data[PARTITION_SPECS]:
-            fields = spec[FIELDS]
-            missing = sum(1 for field in fields if field.get(FIELD_ID) is None)
-            if missing == len(fields):
-                for pos, field in enumerate(fields):
-                    field[FIELD_ID] = PARTITION_FIELD_ID_START + pos
-            elif missing:
-                raise ValueError(f"Cannot parse spec with missing field IDs: {missing} missing of {len(fields)} fields.")
-
-        data[LAST_PARTITION_ID] = max(
-            [field.get(FIELD_ID) for spec in data[PARTITION_SPECS] for field in spec[FIELDS]],
-            default=PARTITION_FIELD_ID_START - 1,
-        )
-
-        return data
-
-    @model_validator(mode="before")
-    def set_sort_orders(cls, data: dict[str, Any]) -> dict[str, Any]:
-        """Set the sort_orders if not provided.
-
-        For V1 sort_orders is optional, and if they aren't set, we'll set them
-        in this validator.
-
-        Args:
-            data: The raw data after validation, meaning that the aliases are applied.
-
-        Returns:
-            The TableMetadata with the sort_orders set, if not provided.
-        """
-        if not data.get(SORT_ORDERS) and not data.get("sort_orders"):
-            data[SORT_ORDERS] = [UNSORTED_SORT_ORDER]
-        return data
-
-    def to_v2(self) -> TableMetadataV2:
-        metadata = copy(self.model_dump())
-        metadata["format-version"] = 2
-        return TableMetadataV2.model_validate(metadata)
 
     format_version: Literal[1] = Field(alias="format-version", default=1)
     """An integer version number for the format. Implementations must throw
@@ -569,6 +457,59 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
     manifest files. (Deprecated: use partition-specs and default-spec-id
     instead)."""
 
+    # Keep default_factory=list so model_construct() starts empty (e.g. _empty_table_metadata),
+    # while validated V1 metadata still defaults missing/empty sort-orders to [UNSORTED_SORT_ORDER].
+    sort_orders: Annotated[list[SortOrder], BeforeValidator(lambda v: v or [UNSORTED_SORT_ORDER])] = Field(
+        alias="sort-orders", default_factory=list, validate_default=True
+    )
+    """A list of sort orders, stored as full sort order objects."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def populate_v2_compatible_fields(cls, data: Any) -> Any:
+        """Promote legacy V1 `schema` and `partition-spec` into V2-compatible collections."""
+        if not isinstance(data, dict):
+            return data
+
+        if not data.get(SCHEMAS) and "schema" in data:
+            data[SCHEMAS] = [data["schema"]]
+
+        if not data.get(PARTITION_SPECS) and not data.get("partition_specs"):
+            if data.get(PARTITION_SPEC) is not None:
+                fields = data[PARTITION_SPEC]
+                data[PARTITION_SPECS] = [{SPEC_ID: INITIAL_SPEC_ID, FIELDS: fields}]
+                data[DEFAULT_SPEC_ID] = INITIAL_SPEC_ID
+            elif data.get("partition_spec") is not None:
+                fields = data["partition_spec"]
+                data[PARTITION_SPECS] = [{SPEC_ID: INITIAL_SPEC_ID, FIELDS: fields}]
+                data[DEFAULT_SPEC_ID] = INITIAL_SPEC_ID
+            else:
+                data[PARTITION_SPECS] = [{SPEC_ID: INITIAL_SPEC_ID, FIELDS: ()}]
+
+        specs = data.get(PARTITION_SPECS) or data.get("partition_specs") or ()
+        # In v1 the partition field ids were not tracked, but assigned sequentially from 1000 in each spec
+        field_ids: list[int] = []
+        for spec in specs:
+            if isinstance(spec, PartitionSpec):
+                field_ids.extend(field.field_id for field in spec.fields)
+            else:
+                fields = spec[FIELDS]
+                missing = sum(1 for field in fields if field.get(FIELD_ID) is None)
+                if missing == len(fields):
+                    for pos, field in enumerate(fields):
+                        field[FIELD_ID] = PARTITION_FIELD_ID_START + pos
+                elif missing:
+                    raise ValueError(f"Cannot parse spec with missing field IDs: {missing} missing of {len(fields)} fields.")
+                field_ids.extend(field[FIELD_ID] for field in fields)
+
+        data[LAST_PARTITION_ID] = max(field_ids, default=PARTITION_FIELD_ID_START - 1)
+        return data
+
+    def to_v2(self) -> TableMetadataV2:
+        metadata = copy(self.model_dump())
+        metadata["format-version"] = 2
+        return TableMetadataV2.model_validate(metadata)
+
     # Older readers only know the deprecated fields, so write the current schema and partition spec to them, like Java
     @field_serializer("schema_")
     def serialize_schema(self, _: Schema) -> Schema:
@@ -579,7 +520,37 @@ class TableMetadataV1(TableMetadataCommonFields, IcebergBaseModel):
         return [field.model_dump() for field in self.spec().fields]
 
 
-class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
+class TableMetadataV2Base(TableMetadataCommonFields):
+    """Shared referential integrity checks for format version 2 and newer."""
+
+    # Depends on `schemas`, `partition_specs`, and `sort_orders` declared on TableMetadataCommonFields.
+    current_schema_id: Annotated[
+        int,
+        IdIn("schemas", attr="schema_id", error_message="current-schema-id {value} can't be found in the schemas"),
+    ] = Field(alias="current-schema-id", default=DEFAULT_SCHEMA_ID, validate_default=True)
+    """ID of the table’s current schema."""
+
+    default_spec_id: Annotated[
+        int,
+        IdIn("partition_specs", attr="spec_id", error_message="default-spec-id {value} can't be found"),
+    ] = Field(alias="default-spec-id", default=INITIAL_SPEC_ID, validate_default=True)
+    """ID of the “current” spec that writers should use by default."""
+
+    default_sort_order_id: Annotated[
+        int,
+        IdIn(
+            "sort_orders",
+            attr="order_id",
+            allow=frozenset({UNSORTED_SORT_ORDER_ID}),
+            error_message="default-sort-order-id {value} can't be found in {items}",
+        ),
+    ] = Field(alias="default-sort-order-id", default=UNSORTED_SORT_ORDER_ID, validate_default=True)
+    """Default sort order id of the table. Note that this could be used by
+    writers, but is not used when reading because reads use the specs stored
+     in manifest files."""
+
+
+class TableMetadataV2(TableMetadataV2Base):
     """Represents version 2 of the Table Metadata.
 
     This extends Version 1 with row-level deletes, and adds some additional
@@ -590,40 +561,18 @@ class TableMetadataV2(TableMetadataCommonFields, IcebergBaseModel):
     https://iceberg.apache.org/spec/#version-2-row-level-deletes
     """
 
-    @model_validator(mode="before")
-    def cleanup_snapshot_id(cls, data: dict[str, Any]) -> dict[str, Any]:
-        return cleanup_snapshot_id(data)
-
-    @model_validator(mode="after")
-    def check_schemas(self) -> TableMetadata:
-        return check_schemas(self)
-
-    @model_validator(mode="after")
-    def check_partition_specs(self) -> TableMetadata:
-        return check_partition_specs(self)
-
-    @model_validator(mode="after")
-    def check_sort_orders(self) -> TableMetadata:
-        return check_sort_orders(self)
-
-    @model_validator(mode="after")
-    def check_snapshot_sequence_numbers(self) -> TableMetadata:
-        return check_snapshot_sequence_numbers(self)
-
-    @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadata:
-        return construct_refs(self)
-
     format_version: Literal[2] = Field(alias="format-version", default=2)
     """An integer version number for the format. Implementations must throw
     an exception if a table’s version is higher than the supported version."""
 
-    last_sequence_number: int = Field(alias="last-sequence-number", default=INITIAL_SEQUENCE_NUMBER)
+    last_sequence_number: LastSequenceNumber = Field(
+        alias="last-sequence-number", default=INITIAL_SEQUENCE_NUMBER, validate_default=True
+    )
     """The table’s highest assigned sequence number, a monotonically
     increasing long that tracks the order of snapshots in a table."""
 
 
-class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
+class TableMetadataV3(TableMetadataV2Base):
     """Represents version 3 of the Table Metadata.
 
     Version 3 of the Iceberg spec extends data types and existing metadata structures to add new capabilities:
@@ -638,51 +587,21 @@ class TableMetadataV3(TableMetadataCommonFields, IcebergBaseModel):
     https://iceberg.apache.org/spec/?column-projection#version-3-extended-types-and-capabilities
     """
 
-    @model_validator(mode="before")
-    def cleanup_snapshot_id(cls, data: dict[str, Any]) -> dict[str, Any]:
-        return cleanup_snapshot_id(data)
-
-    @model_validator(mode="after")
-    def check_schemas(self) -> TableMetadata:
-        return check_schemas(self)
-
-    @model_validator(mode="after")
-    def check_partition_specs(self) -> TableMetadata:
-        return check_partition_specs(self)
-
-    @model_validator(mode="after")
-    def check_sort_orders(self) -> TableMetadata:
-        return check_sort_orders(self)
-
-    @model_validator(mode="after")
-    def check_snapshot_sequence_numbers(self) -> TableMetadata:
-        return check_snapshot_sequence_numbers(self)
-
-    @model_validator(mode="after")
-    def construct_refs(self) -> TableMetadata:
-        return construct_refs(self)
-
     format_version: Literal[3] = Field(alias="format-version", default=3)
     """An integer version number for the format. Implementations must throw
     an exception if a table’s version is higher than the supported version."""
 
-    last_sequence_number: int = Field(alias="last-sequence-number", default=INITIAL_SEQUENCE_NUMBER)
+    last_sequence_number: LastSequenceNumber = Field(
+        alias="last-sequence-number", default=INITIAL_SEQUENCE_NUMBER, validate_default=True
+    )
     """The table’s highest assigned sequence number, a monotonically
     increasing long that tracks the order of snapshots in a table."""
 
     next_row_id: int = Field(alias="next-row-id", default=INITIAL_ROW_ID)
     """A long higher than all assigned row IDs; the next snapshot's `first-row-id`."""
 
-    encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list)
+    encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list, exclude_if=lambda v: len(v) == 0)
     """An optional list of encryption keys used for table encryption."""
-
-    @model_serializer(mode="wrap")
-    def serialize_model(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Set custom serializer to leave out `encryption-keys` when it is empty."""
-        serialized: dict[str, Any] = handler(self)
-        if not self.encryption_keys:
-            serialized.pop("encryption-keys", None)
-        return serialized
 
 
 TableMetadata = Annotated[TableMetadataV1 | TableMetadataV2 | TableMetadataV3, Field(discriminator="format_version")]

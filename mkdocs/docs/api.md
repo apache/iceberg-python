@@ -1162,6 +1162,21 @@ readable_metrics: [
 
 To show only data files or delete files in the current snapshot, use `table.inspect.data_files()` and `table.inspect.delete_files()` respectively.
 
+#### Nested column metrics
+
+`readable_metrics` has one entry per primitive field. Nested fields use full paths such as `location.lat` for a struct field and `tags.element` for a list element.
+
+For a table with a `location.lat` field and at least one data file, read the bounds for that field in the first data file:
+
+```python
+files = table.inspect.data_files()
+metrics = files["readable_metrics"][0].as_py()
+latitude = metrics["location.lat"]
+print(latitude["lower_bound"], latitude["upper_bound"])
+```
+
+A bound is `None` when the file has no recorded value for it.
+
 ## Add Files
 
 Expert Iceberg users may choose to commit existing parquet files to the Iceberg table as data files, without rewriting them.
@@ -1786,6 +1801,13 @@ with table.maintenance.expire_snapshots() as expire:
     # Automatically commits when exiting the context
 ```
 
+`older_than` keeps the snapshots that the retention policy of each branch keeps:
+
+- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
+- its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_max_snapshot_age_ms()`.
+
+`by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
+
 #### Real-world Example
 
 ```python
@@ -1907,7 +1929,7 @@ With the REST catalog, pass `referenced_by` when loading a table or view through
 table = catalog.load_table("prod.events", referenced_by=["analytics.quarterly_view", "analytics.monthly_view"])
 ```
 
-Refreshing the returned table does not resend `referenced_by`; load it again instead.
+Calling `table.refresh()` resends the same `referenced_by` chain.
 
 ## Check if a view exists
 
@@ -2070,6 +2092,13 @@ table.scan(
     row_filter=GreaterThanOrEqual("trip_distance", 10.0),
     selected_fields=("VendorID", "tpep_pickup_datetime", "tpep_dropoff_datetime"),
 ).to_arrow_batch_reader()
+```
+
+For Parquet tables, pass `dictionary_columns` to `to_arrow()` or `to_arrow_batch_reader()` to read selected columns as Arrow dictionary arrays.
+This can reduce memory usage for columns with many repeated values. For example, using the cities table from above:
+
+```python
+cities = tbl.scan(selected_fields=("city",)).to_arrow(dictionary_columns=("city",))
 ```
 
 ### Pandas
@@ -2433,6 +2462,40 @@ shape: (11, 4)
 │ 21        ┆ 566         ┆ Incorrect billing amount   ┆ 2022-04-17 10:53:20 │
 └───────────┴─────────────┴────────────────────────────┴─────────────────────┘
 ```
+
+## Incremental append scan
+
+`incremental_append_scan()` reads only the rows appended to a table between two snapshots:
+
+```python
+tbl.incremental_append_scan(
+    from_snapshot_id_exclusive=from_snapshot_id,
+    to_snapshot_id_inclusive=to_snapshot_id,
+).to_arrow()
+```
+
+Both bounds are optional. Without an end, the scan reads up to the current snapshot, and without a start, from the end snapshot's oldest ancestor. The start must be an earlier snapshot in the end snapshot's history, or a `ValueError` is raised. When polling for new rows, skip the scan if the current snapshot is still the last one read, because a start equal to the end raises.
+
+It takes the same `row_filter`, `selected_fields`, `case_sensitive` and `limit` arguments as [`scan()`](#query-the-data), and can be read with `to_arrow()`, `to_arrow_batch_reader()`, `to_pandas()`, `to_duckdb()`, `to_ray()` or `to_polars()`. It's always planned on the client, even when a REST catalog uses server-side planning for `scan()`.
+
+The scan can also be built by chaining methods, each of which returns a new scan. Besides `filter()` and `select()`, there are methods for the bounds, and `from_snapshot_id_inclusive()` includes the start snapshot:
+
+```python
+(
+    tbl.incremental_append_scan()
+    .from_snapshot_id_inclusive(snapshot_id)
+    .filter("lat > 40.0")
+    .select("city")
+    .to_arrow()
+)
+```
+
+<!-- prettier-ignore-start -->
+
+!!! warning "Only appends are read"
+    Only `append` snapshots, such as those committed by `append()` and `add_files()`, are read. Other snapshots are skipped, including any rows they add. Deletes aren't reported, so a row that was deleted after it was appended is still returned, and after an `upsert()` an updated row can be returned with both its old and its new values.
+
+<!-- prettier-ignore-end -->
 
 ## Type mapping
 

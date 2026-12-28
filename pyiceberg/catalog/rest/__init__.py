@@ -56,9 +56,8 @@ from pyiceberg.catalog.rest.auth import (
     AuthManagerAdapter,
     AuthManagerFactory,
     LegacyOAuth2AuthManager,
-    OAuth2AuthManager,
 )
-from pyiceberg.catalog.rest.response import _handle_non_200_response
+from pyiceberg.catalog.rest.response import _error_type, _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
     PlanCancelled,
@@ -150,9 +149,9 @@ from pyiceberg.typedef import (
     NullableList,
     NullableProperties,
     Properties,
+    StringProperties,
     TableVersion,
 )
-from pyiceberg.types import transform_dict_value_to_str
 from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import (
     get_header_properties,
@@ -468,12 +467,7 @@ class CreateTableRequest(IcebergBaseModel):
     partition_spec: PartitionSpec | None = Field(alias="partition-spec")
     write_order: SortOrder | None = Field(alias="write-order")
     stage_create: bool = Field(alias="stage-create", default=False)
-    properties: dict[str, str] = Field(default_factory=dict)
-
-    # validators
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class CreateViewRequest(IcebergBaseModel):
@@ -481,11 +475,7 @@ class CreateViewRequest(IcebergBaseModel):
     location: str | None = Field()
     view_schema: Schema = Field(alias="schema")
     view_version: ViewVersion = Field(alias="view-version")
-    properties: Properties = Field(default_factory=dict)
-
-    @field_validator("properties", mode="before")
-    def transform_properties_dict_value_to_str(cls, properties: Properties) -> dict[str, str]:
-        return transform_dict_value_to_str(properties)
+    properties: StringProperties = Field(default_factory=dict)
 
 
 class RegisterTableRequest(IcebergBaseModel):
@@ -542,7 +532,12 @@ class NamespaceResponse(IcebergBaseModel):
 class UpdateNamespacePropertiesResponse(IcebergBaseModel):
     removed: list[str] = Field()
     updated: list[str] = Field()
-    missing: list[str] = Field()
+    # optional and nullable in the REST spec; servers may omit it when nothing is missing
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("missing", mode="before")
+    def missing_null_to_empty(cls, missing: list[str] | None) -> list[str]:
+        return missing if missing is not None else []
 
 
 class ListTableResponseEntry(IcebergBaseModel):
@@ -573,6 +568,7 @@ _TIMEDELTA_ADAPTER = TypeAdapter(timedelta)
 
 @dataclass(frozen=True, slots=True)
 class _RetryContext:
+    has_idempotency_key: bool = False
     idempotency_key_deadline: float | None = None
 
     @classmethod
@@ -580,10 +576,12 @@ class _RetryContext:
         cls,
         request: PreparedRequest,
         idempotency_key_lifetime: timedelta | None,
-    ) -> _RetryContext | None:
-        if idempotency_key_lifetime is None or IDEMPOTENCY_KEY_HEADER not in request.headers:
-            return None
-        return cls(idempotency_key_deadline=time.monotonic() + idempotency_key_lifetime.total_seconds())
+    ) -> _RetryContext:
+        has_idempotency_key = IDEMPOTENCY_KEY_HEADER in request.headers
+        deadline = None
+        if has_idempotency_key and idempotency_key_lifetime is not None:
+            deadline = time.monotonic() + idempotency_key_lifetime.total_seconds()
+        return cls(has_idempotency_key=has_idempotency_key, idempotency_key_deadline=deadline)
 
 
 # Per-request retry context set by `_RetryTimeoutHTTPAdapter.send` and read by `_IdempotencyKeyLifetimeRetry`.
@@ -616,13 +614,20 @@ def _parse_idempotency_key_lifetime(lifetime: str | None) -> timedelta | None:
 
 
 class _IdempotencyKeyLifetimeRetry(Retry):
-    """Retry that declines to retry a keyed request once the next attempt would outlive the key.
+    """Retry that only replays a POST when it carries an Idempotency-Key, and only within the key lifetime.
 
-    The REST spec says clients SHOULD NOT reuse an Idempotency-Key after the advertised lifetime, since
-    the server may have forgotten the key and apply the mutation again. Mirrors the Java client's
-    `ExponentialHttpRequestRetryStrategy`: a retry is declined when the time since the first attempt
-    plus the next sleep reaches the lifetime.
+    POST joins the allowed methods session-wide when the server advertises a lifetime, but only a keyed POST is
+    safe to replay, apart from 429 and 503 with Retry-After. The REST spec also says clients SHOULD NOT reuse an
+    Idempotency-Key after the advertised lifetime, since the server may have forgotten the key and apply the
+    mutation again. Mirrors the Java client's `ExponentialHttpRequestRetryStrategy`. Connect errors still retry,
+    since the request never reached the server.
     """
+
+    def _is_method_retryable(self, method: str) -> bool:
+        ctx = _RETRY_CONTEXT.get()
+        if method.upper() == "POST" and ctx is not None and not ctx.has_idempotency_key:
+            return False
+        return super()._is_method_retryable(method)
 
     def increment(
         self,
@@ -642,6 +647,13 @@ class _IdempotencyKeyLifetimeRetry(Retry):
             reason = error or ResponseError(f"next retry would exceed the {IDEMPOTENCY_KEY_HEADER} lifetime")
             raise MaxRetryError(cast(ConnectionPool, _pool), url, reason) from reason
         return new_retry
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if super().is_retry(method, status_code, has_retry_after=has_retry_after):
+            return True
+        # Mirror Java's ExponentialHttpRequestRetryStrategy: non-idempotent methods (such as an unkeyed POST)
+        # still retry on 429, or on 503 when a Retry-After header is present.
+        return bool(self.total) and (status_code == 429 or (status_code == 503 and has_retry_after))
 
     def _max_sleep(self, response: BaseHTTPResponse | None) -> float:
         """Upper bound of what `Retry.sleep` will wait before the next attempt."""
@@ -783,6 +795,17 @@ class RestCatalog(Catalog):
         self._fetch_config()
         self._session = self._create_session()
 
+    def _create_token_session(self) -> Session:
+        """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
+        session = Session()
+        if (connection_adapter := _create_connection_adapter(self.properties)) is not None:
+            session.mount("http://", connection_adapter)
+            session.mount("https://", connection_adapter)
+        session.headers["User-Agent"] = _user_agent()
+        if ssl_config := self.properties.get(SSL):
+            _apply_ssl_config(session, ssl_config)
+        return session
+
     def _create_session(self) -> Session:
         """Create a request session with provided catalog configuration."""
         session = Session()
@@ -817,11 +840,10 @@ class RestCatalog(Catalog):
             if auth_type != CUSTOM and auth_impl:
                 raise ValueError("auth.impl can only be specified when using custom auth.type")
 
+            if auth_type == "oauth2" and "session" not in auth_type_config:
+                auth_type_config = {**auth_type_config, "session": self._create_token_session()}
+
             self._auth_manager = AuthManagerFactory.create(auth_impl or auth_type, auth_type_config)
-            if isinstance(self._auth_manager, OAuth2AuthManager):
-                # The token request is not sent through the session, so it needs the SSL settings explicitly
-                self._auth_manager.token_provider.verify = session.verify
-                self._auth_manager.token_provider.cert = session.cert
             session.auth = AuthManagerAdapter(self._auth_manager)
         else:
             self._auth_manager = self._create_legacy_oauth2_auth_manager(session)
@@ -1266,8 +1288,12 @@ class RestCatalog(Catalog):
         if warehouse_location := self.properties.get(WAREHOUSE_LOCATION):
             params[WAREHOUSE_LOCATION] = warehouse_location
 
-        with self._create_session() as session:
-            response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        try:
+            with self._create_session() as session:
+                response = session.get(self.url(Endpoints.get_config, prefixed=False), params=params)
+        finally:
+            self._close_auth_manager()
+            self._auth_manager = None
         try:
             response.raise_for_status()
         except HTTPError as exc:
@@ -1343,7 +1369,12 @@ class RestCatalog(Catalog):
         identifier_tuple = self._identifier_to_validated_tuple(identifier)
         return {"namespace": identifier_tuple[:-1], "name": identifier_tuple[-1]}
 
-    def _response_to_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> Table:
+    def _response_to_table(
+        self,
+        identifier_tuple: tuple[str, ...],
+        table_response: TableResponse,
+        referenced_by: Sequence[Identifier] | None = None,
+    ) -> Table:
         # Per Iceberg spec: storage-credentials take precedence over config
         credential_config = self._resolve_storage_credentials(
             table_response.storage_credentials, table_response.metadata_location
@@ -1364,6 +1395,7 @@ class RestCatalog(Catalog):
             catalog=self,
             config=table_response.config,
             labels=table_response.labels,
+            referenced_by=referenced_by,
         )
 
     def _response_to_staged_table(self, identifier_tuple: tuple[str, ...], table_response: TableResponse) -> StagedTable:
@@ -1529,6 +1561,7 @@ class RestCatalog(Catalog):
         properties: Properties = EMPTY_DICT,
     ) -> View:
         self._check_endpoint(Capability.V1_CREATE_VIEW)
+        view_version.validate_representations()
         iceberg_schema = self._convert_schema_if_needed(schema)
         fresh_schema = assign_fresh_schema_ids(iceberg_schema)
 
@@ -1554,7 +1587,7 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: ViewAlreadyExistsError})
+            _handle_non_200_response(exc, {404: NoSuchNamespaceError, 409: ViewAlreadyExistsError})
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
@@ -1652,6 +1685,7 @@ class RestCatalog(Catalog):
 
         Raises:
             TableAlreadyExistsError: If the table already exists
+            NoSuchNamespaceError: If the namespace does not exist
         """
         self._check_endpoint(Capability.V1_REGISTER_TABLE)
         namespace_and_table = self._split_identifier_for_path(identifier)
@@ -1669,7 +1703,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: TableAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: TableAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         table_response = TableResponse.model_validate_json(response.text)
         return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
@@ -1760,9 +1798,12 @@ class RestCatalog(Catalog):
             else:
                 raise ValueError("Invalid snapshot-loading-mode: {}")
 
+        validated_referenced_by = (
+            tuple(self._identifier_to_validated_tuple(view) for view in referenced_by) if referenced_by else None
+        )
         response = self._session.get(
             self.url(Endpoints.load_table, prefixed=True, **self._split_identifier_for_path(identifier)),
-            params=self._read_params(params, referenced_by),
+            params=self._read_params(params, validated_referenced_by),
         )
         try:
             response.raise_for_status()
@@ -1770,7 +1811,9 @@ class RestCatalog(Catalog):
             _handle_non_200_response(exc, {404: NoSuchTableError})
 
         table_response = TableResponse.model_validate_json(response.text)
-        return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
+        return self._response_to_table(
+            self.identifier_to_tuple(identifier), table_response, referenced_by=validated_referenced_by
+        )
 
     @retry(**_RETRY_ARGS)
     def _load_credentials(
@@ -1938,14 +1981,17 @@ class RestCatalog(Catalog):
         table_identifier = TableIdentifier(namespace=identifier[:-1], name=identifier[-1])
         table_request = CommitTableRequest(identifier=table_identifier, requirements=requirements, updates=updates)
 
-        headers = self._session.headers
+        headers = self._mutation_headers()
+        # A table token is request-local only. Session.auth still wins, so this
+        # does not replace basic, google, or custom AuthManagers. A table-scoped
+        # session, matching Java's OAuth2Manager.tableSession, is a follow-up.
         if table_token := table.config.get(TOKEN):
             headers[AUTHORIZATION_HEADER] = f"{BEARER_PREFIX} {table_token}"
 
         response = self._session.post(
             self.url(Endpoints.update_table, prefixed=True, **self._split_identifier_for_path(table_request.identifier)),
             data=table_request.model_dump_json().encode(UTF8),
-            headers={**headers, **self._mutation_headers()},
+            headers=headers,
         )
         try:
             response.raise_for_status()
@@ -2177,7 +2223,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: ViewAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: ViewAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
@@ -2218,9 +2268,14 @@ class RestCatalog(Catalog):
         except HTTPError as exc:
             _handle_non_200_response(exc, {404: NoSuchViewError, 409: ViewAlreadyExistsError})
 
+    def _close_auth_manager(self) -> None:
+        if callable(close := getattr(self._auth_manager, "close", None)):
+            close()
+
     def close(self) -> None:
         """Close the catalog and release Session connection adapters.
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
         self._session.close()
+        self._close_auth_manager()

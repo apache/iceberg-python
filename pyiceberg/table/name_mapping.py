@@ -30,32 +30,17 @@ from collections.abc import Iterator
 from functools import cached_property, singledispatch
 from typing import Any, Generic, TypeVar
 
-from pydantic import Field, field_validator, model_serializer
+from pydantic import Field
 
 from pyiceberg.schema import P, PartnerAccessor, Schema, SchemaVisitor, SchemaWithPartnerVisitor, visit, visit_with_partner
-from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel
+from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, NullableList
 from pyiceberg.types import IcebergType, ListType, MapType, NestedField, PrimitiveType, StructType
 
 
 class MappedField(IcebergBaseModel):
-    field_id: int | None = Field(alias="field-id", default=None)
     names: list[str] = Field(default_factory=list)
-    fields: list[MappedField] = Field(default_factory=list)
-
-    @field_validator("fields", mode="before")
-    @classmethod
-    def convert_null_to_empty_list(cls, v: Any) -> Any:
-        return v or []
-
-    @model_serializer
-    def ser_model(self) -> dict[str, Any]:
-        """Set custom serializer to leave out the field when it is empty."""
-        serialized: dict[str, Any] = {"names": self.names}
-        if self.field_id is not None:
-            serialized["field-id"] = self.field_id
-        if len(self.fields) > 0:
-            serialized["fields"] = self.fields
-        return serialized
+    field_id: int | None = Field(alias="field-id", default=None, exclude_if=lambda v: v is None)
+    fields: NullableList[MappedField] = Field(default_factory=list, exclude_if=lambda v: len(v) == 0)
 
     def __len__(self) -> int:
         """Return the number of fields."""

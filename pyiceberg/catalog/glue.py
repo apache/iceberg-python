@@ -98,7 +98,7 @@ from pyiceberg.types import (
     TimeType,
     UUIDType,
 )
-from pyiceberg.utils.properties import get_first_property_value, property_as_bool
+from pyiceberg.utils.properties import get_first_property_value, property_as_bool, property_as_int
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewVersion
 
@@ -251,6 +251,7 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
                 },
             },
         )
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
@@ -296,6 +297,13 @@ def _construct_table_input(
 
     if (description := _description_from_properties(properties)) is not None:
         table_input["Description"] = description
+    elif (
+        glue_table is not None
+        and "Description" in glue_table
+        and not (prev_metadata_properties and _description_from_properties(prev_metadata_properties) is not None)
+    ):
+        # Keep a description set outside PyIceberg unless the previous table properties removed it.
+        table_input["Description"] = glue_table["Description"]
 
     return table_input
 
@@ -386,6 +394,9 @@ class GlueCatalog(MetastoreCatalog):
             name: Name to identify the catalog.
             client: An optional boto3 glue client.
             properties: Properties for glue client construction and configuration.
+
+        Raises:
+            ValueError: If no client is given and glue.max-retries is a non-empty string that is not an integer.
         """
         super().__init__(name, **properties)
 
@@ -417,7 +428,7 @@ class GlueCatalog(MetastoreCatalog):
                 endpoint_url=properties.get(GLUE_CATALOG_ENDPOINT),
                 config=Config(
                     retries={
-                        "max_attempts": properties.get(GLUE_MAX_RETRIES, MAX_RETRIES),
+                        "max_attempts": property_as_int(properties, GLUE_MAX_RETRIES, MAX_RETRIES),
                         "mode": retry_mode_prop_value if retry_mode_prop_value in EXISTING_RETRY_MODES else STANDARD_RETRY_MODE,
                     }
                 ),
@@ -864,6 +875,9 @@ class GlueCatalog(MetastoreCatalog):
 
         try:
             self.drop_table(from_identifier)
+        except NoSuchTableError:
+            # A retried DeleteTable can find the source already gone. Keep the destination.
+            pass
         except Exception as e:
             log_message = f"Failed to drop old table {from_database_name}.{from_table_name}. "
 

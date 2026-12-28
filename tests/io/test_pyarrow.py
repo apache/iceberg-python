@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint: disable=protected-access,unused-argument,redefined-outer-name
+import base64
 import json
 import logging
 import math
@@ -26,9 +27,11 @@ import uuid
 import warnings
 import zlib
 from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -110,6 +113,7 @@ from pyiceberg.io.pyarrow import (
     _create_arrow_read_format,
     _determine_partitions,
     _get_parquet_writer_kwargs,
+    _has_min_max_statistics,
     _primitive_to_physical,
     _read_all_delete_files,
     _read_deletes,
@@ -139,7 +143,15 @@ from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
-from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, Transform, TruncateTransform, YearTransform
+from pyiceberg.transforms import (
+    BucketTransform,
+    HourTransform,
+    IdentityTransform,
+    Transform,
+    TruncateTransform,
+    VoidTransform,
+    YearTransform,
+)
 from pyiceberg.typedef import UTF8, Properties, Record, TableVersion
 from pyiceberg.types import (
     BinaryType,
@@ -1758,6 +1770,230 @@ def project(
     )
 
 
+_POINT_WKB = bytes.fromhex("0101000000000000000000f03f0000000000000040")  # POINT (1 2)
+
+
+@contextmanager
+def _without_geoarrow() -> Generator[None, None, None]:
+    """Hide geoarrow-types, as when the geoarrow extra is not installed."""
+    try:
+        from geoarrow.types.type_pyarrow import unregistered_extension_types
+    except ImportError:
+        yield
+        return
+
+    # Without the registered extension types, PyArrow reads the Parquet geospatial logical types as plain binary
+    with unregistered_extension_types(), patch.dict(sys.modules, {"geoarrow.types": None}):
+        yield
+
+
+def _scan_geospatial_file(file_path: str, table_schema: Schema, row_filter: BooleanExpression | None = None) -> pa.Table:
+    partition_spec = PartitionSpec()
+    table_metadata = TableMetadataV3(
+        location=os.path.dirname(file_path),
+        last_column_id=table_schema.highest_field_id,
+        schemas=[table_schema],
+        partition_specs=[partition_spec],
+        next_row_id=0,
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=file_path,
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=2,
+        file_size_in_bytes=os.path.getsize(file_path),
+        spec_id=partition_spec.spec_id,
+    )
+    return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter or AlwaysTrue()).to_table(
+        [FileScanTask(data_file)]
+    )
+
+
+def _write_binary_wkb_file(file_path: str, storage_type: pa.DataType) -> str:
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", storage_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    return _write_table_to_file(file_path, arrow_schema, pa.table({"id": [1, 2], "geo": [_POINT_WKB, None]}, schema=arrow_schema))
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+def test_read_binary_wkb_as_geospatial_without_geoarrow(
+    tmp_path: Path, geo_type: PrimitiveType, storage_type: pa.DataType
+) -> None:
+    file_path = _write_binary_wkb_file(str(tmp_path / "geo.parquet"), storage_type)
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    with _without_geoarrow():
+        result = _scan_geospatial_file(file_path, table_schema)
+        not_null = _scan_geospatial_file(file_path, table_schema, NotNull("geo"))
+
+    assert result.schema.field("geo").type == pa.large_binary()
+    assert result.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+    assert not_null.to_pydict() == {"id": [1], "geo": [_POINT_WKB]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+def test_read_binary_wkb_as_geospatial_with_geoarrow(tmp_path: Path, geo_type: PrimitiveType, storage_type: pa.DataType) -> None:
+    pytest.importorskip("geoarrow.types")
+    file_path = _write_binary_wkb_file(str(tmp_path / "geo.parquet"), storage_type)
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    result = _scan_geospatial_file(file_path, table_schema)
+
+    assert result.schema.field("geo").type == schema_to_pyarrow(geo_type)
+    assert result.schema.field("geo").type.extension_name == "geoarrow.wkb"
+    assert result.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_read_geospatial_logical_type_with_and_without_geoarrow(tmp_path: Path, geo_type: PrimitiveType) -> None:
+    pytest.importorskip("geoarrow.types")
+    # Written as the Parquet GEOMETRY / GEOGRAPHY logical type when PyArrow supports it, as Java and Spark do
+    geoarrow_type = schema_to_pyarrow(geo_type)
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    wkb = pa.ExtensionArray.from_storage(geoarrow_type, pa.array([_POINT_WKB, None], geoarrow_type.storage_type))
+    file_path = _write_table_to_file(
+        str(tmp_path / "geo.parquet"), arrow_schema, pa.table({"id": pa.array([1, 2]), "geo": wkb}, schema=arrow_schema)
+    )
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+    )
+
+    with_geoarrow = _scan_geospatial_file(file_path, table_schema)
+    with _without_geoarrow():
+        without_geoarrow = _scan_geospatial_file(file_path, table_schema)
+
+    assert with_geoarrow.schema.field("geo").type == geoarrow_type
+    assert without_geoarrow.schema.field("geo").type == pa.large_binary()
+    assert with_geoarrow.to_pydict() == without_geoarrow.to_pydict() == {"id": [1, 2], "geo": [_POINT_WKB, None]}
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_filter_geospatial_column_with_parquet_statistics(tmp_path: Path, geo_type: PrimitiveType) -> None:
+    """A null filter reads files from PyArrow < 21, which stored geoarrow.wkb as binary with a min and max value."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(geo_type)
+    struct_type = pa.struct([pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("geo", geoarrow_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+            pa.field("nested", struct_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"}),
+        ]
+    )
+    wkb = pa.array([None, _POINT_WKB, _POINT_WKB], pa.binary())
+    storage = pa.table({"id": pa.array([1, 2, 3]), "geo": wkb, "nested": pa.StructArray.from_arrays([wkb], names=["geo"])})
+    file_path = str(tmp_path / "geo.parquet")
+    # Keep the extension types in the Arrow schema only, so the Parquet columns are plain binary
+    with pq.ParquetWriter(file_path, storage.schema, store_schema=False) as writer:
+        # The first row group has only nulls, so it has no min and max value
+        writer.write_table(storage, row_group_size=1)
+        writer.add_key_value_metadata({"ARROW:schema": base64.b64encode(arrow_schema.serialize().to_pybytes()).decode()})
+    metadata = pq.read_metadata(file_path)
+    assert [metadata.row_group(pos).column(1).statistics.has_min_max for pos in range(3)] == [False, True, True]
+    assert pq.read_schema(file_path).equals(arrow_schema)
+
+    table_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "geo", geo_type, required=False),
+        NestedField(3, "nested", StructType(NestedField(4, "geo", geo_type, required=False)), required=False),
+    )
+    for column in ("geo", "nested.geo"):
+        for row_filter, expected in [
+            (NotNull(column), [2, 3]),
+            (IsNull(column), [1]),
+            (And(NotNull(column), GreaterThan("id", 2)), [3]),
+            (Or(IsNull(column), EqualTo("id", 3)), [1, 3]),
+            (And(NotNull(column), GreaterThan("id", 3)), []),
+        ]:
+            assert _scan_geospatial_file(file_path, table_schema, row_filter)["id"].to_pylist() == expected, row_filter
+
+
+@pytest.mark.skipif(
+    version.parse(pyarrow.__version__) < version.parse("21.0.0"), reason="Requires the Parquet GEOMETRY logical type"
+)
+def test_geospatial_logical_type_has_no_min_max_statistics(tmp_path: Path) -> None:
+    """A filter on a GEOMETRY column can be pushed down, as only the other column has statistics to compare."""
+    pytest.importorskip("geoarrow.types")
+
+    geoarrow_type = schema_to_pyarrow(GeometryType())
+    wkb = pa.ExtensionArray.from_storage(geoarrow_type, pa.array([_POINT_WKB, None], geoarrow_type.storage_type))
+    file_path = str(tmp_path / "geo.parquet")
+    pq.write_table(pa.table({"id": pa.array([1, 2]), "geo": wkb}), file_path)
+
+    fragment = ds.ParquetFileFormat().make_fragment(file_path, LocalFileSystem())
+    assert _has_min_max_statistics(fragment, "id")
+    assert not _has_min_max_statistics(fragment, "geo")
+
+
+def test_read_nested_binary_wkb_as_geospatial_without_geoarrow(tmp_path: Path) -> None:
+    list_type = pa.list_(pa.field("element", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}))
+    struct_type = pa.struct([pa.field("point", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "4"})])
+    map_type = pa.map_(
+        pa.field("key", pa.string(), nullable=False, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "6"}),
+        pa.field("value", pa.binary(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "7"}),
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field("points", list_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("location", struct_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"}),
+            pa.field("named", map_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "5"}),
+        ]
+    )
+    rows = {
+        "points": [[_POINT_WKB, None], None],
+        "location": [{"point": _POINT_WKB}, None],
+        "named": [[("a", _POINT_WKB)], None],
+    }
+    file_path = _write_table_to_file(str(tmp_path / "nested.parquet"), arrow_schema, pa.table(rows, schema=arrow_schema))
+    table_schema = Schema(
+        NestedField(1, "points", ListType(2, GeometryType(), element_required=False), required=False),
+        NestedField(3, "location", StructType(NestedField(4, "point", GeographyType(), required=False)), required=False),
+        NestedField(5, "named", MapType(6, StringType(), 7, GeometryType(), value_required=False), required=False),
+    )
+
+    with _without_geoarrow():
+        result = _scan_geospatial_file(file_path, table_schema)
+
+    assert result.schema.field("points").type.value_type == pa.large_binary()
+    assert result.schema.field("location").type.field("point").type == pa.large_binary()
+    assert result.schema.field("named").type.item_type == pa.large_binary()
+    assert result.to_pydict() == rows
+
+
+@pytest.mark.parametrize("geo_type", [GeometryType(), GeographyType()])
+def test_binary_to_geospatial_is_only_projected_when_reading(geo_type: PrimitiveType) -> None:
+    requested_schema = Schema(NestedField(1, "geo", geo_type, required=False))
+    file_schema = Schema(NestedField(1, "geo", BinaryType(), required=False))
+    batch = pa.record_batch({"geo": pa.array([_POINT_WKB, None], pa.large_binary())})
+
+    with pytest.raises(ResolveError, match="Cannot promote binary to geo"):
+        _to_requested_schema(requested_schema, file_schema, batch)
+
+    result = _to_requested_schema(requested_schema, file_schema, batch, allow_binary_as_geospatial=True)
+    assert result.schema.field("geo").type == schema_to_pyarrow(geo_type)
+    assert result.column("geo").to_pylist() == [_POINT_WKB, None]
+
+
 def test_projection_add_column(file_int: str) -> None:
     schema = Schema(
         # All new IDs
@@ -2205,6 +2441,99 @@ def test_identity_transform_null_partition_value_takes_precedence_over_initial_d
         assert scan(projected_schema, EqualTo("partition_col", 7)).num_rows == 0
 
 
+def test_identity_transform_column_projection_required_field(tmpdir: str) -> None:
+    """A required identity partition column missing from the data file must project from the partition value."""
+    arrow_schema = pa.schema([pa.field("other_field", pa.string(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})])
+    file_path = _write_table_to_file(
+        f"{tmpdir}/required_partition.parquet", arrow_schema, pa.table({"other_field": ["foo", "bar"]}, schema=arrow_schema)
+    )
+    partition_spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "partition_col"))
+
+    def scan(table_schema: Schema, partition_value: Any, row_filter: BooleanExpression) -> pa.Table:
+        table_metadata = TableMetadataV3(
+            location=str(tmpdir), last_column_id=2, schemas=[table_schema], partition_specs=[partition_spec], next_row_id=0
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=file_path,
+            file_format=FileFormat.PARQUET,
+            partition=Record(partition_value),
+            record_count=2,
+            file_size_in_bytes=os.path.getsize(file_path),
+            spec_id=partition_spec.spec_id,
+        )
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, row_filter).to_table([FileScanTask(data_file)])
+
+    for initial_default in (None, 7):
+        table_schema = Schema(
+            NestedField(1, "other_field", StringType(), required=False),
+            NestedField(2, "partition_col", IntegerType(), required=True, initial_default=initial_default),
+        )
+
+        result = scan(table_schema, 1, AlwaysTrue())
+        assert result.to_pydict() == {"other_field": ["foo", "bar"], "partition_col": [1, 1]}
+        assert not result.schema.field("partition_col").nullable
+        assert scan(table_schema, 1, EqualTo("partition_col", 1)).num_rows == 2
+        assert scan(table_schema, 1, EqualTo("partition_col", 2)).num_rows == 0
+
+        # A null partition value cannot fill a required column, whether or not the field has an initial-default
+        with pytest.raises(ResolveError, match="Field is required, but its identity partition value is null"):
+            scan(table_schema, None, AlwaysTrue())
+
+
+def test_identity_transform_column_projection_required_field_under_null_parent(tmpdir: str) -> None:
+    """A null partition value fills a required nested column only where its optional parent struct is null."""
+    table_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(
+            2,
+            "location",
+            StructType(
+                NestedField(3, "city", StringType(), required=False),
+                NestedField(4, "region", StringType(), required=True),
+            ),
+            required=False,
+        ),
+    )
+    partition_spec = PartitionSpec(PartitionField(4, 1000, IdentityTransform(), "region"))
+    table_metadata = TableMetadataV2(
+        location=str(tmpdir), last_column_id=4, format_version=2, schemas=[table_schema], partition_specs=[partition_spec]
+    )
+
+    location_type = pa.struct([pa.field("city", pa.string(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})])
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("location", location_type, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+
+    def scan(locations: list[dict[str, str] | None], partition_value: Any) -> pa.Table:
+        file_path = _write_table_to_file(
+            f"{tmpdir}/nested_{sum(location is not None for location in locations)}_{partition_value}.parquet",
+            arrow_schema,
+            pa.table({"id": [1, 2], "location": pa.array(locations, type=location_type)}, schema=arrow_schema),
+        )
+        data_file = DataFile.from_args(
+            content=DataFileContent.DATA,
+            file_path=file_path,
+            file_format=FileFormat.PARQUET,
+            partition=Record(partition_value),
+            record_count=2,
+            file_size_in_bytes=os.path.getsize(file_path),
+            spec_id=partition_spec.spec_id,
+        )
+        return ArrowScan(table_metadata, PyArrowFileIO(), table_schema, AlwaysTrue()).to_table([FileScanTask(data_file)])
+
+    assert scan([None, None], None).to_pydict() == {"id": [1, 2], "location": [None, None]}
+    assert scan([{"city": "Bern"}, None], "north").to_pydict() == {
+        "id": [1, 2],
+        "location": [{"city": "Bern", "region": "north"}, None],
+    }
+    with pytest.raises(ResolveError, match="Field is required, but its identity partition value is null"):
+        scan([{"city": "Bern"}, None], None)
+
+
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
 def test_identity_transform_columns_projection(tmp_path: str, catalog: InMemoryCatalog, with_field_ids: bool) -> None:
     # Test by adding a non-partitioned data file to a multi-partitioned table, verifying partition value
@@ -2567,7 +2896,8 @@ def deletes_file(tmp_path: str, request: pytest.FixtureRequest) -> str:
         example_task = request.getfixturevalue("example_task")
         import pyarrow.parquet as pq
 
-        write_func = pq.write_table
+        # one row per row group, so the file path column is read in several chunks
+        write_func = partial(pq.write_table, row_group_size=1)
         file_ext = "parquet"
     else:  # orc
         example_task = request.getfixturevalue("example_task_orc")
@@ -2600,6 +2930,24 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
+
+
+def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
+    positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
+    table = pa.table(
+        {
+            "file_path": [path for path, positions in positions_per_file.items() for _ in positions],
+            "pos": [position for positions in positions_per_file.values() for position in positions],
+        }
+    )
+    pq.write_table(table, tmp_path / "deletes.parquet", row_group_size=3)
+    orc.write_table(table, tmp_path / "deletes.orc")
+
+    for file_format in [FileFormat.PARQUET, FileFormat.ORC]:
+        delete_file_path = str(tmp_path / f"deletes.{file_format.value.lower()}")
+        deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=delete_file_path, file_format=file_format))
+
+        assert deletes == {path: pa.chunked_array([positions]) for path, positions in positions_per_file.items()}
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
@@ -4304,6 +4652,59 @@ def test_add_files_int_stored_decimal_into_wider_decimal(catalog: InMemoryCatalo
         assert result.to_pylist() == [Decimal("-3.50")]
 
 
+def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Python's date and datetime only hold years 1 to 9999, while the bounds are day and time unit counts
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "d", DateType(), required=False),
+        NestedField(2, "ts", TimestampType(), required=False),
+        NestedField(3, "tstz", TimestamptzType(), required=False),
+    )
+    table = catalog.create_table("default.temporal_bounds", schema=schema)
+    # 0000-12-31 and 10000-01-01, and 0001-01-01T00:00:00+01:00, which is in year 0 in UTC
+    days = [-719_163, 2_932_897]
+    micros = [-62_135_596_800_000_001, 253_402_300_800_000_000]
+    utc_micros = [-62_135_600_400_000_000, 253_402_300_800_000_000]
+    table.append(
+        pa.table(
+            {
+                "d": pa.array(days, pa.int32()).cast(pa.date32()),
+                "ts": pa.array(micros, pa.int64()).cast(pa.timestamp("us")),
+                "tstz": pa.array(utc_micros, pa.int64()).cast(pa.timestamp("us", tz="UTC")),
+            }
+        )
+    )
+    # add_files takes TIMESTAMP(MILLIS) files, whose bounds are scaled to micros
+    file_loc = f"{tmp_path}/millis.parquet"
+    millis = [micros[0] // 1_000, 7]
+    pq.write_table(
+        pa.table(
+            {"d": pa.array(days, pa.int32()).cast(pa.date32()), "ts": pa.array(millis, pa.int64()).cast(pa.timestamp("ms"))}
+        ),
+        file_loc,
+    )
+    table.add_files([file_loc])
+
+    table = catalog.load_table("default.temporal_bounds")
+    data_files = {task.file.file_path: task.file for task in table.scan().plan_files()}
+    added_file = data_files.pop(file_loc)
+    (appended_file,) = data_files.values()
+    assert appended_file.lower_bounds == {
+        1: to_bytes(DateType(), days[0]),
+        2: to_bytes(TimestampType(), micros[0]),
+        3: to_bytes(TimestamptzType(), utc_micros[0]),
+    }
+    assert appended_file.upper_bounds == {
+        1: to_bytes(DateType(), days[1]),
+        2: to_bytes(TimestampType(), micros[1]),
+        3: to_bytes(TimestamptzType(), utc_micros[1]),
+    }
+    assert added_file.lower_bounds == {1: to_bytes(DateType(), days[0]), 2: to_bytes(TimestampType(), millis[0] * 1_000)}
+    assert added_file.upper_bounds == {1: to_bytes(DateType(), days[1]), 2: to_bytes(TimestampType(), millis[1] * 1_000)}
+    result = table.scan(row_filter="ts >= '1970-01-01T00:00:00.007'").to_arrow()
+    assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
+
+
 def test_partition_for_demo() -> None:
     test_pa_schema = pa.schema([("year", pa.int64()), ("n_legs", pa.int64()), ("animal", pa.string())])
     test_schema = Schema(
@@ -4725,6 +5126,73 @@ def test_append_view_types_to_unpartitioned_table(catalog: InMemoryCatalog) -> N
         assert sorted(table.scan(row_filter=EqualTo("payload", b"a")).to_arrow()["id"].to_pylist()) == [1, 2], name
         table.delete("region == 'us'")
         assert table.scan().to_arrow()["id"].to_pylist() == [3], name
+
+
+def test_convert_view_types_widens_small_dictionary_indices() -> None:
+    small_indices = (pa.int8(), pa.int16(), pa.uint8(), pa.uint16())
+    wide_indices = (pa.int32(), pa.int64(), pa.uint32(), pa.uint64())
+    schema = pa.schema(
+        [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in small_indices + wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int8(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int16(), pa.string())))]
+    )
+
+    assert visit_pyarrow(schema, _ConvertViewTypes()) == pa.schema(
+        [pa.field(str(index), pa.dictionary(pa.int32(), pa.string(), ordered=True)) for index in small_indices]
+        + [pa.field(str(index), pa.dictionary(index, pa.string(), ordered=True)) for index in wide_indices]
+        + [pa.field("tags", pa.list_(pa.dictionary(pa.int32(), pa.string())))]
+        + [pa.field("attrs", pa.map_(pa.string(), pa.dictionary(pa.int32(), pa.string())))]
+    )
+
+
+@pytest.mark.parametrize("categories", [[range(100)], [range(100), range(100, 200)]], ids=["one_batch", "two_batches"])
+@pytest.mark.parametrize("write", ["table", "reader", "partitioned"])
+def test_append_categoricals_with_different_categories(catalog: InMemoryCatalog, write: str, categories: list[range]) -> None:
+    import pandas as pd
+
+    schema = Schema(
+        NestedField(id=1, name="region", field_type=StringType(), required=False),
+        NestedField(id=2, name="city", field_type=StringType(), required=False),
+        NestedField(id=3, name="info", field_type=StructType(NestedField(4, "city", StringType())), required=False),
+    )
+    spec = PartitionSpec()
+    if write == "partitioned":
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="region"))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=schema, partition_spec=spec)
+
+    # pandas gives each categorical int8 indices into its own categories. Two batches have 200 values in total, more
+    # than int8 indices can address once the partition split or the Parquet writer combines their dictionaries.
+    batches = []
+    for ids in categories:
+        city = pa.array(pd.Categorical([f"city-{i:03d}" for i in ids]))
+        info = pa.StructArray.from_arrays([city], names=["city"])
+        batches.append(pa.table({"region": ["north"] * len(city), "city": city, "info": info}))
+    arrow_table = pa.concat_tables(batches)
+    table.append(arrow_table.to_reader() if write == "reader" else arrow_table)
+
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["city"]) == arrow_table.to_pylist()
+
+
+def test_delete_rewrites_file_with_a_dictionary_per_row_group(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+    import pandas as pd
+
+    # A file written from pandas chunk by chunk has an int8 dictionary per row group, so it reads back. The delete
+    # rewrites the other 199 values as one row group with one dictionary.
+    cities = [f"city-{i:03d}" for i in range(200)]
+    file_path = str(tmp_path / "cities.parquet")
+    chunks = [pa.table({"city": pa.array(pd.Categorical(chunk))}) for chunk in (cities[:100], cities[100:])]
+    with pq.ParquetWriter(file_path, chunks[0].schema) as writer:
+        for chunk_table in chunks:
+            writer.write_table(chunk_table)
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.cities", schema=Schema(NestedField(1, "city", StringType())))
+    table.add_files([file_path])
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities
+
+    table.delete("city = 'city-000'")
+
+    assert sorted(table.scan().to_arrow()["city"].to_pylist()) == cities[1:]
 
 
 def test_append_to_table_bucketed_by_time(catalog: InMemoryCatalog) -> None:
@@ -6234,6 +6702,47 @@ def test_task_to_record_batches_row_ids(
     result = pa.Table.from_batches(result_batches)
     assert result.schema.field(ROW_ID.name).type == pa.int64()
     assert list(zip(result["id"].to_pylist(), result[ROW_ID.name].to_pylist(), strict=True)) == expected
+
+
+def test_task_to_record_batches_row_ids_with_position_column_name(tmpdir: str) -> None:
+    from pyiceberg.expressions.visitors import bind
+
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field("__iceberg_file_position", pa.int32(), nullable=True, metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"}),
+        ]
+    )
+    arrow_table = pa.table(
+        [pa.array([1, 2, 3], type=pa.int32()), pa.array([10, 20, 30], type=pa.int32())],
+        schema=arrow_schema,
+    )
+    data_file = _write_table_to_data_file(f"{tmpdir}/row_ids_position_name.parquet", arrow_schema, arrow_table)
+    data_file.first_row_id = 100
+
+    table_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "__iceberg_file_position", IntegerType(), required=False),
+    )
+    projected_schema = Schema(*table_schema.fields, ROW_ID)
+    result_batches = list(
+        _task_to_record_batches(
+            PyArrowFileIO(),
+            FileScanTask(data_file),
+            bound_row_filter=bind(table_schema, GreaterThan("id", 1), case_sensitive=True),
+            projected_schema=projected_schema,
+            table_schema=table_schema,
+            projected_field_ids={1, 2, ROW_ID.field_id},
+            positional_deletes=None,
+            case_sensitive=True,
+        )
+    )
+
+    assert pa.Table.from_batches(result_batches).to_pydict() == {
+        "id": [2, 3],
+        "__iceberg_file_position": [20, 30],
+        ROW_ID.name: [101, 102],
+    }
 
 
 def _read_last_updated_sequence_numbers(
@@ -8175,6 +8684,38 @@ def test_orc_stripe_based_batching(tmp_path: Path) -> None:
         assert total_rows == 10000, f"Expected 10000 total rows, got {total_rows}"
 
 
+@pytest.mark.parametrize(
+    ("format_version", "partition_path"),
+    [("1", "kind=a"), ("1", "region=null/kind=a"), ("1", "kind=a/region=null"), ("2", "kind=a")],
+)
+def test_add_files_infers_partition_from_path_after_removing_partition_field(
+    catalog: InMemoryCatalog, tmp_path: Path, format_version: str, partition_path: str
+) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("region", pa.string()), ("kind", pa.string())])
+    table = catalog.create_table(
+        "default.add_files_void_field", schema, properties={TableProperties.FORMAT_VERSION: format_version}
+    )
+    names = ["region", "kind"] if partition_path.startswith("region") else ["kind", "region"]
+    with table.update_spec() as update:
+        for name in names:
+            update.add_field(name, IdentityTransform())
+    # A V1 table keeps the removed field in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    file_path = tmp_path / partition_path / "data.parquet"
+    file_path.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
+    table.add_files([file_path.as_posix()])
+
+    assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
+    assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
+    assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
+
+
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
     """Test column projection on partitioned table after schema evolution (https://github.com/apache/iceberg-python/issues/2672)."""
     initial_schema = Schema(
@@ -8242,6 +8783,37 @@ def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCata
     result_sorted = result.sort_by("name")
     assert result_sorted["name"].to_pylist() == ["Alice", "Bob", "Charlie", "David"]
     assert result_sorted["new_column"].to_pylist() == [None, None, "new1", "new2"]
+
+
+@pytest.mark.parametrize("other_partition", [False, True])
+def test_write_after_dropping_removed_partition_column(catalog: InMemoryCatalog, other_partition: bool) -> None:
+    catalog.create_namespace("default")
+    data = pa.table({"id": pa.array([1, 2], pa.int64()), "region": ["eu", "us"], "kind": ["a", "b"]})
+    table = catalog.create_table(
+        "default.dropped_partition_column", data.schema, properties={TableProperties.FORMAT_VERSION: "1"}
+    )
+    with table.update_spec() as update:
+        update.add_field("region", IdentityTransform())
+        if other_partition:
+            update.add_field("kind", IdentityTransform())
+    table.append(data)
+
+    # In a V1 table, a removed partition field stays in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    assert table.spec().fields[0].transform == VoidTransform()
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    new_data = pa.table({"id": pa.array([3, 4], pa.int64()), "kind": ["a", "b"]})
+    table.append(new_data)
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [1, 2, 3, 4]
+    new_files = [file for file in table.inspect.files().to_pylist() if file["spec_id"] == table.spec().spec_id]
+    assert new_files
+    assert all(file["partition"]["region"] is None for file in new_files)
+
+    table.overwrite(pa.table({"id": pa.array([5], pa.int64()), "kind": ["a"]}), overwrite_filter="id <= 3")
+    assert table.scan().to_arrow().sort_by("id")["id"].to_pylist() == [4, 5]
 
 
 def test_to_arrow_batch_reader_preserves_dictionary_columns(tmpdir: str) -> None:

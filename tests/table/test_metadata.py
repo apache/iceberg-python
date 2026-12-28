@@ -39,7 +39,7 @@ from pyiceberg.table.metadata import (
     new_table_metadata,
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
-from pyiceberg.table.sorting import NullOrder, SortDirection, SortField, SortOrder
+from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, NullOrder, SortDirection, SortField, SortOrder
 from pyiceberg.table.update import (
     AddPartitionSpecUpdate,
     AddSchemaUpdate,
@@ -1173,6 +1173,43 @@ def test_specs_struct_resolves_dropped_partition_source_from_historical_schemas(
     )
 
 
+@pytest.mark.parametrize(
+    ("spec_names", "expected_names"),
+    [
+        # The later field reuses the name of the removed one
+        ([{1000: "p"}, {1001: "p"}], ["p_1000", "p"]),
+        ([{1000: "p"}, {1001: "p"}, {1002: "p"}], ["p_1000", "p_1001", "p"]),
+        # The field that takes the name has the lower field ID
+        ([{1000: "p", 1001: "q"}, {1000: "q"}], ["q", "q_1001"]),
+        # The name is free again after the later field is renamed
+        ([{1000: "p"}, {1001: "p"}, {1001: "q"}], ["p", "q"]),
+        # Another field already has the new name
+        ([{1000: "p", 1002: "p_1000"}, {1001: "p", 1002: "p_1000"}], ["p_1000_1000", "p", "p_1000"]),
+    ],
+)
+def test_specs_struct_reused_partition_field_name(spec_names: list[dict[int, str]], expected_names: list[str]) -> None:
+    table_metadata = TableMetadataV2(
+        location="s3://bucket/test/location",
+        schemas=[Schema(*[NestedField(i, f"c{i}", StringType()) for i in range(3)], schema_id=0)],
+        current_schema_id=0,
+        partition_specs=[
+            PartitionSpec(
+                *[PartitionField(field_id - 1000, field_id, IdentityTransform(), name) for field_id, name in names.items()],
+                spec_id=spec_id,
+            )
+            for spec_id, names in enumerate(spec_names)
+        ],
+        default_spec_id=len(spec_names) - 1,
+        last_column_id=2,
+        last_partition_id=1002,
+    )
+
+    assert [field.name for field in table_metadata.specs_struct().fields] == expected_names
+    # A struct of a single spec keeps the names of that spec
+    for spec_id, names in enumerate(spec_names):
+        assert {field.field_id: field.name for field in table_metadata.specs_struct([spec_id]).fields} == names
+
+
 def test_specs_struct_falls_back_to_unknown_when_source_missing_from_all_schemas() -> None:
     table_metadata = TableMetadataV2(
         location="s3://bucket/test/location",
@@ -1245,3 +1282,23 @@ def test_v1_snapshots_without_sequence_number(example_table_metadata_v1: dict[st
         snapshot.pop("sequence-number", None)
 
     assert len(TableMetadataUtil.parse_raw(json.dumps(metadata)).snapshots) == len(metadata["snapshots"])
+
+
+def test_v1_sort_orders_default_and_model_construct(example_table_metadata_v1: dict[str, Any]) -> None:
+    assert TableMetadataV1.model_construct(last_column_id=-1, schema=Schema()).sort_orders == []
+
+    overrides: tuple[dict[str, Any], ...] = ({}, {"sort-orders": []}, {"sort-orders": None})
+    for override in overrides:
+        metadata = deepcopy(example_table_metadata_v1)
+        metadata.pop("sort-orders", None)
+        metadata.update(override)
+        parsed = TableMetadataUtil.parse_obj(metadata)
+        assert parsed.sort_orders == [UNSORTED_SORT_ORDER]
+
+
+def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v2)
+    metadata["schemas"][0]["fields"][0]["type"] = "bogus_type"
+
+    with pytest.raises(PydanticValidationError, match="bogus_type"):
+        TableMetadataUtil.parse_obj(metadata)

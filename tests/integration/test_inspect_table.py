@@ -174,18 +174,18 @@ def _inspect_files_asserts(df: pa.Table, spark_df: DataFrame) -> None:
 
             elif column == "readable_metrics":
                 assert list(left.keys()) == [
+                    "binary",
                     "bool",
-                    "string",
-                    "string_long",
+                    "date",
+                    "double",
+                    "fixed",
+                    "float",
                     "int",
                     "long",
-                    "float",
-                    "double",
+                    "string",
+                    "string_long",
                     "timestamp",
                     "timestamptz",
-                    "date",
-                    "binary",
-                    "fixed",
                 ]
                 assert left.keys() == right.keys()
 
@@ -361,18 +361,18 @@ def test_inspect_entries(
                         assert df_lhs == df_rhs, f"Difference in data_file column {df_column}: {df_lhs} != {df_rhs}"
                 elif column == "readable_metrics":
                     assert list(left.keys()) == [
+                        "binary",
                         "bool",
-                        "string",
-                        "string_long",
+                        "date",
+                        "double",
+                        "fixed",
+                        "float",
                         "int",
                         "long",
-                        "float",
-                        "double",
+                        "string",
+                        "string_long",
                         "timestamp",
                         "timestamptz",
-                        "date",
-                        "binary",
-                        "fixed",
                     ]
 
                     assert left.keys() == right.keys()

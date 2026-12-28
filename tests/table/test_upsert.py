@@ -17,6 +17,7 @@
 import contextlib
 from collections.abc import Generator
 from datetime import datetime
+from math import isnan
 from pathlib import PosixPath
 
 import pyarrow as pa
@@ -794,6 +795,36 @@ def test_upsert_with_nan_join_keys(catalog: Catalog, join_cols: list[str]) -> No
     assert [r["v"] for r in rows if r["k"] != r["k"]] == [9]
 
 
+def test_upsert_with_uuid_join_keys(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_uuid_join_keys"
+    ids = [bytes([i]) * 16 for i in range(3)]
+    uuid_schema = pa.schema([("k", pa.uuid()), ("j", pa.int64()), ("v", pa.int64())])
+    binary_schema = pa.schema([("k", pa.binary(16)), ("j", pa.int64()), ("v", pa.int64())])
+
+    # a frame can hold uuid values as arrow.uuid or as their 16 bytes
+    for frame_schema in (uuid_schema, binary_schema):
+        for join_cols in (["k"], ["k", "j"]):
+            _drop_table(catalog, identifier)
+            table = catalog.create_table(identifier, uuid_schema)
+            table.append(
+                pa.Table.from_pylist([{"k": ids[0], "j": 1, "v": 1}, {"k": ids[1], "j": 1, "v": 2}], schema=binary_schema).cast(
+                    frame_schema
+                )
+            )
+
+            # the first key is unchanged, the second is updated and the third is new
+            source = pa.Table.from_pylist(
+                [{"k": ids[0], "j": 1, "v": 1}, {"k": ids[1], "j": 1, "v": 9}, {"k": ids[2], "j": 1, "v": 3}],
+                schema=binary_schema,
+            ).cast(frame_schema)
+            result = table.upsert(source, join_cols=join_cols)
+            assert (result.rows_updated, result.rows_inserted) == (1, 1)
+
+            rows = table.scan().to_arrow().sort_by("v")
+            assert rows["k"].cast(pa.binary(16)).to_pylist() == [ids[0], ids[2], ids[1]]
+            assert rows["v"].to_pylist() == [1, 3, 9]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)
@@ -1077,3 +1108,47 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_get_rows_to_update_treats_nans_as_equal() -> None:
+    source = pa.table({"pk": [1, 2], "value": pa.array([float("nan"), 1.0], type=pa.float64())})
+    target = pa.table({"pk": [1, 2], "value": pa.array([float("nan"), 2.0], type=pa.float64())})
+
+    assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [1.0]}
+
+
+def test_get_rows_to_update_detects_nan_transitions() -> None:
+    source = pa.table(
+        {"pk": [1, 2, 3, 4, 5], "value": pa.array([1.0, float("nan"), float("nan"), None, float("nan")], type=pa.float64())}
+    )
+    target = pa.table(
+        {"pk": [1, 2, 3, 4, 5], "value": pa.array([float("nan"), 2.0, float("nan"), float("nan"), None], type=pa.float64())}
+    )
+
+    result = get_rows_to_update(source, target, ["pk"])
+
+    assert result.column("pk").to_pylist() == [1, 2, 4, 5]
+    values = result.column("value").to_pylist()
+    assert values[0] == 1.0
+    assert isnan(values[1])
+    assert values[2] is None
+    assert isnan(values[3])
+
+
+def test_upsert_unchanged_frame_with_nan_row(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_unchanged_frame_with_nan_row"
+    _drop_table(catalog, identifier)
+
+    arrow_schema = pa.schema([pa.field("id", pa.int32(), nullable=False), pa.field("value", pa.float64())])
+    df = pa.Table.from_pylist(
+        [{"id": 1, "value": 1.0}, {"id": 2, "value": None}, {"id": 3, "value": float("nan")}],
+        schema=arrow_schema,
+    )
+    tbl = catalog.create_table(identifier, arrow_schema)
+    tbl.append(df)
+    assert len(list(tbl.snapshots())) == 1
+
+    res = tbl.upsert(df, join_cols=["id"])
+
+    assert_upsert_result(res, 0, 0)
+    assert len(list(tbl.snapshots())) == 1

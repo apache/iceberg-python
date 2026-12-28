@@ -70,6 +70,7 @@ from pyiceberg.io import (
     GCS_SESSION_KWARGS,
     GCS_TOKEN,
     GCS_TOKEN_EXPIRES_AT_MS,
+    GCS_USER_PROJECT,
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
@@ -80,6 +81,7 @@ from pyiceberg.io import (
     S3_CONNECT_TIMEOUT,
     S3_ENDPOINT,
     S3_FORCE_VIRTUAL_ADDRESSING,
+    S3_PATH_STYLE_ACCESS,
     S3_PROFILE_NAME,
     S3_PROXY_URI,
     S3_REGION,
@@ -281,6 +283,8 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
+    elif property_as_bool(properties, S3_PATH_STYLE_ACCESS, False):
+        config_kwargs["s3"] = {"addressing_style": "path"}
 
     anon = strtobool(s3_anonymous) if (s3_anonymous := properties.get(S3_ANONYMOUS)) else False
 
@@ -328,13 +332,21 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
+    requester_pays: bool | str
+    if properties.get(GCS_REQUESTER_PAYS) not in (None, ""):
+        requester_pays = property_as_bool(properties, GCS_REQUESTER_PAYS, False)
+    elif user_project := properties.get(GCS_USER_PROJECT):
+        requester_pays = user_project
+    else:
+        requester_pays = False
+
     return GCSFileSystem(
         project=properties.get(GCS_PROJECT_ID),
         access=properties.get(GCS_ACCESS, "full_control"),
         token=token,
         consistency=properties.get(GCS_CONSISTENCY, "none"),
         cache_timeout=properties.get(GCS_CACHE_TIMEOUT),
-        requester_pays=property_as_bool(properties, GCS_REQUESTER_PAYS, False),
+        requester_pays=requester_pays,
         session_kwargs=json.loads(properties.get(GCS_SESSION_KWARGS, "{}")),
         endpoint_url=properties.get(GCS_SERVICE_HOST),
         default_location=properties.get(GCS_DEFAULT_LOCATION),
@@ -363,6 +375,14 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
     # Fallback: extract account_name from URI hostname (e.g. "account.dfs.core.windows.net" -> "account")
     if hostname and account_name is None:
         account_name = hostname.split(".")[0]
+
+    account_host = properties.get(ADLS_ACCOUNT_HOST)
+    if hostname and (endpoint := properties.get(f"{ADLS_CONNECTION_STRING}.{hostname}")):
+        # Java's adls.connection-string.<host> holds the endpoint for that host, not an Azure connection string
+        parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+        if parsed.scheme != "https" or parsed.path.strip("/"):
+            raise ValueError(f"The fsspec ADLS FileIO only supports https endpoints without a path, got: {endpoint}")
+        account_host = parsed.netloc
 
     class StaticTokenCredential(AsyncTokenCredential):
         _DEFAULT_EXPIRY_SECONDS = 3600
@@ -405,7 +425,7 @@ def _adls(properties: Properties, hostname: str | None = None) -> AbstractFileSy
         "tenant_id": properties.get(ADLS_TENANT_ID),
         "client_id": properties.get(ADLS_CLIENT_ID),
         "client_secret": properties.get(ADLS_CLIENT_SECRET),
-        "account_host": properties.get(ADLS_ACCOUNT_HOST),
+        "account_host": account_host,
         "anon": adls_anon,
     }
     return AzureBlobFileSystem(**azure_kwargs)

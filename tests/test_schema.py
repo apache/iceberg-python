@@ -388,6 +388,11 @@ def test_schema_index_by_name_visitor(table_schema_nested: Schema) -> None:
     }
 
 
+def test_index_by_name_rejects_non_struct_type() -> None:
+    with pytest.raises(AttributeError, match="ListType object has no attribute 'fields'"):
+        index_by_name(ListType(element_id=1, element_type=StringType(), element_required=True))
+
+
 def test_schema_find_column_name(table_schema_nested: Schema) -> None:
     """Test finding a column name using its field ID"""
     assert table_schema_nested.find_column_name(1) == "foo"
@@ -2208,6 +2213,13 @@ def test_union_with_pa_schema(primitive_fields: NestedField, table_v2: Table) ->
     )
 
     assert new_schema == expected_schema
+
+
+def test_as_struct_returns_same_struct() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=True))
+
+    assert schema.as_struct() == StructType(*schema.fields)
+    assert schema.as_struct() is schema.as_struct()
 
 
 def test_union_with_pa_schema_uses_table_format_version(table_v2: Table, table_v3: Table) -> None:
