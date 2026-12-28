@@ -17,6 +17,7 @@
 import builtins
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,8 @@ pytestmark = pytest.mark.skipif("ICEBERG_VERIFICATION_DIR" not in os.environ, re
 
 SURFACES = ("primitive", "nested", "variant", "geospatial")
 
-# Cases that PyIceberg does not pass yet
-KNOWN_FAILURES = {
+# Cases for types that PyIceberg does not model
+UNSUPPORTED = {
     "variant/variant",
 }
 
@@ -110,8 +111,16 @@ def test_types() -> None:
         cases = json.loads((root / surface / "cases.json").read_text())["cases"]
         assert cases, f"No cases in {surface}"
         for case in cases:
-            if error := _case_error(case):
-                errors[f"{surface}/{case['id']}"] = error
+            try:
+                error = _case_error(case)
+            except Exception as e:
+                error = f"raised {e!r}"
+            if error:
+                name = f"{surface}/{case['id']}"
+                if case.get("normative_level") == "should":
+                    warnings.warn(f"Advisory failure in {name}: {error}", stacklevel=1)
+                else:
+                    errors[name] = error
 
-    assert {name: error for name, error in errors.items() if name not in KNOWN_FAILURES} == {}
-    assert KNOWN_FAILURES - errors.keys() == set(), "Remove passing cases from KNOWN_FAILURES"
+    assert {name: error for name, error in errors.items() if name not in UNSUPPORTED} == {}
+    assert UNSUPPORTED - errors.keys() == set(), "Remove passing cases from UNSUPPORTED"
