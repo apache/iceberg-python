@@ -15,6 +15,8 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from time import time
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
@@ -112,6 +114,18 @@ DYNAMODB_ROLE_SESSION_NAME = "dynamodb.role-session-name"
 
 def _exception_message(exception: Any) -> str:
     return getattr(exception, "message", str(exception))
+
+
+@contextmanager
+def _wrap_throttling_errors() -> Iterator[None]:
+    """Raise a GenericDynamoDbError when DynamoDB throttles a request."""
+    try:
+        yield
+    except ClientError as e:
+        # Older botocore versions have no ThrottlingException on the DynamoDB client
+        if e.response["Error"]["Code"] == "ThrottlingException":
+            raise GenericDynamoDbError(_exception_message(e)) from e
+        raise
 
 
 class DynamoDbCatalog(MetastoreCatalog):
@@ -330,6 +344,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exist: {database_name}.{table_name}") from e
 
     @override
+    @_wrap_throttling_errors()
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
         """Rename a fully classified table name.
 
@@ -422,11 +437,6 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
-        except ClientError as e:
-            # Older botocore versions have no ThrottlingException on the DynamoDB client
-            if e.response["Error"]["Code"] == "ThrottlingException":
-                raise GenericDynamoDbError(_exception_message(e)) from e
-            raise
 
         return self.load_table(to_identifier)
 
@@ -481,6 +491,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             raise NoSuchNamespaceError(f"Database does not exist: {database_name}") from e
 
     @override
+    @_wrap_throttling_errors()
     def list_tables(self, namespace: str | Identifier) -> list[Identifier]:
         """List Iceberg tables under the given namespace in the catalog.
 
@@ -532,6 +543,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         return table_identifiers
 
     @override
+    @_wrap_throttling_errors()
     def list_namespaces(self, namespace: str | Identifier = ()) -> list[Identifier]:
         """List top-level namespaces from the catalog.
 
@@ -691,6 +703,7 @@ class DynamoDbCatalog(MetastoreCatalog):
     def _ensure_namespace_exists(self, database_name: str) -> dict[str, Any]:
         return self._get_iceberg_namespace_item(database_name)
 
+    @_wrap_throttling_errors()
     def _get_dynamo_item(self, identifier: str, namespace: str) -> dict[str, Any]:
         try:
             response = self.dynamodb.get_item(
@@ -717,6 +730,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
+    @_wrap_throttling_errors()
     def _put_dynamo_item(self, item: dict[str, Any], condition_expression: str) -> None:
         try:
             self.dynamodb.put_item(TableName=self.dynamodb_table_name, Item=item, ConditionExpression=condition_expression)
@@ -732,6 +746,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
+    @_wrap_throttling_errors()
     def _delete_dynamo_item(self, namespace: str, identifier: str, condition_expression: str) -> None:
         try:
             self.dynamodb.delete_item(

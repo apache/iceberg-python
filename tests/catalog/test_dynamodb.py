@@ -14,12 +14,14 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import boto3
 import pyarrow as pa
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 if TYPE_CHECKING:
@@ -577,6 +579,43 @@ def test_list_namespaces(_bucket_initialize: None, database_list: list[str]) -> 
     loaded_database_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in loaded_database_list
+
+
+@mock_aws
+@pytest.mark.parametrize(
+    ("operation", "call"),
+    [
+        ("query", lambda catalog, namespace: catalog.list_tables(namespace)),
+        ("query", lambda catalog, namespace: catalog.list_namespaces()),
+        ("get_item", lambda catalog, namespace: catalog.load_namespace_properties(namespace)),
+        ("put_item", lambda catalog, namespace: catalog.create_namespace(f"{namespace}_new")),
+        ("delete_item", lambda catalog, namespace: catalog.drop_namespace(namespace)),
+    ],
+    ids=["list_tables", "list_namespaces", "get_item", "put_item", "delete_item"],
+)
+def test_throttling_errors_are_wrapped(
+    _bucket_initialize: None, database_name: str, operation: str, call: Callable[[DynamoDbCatalog, str], Any]
+) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.create_namespace(namespace=database_name)
+
+    # from_code returns a plain ClientError for the codes that the botocore version does not know
+    error = test_catalog.dynamodb.exceptions.from_code("ThrottlingException")(
+        {"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, operation
+    )
+    with (
+        mock.patch.object(test_catalog.dynamodb, operation, side_effect=error),
+        pytest.raises(GenericDynamoDbError, match="slow down"),
+    ):
+        call(test_catalog, database_name)
+
+
+@mock_aws
+def test_other_client_errors_are_not_wrapped(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetItem")
+    with mock.patch.object(test_catalog.dynamodb, "get_item", side_effect=error), pytest.raises(ClientError, match="denied"):
+        test_catalog.load_namespace_properties(database_name)
 
 
 @mock_aws
