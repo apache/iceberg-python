@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 from typing import Union
 
 import pyarrow as pa
@@ -69,10 +70,8 @@ def _create_table(
     partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
     schema: Union[Schema, "pa.Schema"] = TABLE_SCHEMA,
 ) -> Table:
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(identifier=identifier, schema=schema, properties=properties, partition_spec=partition_spec)
 

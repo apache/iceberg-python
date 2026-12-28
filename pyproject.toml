@@ -36,7 +36,7 @@ dependencies = [
     "click>=7.1.1",
     "rich>=10.11.0",
     "pyyaml>=6.0",
-    "pydantic>=2.0,<3.0,!=2.4.0,!=2.4.1,!=2.12.0,!=2.12.1", # 2.4.0, 2.4.1, 2.12.0, 2.12.1 has a critical bug
+    "pydantic>=2.13.2,<3.0",
     "fsspec>=2023.1.0",
     "pyparsing>=3.1.0",
     "tenacity>=8.2.3",
@@ -131,9 +131,9 @@ dev = [
     "pytest-xdist==3.9.0",
 ]
 coverage = ["coverage[toml]>=7.10.0"]
-# for mkdocs
+# for properdocs
 docs = [
-    "mkdocs==1.6.1",
+    "properdocs==1.6.7",
     "griffe==2.4.1",
     "jinja2==3.1.6",
     "mkdocstrings==1.0.8",
@@ -200,6 +200,17 @@ select = [
     "PIE", # flake8-pie
     "PYI", # flake8-pyi
     "C4", # flake8-comprehensions
+    "PERF", # Perflint
+    "FURB", # refurb
+    "SIM", # flake8-simplify
+    "RET", # flake8-return
+    "RSE", # flake8-raise
+    "FLY", # flynt
+    "PT001", # flake8-pytest-style (fixture parentheses)
+    "PT003", # flake8-pytest-style (extraneous function scope)
+    "PT022", # flake8-pytest-style (useless yield fixture)
+    "PT030", # flake8-pytest-style (pytest.warns match too broad)
+    "PT031", # flake8-pytest-style (pytest.warns single statement)
     "I", # isort
     "UP", # pyupgrade
     "T100", # flake8-debugger
@@ -208,6 +219,10 @@ select = [
     "ANN2", # flake8-annotations (return types)
     "N", # pep8-naming
     "RUF", # ruff-specific
+    "G004", # flake8-logging-format (f-string)
+    "PT014", # flake8-pytest-style (duplicate parametrize cases)
+    "PLR1711", # pylint (useless return)
+    "PLR1714", # pylint (repeated equality comparison)
 ]
 ignore = [
     "D100", "D101", "D102", "D103", "D104", "D107",
@@ -295,10 +310,6 @@ extra-paths = ["vendor"]
 [tool.ty.analysis]
 # griffe and mkdocs_gen_files are only installed with the docs dependency group
 allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
-
-[tool.ty.rules]
-# Rules that currently report errors are disabled so ty can run in CI; re-enable each one as its errors are fixed
-missing-union-attribute = "ignore"
 
 [tool.coverage.run]
 source = ['pyiceberg/']

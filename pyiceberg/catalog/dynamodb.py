@@ -19,6 +19,7 @@ from time import time
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import boto3
+from botocore.exceptions import ClientError
 from typing_extensions import override
 
 from pyiceberg.catalog import (
@@ -32,6 +33,7 @@ from pyiceberg.catalog import (
     _get_aws_session_with_assumed_role,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     ConditionalCheckFailedException,
     GenericDynamoDbError,
     NamespaceAlreadyExistsError,
@@ -108,6 +110,10 @@ DYNAMODB_ROLE_ARN = "dynamodb.role-arn"
 DYNAMODB_ROLE_SESSION_NAME = "dynamodb.role-session-name"
 
 
+def _exception_message(exception: Any) -> str:
+    return getattr(exception, "message", str(exception))
+
+
 class DynamoDbCatalog(MetastoreCatalog):
     def __init__(self, name: str, client: Optional["DynamoDBClient"] = None, **properties: str):
         """Dynamodb catalog.
@@ -149,7 +155,7 @@ class DynamoDbCatalog(MetastoreCatalog):
 
     def _ensure_catalog_table_exists_or_create(self) -> None:
         if self._dynamodb_table_exists():
-            return None
+            return
 
         try:
             self.dynamodb.create_table(
@@ -164,7 +170,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.LimitExceededException,
             self.dynamodb.exceptions.InternalServerError,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _dynamodb_table_exists(self) -> bool:
         try:
@@ -172,12 +178,11 @@ class DynamoDbCatalog(MetastoreCatalog):
         except self.dynamodb.exceptions.ResourceNotFoundException:
             return False
         except self.dynamodb.exceptions.InternalServerError as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
         if response["Table"]["TableStatus"] != ACTIVE:
             raise GenericDynamoDbError(f"DynamoDB table for catalog {self.dynamodb_table_name} is not {ACTIVE}")
-        else:
-            return True
+        return True
 
     @override
     def create_table(
@@ -343,6 +348,8 @@ class DynamoDbCatalog(MetastoreCatalog):
             NoSuchIcebergTableError: When from table is not a valid iceberg table.
             NoSuchPropertyException: When from table miss some required properties.
             NoSuchNamespaceError: When the destination namespace doesn't exist.
+            TableAlreadyExistsError: When a table with the new name already exists.
+            CommitFailedException: When the table is changed or dropped while it is being renamed.
         """
         from_database_name, from_table_name = self.identifier_to_database_and_table(from_identifier, NoSuchTableError)
         to_database_name, to_table_name = self.identifier_to_database_and_table(to_identifier)
@@ -364,30 +371,62 @@ class DynamoDbCatalog(MetastoreCatalog):
         self._ensure_namespace_exists(database_name=from_database_name)
         self._ensure_namespace_exists(database_name=to_database_name)
 
+        # A transaction cannot write the same item twice
+        if (from_database_name, from_table_name) == (to_database_name, to_table_name):
+            raise TableAlreadyExistsError(f"Table {to_database_name}.{to_table_name} already exists")
+
+        from_version = from_table_item[DYNAMODB_COL_VERSION]["S"]
+        to_table_item = _get_rename_table_item(
+            from_dynamo_table_item=from_table_item, to_database_name=to_database_name, to_table_name=to_table_name
+        )
+
+        # Like Java, move the item in one transaction, and only if it is unchanged since it was read
         try:
-            self._put_dynamo_item(
-                item=_get_rename_table_item(
-                    from_dynamo_table_item=from_table_item, to_database_name=to_database_name, to_table_name=to_table_name
-                ),
-                condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+            self.dynamodb.transact_write_items(
+                TransactItems=[
+                    {
+                        "Delete": {
+                            "TableName": self.dynamodb_table_name,
+                            "Key": {
+                                DYNAMODB_COL_IDENTIFIER: {"S": f"{from_database_name}.{from_table_name}"},
+                                DYNAMODB_COL_NAMESPACE: {"S": from_database_name},
+                            },
+                            "ConditionExpression": f"{DYNAMODB_COL_VERSION} = :v",
+                            "ExpressionAttributeValues": {":v": {"S": from_version}},
+                        }
+                    },
+                    {
+                        "Put": {
+                            "TableName": self.dynamodb_table_name,
+                            "Item": to_table_item,
+                            "ConditionExpression": f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+                        }
+                    },
+                ]
             )
-        except ConditionalCheckFailedException as e:
-            raise TableAlreadyExistsError(f"Table {to_database_name}.{to_table_name} already exists") from e
-
-        try:
-            self.drop_table(from_identifier)
-        except (NoSuchTableError, GenericDynamoDbError) as e:
-            log_message = f"Failed to drop old table {from_database_name}.{from_table_name}. "
-
-            try:
-                self.drop_table(to_identifier)
-                log_message += f"Rolled back table creation for {to_database_name}.{to_table_name}."
-            except (NoSuchTableError, GenericDynamoDbError):
-                log_message += (
-                    f"Failed to roll back table creation for {to_database_name}.{to_table_name}. Please clean up manually"
-                )
-
-            raise ValueError(log_message) from e
+        except self.dynamodb.exceptions.TransactionCanceledException as e:
+            # The reasons are optional, and in the order of the transaction's items
+            reasons = e.response.get("CancellationReasons")
+            delete_reason, put_reason = (reason.get("Code") for reason in reasons) if reasons else (None, None)
+            if put_reason == "ConditionalCheckFailed":
+                raise TableAlreadyExistsError(f"Table {to_database_name}.{to_table_name} already exists") from e
+            if delete_reason == "ConditionalCheckFailed":
+                raise CommitFailedException(
+                    f"Cannot rename {from_database_name}.{from_table_name}: concurrent update detected"
+                ) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
+        except (
+            self.dynamodb.exceptions.ProvisionedThroughputExceededException,
+            self.dynamodb.exceptions.RequestLimitExceeded,
+            self.dynamodb.exceptions.InternalServerError,
+            self.dynamodb.exceptions.ResourceNotFoundException,
+        ) as e:
+            raise GenericDynamoDbError(_exception_message(e)) from e
+        except ClientError as e:
+            # Older botocore versions have no ThrottlingException on the DynamoDB client
+            if e.response["Error"]["Code"] == "ThrottlingException":
+                raise GenericDynamoDbError(_exception_message(e)) from e
+            raise
 
         return self.load_table(to_identifier)
 
@@ -450,11 +489,15 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         Returns:
             List[Identifier]: list of table identifiers.
+
+        Raises:
+            NoSuchNamespaceError: If a namespace with the given name does not exist, or the identifier is invalid.
         """
         database_name = self.identifier_to_database(namespace, NoSuchNamespaceError)
 
         paginator = self.dynamodb.get_paginator("query")
 
+        table_identifiers = []
         try:
             page_iterator = paginator.paginate(
                 TableName=self.dynamodb_table_name,
@@ -466,23 +509,25 @@ class DynamoDbCatalog(MetastoreCatalog):
                     }
                 },
             )
+            for page in page_iterator:
+                for item in page["Items"]:
+                    _dict = _convert_dynamo_item_to_regular_dict(item)
+                    identifier_col = _dict[DYNAMODB_COL_IDENTIFIER]
+                    if identifier_col == DYNAMODB_NAMESPACE:
+                        continue
+
+                    table_identifiers.append(self.identifier_to_tuple(identifier_col))
         except (
             self.dynamodb.exceptions.ProvisionedThroughputExceededException,
             self.dynamodb.exceptions.RequestLimitExceeded,
             self.dynamodb.exceptions.InternalServerError,
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
-        table_identifiers = []
-        for page in page_iterator:
-            for item in page["Items"]:
-                _dict = _convert_dynamo_item_to_regular_dict(item)
-                identifier_col = _dict[DYNAMODB_COL_IDENTIFIER]
-                if identifier_col == DYNAMODB_NAMESPACE:
-                    continue
-
-                table_identifiers.append(self.identifier_to_tuple(identifier_col))
+        if not table_identifiers:
+            # GSI queries are eventually consistent, so check the namespace with a consistent read
+            self._ensure_namespace_exists(database_name=database_name)
 
         return table_identifiers
 
@@ -501,6 +546,7 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         paginator = self.dynamodb.get_paginator("query")
 
+        database_identifiers = []
         try:
             page_iterator = paginator.paginate(
                 TableName=self.dynamodb_table_name,
@@ -512,20 +558,18 @@ class DynamoDbCatalog(MetastoreCatalog):
                     }
                 },
             )
+            for page in page_iterator:
+                for item in page["Items"]:
+                    _dict = _convert_dynamo_item_to_regular_dict(item)
+                    namespace_col = _dict[DYNAMODB_COL_NAMESPACE]
+                    database_identifiers.append(self.identifier_to_tuple(namespace_col))
         except (
             self.dynamodb.exceptions.ProvisionedThroughputExceededException,
             self.dynamodb.exceptions.RequestLimitExceeded,
             self.dynamodb.exceptions.InternalServerError,
             self.dynamodb.exceptions.ResourceNotFoundException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
-
-        database_identifiers = []
-        for page in page_iterator:
-            for item in page["Items"]:
-                _dict = _convert_dynamo_item_to_regular_dict(item)
-                namespace_col = _dict[DYNAMODB_COL_NAMESPACE]
-                database_identifiers.append(self.identifier_to_tuple(namespace_col))
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
         return database_identifiers
 
@@ -663,8 +707,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             )
             if ITEM in response:
                 return response[ITEM]
-            else:
-                raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}")
+            raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}")
         except self.dynamodb.exceptions.ResourceNotFoundException as e:
             raise ValueError(f"Item not found. identifier: {identifier} - namespace: {namespace}") from e
         except (
@@ -672,7 +715,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.RequestLimitExceeded,
             self.dynamodb.exceptions.InternalServerError,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _put_dynamo_item(self, item: dict[str, Any], condition_expression: str) -> None:
         try:
@@ -687,7 +730,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ItemCollectionSizeLimitExceededException,
             self.dynamodb.exceptions.TransactionConflictException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _delete_dynamo_item(self, namespace: str, identifier: str, condition_expression: str) -> None:
         try:
@@ -715,7 +758,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             self.dynamodb.exceptions.ItemCollectionSizeLimitExceededException,
             self.dynamodb.exceptions.TransactionConflictException,
         ) as e:
-            raise GenericDynamoDbError(e.message) from e
+            raise GenericDynamoDbError(_exception_message(e)) from e
 
     def _convert_dynamo_table_item_to_iceberg_table(self, dynamo_table_item: dict[str, Any]) -> Table:
         table_dict = _convert_dynamo_item_to_regular_dict(dynamo_table_item)

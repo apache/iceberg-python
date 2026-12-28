@@ -16,6 +16,8 @@
 # under the License.
 # pylint:disable=redefined-outer-name
 
+import contextlib
+
 import pytest
 from pytest_lazy_fixtures import lf
 
@@ -35,10 +37,8 @@ def _simple_table(catalog: Catalog, table_schema_simple: Schema, format_version:
 
 def _create_table_with_schema(catalog: Catalog, schema: Schema, format_version: str) -> Table:
     tbl_name = "default.test_sort_order_update"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         catalog.drop_table(tbl_name)
-    except NoSuchTableError:
-        pass
     return catalog.create_table(identifier=tbl_name, schema=schema, properties={"format-version": format_version})
 
 

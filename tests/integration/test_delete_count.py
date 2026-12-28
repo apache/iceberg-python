@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 # pylint:disable=redefined-outer-name
+import contextlib
 import random
 from collections.abc import Generator
 from datetime import datetime, timedelta
@@ -39,7 +40,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
         spark.sql(sql)
 
 
-@pytest.fixture()
+@pytest.fixture
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
     identifier = "default.__test_delete_count_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])
@@ -117,12 +118,10 @@ def test_rewrite_manifest_after_partition_evolution(session_catalog: Catalog) ->
     }
     data = pa.Table.from_pydict(d)
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(
             identifier="default.test_delete_count_error_table",
         )
-    except NoSuchTableError:
-        pass
 
     table = session_catalog.create_table(
         "default.test_delete_count_error_table",

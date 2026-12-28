@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from types import TracebackType
@@ -28,6 +29,7 @@ from pyiceberg.io import OutputFile
 from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec, partition_record_value
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import VoidTransform
 from pyiceberg.typedef import Properties, Record
 from pyiceberg.types import NestedField
 
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 
     from pyiceberg.encryption.key_metadata import StandardKeyMetadata
     from pyiceberg.io.pyarrow import StatsAggregator
+    from pyiceberg.table.sorting import SortOrder
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,10 @@ class DataFileStatistics:
 
         source_field = schema.find_field(partition_field.source_id)
         iceberg_transform = partition_field.transform
+
+        if isinstance(iceberg_transform, VoidTransform):
+            # V1 tables keep a removed partition field as a void field, which is always null
+            return None
 
         if not iceberg_transform.preserves_order:
             raise ValueError(
@@ -139,10 +146,8 @@ class FileFormatWriter(ABC):
     def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None) -> None:
         """Exit the context manager, closing the writer and caching statistics."""
         if exc_type is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.close()
-            except Exception:
-                pass
             return
         self._result = self.close()
 
@@ -164,6 +169,8 @@ class FileFormatModel(Protocol):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> FileFormatWriter:
         """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
         ...

@@ -312,10 +312,9 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         return MapWriter(key_writer, value_writer if file_map_type.value_required else OptionWriter(value_writer))
 
     def primitive(self, file_primitive: PrimitiveType, record_primitive: IcebergType | None) -> Writer:
-        if record_primitive is not None:
-            # ensure that the type can be projected to the expected
-            if file_primitive != record_primitive:
-                promote(record_primitive, file_primitive)
+        # ensure that the type can be projected to the expected
+        if record_primitive is not None and file_primitive != record_primitive:
+            promote(record_primitive, file_primitive)
 
         return super().primitive(file_primitive, file_primitive)
 

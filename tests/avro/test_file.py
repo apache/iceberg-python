@@ -19,6 +19,7 @@ import inspect
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
@@ -158,14 +159,13 @@ def todict(obj: Any) -> Any:
         for k, v in obj.items():
             data.append({"key": k, "value": v})
         return data
-    elif isinstance(obj, Enum):
+    if isinstance(obj, Enum):
         return obj.value
-    elif hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
+    if hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
         return [todict(v) for v in obj]
-    elif isinstance(obj, Record):
+    if isinstance(obj, Record):
         return {key: todict(value) for key, value in inspect.getmembers(obj) if not callable(value) and not key.startswith("_")}
-    else:
-        return obj
+    return obj
 
 
 def test_write_manifest_entry_with_iceberg_read_with_fastavro_v1() -> None:
@@ -615,6 +615,52 @@ def test_compression_codec_interop_with_fastavro(codec: str) -> None:
             assert list(fastavro_reader) == rows
 
 
+@pytest.mark.parametrize(
+    "codec, avro_codec",
+    [
+        ("gzip", "deflate"),
+        ("GZIP", "deflate"),
+        ("zstd", "zstandard"),
+        ("Zstd", "zstandard"),
+        ("snappy", "snappy"),
+        ("SNAPPY", "snappy"),
+        ("uncompressed", "null"),
+        ("UNCOMPRESSED", "null"),
+    ],
+)
+def test_iceberg_codec_names(codec: str, avro_codec: str) -> None:
+    """Like Java, the Iceberg codec names are matched case-insensitively."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+    records = [Record(idx) for idx in range(10)]
+
+    with TemporaryDirectory() as tmpdir:
+        iceberg_file = tmpdir + "/iceberg.avro"
+        with avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(iceberg_file), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out:
+            out.write_block(records)
+
+        with open(iceberg_file, "rb") as fo:
+            assert reader(fo).codec == avro_codec
+
+        with avro.AvroFile[Record](PyArrowFileIO().new_input(iceberg_file), schema, {-1: Record}) as avro_reader:
+            assert list(avro_reader) == records
+
+
+@pytest.mark.parametrize("codec", ["DEFLATE", "Null", "BZIP2", "ZStandard"])
+def test_avro_codec_names_stay_case_sensitive(tmp_path: Path, codec: str) -> None:
+    """Like Java, only the Iceberg codec names are matched case-insensitively, not the Avro names."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+
+    with (
+        pytest.raises(ValueError, match=f"Unsupported codec: {codec}"),
+        avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(str(tmp_path / "iceberg.avro")), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out,
+    ):
+        out.write_block([Record(1)])
+
+
 def manifest_entry(index: int) -> ManifestEntry:
     return ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
@@ -634,14 +680,13 @@ def manifest_entry(index: int) -> ManifestEntry:
 
 @pytest.mark.parametrize("sync_interval", [0, -1])
 def test_avro_output_file_rejects_non_positive_sync_interval(sync_interval: int) -> None:
-    with TemporaryDirectory() as tmpdir:
-        with pytest.raises(ValueError, match="Sync interval must be positive"):
-            avro.AvroOutputFile[ManifestEntry](
-                output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
-                file_schema=MANIFEST_ENTRY_SCHEMAS[2],
-                schema_name="manifest_entry",
-                sync_interval=sync_interval,
-            )
+    with TemporaryDirectory() as tmpdir, pytest.raises(ValueError, match="Sync interval must be positive"):
+        avro.AvroOutputFile[ManifestEntry](
+            output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
+            file_schema=MANIFEST_ENTRY_SCHEMAS[2],
+            schema_name="manifest_entry",
+            sync_interval=sync_interval,
+        )
 
 
 def test_avro_output_file_writes_no_block_without_records() -> None:
@@ -694,16 +739,18 @@ def test_avro_output_file_round_trips_across_blocks(sync_interval: int) -> None:
 
 
 def test_avro_output_file_tell_includes_buffered_records() -> None:
-    with TemporaryDirectory() as tmpdir:
-        with avro.AvroOutputFile[ManifestEntry](
+    with (
+        TemporaryDirectory() as tmpdir,
+        avro.AvroOutputFile[ManifestEntry](
             output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
             file_schema=MANIFEST_ENTRY_SCHEMAS[2],
             schema_name="manifest_entry",
-        ) as out:
-            after_header = out.tell()
-            out.write_block([manifest_entry(0)])
+        ) as out,
+    ):
+        after_header = out.tell()
+        out.write_block([manifest_entry(0)])
 
-            assert out.tell() > after_header
+        assert out.tell() > after_header
 
 
 def test_zstd_fallback_when_stdlib_missing() -> None:

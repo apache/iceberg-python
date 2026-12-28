@@ -162,11 +162,10 @@ class AvroSchemaConversion:
         if isinstance(type_union, str):
             # It is a primitive and required
             return type_union, True
-        elif isinstance(type_union, dict):
+        if isinstance(type_union, dict):
             # It is a context and required
             return type_union, True
-        else:
-            avro_types = type_union
+        avro_types = type_union
 
         if len(avro_types) > 2:
             raise TypeError(f"Non-optional types aren't part of the Iceberg specification: {avro_types}")
@@ -200,28 +199,25 @@ class AvroSchemaConversion:
         """
         if isinstance(avro_type, str) and avro_type in PRIMITIVE_FIELD_TYPE_MAPPING:
             return PRIMITIVE_FIELD_TYPE_MAPPING[avro_type]
-        elif isinstance(avro_type, dict):
+        if isinstance(avro_type, dict):
             if "logicalType" in avro_type:
                 return self._convert_logical_type(avro_type)
-            else:
-                # Resolve potential nested types
-                while "type" in avro_type and isinstance(avro_type["type"], dict):
-                    avro_type = avro_type["type"]
-                type_identifier = avro_type["type"]
-                if type_identifier == "record":
-                    return self._convert_record_type(avro_type)
-                elif type_identifier == "array":
-                    return self._convert_array_type(avro_type)
-                elif type_identifier == "map":
-                    return self._convert_map_type(avro_type)
-                elif type_identifier == "fixed":
-                    return self._convert_fixed_type(avro_type)
-                elif isinstance(type_identifier, str) and type_identifier in PRIMITIVE_FIELD_TYPE_MAPPING:
-                    return PRIMITIVE_FIELD_TYPE_MAPPING[type_identifier]
-                else:
-                    raise TypeError(f"Type not recognized: {avro_type}")
-        else:
+            # Resolve potential nested types
+            while "type" in avro_type and isinstance(avro_type["type"], dict):
+                avro_type = avro_type["type"]
+            type_identifier = avro_type["type"]
+            if type_identifier == "record":
+                return self._convert_record_type(avro_type)
+            if type_identifier == "array":
+                return self._convert_array_type(avro_type)
+            if type_identifier == "map":
+                return self._convert_map_type(avro_type)
+            if type_identifier == "fixed":
+                return self._convert_fixed_type(avro_type)
+            if isinstance(type_identifier, str) and type_identifier in PRIMITIVE_FIELD_TYPE_MAPPING:
+                return PRIMITIVE_FIELD_TYPE_MAPPING[type_identifier]
             raise TypeError(f"Type not recognized: {avro_type}")
+        raise TypeError(f"Type not recognized: {avro_type}")
 
     def _convert_field(self, field: dict[str, Any]) -> NestedField:
         """Convert an Avro field into an Iceberg equivalent field.
@@ -377,22 +373,19 @@ class AvroSchemaConversion:
         physical_type = avro_logical_type["type"]
         if logical_type == "decimal":
             return self._convert_logical_decimal_type(avro_logical_type)
-        elif logical_type == "map":
+        if logical_type == "map":
             return self._convert_logical_map_type(avro_logical_type)
-        elif logical_type == "timestamp-micros":
+        if logical_type == "timestamp-micros":
             if avro_logical_type.get("adjust-to-utc", False) is True:
                 return TimestamptzType()
-            else:
-                return TimestampType()
-        elif logical_type == "timestamp-nanos":
+            return TimestampType()
+        if logical_type == "timestamp-nanos":
             if avro_logical_type.get("adjust-to-utc", False) is True:
                 return TimestamptzNanoType()
-            else:
-                return TimestampNanoType()
-        elif (logical_type, physical_type) in LOGICAL_FIELD_TYPE_MAPPING:
+            return TimestampNanoType()
+        if (logical_type, physical_type) in LOGICAL_FIELD_TYPE_MAPPING:
             return LOGICAL_FIELD_TYPE_MAPPING[(logical_type, physical_type)]
-        else:
-            raise ValueError(f"Unknown logical/physical type combination: {avro_logical_type}")
+        raise ValueError(f"Unknown logical/physical type combination: {avro_logical_type}")
 
     def _convert_logical_decimal_type(self, avro_type: dict[str, Any]) -> DecimalType:
         """Convert an avro type to an Iceberg DecimalType.
@@ -573,21 +566,20 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
                 "key-id": self.last_map_key_field_id,
                 "value-id": self.last_map_value_field_id,
             }
-        else:
-            # Creates a logical map that's a list of schema's
-            # binary compatible
-            return {
-                "type": "array",
-                "items": {
-                    "type": "record",
-                    "name": f"k{self.last_map_key_field_id}_v{self.last_map_value_field_id}",
-                    "fields": [
-                        {"name": "key", "type": key_result, FIELD_ID_PROP: self.last_map_key_field_id},
-                        {"name": "value", "type": value_result, FIELD_ID_PROP: self.last_map_value_field_id},
-                    ],
-                },
-                "logicalType": "map",
-            }
+        # Creates a logical map that's a list of schema's
+        # binary compatible
+        return {
+            "type": "array",
+            "items": {
+                "type": "record",
+                "name": f"k{self.last_map_key_field_id}_v{self.last_map_value_field_id}",
+                "fields": [
+                    {"name": "key", "type": key_result, FIELD_ID_PROP: self.last_map_key_field_id},
+                    {"name": "value", "type": value_result, FIELD_ID_PROP: self.last_map_value_field_id},
+                ],
+            },
+            "logicalType": "map",
+        }
 
     def visit_fixed(self, fixed_type: FixedType) -> AvroType:
         return {"type": "fixed", "size": len(fixed_type), "name": f"fixed_{len(fixed_type)}"}

@@ -73,10 +73,9 @@ class PuffinFile:
         raw = self._file_bytes[blob.offset : blob.offset + blob.length]
         if blob.compression_codec is None:
             return raw
-        elif blob.compression_codec == "zstd":
+        if blob.compression_codec == "zstd":
             return _zstd.decompress(raw)
-        else:
-            raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
+        raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
 
     @deprecated(deprecated_in="0.12.0", removed_in="0.13.0", help_message="Use deletion_vectors_from_puffin_file(...) instead")
     def to_vector(self) -> dict[str, "pa.ChunkedArray"]:

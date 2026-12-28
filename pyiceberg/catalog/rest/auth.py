@@ -24,7 +24,6 @@ from abc import ABC, abstractmethod
 from functools import cached_property
 from typing import Any, ClassVar
 
-import requests
 from requests import HTTPError, PreparedRequest, Session
 from requests.auth import AuthBase
 
@@ -48,6 +47,9 @@ class AuthManager(ABC):
     @abstractmethod
     def auth_header(self) -> str | None:
         """Return the Authorization header value, or None if not applicable."""
+
+    def close(self) -> None:  # noqa: B027
+        """Release any resources held by the auth manager."""
 
 
 class NoopAuthManager(AuthManager):
@@ -145,8 +147,10 @@ class OAuth2TokenProvider(_TransientStateMixin):
     _token: str | None
     _expires_at: float
     _lock: threading.Lock
+    _session: Session | None
 
     # The token expiry is based on time.monotonic(), which is only meaningful within one process.
+    # `_session` is intentionally pickled so catalog-configured adapters, SSL, and headers survive unpickling.
     _transient_attrs = ("_token", "_expires_at", "_lock")
 
     def __init__(
@@ -159,6 +163,7 @@ class OAuth2TokenProvider(_TransientStateMixin):
         expires_in: int | None = None,
         verify: str | bool | None = True,
         cert: str | tuple[str, str] | None = None,
+        session: Session | None = None,
     ):
         self.client_id = client_id
         self.client_secret = client_secret
@@ -168,12 +173,29 @@ class OAuth2TokenProvider(_TransientStateMixin):
         self.expires_in = expires_in
         self.verify = verify
         self.cert = cert
+        self._session = session
         self._init_transient()
 
     def _init_transient(self) -> None:
         self._token = None
         self._expires_at = 0
         self._lock = threading.Lock()
+
+    def _get_session(self) -> Session:
+        if self._session is None:
+            session = Session()
+            if self.verify is not None:
+                session.verify = self.verify
+            if self.cert is not None:
+                session.cert = self.cert
+            self._session = session
+        return self._session
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if one has been created."""
+        with self._lock:
+            if self._session is not None:
+                self._session.close()
 
     @cached_property
     def _client_secret_header(self) -> str:
@@ -187,12 +209,13 @@ class OAuth2TokenProvider(_TransientStateMixin):
         if self.scope:
             data["scope"] = self.scope
 
-        response = requests.post(
+        session = self._get_session()
+        response = session.post(
             self.token_url,
             data=data,
             headers={"Authorization": self._client_secret_header},
-            verify=self.verify,
-            cert=self.cert,
+            # Pass verify explicitly so REQUESTS_CA_BUNDLE cannot override a configured session.verify (psf/requests#3829).
+            verify=session.verify,
         )
         response.raise_for_status()
         result = response.json()
@@ -226,18 +249,24 @@ class OAuth2AuthManager(AuthManager):
         scope: str | None = None,
         refresh_margin: int = 60,
         expires_in: int | None = None,
+        session: Session | None = None,
     ):
         self.token_provider = OAuth2TokenProvider(
-            client_id,
-            client_secret,
-            token_url,
-            scope,
-            refresh_margin,
-            expires_in,
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=token_url,
+            scope=scope,
+            refresh_margin=refresh_margin,
+            expires_in=expires_in,
+            session=session,
         )
 
     def auth_header(self) -> str:
         return f"Bearer {self.token_provider.get_token()}"
+
+    def close(self) -> None:
+        """Close the token provider's HTTP session."""
+        self.token_provider.close()
 
 
 class GoogleAuthManager(AuthManager):

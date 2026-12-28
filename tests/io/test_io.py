@@ -179,7 +179,7 @@ def test_output_file_to_input_file() -> None:
     [
         "foo/bar/baz.parquet",
         "file:/foo/bar/baz.parquet",
-        "file:/foo/bar/baz.parquet",
+        "file:///foo/bar/baz.parquet",
     ],
 )
 def test_custom_file_io_locations(string_uri: str) -> None:
@@ -348,10 +348,8 @@ def test_infer_file_io_from_scheme_tencent_cos(scheme: str) -> None:
 
 def test_infer_file_io_from_schema_unknown() -> None:
     # When we have an unknown scheme, we would like to know
-    with pytest.warns(UserWarning) as w:
+    with pytest.warns(UserWarning, match=r"^No preferred file implementation for scheme: unknown$"):
         _infer_file_io_from_scheme("unknown://bucket/path/", {})
-
-    assert str(w[0].message) == "No preferred file implementation for scheme: unknown"
 
 
 @pytest.mark.parametrize(

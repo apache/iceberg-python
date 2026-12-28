@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import functools
+import math
 import operator
 from typing import Any, cast
 
@@ -26,36 +27,59 @@ from pyiceberg.expressions import (
     BooleanExpression,
     EqualTo,
     In,
+    IsNaN,
     IsNull,
     Or,
 )
 
 
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _match_key(col: str, value: Any) -> BooleanExpression:
+    if value is None:
+        return IsNull(col)
+    if _is_nan(value):
+        return IsNaN(col)
+    return EqualTo(col, value)
+
+
+def _select_keys(df: pa.Table, join_cols: list[str]) -> pa.Table:
+    """Select the join columns, with extension types such as ``arrow.uuid`` replaced by their storage types."""
+    from pyiceberg.io.pyarrow import _ConvertToStorageTypes, visit_pyarrow
+
+    keys = df.select(join_cols)
+    # PyArrow has no group by or dictionary encode kernels for extension types
+    return keys.cast(visit_pyarrow(keys.schema, _ConvertToStorageTypes()))
+
+
 def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
-    unique_keys = df.select(join_cols).group_by(join_cols).aggregate([])
+    unique_keys = _select_keys(df, join_cols).group_by(join_cols).aggregate([])
     filters: list[BooleanExpression]
 
     if len(join_cols) == 1:
         values = unique_keys[0].to_pylist()
         filters = [IsNull(join_cols[0])] if None in values else []
-        if non_null_values := [v for v in values if v is not None]:
-            filters.append(In(join_cols[0], non_null_values))
+        if any(_is_nan(v) for v in values):
+            filters.append(IsNaN(join_cols[0]))
+        if other_values := [v for v in values if v is not None and not _is_nan(v)]:
+            filters.append(In(join_cols[0], other_values))
     else:
         filters = [
-            functools.reduce(operator.and_, [IsNull(col) if row[col] is None else EqualTo(col, row[col]) for col in join_cols])
-            for row in unique_keys.to_pylist()
+            functools.reduce(operator.and_, [_match_key(col, row[col]) for col in join_cols]) for row in unique_keys.to_pylist()
         ]
 
     if len(filters) == 0:
         return AlwaysFalse()
-    elif len(filters) == 1:
+    if len(filters) == 1:
         return filters[0]
-    else:
-        return Or(*filters)
+    return Or(*filters)
 
 
 def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str]) -> tuple[pa.Table, pa.Table]:
     """Replace the key columns by integer codes, so that a join matches null keys with each other."""
+    source, target = _select_keys(source, join_cols), _select_keys(target, join_cols)
     source_keys: dict[str, pa.Array] = {}
     target_keys: dict[str, pa.Array] = {}
     for col in join_cols:
@@ -68,13 +92,14 @@ def _null_safe_join_keys(source: pa.Table, target: pa.Table, join_cols: list[str
 
 def has_duplicate_rows(df: pa.Table, join_cols: list[str]) -> bool:
     """Check for duplicate rows in a PyArrow table based on the join columns."""
-    return len(df.select(join_cols).group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
+    keys = _select_keys(df, join_cols)
+    return len(keys.group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
 
 
 def _values_differ(
     source_values: pa.Array | pa.ChunkedArray, target_values: pa.Array | pa.ChunkedArray
 ) -> pa.Array | pa.ChunkedArray:
-    """Return a mask of the positions where the values are not equal, treating two nulls as equal."""
+    """Return a mask of the positions where the values are not equal, treating two nulls and two NaNs as equal."""
     try:
         equal = pc.fill_null(pc.equal(source_values, target_values), cast(Any, False))
     except (pa.ArrowNotImplementedError, pa.ArrowInvalid, pa.ArrowTypeError):
@@ -87,7 +112,15 @@ def _values_differ(
         )
 
     both_null = pc.and_(pc.is_null(source_values), pc.is_null(target_values))
-    return cast(pa.Array | pa.ChunkedArray, pc.invert(pc.or_(equal, both_null)))
+    equal = pc.or_(equal, both_null)
+    if pa.types.is_floating(source_values.type) and pa.types.is_floating(target_values.type):
+        # NaN never equals NaN under pc.equal, but two NaNs in the same column hold the same value
+        both_nan = pc.and_(
+            pc.fill_null(cast(pa.Array | pa.ChunkedArray, pc.is_nan(source_values)), cast(Any, False)),
+            pc.fill_null(cast(pa.Array | pa.ChunkedArray, pc.is_nan(target_values)), cast(Any, False)),
+        )
+        equal = pc.or_(cast(pa.Array | pa.ChunkedArray, equal), both_nan)
+    return cast(pa.Array | pa.ChunkedArray, pc.invert(equal))
 
 
 def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
@@ -107,7 +140,7 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
 
     if len(target_table) == 0:
         # When the target table is empty, there is nothing to update :)
-        return source_table.schema.empty_table()
+        return source_table.slice(length=0)
 
     # We need to compare non_key_cols without a join as PyArrow
     # 1. Cannot do a join when non-join columns have complex types
@@ -151,5 +184,4 @@ def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols
     # Step 5: Take rows from source table using the indices and cast to target schema
     if changed is not None and pc.any(changed).as_py():
         return source_table.take(pc.filter(source_indices, changed))
-    else:
-        return source_table.schema.empty_table()
+    return source_table.slice(length=0)
