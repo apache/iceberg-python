@@ -672,6 +672,9 @@ def test_data_scan_count_only_reads_filter_columns(catalog: Catalog) -> None:
     assert table.scan(row_filter="id >= 3", selected_fields=("text",)).count() == 2
     with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
         table.scan(row_filter="id >= 3", selected_fields=("unknown",)).count()
+    # Also when the count comes from metadata only
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(selected_fields=("unknown",)).count()
 
 
 def test_data_scan_count_with_positional_deletes_only_reads_filter_columns(catalog: Catalog) -> None:
