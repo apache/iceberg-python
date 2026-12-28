@@ -397,6 +397,20 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                 (),
             )
         existing_ref = self._transaction.table_metadata.refs.get(self._target_branch)
+        requirements: tuple[TableRequirement, ...] = (
+            AssertRefSnapshotId(
+                snapshot_id=existing_ref.snapshot_id if existing_ref is not None else None,
+                ref=self._target_branch,
+            ),
+        )
+        if existing_ref is None and self._target_branch != MAIN_BRANCH:
+            requirements = (
+                *requirements,
+                AssertRefSnapshotId(
+                    snapshot_id=self._transaction.table_metadata.current_snapshot_id,
+                    ref=MAIN_BRANCH,
+                ),
+            )
         return (
             (
                 add_snapshot_update,
@@ -409,14 +423,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
                     min_snapshots_to_keep=existing_ref.min_snapshots_to_keep if existing_ref else None,
                 ),
             ),
-            (
-                AssertRefSnapshotId(
-                    snapshot_id=self._transaction.table_metadata.refs[self._target_branch].snapshot_id
-                    if self._target_branch in self._transaction.table_metadata.refs
-                    else None,
-                    ref=self._target_branch,
-                ),
-            ),
+            requirements,
         )
 
     @property

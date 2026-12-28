@@ -1411,9 +1411,12 @@ class Transaction:
         windows: dict[str | None, CommitWindow] = {}
         for producer in self._snapshot_producers:
             branch = producer._target_branch
-            if branch not in windows:
-                windows[branch] = CommitWindow.resolve(self._table.metadata, producer._starting_snapshot_id, branch)
-            producer._commit_window = windows[branch]
+            effective_branch = branch if (branch is None or branch in self._table.metadata.refs) else MAIN_BRANCH
+            if effective_branch not in windows:
+                windows[effective_branch] = CommitWindow.resolve(
+                    self._table.metadata, producer._starting_snapshot_id, effective_branch
+                )
+            producer._commit_window = windows[effective_branch]
 
     def _rebuild_snapshot_updates(self) -> None:
         """Rebuild snapshot updates for retry by re-executing registered producers."""

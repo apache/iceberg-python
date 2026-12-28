@@ -2223,3 +2223,51 @@ def test_retry_with_two_writes_to_one_branch_succeeds(catalog: Catalog) -> None:
 
     rows = sorted(catalog.load_table("default.retry_two_writes_one_branch").scan().to_arrow()["x"].to_pylist())
     assert rows == [1, 5, 9]
+
+
+def test_retry_validates_missing_branch_against_main(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    tx = _table_with_branch(catalog, "default.retry_missing_branch").transaction()
+    tx.append(pa.table({"x": [9]}))
+    tx.delete("x == 1", branch="new")
+
+    # A row matching the delete lands on main, which the missing branch starts from.
+    catalog.load_table("default.retry_missing_branch").append(pa.table({"x": [1]}))
+
+    with pytest.raises(ValidationException):
+        tx.commit_transaction()
+
+
+def test_retry_stale_append_to_missing_branch_after_main_append(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.stale_missing_branch", schema=pa.schema([("x", pa.int64())]))
+    table.append(pa.table({"x": [1]}))
+
+    stale = catalog.load_table("ns.stale_missing_branch")
+    catalog.load_table("ns.stale_missing_branch").append(pa.table({"x": [5]}))
+
+    stale.append(pa.table({"x": [4]}), branch="b")
+
+    refreshed = catalog.load_table("ns.stale_missing_branch")
+    assert sorted(refreshed.scan().use_ref("b").to_arrow()["x"].to_pylist()) == [1, 4, 5]
+
+
+def test_retry_multi_op_main_and_missing_branch_delete_succeeds(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    tx = _table_with_branch(catalog, "default.retry_multi_op_missing_branch").transaction()
+    tx.append(pa.table({"x": [9]}))
+    tx.delete("x == 0", branch="new")
+
+    # Non-conflicting concurrent append to main forces a retry.
+    catalog.load_table("default.retry_multi_op_missing_branch").append(pa.table({"x": [5]}))
+
+    tx.commit_transaction()
+
+    refreshed = catalog.load_table("default.retry_multi_op_missing_branch")
+    assert sorted(refreshed.scan().use_ref("new").to_arrow()["x"].to_pylist()) == [1, 5, 9]
