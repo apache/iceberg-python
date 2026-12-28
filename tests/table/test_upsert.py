@@ -21,6 +21,7 @@ from math import isnan
 from pathlib import PosixPath
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datafusion import SessionContext
 
@@ -1161,28 +1162,49 @@ _TIME_TYPES = (
 )
 
 
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
 @pytest.mark.parametrize("update", [False, True])
-def test_upsert_ns_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch, update: bool) -> None:
+def test_upsert_ns_keys(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType, update: bool
+) -> None:
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
-    for name, ns, us in _TIME_TYPES:
-        table = catalog.create_table(f"default.{name}", pa.schema([("k", us), ("v", pa.int64())]))
-        values = [1001, 2999] if name == "time" else [-1, 2999]
-        frame = pa.table({"k": pa.chunked_array([[values[0]], [values[1]]], type=ns), "v": [1, 2]})
-        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
-        assert_upsert_result(table.upsert(frame, join_cols=["k"], when_matched_update_all=update), 0, 0)
-        stored = table.scan().to_arrow()
-        assert sorted(stored["k"].cast(pa.int64()).to_pylist()) == [value // 1000 for value in values]
-        assert frame["k"].type == ns
-        assert_upsert_result(table.upsert(stored, join_cols=["k"]), 0, 0)
+    table = catalog.create_table(f"default.{name}", pa.schema([("k", us), ("v", pa.int64())]))
+    values = [1001, 2999] if name == "time" else [-1, 2999]
+    keys = pa.chunked_array([pa.array([value], ns) for value in values])
+    frame = pa.Table.from_arrays([keys, pa.array([1, 2])], names=["k", "v"])
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+    assert_upsert_result(table.upsert(frame, join_cols=["k"], when_matched_update_all=update), 0, 0)
+    stored = table.scan().to_arrow().sort_by("k")
+    assert stored["k"].cast(pa.int64()).to_pylist() == [value // 1000 for value in values]
+    assert frame["k"].type == ns
+    assert_upsert_result(table.upsert(stored, join_cols=["k"]), 0, 0)
 
 
-def test_upsert_duplicate_keys_after_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("encoded", [False, True])
+def test_upsert_duplicate_keys_after_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch, encoded: bool) -> None:
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
     table = catalog.create_table("default.duplicates", pa.schema([("id", pa.int64()), ("ts", pa.timestamp("us"))]))
-    frame = pa.table({"id": [1, 1], "ts": pa.array([-999, -1], pa.timestamp("ns"))})
+    timestamps = pa.array([-999, -1], pa.timestamp("ns"))
+    frame = pa.table({"id": [1, 1], "ts": timestamps.dictionary_encode() if encoded else timestamps})
     with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
         table.upsert(frame, join_cols=["id", "ts"])
     assert table.current_snapshot() is None
+
+
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
+def test_upsert_dictionary_ns_keys(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table(f"default.{name}", pa.schema([("k", us), ("label", pa.string())]))
+    values = [1001, 2999] if name == "time" else [-1, 2999]
+    keys = pa.array(values, ns)
+    frame = pa.table({"k": keys.dictionary_encode(), "label": pa.array(["a", "b"]).dictionary_encode()})
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+    stored = table.scan().to_arrow().sort_by("k")
+    assert stored["k"].cast(pa.int64()).to_pylist() == [value // 1000 for value in values]
+    assert pa.types.is_dictionary(stored["label"].type)
+    assert_upsert_result(table.upsert(frame.set_column(0, "k", keys), join_cols=["k"]), 0, 0)
 
 
 def test_upsert_ns_non_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1218,21 +1240,29 @@ def test_upsert_ns_non_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -
     assert stored["times"].combine_chunks().items.cast(pa.int64()).to_pylist() == [1]
 
 
-def test_upsert_without_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
+def test_upsert_without_downcast(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType
+) -> None:
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "false")
-    for name, ns, us in _TIME_TYPES:
-        table = catalog.create_table(f"default.{name}", pa.schema([("k", us)]))
-        with pytest.raises(UnsupportedPyArrowTypeException, match="unsupported type"):
-            table.upsert(pa.table({"k": pa.array([1000], ns)}), join_cols=["k"])
-        assert table.current_snapshot() is None
-        frame = pa.table({"k": pa.array([1, 2], us)})
-        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
-        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 0)
+    table = catalog.create_table(f"default.{name}", pa.schema([("k", us)]))
+    with pytest.raises(UnsupportedPyArrowTypeException, match="unsupported type"):
+        table.upsert(pa.table({"k": pa.array([1000], ns)}), join_cols=["k"])
+    assert table.current_snapshot() is None
+    frame = pa.table({"k": pa.array([1, 2], us)})
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 0)
 
 
-def test_upsert_preserves_v3_nanoseconds(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_upsert_preserves_v3_nanoseconds(catalog: Catalog, monkeypatch: pytest.MonkeyPatch, tmp_path: PosixPath) -> None:
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "false")
     frame = pa.table({"id": [1, 2], "ts": pa.array([1001, 1002], pa.timestamp("ns"))})
     table = catalog.create_table("default.v3", frame.schema, properties={"format-version": "3"})
-    assert_upsert_result(table.upsert(frame, join_cols=["ts"], when_not_matched_insert_all=False), 0, 0)
+    # The v3 snapshot fails validation after the Parquet file has been written.
+    with pytest.raises(ValueError, match="Cannot add snapshot without added rows"):
+        table.upsert(frame, join_cols=["ts"])
     assert table.current_snapshot() is None
+    (path,) = tmp_path.rglob("*.parquet")
+    stored = pq.read_table(path).sort_by("id")
+    assert stored["ts"].type == pa.timestamp("ns")
+    assert stored["ts"].cast(pa.int64()).to_pylist() == [1001, 1002]

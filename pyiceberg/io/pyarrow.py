@@ -2366,7 +2366,11 @@ def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampTy
 
 
 class _DowncastNsTypes(_ConvertPrimitiveTypes):
-    widen_dictionary_indices = False
+    def _keep_dictionary(self, original: pa.DataType, result: pa.DataType) -> pa.DataType:
+        # Arrow groups by dictionary index even when downcasting makes two values equal.
+        if isinstance(original, pa.DictionaryType) and original.value_type == result:
+            return original
+        return result
 
     def primitive(self, primitive: pa.DataType) -> pa.DataType:
         if isinstance(primitive, pa.TimestampType) and primitive.unit == "ns":
@@ -2390,9 +2394,6 @@ def _downcast_ns_array(values: pa.Array, target: pa.DataType) -> pa.Array:
         return pa.Array.from_buffers(
             target, len(values), values.buffers()[: target.num_buffers], values.null_count, values.offset, [child]
         )
-    if isinstance(values, pa.DictionaryArray) and isinstance(target, pa.DictionaryType):
-        dictionary = _downcast_ns_array(values.dictionary, target.value_type)
-        return pa.DictionaryArray.from_arrays(values.indices, dictionary, ordered=target.ordered)
     return values.cast(target, safe=False)
 
 
