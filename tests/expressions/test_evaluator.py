@@ -21,6 +21,7 @@ from datetime import date, datetime
 from threading import Event
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import pyarrow as pa
 import pytest
@@ -57,6 +58,7 @@ from pyiceberg.expressions.visitors import (
     _InclusiveMetricsEvaluator,
     _StrictMetricsEvaluator,
 )
+from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import Record
@@ -1337,6 +1339,31 @@ def test_scan_and_delete_after_binary_to_string_change_with_cut_bounds(catalog: 
 
     tbl.delete(EqualTo("city", "Paris"))
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [2, 3]
+
+
+def test_scan_and_delete_with_string_lower_bound_cut_by_another_writer(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.cut_lower_bound", Schema(NestedField(1, "id", LongType()), NestedField(2, "note", StringType()))
+    )
+    # Older versions of DuckDB's Iceberg extension cut string lower bounds at 16 bytes, also inside a character
+    # (duckdb/duckdb-iceberg#1334): here after 15 ASCII bytes, inside the 3-byte bullet
+    note = "AAAAAAAAAAAAAAA\u2022 bullet"
+    with tbl.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        df = pa.table({"id": pa.array([1], pa.int64()), "note": pa.array([note])})
+        for data_file in _dataframe_to_data_files(table_metadata=tx.table_metadata, io=tbl.io, write_uuid=uuid4(), df=df):
+            data_file.lower_bounds[2] = note.encode()[:16]
+            append.append_data_file(data_file)
+
+    for row_filter, expected in [(EqualTo("note", note), [1]), (StartsWith("note", "AAAA"), [1]), (EqualTo("note", "A"), [])]:
+        assert tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+        assert tbl.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    # the lower bound, trimmed to whole characters, still prunes the file
+    assert list(tbl.scan(row_filter=EqualTo("note", "A")).plan_files()) == []
+
+    tbl.delete(EqualTo("note", note))
+    assert tbl.scan().to_arrow().num_rows == 0
 
 
 def test_string_not_starts_with(
