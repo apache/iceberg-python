@@ -987,12 +987,16 @@ class _MissingColumnResolver(_ColumnNameTranslator):
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
     integer to long, float to double, and decimal precision promotions, or when its literal must not be converted to the
-    file's type, which is the case after a change between string and binary. Every other predicate is bound to the file's type.
+    file's type, which is the case after a change between string and binary. An In or NotIn also stays bound when the file has
+    the table's type. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
         field = predicate.term.ref().field
         file_type = self.file_schema.find_type(field.field_id)
+        if isinstance(predicate, BoundSetPredicate) and file_type == field.field_type:
+            # Binding again gives the same literals, but converts and hashes all of them for each file
+            return predicate
         if _widens_literal(file_type, field.field_type) or _is_string_binary_change(file_type, field.field_type):
             return predicate
         return bind(self.file_schema, self._as_unbound(predicate, file_column_name), case_sensitive=self.case_sensitive)
@@ -1031,7 +1035,8 @@ def resolve_missing_columns(
     """Replace predicates on columns missing from the file with constants.
 
     A predicate on a column whose file type would narrow a promoted literal, or that changed between string and
-    binary, stays bound to the schema it was bound to. Every other predicate is bound to the file's type.
+    binary, stays bound to the schema it was bound to, and so does an In or NotIn on a column of the same type. Every
+    other predicate is bound to the file's type.
     """
     return visit(expr, _MissingColumnResolver(file_schema, case_sensitive, projected_field_values))
 
