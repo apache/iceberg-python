@@ -23,24 +23,16 @@ from pyiceberg.avro.codecs.codec import Codec
 
 STRUCT_CRC32 = struct.Struct(">I")  # big-endian unsigned int
 
+
+def _check_crc32(bytes_: bytes, checksum: bytes) -> None:
+    if binascii.crc32(bytes_) & 0xFFFFFFFF != STRUCT_CRC32.unpack(checksum)[0]:
+        raise ValueError("Checksum failure")
+
+
 try:
     import snappy
 
     class SnappyCodec(Codec):
-        @staticmethod
-        def _check_crc32(bytes_: bytes, checksum: bytes) -> None:
-            """Incrementally compute CRC-32 from bytes and compare to a checksum.
-
-            Args:
-              bytes_ (bytes): The bytes to check against `checksum`
-              checksum (bytes): Byte representation of a checksum
-
-            Raises:
-              ValueError: If the computed CRC-32 does not match the checksum
-            """
-            if binascii.crc32(bytes_) & 0xFFFFFFFF != STRUCT_CRC32.unpack(checksum)[0]:
-                raise ValueError("Checksum failure")
-
         @staticmethod
         def compress(data: bytes) -> tuple[bytes, int]:
             compressed_data = snappy.compress(data)
@@ -54,7 +46,7 @@ try:
             checksum = data[-4:]  # store checksum before truncating data
             data = data[0:-4]  # remove checksum from the data
             uncompressed = snappy.decompress(data)
-            SnappyCodec._check_crc32(uncompressed, checksum)
+            _check_crc32(uncompressed, checksum)
             return uncompressed
 
 except ImportError:

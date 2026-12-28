@@ -57,20 +57,25 @@ from pyiceberg.io.pyarrow import (
     schema_to_pyarrow,
 )
 from pyiceberg.manifest import DataFile, FileFormat
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, pre_order_visit
 from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataUtil,
 )
+from pyiceberg.table.sorting import SortField, SortOrder
+from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
     BinaryType,
     BooleanType,
     FloatType,
     IntegerType,
+    LongType,
     NestedField,
     StringType,
+    TimestampType,
 )
 from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, time_to_micros
 
@@ -171,11 +176,11 @@ def construct_test_table(
     )
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(
-            f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics
-        ) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=write_statistics) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -268,15 +273,18 @@ def test_null_and_nan_counts() -> None:
 
 
 @pytest.mark.parametrize("unknown_row_group", [0, 1])
-def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None:
+@pytest.mark.parametrize("null_count_is_missing", [False, True])
+def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int, null_count_is_missing: bool) -> None:
     schema = Schema(NestedField(1, "value", StringType()))
     arrow_schema = schema_to_pyarrow(schema)
     table = pa.table({"value": ["present", None]}, schema=arrow_schema)
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as output:
-        with pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=1)
+    with (
+        pa.BufferOutputStream() as output,
+        pq.ParquetWriter(output, table.schema, metadata_collector=metadata_collector) as writer,
+    ):
+        writer.write_table(table, row_group_size=1)
 
     metadata = metadata_collector[0]
     assert metadata.num_row_groups == 2
@@ -296,8 +304,8 @@ def test_unknown_row_group_null_count_is_omitted(unknown_row_group: int) -> None
             num_values=column.num_values,
             is_stats_set=column.is_stats_set,
             statistics=SimpleNamespace(
-                has_null_count=index != unknown_row_group,
-                null_count=column.statistics.null_count,
+                has_null_count=index != unknown_row_group or null_count_is_missing,
+                null_count=(None if index == unknown_row_group and null_count_is_missing else column.statistics.null_count),
             ),
         )
         row_groups.append(SimpleNamespace(column=lambda _index, column=column_metadata: column))
@@ -366,6 +374,209 @@ def test_metrics_mode_parsing() -> None:
     with pytest.raises(ValueError) as exc_info:
         match_metrics_mode("trUncatE(0)")
     assert "Truncation length must be larger than 0" in str(exc_info.value)
+
+
+@pytest.fixture(scope="module")
+def schema_with_sort_and_partition() -> tuple[Schema, SortOrder, PartitionSpec]:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+        NestedField(3, "name", StringType(), False),
+        NestedField(4, "ts", TimestampType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=3))
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "category"),
+        PartitionField(4, 1001, DayTransform(), "ts_day"),
+        PartitionField(1, 1002, BucketTransform(16), "id_bucket"),
+        spec_id=0,
+        schema=schema,
+    )
+    return schema, sort_order, partition_spec
+
+
+def test_statistics_plan_promotes_sort_column(schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec]) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    for default_mode in ["none", "counts"]:
+        plan = compute_statistics_plan(
+            schema, {"write.metadata.metrics.default": default_mode}, sort_order=sort_order, partition_spec=partition_spec
+        )
+        assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 16)
+
+    # A configured mode that already includes bounds is kept as is
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "truncate(32)"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.TRUNCATE, 32)
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "full"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    assert plan[3].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_statistics_plan_sort_promotion_yields_to_column_mode(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    for column_mode in ["none", "counts", "truncate(4)"]:
+        plan = compute_statistics_plan(
+            schema,
+            {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.name": column_mode},
+            sort_order=sort_order,
+            partition_spec=partition_spec,
+        )
+        assert plan[3].mode == match_metrics_mode(column_mode)
+
+
+def test_statistics_plan_promotes_partition_columns(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    # Identity and day transforms preserve order, so their source columns are forced to full
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[4].mode == MetricsMode(MetricModeTypes.FULL)
+    # Bucket does not preserve order, so its source column is not promoted
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_partition_promotion_overrides_column_mode(
+    schema_with_sort_and_partition: tuple[Schema, SortOrder, PartitionSpec],
+) -> None:
+    schema, sort_order, partition_spec = schema_with_sort_and_partition
+
+    plan = compute_statistics_plan(
+        schema,
+        {"write.metadata.metrics.default": "none", "write.metadata.metrics.column.category": "none"},
+        sort_order=sort_order,
+        partition_spec=partition_spec,
+    )
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+
+
+def test_statistics_plan_sort_and_partition_column_is_full() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=2))
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, IdentityTransform(), "category"),
+        spec_id=0,
+        schema=schema,
+    )
+
+    plan = compute_statistics_plan(
+        schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order, partition_spec=partition_spec
+    )
+    # The column is both a sort column and the source of an order-preserving partition field;
+    # the partition promotion is applied last and forces full metrics
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_promotes_truncate_partition_column() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "category", StringType(), False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(2, 1000, TruncateTransform(10), "category_trunc"),
+        spec_id=0,
+        schema=schema,
+    )
+
+    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"}, partition_spec=partition_spec)
+    assert plan[2].mode == MetricsMode(MetricModeTypes.FULL)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_statistics_plan_bucket_sort_field_not_promoted() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), False),
+        NestedField(2, "name", StringType(), False),
+    )
+    sort_order = SortOrder(SortField(source_id=1, transform=BucketTransform(16)))
+
+    plan = compute_statistics_plan(schema, {"write.metadata.metrics.default": "none"}, sort_order=sort_order)
+    assert plan[1].mode == MetricsMode(MetricModeTypes.NONE)
+
+
+def test_promoted_columns_collect_bounds() -> None:
+    table_metadata = TableMetadataUtil.parse_obj(
+        {
+            "format-version": 2,
+            "location": "s3://bucket/test/location",
+            "last-column-id": 3,
+            "current-schema-id": 0,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "schema-id": 0,
+                    "fields": [
+                        {"id": 1, "name": "id", "required": False, "type": "long"},
+                        {"id": 2, "name": "category", "required": False, "type": "string"},
+                        {"id": 3, "name": "name", "required": False, "type": "string"},
+                    ],
+                },
+            ],
+            "default-spec-id": 0,
+            "partition-specs": [
+                {
+                    "spec-id": 0,
+                    "fields": [
+                        {"source-id": 2, "field-id": 1000, "name": "category", "transform": "identity"},
+                        {"source-id": 1, "field-id": 1001, "name": "id_bucket", "transform": "bucket[16]"},
+                    ],
+                },
+            ],
+            "default-sort-order-id": 1,
+            "sort-orders": [
+                {
+                    "order-id": 1,
+                    "fields": [{"source-id": 3, "transform": "identity", "direction": "asc", "null-order": "nulls-last"}],
+                },
+            ],
+            "properties": {"write.metadata.metrics.default": "none"},
+        }
+    )
+    schema = table_metadata.schema()
+
+    table = pa.Table.from_pydict(
+        {
+            "id": [1, 2, 3],
+            "category": ["bbbbbbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccc"],
+            "name": ["zzzzzzzzzzzzzzzzzzzz", "aaaaaaaaaaaaaaaaaaaa", "mmmmmmmmmmmmmmmmmmmm"],
+        },
+        schema=schema_to_pyarrow(schema),
+    )
+    metadata_collector: list[Any] = []
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(
+            schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
+        ),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    # The identity partition column collects full bounds, the sort column truncated bounds,
+    # and the bucket partition column collects no bounds at all
+    assert datafile.lower_bounds[2].decode() == "aaaaaaaaaaaaaaaaaaaa"
+    assert datafile.upper_bounds[2].decode() == "cccccccccccccccccccc"
+    assert datafile.lower_bounds[3].decode() == "aaaaaaaaaaaaaaaa"
+    assert datafile.upper_bounds[3].decode() == "zzzzzzzzzzzzzzz{"
+    assert 1 not in datafile.lower_bounds
+    assert 1 not in datafile.upper_bounds
 
 
 def test_metrics_mode_none() -> None:
@@ -521,9 +732,8 @@ def test_metrics_max_inferred_column_defaults_keeps_columns_without_metrics() ->
     table = pa.table({f"c{i}": pa.array([i], pa.int32()) for i in range(3)})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(
         NestedField(1, "c0", IntegerType(), required=False),
@@ -582,9 +792,8 @@ def test_top_level_column_with_dot_collects_bounds() -> None:
     table = pa.table({"a.b": pa.array(["apple", "banana"])})
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, arrow_schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     schema = Schema(NestedField(1, "a.b", StringType(), required=False))
     stats_columns = compute_statistics_plan(schema, {})
@@ -687,9 +896,11 @@ def construct_test_table_primitive_types() -> tuple[pq.FileMetaData, TableMetada
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer:
-            writer.write_table(table)
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, store_decimal_as_integer=True) as writer,
+    ):
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -734,7 +945,7 @@ def test_metrics_primitive_types() -> None:
     assert datafile.lower_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(12345)
     assert datafile.lower_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(12345679123456)
     assert str(int.from_bytes(datafile.lower_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"1234567890123123456"
-    assert not any(key in datafile.lower_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.lower_bounds for key in [16, 17, 18])
 
     assert len(datafile.upper_bounds) == 15
     assert datafile.upper_bounds[1] == STRUCT_BOOL.pack(True)
@@ -752,7 +963,81 @@ def test_metrics_primitive_types() -> None:
     assert datafile.upper_bounds[13][::-1].ljust(4, b"\x00") == STRUCT_INT32.pack(67891)
     assert datafile.upper_bounds[14][::-1].ljust(8, b"\x00") == STRUCT_INT64.pack(67891234678912)
     assert str(int.from_bytes(datafile.upper_bounds[15], byteorder="big", signed=True)).encode("utf-8") == b"9876543210703654321"
-    assert not any(key in datafile.upper_bounds.keys() for key in [16, 17, 18])
+    assert not any(key in datafile.upper_bounds for key in [16, 17, 18])
+
+
+@pytest.mark.parametrize(
+    "type_name, values, expected",
+    [
+        # The limits of Python's date and datetime, 0001-01-01 and 9999-12-31
+        ("date", pa.array([date.min, date.max]), (date_to_days(date.min), date_to_days(date.max))),
+        (
+            "timestamp",
+            pa.array([datetime.min, datetime.max], pa.timestamp("us")),
+            (datetime_to_micros(datetime.min), datetime_to_micros(datetime.max)),
+        ),
+        # One day or microsecond past those limits
+        (
+            "date",
+            pa.array([date_to_days(date.min) - 1, 0, date_to_days(date.max) + 1], pa.int32()).cast(pa.date32()),
+            (date_to_days(date.min) - 1, date_to_days(date.max) + 1),
+        ),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        (
+            "timestamptz",
+            pa.array([datetime_to_micros(datetime.min) - 1, 0, datetime_to_micros(datetime.max) + 1], pa.int64()).cast(
+                pa.timestamp("us", tz="UTC")
+            ),
+            (datetime_to_micros(datetime.min) - 1, datetime_to_micros(datetime.max) + 1),
+        ),
+        # 0001-01-01T00:00:00+01:00 is in year 0 in UTC
+        (
+            "timestamptz",
+            pa.array(["2024-01-01T00:00:00+00:00", "0001-01-01T00:00:00+01:00"]).cast(pa.timestamp("us", tz="UTC")),
+            (datetime_to_micros(datetime.min) - 3_600_000_000, 1_704_067_200_000_000),
+        ),
+        # TIMESTAMP(MILLIS) files, which add_files accepts, get bounds in micros
+        ("timestamp", pa.array([-1, 7], pa.int64()).cast(pa.timestamp("ms")), (-1_000, 7_000)),
+        (
+            "timestamp",
+            pa.array([datetime_to_micros(datetime.min) // 1_000 - 1, 7], pa.int64()).cast(pa.timestamp("ms")),
+            (datetime_to_micros(datetime.min) - 1_000, 7_000),
+        ),
+        # TIME(MILLIS) gets the same scaling
+        ("time", pa.array([1_000, 2_000], pa.time32("ms")), (1_000_000, 2_000_000)),
+        # Nanoseconds, which datetime cannot hold either
+        ("timestamp_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns")), (1, 1_500)),
+        ("timestamptz_ns", pa.array([1, 1_500], pa.int64()).cast(pa.timestamp("ns", tz="UTC")), (1, 1_500)),
+    ],
+)
+def test_temporal_bounds_outside_python_range(type_name: str, values: pa.Array, expected: tuple[int, int]) -> None:
+    schema = Schema(NestedField(1, "value", type_name, required=False), NestedField(2, "no_stats", type_name, required=False))
+    table = pa.table({"value": values, "no_stats": values})
+    metadata_collector: list[Any] = []
+    with (
+        pa.BufferOutputStream() as f,
+        pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector, write_statistics=["value"]) as writer,
+    ):
+        # One row group per value, so the min and max come from different row groups
+        writer.write_table(table, row_group_size=1)
+
+    statistics = data_file_statistics_from_parquet_metadata(
+        parquet_metadata=metadata_collector[0],
+        stats_columns=compute_statistics_plan(schema, {}),
+        parquet_column_mapping=parquet_path_to_id_mapping(schema),
+    )
+    datafile = DataFile.from_args(**statistics.to_serialized_dict())
+
+    # Dates are stored as 4-byte ints and timestamps as 8-byte longs
+    pack = STRUCT_INT32.pack if type_name == "date" else STRUCT_INT64.pack
+    assert datafile.lower_bounds == {1: pack(expected[0])}
+    assert datafile.upper_bounds == {1: pack(expected[1])}
 
 
 def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMetadata]:
@@ -799,9 +1084,8 @@ def construct_test_table_invalid_upper_bound() -> tuple[pq.FileMetaData, TableMe
 
     metadata_collector: list[Any] = []
 
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     return metadata_collector[0], table_metadata
 
@@ -860,9 +1144,8 @@ def test_bounds_absent_when_a_row_group_with_values_has_no_min_max() -> None:
         schema=schema_to_pyarrow(table_metadata.schemas[0]),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table, row_group_size=2)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table, row_group_size=2)
     metadata = metadata_collector[0]
 
     # Parquet writes no min/max for a row group holding a value over 4 KB
@@ -985,9 +1268,8 @@ def test_truncated_binary_upper_bound_drops_trailing_max_bytes() -> None:
         schema=schema_to_pyarrow(schema),
     )
     metadata_collector: list[Any] = []
-    with pa.BufferOutputStream() as f:
-        with pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
-            writer.write_table(table)
+    with pa.BufferOutputStream() as f, pq.ParquetWriter(f, table.schema, metadata_collector=metadata_collector) as writer:
+        writer.write_table(table)
 
     properties = {TableProperties.DEFAULT_WRITE_METRICS_MODE: "truncate(2)"}
     statistics = data_file_statistics_from_parquet_metadata(

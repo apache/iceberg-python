@@ -90,9 +90,8 @@ def test_scan_encrypted_table_requires_master_key(
     data_files = [task.file.file_path for task in table.scan().plan_files()]
     assert data_files
     for data_file in data_files:
-        with table.io.new_input(data_file).open() as stream:
-            with pytest.raises(OSError, match="no decryption found"):
-                pq.read_table(stream)
+        with table.io.new_input(data_file).open() as stream, pytest.raises(OSError, match="no decryption found"):
+            pq.read_table(stream)
 
 
 @pytest.mark.integration
