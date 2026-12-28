@@ -2825,6 +2825,8 @@ class DataScan(TableScan):
     def count(self) -> int:
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
+        # Reject invalid selected fields, even though they are not read
+        self.projection()
         # every task is a FileScanTask
         tasks = self.plan_files()
 
@@ -2840,9 +2842,6 @@ class DataScan(TableScan):
                 res += task.file.record_count
             else:
                 from pyiceberg.io.pyarrow import ArrowScan
-
-                # Reject invalid selected fields, even though they are not read
-                self.projection()
 
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
