@@ -22,7 +22,7 @@ import pytest
 
 from pyiceberg.avro.codecs import zstandard_codec
 from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
-from pyiceberg.table.puffin import PuffinFile
+from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
 from pyiceberg.utils import _zstd
 
 
@@ -113,3 +113,17 @@ def test_zstd_without_backend_raises_on_use() -> None:
     finally:
         importlib.reload(_zstd)
         importlib.reload(zstandard_codec)
+
+
+def test_rejects_short_puffin_file() -> None:
+    for data in (MAGIC_BYTES, MAGIC_BYTES + b"\x00" * 7 + MAGIC_BYTES):
+        with pytest.raises(ValueError, match=f"Invalid Puffin file: expected at least 16 bytes, got {len(data)}"):
+            PuffinFile(data)
+
+
+def test_rejects_invalid_footer_payload_size() -> None:
+    base = _open_file("v1/empty-puffin-uncompressed.bin")
+    for bad_size in (-1, len(base) - 15):
+        corrupted = base[:-12] + bad_size.to_bytes(4, byteorder="little", signed=True) + base[-8:]
+        with pytest.raises(ValueError, match=f"Invalid Puffin footer payload size: {bad_size}"):
+            PuffinFile(corrupted)
