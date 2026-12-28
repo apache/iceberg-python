@@ -380,6 +380,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if self._is_deleted(field_from.field_id):
             raise ValueError(f"Cannot rename a column that will be deleted: {path_from}")
 
+        if (kind := self._list_element_or_map_value(field_from.field_id)) is not None and new_name != field_from.name:
+            raise ValueError(f"Cannot rename a {kind}: {path_from}")
+
         if updated := self._updates.get(field_from.field_id):
             self._updates[field_from.field_id] = NestedField(
                 field_id=updated.field_id,
@@ -423,6 +426,18 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
                 self._identifier_field_ids.add(self._schema.find_field(field_name, self._case_sensitive).field_id)
             except ValueError:
                 self._identifier_field_names.add(field_name)
+
+    def _list_element_or_map_value(self, field_id: int) -> str | None:
+        # A list element and a map value have no name, doc, or default in the spec, so changes to those cannot apply
+        parent_id = self._schema._lazy_id_to_parent.get(field_id)
+        if parent_id is None:
+            return None
+        parent_type = self._schema.find_field(parent_id).field_type
+        if isinstance(parent_type, ListType) and parent_type.element_id == field_id:
+            return "list element"
+        if isinstance(parent_type, MapType) and parent_type.value_id == field_id:
+            return "map value"
+        return None
 
     def _is_deleted(self, field_id: int) -> bool:
         # A field is also deleted when a column that contains it is deleted
@@ -515,6 +530,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {name}")
 
+        if default_value is not None and (kind := self._list_element_or_map_value(field.field_id)) is not None:
+            raise ValueError(f"Cannot set a default value for a {kind}: {name}")
+
         self._store_update(
             NestedField(
                 field_id=field.field_id,
@@ -555,6 +573,9 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
 
         if self._is_deleted(field.field_id):
             raise ValueError(f"Cannot update a column that will be deleted: {full_name}")
+
+        if doc is not None and (kind := self._list_element_or_map_value(field.field_id)) is not None:
+            raise ValueError(f"Cannot set doc for a {kind}: {full_name}")
 
         if field_type is not None:
             if not field.field_type.is_primitive:
@@ -930,6 +951,13 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
 
         element_required = list_type.element_required
         if update := self._updates.get(list_type.element_id):
+            if (
+                update.name != "element"
+                or update.doc is not None
+                or update.initial_default is not None
+                or update.write_default is not None
+            ):
+                raise ValueError(f"Cannot update name, doc, or default of a list element: {list_type}")
             element_required = update.required
 
         return ListType(element_id=list_type.element_id, element=element_type, element_required=element_required)
@@ -956,6 +984,13 @@ class _ApplyChanges(SchemaVisitor[IcebergType | None]):
 
         value_required = map_type.value_required
         if update := self._updates.get(map_type.value_id):
+            if (
+                update.name != "value"
+                or update.doc is not None
+                or update.initial_default is not None
+                or update.write_default is not None
+            ):
+                raise ValueError(f"Cannot update name, doc, or default of a map value: {map_type}")
             value_required = update.required
 
         return MapType(

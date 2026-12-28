@@ -192,9 +192,17 @@ class Schema(IcebergBaseModel):
         """
         return build_position_accessors(self)
 
+    @cached_property
+    def _lazy_struct(self) -> StructType:
+        """Return the schema as a struct.
+
+        This is calculated once when called for the first time. Subsequent calls to this method will use a cached struct.
+        """
+        return StructType(*self.fields)
+
     def as_struct(self) -> StructType:
         """Return the schema as a struct."""
-        return StructType(*self.fields)
+        return self._lazy_struct
 
     def as_arrow(self) -> pa.Schema:
         """Return the schema as an Arrow schema."""

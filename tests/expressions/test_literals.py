@@ -1002,6 +1002,24 @@ def test_invalid_string_conversions() -> None:
     )
 
 
+def test_hex_string_to_binary_and_fixed() -> None:
+    for value in ["00ff", "00FF"]:
+        assert literal(value).to(BinaryType()) == BinaryLiteral(b"\x00\xff")
+        assert literal(value).to(FixedType(2)) == FixedLiteral(b"\x00\xff")
+    assert literal("").to(BinaryType()) == BinaryLiteral(b"")
+
+
+def test_hex_string_to_fixed_with_wrong_length() -> None:
+    with pytest.raises(ValueError, match="lengths differ 2 <> 3"):
+        literal("00ff").to(FixedType(3))
+
+
+def test_non_hex_string_to_binary() -> None:
+    for value in ["abc", "zz", "00 ff"]:
+        with pytest.raises(TypeError, match="not a hex string"):
+            literal(value).to(BinaryType())
+
+
 def test_invalid_uuid_conversions() -> None:
     assert_invalid_conversions(
         literal(uuid.uuid4()),

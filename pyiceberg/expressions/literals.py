@@ -21,6 +21,7 @@
 # pylint: disable=W0613
 from __future__ import annotations
 
+import base64
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
@@ -738,6 +739,14 @@ class DecimalLiteral(Literal[Decimal]):
         return DoubleLiteral(float(self.value))
 
 
+def _decode_hex_string(value: str, type_var: IcebergType) -> bytes:
+    """Decode the hex string that JSON single-value serialization uses for binary and fixed values."""
+    try:
+        return base64.b16decode(value, casefold=True)
+    except ValueError as e:
+        raise TypeError(f"Cannot convert StringLiteral into {type_var}, not a hex string: {value}") from e
+
+
 class StringLiteral(Literal[str]):
     def __init__(self, value: str) -> None:
         super().__init__(value, str)
@@ -813,6 +822,17 @@ class StringLiteral(Literal[str]):
     @to.register(UUIDType)
     def _(self, _: UUIDType) -> Literal[UUID]:
         return UUIDLiteral(UUID(self.value))
+
+    @to.register(FixedType)
+    def _(self, type_var: FixedType) -> Literal[bytes]:
+        value = _decode_hex_string(self.value, type_var)
+        if len(value) == len(type_var):
+            return FixedLiteral(value)
+        raise ValueError(f"Could not convert {self.value} into a {type_var}, lengths differ {len(value)} <> {len(type_var)}")
+
+    @to.register(BinaryType)
+    def _(self, type_var: BinaryType) -> Literal[bytes]:
+        return BinaryLiteral(_decode_hex_string(self.value, type_var))
 
     @to.register(DecimalType)
     def _(self, type_var: DecimalType) -> Literal[Decimal]:

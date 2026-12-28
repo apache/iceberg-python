@@ -135,32 +135,11 @@ jobs:
         path: .coverage*
         include-hidden-files: true
 
-  integration-coverage-report:
-    runs-on: ubuntu-24.04
-    needs: [integration-test, integration-test-s3, integration-test-adls, integration-test-gcs]
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        persist-credentials: false
-    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-      with:
-        python-version: '3.12'
-    - name: Install UV
-      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      with:
-        enable-cache: true
-    - name: Download all coverage artifacts
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        pattern: coverage-*
-        merge-multiple: true
-    - name: Generate coverage report (75%) # Coverage threshold should only increase over time — never decrease it!
-      run: COVERAGE_FAIL_UNDER=75 make coverage-report
-
+  # Reports coverage here to avoid queueing for a separate job
   python-integration-required:
     if: ${{ always() }}
-    needs: [integration-test, integration-test-s3, integration-test-adls, integration-test-gcs, integration-coverage-report]
-    runs-on: ubuntu-slim
+    needs: [integration-test, integration-test-s3, integration-test-adls, integration-test-gcs]
+    runs-on: ubuntu-24.04
     steps:
     - name: Verify Python integration jobs succeeded
       shell: python
@@ -189,3 +168,20 @@ jobs:
             run_url = os.environ["RUN_URL"]
             print(f"::error::Required jobs did not succeed: {failed_jobs}. See {run_url}")
             sys.exit(1)
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+    - name: Install UV
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+    - name: Download all coverage artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: coverage-*
+        merge-multiple: true
+    - name: Generate coverage report (75%) # Coverage threshold should only increase over time — never decrease it!
+      run: COVERAGE_FAIL_UNDER=75 make coverage-report

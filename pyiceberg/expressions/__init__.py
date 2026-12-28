@@ -28,10 +28,10 @@ from typing import Literal as TypingLiteral
 from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 from pydantic_core.core_schema import ValidatorFunctionWrapHandler
 
-from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, literal
+from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, StringLiteral, literal
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, LiteralValue, StructProtocol
-from pyiceberg.types import DoubleType, FloatType, NestedField
+from pyiceberg.types import BinaryType, DoubleType, FixedType, FloatType, NestedField
 from pyiceberg.utils.singleton import Singleton
 
 
@@ -920,7 +920,15 @@ class LiteralPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BooleanExpression:
         bound_term = self.term.bind(schema, case_sensitive)
-        lit = self.literal.to(bound_term.ref().field.field_type)
+        field_type = bound_term.ref().field.field_type
+        # A string is a prefix of text, not hex-encoded bytes, so don't decode it for starts-with
+        if (
+            isinstance(self, (StartsWith, NotStartsWith))
+            and isinstance(self.literal, StringLiteral)
+            and isinstance(field_type, (BinaryType, FixedType))
+        ):
+            raise TypeError(f"Cannot convert StringLiteral into {field_type} for {type(self).__name__}")
+        lit = self.literal.to(field_type)
 
         if isinstance(lit, AboveMax):
             if isinstance(self, (LessThan, LessThanOrEqual, NotEqualTo)):
