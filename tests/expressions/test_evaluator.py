@@ -71,7 +71,9 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
 )
 
 INT_MIN_VALUE = 30
@@ -120,10 +122,11 @@ def _single_value_metrics_file(
     value: int,
     *,
     record_count: int = 100,
+    field_type: PrimitiveType = LongType(),
     lower_bounds: Mapping[int, bytes] | None = None,
     upper_bounds: Mapping[int, bytes] | None = None,
 ) -> DataFile:
-    value_bytes = _to_byte_buffer(LongType(), value)
+    value_bytes = _to_byte_buffer(field_type, value)
     return DataFile.from_args(
         file_path=f"file-{value}.parquet",
         file_format=FileFormat.PARQUET,
@@ -945,6 +948,24 @@ def test_inclusive_metrics_evaluator_equals(schema_data_file_nan: Schema, data_f
 
     should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, EqualTo("all_nan", 30)).eval(data_file_nan)
     assert not should_read, "Should not match: 30 is greater than upper bound"
+
+
+@pytest.mark.parametrize(
+    ("field_type", "timestamp"),
+    [
+        pytest.param(TimestampNanoType(), "2025-01-01T00:00:00.000000001", id="timestamp_ns"),
+        pytest.param(TimestamptzNanoType(), "2025-01-01T00:00:00.000000001+00:00", id="timestamptz_ns"),
+    ],
+)
+def test_inclusive_metrics_evaluator_prunes_nanosecond_timestamp_files(field_type: PrimitiveType, timestamp: str) -> None:
+    schema = Schema(NestedField(1, "ts", field_type, required=False))
+    evaluator = _InclusiveMetricsEvaluator(schema, EqualTo("ts", timestamp))
+
+    # The three file bounds share a microsecond but differ at nanosecond precision.
+    target = 1_735_689_600_000_000_001
+    assert not evaluator.eval(_single_value_metrics_file(target - 1, field_type=field_type))
+    assert evaluator.eval(_single_value_metrics_file(target, field_type=field_type))
+    assert not evaluator.eval(_single_value_metrics_file(target + 1, field_type=field_type))
 
 
 def test_inclusive_metrics_evaluator_not_equals(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
