@@ -4032,6 +4032,18 @@ def test_bin_pack_arrow_table_target_size_smaller_than_row(arrow_table_with_null
     assert sum(batch.num_rows for bin_ in bin_packed for batch in bin_) == arrow_table_with_null.num_rows
 
 
+def test_bin_pack_arrow_table_empty_and_zero_byte() -> None:
+    empty_table = pa.table({"a": pa.array([], type=pa.int64())})
+    assert list(bin_pack_arrow_table(empty_table, target_file_size=1024)) == []
+
+    zero_byte_table = pa.table({"a": pa.array([None, None], type=pa.null())})
+    assert zero_byte_table.num_rows == 2
+    assert zero_byte_table.nbytes == 0
+    bin_packed = list(bin_pack_arrow_table(zero_byte_table, target_file_size=1024))
+    assert len(bin_packed) == 1
+    assert sum(batch.num_rows for batch in bin_packed[0]) == 2
+
+
 def test_bin_pack_record_batches_single_bin(arrow_table_with_null: pa.Table) -> None:
     batches = arrow_table_with_null.to_batches()
     bins = list(bin_pack_record_batches(iter(batches), target_file_size=arrow_table_with_null.nbytes * 10))
