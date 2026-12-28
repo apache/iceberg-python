@@ -90,6 +90,8 @@ from pyiceberg.utils.datetime import (
 )
 from pyiceberg.utils.decimal import decimal_to_bytes, unscaled_to_decimal
 
+HIVE_NULL = "__HIVE_DEFAULT_PARTITION__"
+
 _BOOL_STRUCT = Struct("<?")
 _INT_STRUCT = Struct("<i")
 _LONG_STRUCT = Struct("<q")
@@ -109,7 +111,7 @@ def handle_none(func: Callable) -> Callable:  # type: ignore
     """
 
     def wrapper(primitive_type: PrimitiveType, value_str: str | None) -> Any:
-        if value_str is None or value_str == "__HIVE_DEFAULT_PARTITION__":
+        if value_str is None or value_str == HIVE_NULL:
             return None
         return func(primitive_type, value_str)
 

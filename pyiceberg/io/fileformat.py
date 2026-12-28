@@ -53,6 +53,7 @@ class DataFileStatistics:
 
     def _partition_value(self, partition_field: PartitionField, schema: Schema, file_field_ids: set[int] | None) -> Any:
         if isinstance(partition_field.transform, VoidTransform):
+            # V1 tables keep a removed partition field as a void field, which is always null
             return None
 
         source_id = partition_field.source_id

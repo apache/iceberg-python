@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -2891,7 +2892,8 @@ def deletes_file(tmp_path: str, request: pytest.FixtureRequest) -> str:
         example_task = request.getfixturevalue("example_task")
         import pyarrow.parquet as pq
 
-        write_func = pq.write_table
+        # one row per row group, so the file path column is read in several chunks
+        write_func = partial(pq.write_table, row_group_size=1)
         file_ext = "parquet"
     else:  # orc
         example_task = request.getfixturevalue("example_task_orc")
@@ -2924,6 +2926,24 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
+
+
+def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
+    positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
+    table = pa.table(
+        {
+            "file_path": [path for path, positions in positions_per_file.items() for _ in positions],
+            "pos": [position for positions in positions_per_file.values() for position in positions],
+        }
+    )
+    pq.write_table(table, tmp_path / "deletes.parquet", row_group_size=3)
+    orc.write_table(table, tmp_path / "deletes.orc")
+
+    for file_format in [FileFormat.PARQUET, FileFormat.ORC]:
+        delete_file_path = str(tmp_path / f"deletes.{file_format.value.lower()}")
+        deletes = _read_deletes(PyArrowFileIO(), DataFile.from_args(file_path=delete_file_path, file_format=file_format))
+
+        assert deletes == {path: pa.chunked_array([positions]) for path, positions in positions_per_file.items()}
 
 
 def _deletion_vector_bitmap_payload(values: list[int] | None = None) -> bytes:
@@ -8526,6 +8546,38 @@ def test_orc_stripe_based_batching(tmp_path: Path) -> None:
         # Verify total rows
         total_rows = sum(batch.num_rows for batch in batches)
         assert total_rows == 10000, f"Expected 10000 total rows, got {total_rows}"
+
+
+@pytest.mark.parametrize(
+    ("format_version", "partition_path"),
+    [("1", "kind=a"), ("1", "region=null/kind=a"), ("1", "kind=a/region=null"), ("2", "kind=a")],
+)
+def test_add_files_infers_partition_from_path_after_removing_partition_field(
+    catalog: InMemoryCatalog, tmp_path: Path, format_version: str, partition_path: str
+) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("region", pa.string()), ("kind", pa.string())])
+    table = catalog.create_table(
+        "default.add_files_void_field", schema, properties={TableProperties.FORMAT_VERSION: format_version}
+    )
+    names = ["region", "kind"] if partition_path.startswith("region") else ["kind", "region"]
+    with table.update_spec() as update:
+        for name in names:
+            update.add_field(name, IdentityTransform())
+    # A V1 table keeps the removed field in the spec with a void transform
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update_schema:
+        update_schema.delete_column("region")
+
+    file_path = tmp_path / partition_path / "data.parquet"
+    file_path.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
+    table.add_files([file_path.as_posix()])
+
+    assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
+    assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
+    assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:

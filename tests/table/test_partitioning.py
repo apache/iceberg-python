@@ -250,6 +250,56 @@ def test_partition_from_path_empty_string() -> None:
     assert spec._partition_from_path("s3://bucket/table/data/foo=hello/baz=/00000-0.parquet", schema) == Record("hello", None)
 
 
+def test_partition_from_path_with_void_field() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="bar", field_type=StringType(), required=False),
+        NestedField(field_id=3, name="baz", field_type=IntegerType(), required=False),
+    )
+    for void_source_id in (2, 99):  # 99 is not in the schema, like a dropped column
+        for void_position in range(3):
+            fields = [
+                PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+                PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="baz"),
+            ]
+            void_field = PartitionField(source_id=void_source_id, field_id=1002, transform=VoidTransform(), name="bar")
+            fields.insert(void_position, void_field)
+            expected: list[str | int | None] = ["hello", 123]
+            expected.insert(void_position, None)
+
+            spec = PartitionSpec(*fields)
+
+            # Without the void field, and as written by partition_to_path
+            paths = ["foo=hello/baz=123", spec.partition_to_path(Record(*expected), schema)]
+            assert paths[1].count("bar=null") == 1
+            for path in paths:
+                assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record(*expected)
+
+
+def test_partition_from_path_multiple_void_fields() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="foo", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="bar", field_type=StringType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"),
+        PartitionField(source_id=2, field_id=1001, transform=VoidTransform(), name="bar"),
+        PartitionField(source_id=3, field_id=1002, transform=VoidTransform(), name="baz"),
+    )
+    expected = Record("hello", None, None)
+    for path in ["foo=hello", "foo=hello/bar=null", "foo=hello/baz=null", "foo=hello/bar=null/baz=null"]:
+        assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == expected
+
+    for path in ["other=1", "foo=hello/other=1", "foo=hello/baz=null/bar=null", "bar=null/baz=null", "foo/bar=null"]:
+        assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_only_void_fields() -> None:
+    schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=VoidTransform(), name="foo"))
+    assert spec._partition_from_path("s3://bucket/table/data/foo=hello/00000-0.parquet", schema) is None
+
+
 def test_partition_from_path_unpartitioned() -> None:
     schema = Schema(NestedField(field_id=1, name="foo", field_type=StringType(), required=False))
     assert UNPARTITIONED_PARTITION_SPEC._partition_from_path("s3://bucket/table/data/00000-0.parquet", schema) is None
@@ -280,8 +330,30 @@ def test_partition_from_path_unparsable_value() -> None:
     schema = Schema(NestedField(field_id=1, name="dt", field_type=DateType(), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"), spec_id=0)
 
-    # calendar string for a date column is not supported yet
-    assert spec._partition_from_path("s3://bucket/table/data/dt=2024-03-07/00000-0.parquet", schema) is None
+    for value in ("not-a-date", "2024-02-30", "19789"):
+        assert spec._partition_from_path(f"s3://bucket/table/data/dt={value}/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_date_and_time_types() -> None:
+    cases: list[tuple[PrimitiveType, str, int]] = [
+        (DateType(), "2024-03-07", 19789),
+        (DateType(), "1969-12-31", -1),
+        (TimeType(), "12:30:01.000001", 45_001_000_001),
+        (TimestampType(), "2024-03-07T12:30:01.000001", 1_709_814_601_000_001),
+        (TimestamptzType(), "2024-03-07T12:30:01.000001+00:00", 1_709_814_601_000_001),
+        (TimestampNanoType(), "2024-03-07T12:30:01.000000001", 1_709_814_601_000_000_001),
+        (TimestamptzNanoType(), "2024-03-07T12:30:01.000000001+00:00", 1_709_814_601_000_000_001),
+    ]
+    for field_type, path_value, expected in cases:
+        schema = Schema(NestedField(field_id=1, name="ts", field_type=field_type, required=False))
+        spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="ts"))
+
+        assert spec._partition_from_path(f"s3://bucket/table/data/ts={path_value}/00000-0.parquet", schema) == Record(expected)
+        # The path that PyIceberg writes reads back as the same value
+        path = spec.partition_to_path(Record(expected), schema)
+        assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record(expected)
+        for null_value in ("", "__HIVE_DEFAULT_PARTITION__"):
+            assert spec._partition_from_path(f"s3://bucket/table/data/ts={null_value}/00000-0.parquet", schema) == Record(None)
 
 
 def test_partition_from_path_bucket_transform_unsupported() -> None:
