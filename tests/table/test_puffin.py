@@ -116,14 +116,28 @@ def test_zstd_without_backend_raises_on_use() -> None:
 
 
 def test_rejects_short_puffin_file() -> None:
-    for data in (MAGIC_BYTES, MAGIC_BYTES + b"\x00" * 7 + MAGIC_BYTES):
-        with pytest.raises(ValueError, match=f"Invalid Puffin file: expected at least 16 bytes, got {len(data)}"):
+    for data in (
+        MAGIC_BYTES,
+        MAGIC_BYTES + b"\x00" * 7 + MAGIC_BYTES,
+        MAGIC_BYTES + b"\x00" * 8 + MAGIC_BYTES,
+        MAGIC_BYTES + b"\x00" * 11 + MAGIC_BYTES,
+    ):
+        with pytest.raises(ValueError, match=f"Invalid Puffin file: expected at least 20 bytes, got {len(data)}"):
             PuffinFile(data)
 
 
 def test_rejects_invalid_footer_payload_size() -> None:
     base = _open_file("v1/empty-puffin-uncompressed.bin")
-    for bad_size in (-1, len(base) - 15):
+    for bad_size in (-1, len(base) - 19):
         corrupted = base[:-12] + bad_size.to_bytes(4, byteorder="little", signed=True) + base[-8:]
         with pytest.raises(ValueError, match=f"Invalid Puffin footer payload size: {bad_size}"):
             PuffinFile(corrupted)
+
+
+def test_rejects_missing_footer_start_magic() -> None:
+    base = _open_file("v1/empty-puffin-uncompressed.bin")
+    footer_payload_size = int.from_bytes(base[-12:-8], byteorder="little", signed=True)
+    footer_start = len(base) - footer_payload_size - 16
+    corrupted = base[:footer_start] + b"BAD!" + base[footer_start + 4 :]
+    with pytest.raises(ValueError, match="Invalid Puffin file: missing footer start magic"):
+        PuffinFile(corrupted)

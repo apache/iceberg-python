@@ -55,8 +55,8 @@ class PuffinFile:
             if magic_bytes != MAGIC_BYTES:
                 raise ValueError(f"Incorrect magic bytes, expected {MAGIC_BYTES!r}, got {magic_bytes!r}")
 
-        if len(puffin) < 16:
-            raise ValueError(f"Invalid Puffin file: expected at least 16 bytes, got {len(puffin)}")
+        if len(puffin) < 20:
+            raise ValueError(f"Invalid Puffin file: expected at least 20 bytes, got {len(puffin)}")
 
         # One flag is set, the rest should be zero
         # byte 0 (first)
@@ -68,8 +68,11 @@ class PuffinFile:
 
         # 4 byte integer is always signed, in a two's complement representation, stored little-endian.
         footer_payload_size_int = int.from_bytes(puffin[-12:-8], byteorder="little", signed=True)
-        if footer_payload_size_int < 0 or footer_payload_size_int > len(puffin) - 16:
+        footer_start = len(puffin) - footer_payload_size_int - 16
+        if footer_payload_size_int < 0 or footer_start < 4:
             raise ValueError(f"Invalid Puffin footer payload size: {footer_payload_size_int} for file size {len(puffin)}")
+        if puffin[footer_start : footer_start + 4] != MAGIC_BYTES:
+            raise ValueError("Invalid Puffin file: missing footer start magic")
 
         self.footer = Footer.model_validate_json(puffin[-(footer_payload_size_int + 12) : -12])
         self._file_bytes = puffin

@@ -56,7 +56,7 @@ THETA = "apache-datasketches-theta-v1"
 
 
 def _build_puffin_file(blobs: list[tuple[bytes, list[int], str]]) -> bytes:
-    # Puffin layout: magic(4) + blobs + footer_json + footer_size(4) + flags(4) + magic(4)
+    # Puffin layout: magic(4) + blobs + magic(4) + footer_json + footer_size(4) + flags(4) + magic(4)
     # Blob offsets are file-absolute; first blob starts immediately after the 4-byte magic.
     payload = b""
     footer_blobs = []
@@ -75,7 +75,7 @@ def _build_puffin_file(blobs: list[tuple[bytes, list[int], str]]) -> bytes:
     footer_json = json.dumps({"blobs": footer_blobs, "properties": {}}, separators=(",", ":")).encode("utf-8")
     footer_size_bytes = len(footer_json).to_bytes(4, byteorder="little")
     flags = b"\x00\x00\x00\x00"
-    return MAGIC_BYTES + payload + footer_json + footer_size_bytes + flags + MAGIC_BYTES
+    return MAGIC_BYTES + payload + MAGIC_BYTES + footer_json + footer_size_bytes + flags + MAGIC_BYTES
 
 
 def test_theta_sketches_from_puffin_file_single_field(three_value_sketch_bytes: bytes) -> None:

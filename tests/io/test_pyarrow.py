@@ -2978,6 +2978,7 @@ def _deletion_vector_puffin_payload(referenced_data_file: str) -> bytes:
         MAGIC_BYTES
         + b"\x00\x00\x00\x00"
         + dv_blob
+        + MAGIC_BYTES
         + footer_payload
         + len(footer_payload).to_bytes(4, byteorder="little")
         + b"\x00\x00\x00\x00"
