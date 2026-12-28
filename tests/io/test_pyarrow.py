@@ -8833,3 +8833,30 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
 
     assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
+
+
+@pytest.mark.parametrize("field_type,arrow_type", [(FloatType(), pa.float32()), (DoubleType(), pa.float64())])
+@pytest.mark.parametrize(
+    ("predicate", "expected"),
+    [
+        (In("x", {0.0, 5.0}), [1.0]),
+        (In("x", {-0.0, 5.0}), []),
+        (NotIn("x", {0.0, 5.0}), []),
+        (NotIn("x", {-0.0, 5.0}), [1.0]),
+    ],
+)
+def test_scan_keeps_positive_zero_for_signed_zero_in_filters(
+    catalog: InMemoryCatalog,
+    field_type: FloatType | DoubleType,
+    arrow_type: pa.DataType,
+    predicate: BooleanExpression,
+    expected: list[float],
+) -> None:
+    schema = Schema(NestedField(id=1, name="x", field_type=field_type, required=False))
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_scan_signed_zero_in", schema=schema)
+    # Parquet writes the bounds of a row group of zeros as [-0.0, 0.0]
+    table.append(pa.table({"x": pa.array([0.0], type=arrow_type)}))
+
+    result = table.scan(row_filter=predicate).to_arrow()["x"].to_pylist()
+    assert [math.copysign(1.0, v) for v in result] == expected

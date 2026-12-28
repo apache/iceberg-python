@@ -74,7 +74,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundTerm
+from pyiceberg.expressions import AlwaysTrue, And, BooleanExpression, BoundIn, BoundNotIn, BoundTerm, Not, Or
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -1114,6 +1114,21 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return left_result | right_result
 
 
+def _has_signed_zero_membership(expr: BooleanExpression) -> bool:
+    """Return whether expr has an In or NotIn on a float or double column that lists 0.0 or -0.0.
+
+    Parquet writes the bounds of a row group of zeros as [-0.0, 0.0], and PyArrow's is_in push-down
+    then skips a row group that holds +0.0, so such filters are applied after the rows are read.
+    """
+    if isinstance(expr, (And, Or)):
+        return _has_signed_zero_membership(expr.left) or _has_signed_zero_membership(expr.right)
+    if isinstance(expr, Not):
+        return _has_signed_zero_membership(expr.child)
+    if isinstance(expr, (BoundIn, BoundNotIn)) and isinstance(expr.term.ref().field.field_type, (FloatType, DoubleType)):
+        return any(lit.value == 0.0 for lit in expr.literals)
+    return False
+
+
 def expression_to_pyarrow(
     expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
 ) -> pc.Expression:
@@ -1995,7 +2010,11 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_extension_statistics
+        # PyArrow's is_in push-down drops +0.0 rows when the row group bounds are [-0.0, 0.0]
+        filters_signed_zero = bound_row_filter is not AlwaysTrue() and _has_signed_zero_membership(rewrite_not(bound_row_filter))
+        filter_after_read = (
+            bool(positional_deletes) or row_id_index is not None or filters_extension_statistics or filters_signed_zero
+        )
         last_updated_index = next(
             (
                 index
