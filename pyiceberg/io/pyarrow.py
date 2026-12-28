@@ -1799,8 +1799,10 @@ class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
     """Rebuild an Arrow schema or type, replacing each primitive type with what ``primitive`` returns.
 
     Everything else is kept as is: list flavour, field names, nullability, metadata and dictionary encoding, except that
-    dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
+    by default dictionary indices narrower than 32 bits are widened to int32 (see _keep_dictionary).
     """
+
+    widen_dictionary_indices = True
 
     def schema(self, schema: pa.Schema, struct_result: pa.StructType) -> pa.Schema:
         return pa.schema(struct_result, metadata=cast(dict[bytes | str, bytes | str] | None, schema.metadata))
@@ -1809,10 +1811,10 @@ class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
         return pa.struct(field_results)
 
     def field(self, field: pa.Field, field_result: pa.DataType) -> pa.Field:
-        return field.with_type(_keep_dictionary(field.type, field_result))
+        return field.with_type(self._keep_dictionary(field.type, field_result))
 
     def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: pa.DataType) -> pa.DataType:
-        value_field = list_type.value_field.with_type(_keep_dictionary(list_type.value_type, element_result))
+        value_field = list_type.value_field.with_type(self._keep_dictionary(list_type.value_type, element_result))
         if isinstance(list_type, pa.FixedSizeListType):
             return pa.list_(value_field, list_type.list_size)
         if isinstance(list_type, pa.LargeListType):
@@ -1822,10 +1824,24 @@ class _ConvertPrimitiveTypes(PyArrowSchemaVisitor[Any]):
     def map(self, map_type: pa.MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
         # pyarrow-stubs spells keys_sorted as key_sorted and rejects pa.Field arguments
         return pa.map_(  # ty: ignore[no-matching-overload]
-            map_type.key_field.with_type(_keep_dictionary(map_type.key_type, key_result)),
-            map_type.item_field.with_type(_keep_dictionary(map_type.item_type, value_result)),
+            map_type.key_field.with_type(self._keep_dictionary(map_type.key_type, key_result)),
+            map_type.item_field.with_type(self._keep_dictionary(map_type.item_type, value_result)),
             keys_sorted=map_type.keys_sorted,
         )
+
+    def _keep_dictionary(self, original: pa.DataType, result: pa.DataType) -> pa.DataType:
+        """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type.
+
+        Indices narrower than 32 bits are widened to int32. A partition or a Parquet row group can combine the dictionaries
+        of several chunks, whose union the narrower type may not address, and PyArrow reads the file back with the index
+        type it stores.
+        """
+        if isinstance(original, pa.DictionaryType):
+            index_type = (
+                pa.int32() if self.widen_dictionary_indices and original.index_type.bit_width < 32 else original.index_type
+            )
+            return pa.dictionary(index_type, cast(Any, result), ordered=original.ordered)
+        return result
 
 
 class _ConvertViewTypes(_ConvertPrimitiveTypes):
@@ -1837,19 +1853,6 @@ class _ConvertViewTypes(_ConvertPrimitiveTypes):
         if pa.types.is_binary_view(primitive):
             return pa.large_binary()
         return primitive
-
-
-def _keep_dictionary(original: pa.DataType, result: pa.DataType) -> pa.DataType:
-    """Re-apply dictionary encoding that visit_pyarrow strips before visiting the value type.
-
-    Indices narrower than 32 bits are widened to int32. A partition or a Parquet row group can combine the dictionaries
-    of several chunks, whose union the narrower type may not address, and PyArrow reads the file back with the index
-    type it stores.
-    """
-    if isinstance(original, pa.DictionaryType):
-        index_type = pa.int32() if original.index_type.bit_width < 32 else original.index_type
-        return pa.dictionary(index_type, cast(Any, result), ordered=original.ordered)
-    return result
 
 
 class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
@@ -2360,6 +2363,51 @@ def _floor_ns_timestamp_to_us(values: _NsTimestamps, target_type: pa.TimestampTy
     remainder_array = cast(pa.Int64Array, pc.subtract(nanos_array, product_array))
     correction_array = cast(pa.Int64Array, pc.less(remainder_array, pa.scalar(0)).cast(pa.int64()))
     return cast(_NsTimestamps, pc.subtract(quotient_array, correction_array).cast(target_type))
+
+
+class _DowncastNsTypes(_ConvertPrimitiveTypes):
+    widen_dictionary_indices = False
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        if isinstance(primitive, pa.TimestampType) and primitive.unit == "ns":
+            return pa.timestamp("us", tz=primitive.tz)
+        if isinstance(primitive, pa.Time64Type) and primitive.unit == "ns":
+            return pa.time64("us")
+        return primitive
+
+
+def _downcast_ns_array(values: pa.Array, target: pa.DataType) -> pa.Array:
+    if values.type == target:
+        return values
+    if isinstance(target, pa.TimestampType):
+        return _floor_ns_timestamp_to_us(values, target)
+    if isinstance(values, pa.StructArray) and isinstance(target, pa.StructType):
+        children = [_downcast_ns_array(values.field(i), field.type) for i, field in enumerate(target)]
+        return pa.StructArray.from_arrays(children, fields=list(target), mask=values.is_null() if values.null_count else None)
+    if isinstance(values, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray, pa.MapArray)):
+        # Preserve validity and offsets, including for slices. Maps have a single struct child.
+        child = _downcast_ns_array(values.values, target.field(0).type)
+        return pa.Array.from_buffers(
+            target, len(values), values.buffers()[: target.num_buffers], values.null_count, values.offset, [child]
+        )
+    if isinstance(values, pa.DictionaryArray) and isinstance(target, pa.DictionaryType):
+        dictionary = _downcast_ns_array(values.dictionary, target.value_type)
+        return pa.DictionaryArray.from_arrays(values.indices, dictionary, ordered=target.ordered)
+    return values.cast(target, safe=False)
+
+
+def _downcast_ns_for_upsert(df: pa.Table) -> pa.Table:
+    """Match the writer's time precision before comparing rows, leaving other columns in their input types."""
+    schema = visit_pyarrow(df.schema, _DowncastNsTypes())
+    if schema == df.schema:
+        return df
+    columns = [
+        column
+        if column.type == field.type
+        else pa.chunked_array([_downcast_ns_array(chunk, field.type) for chunk in column.chunks], field.type)
+        for column, field in zip(df.columns, schema, strict=True)
+    ]
+    return pa.Table.from_arrays(columns, schema=schema)
 
 
 class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]):

@@ -28,7 +28,7 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import NoSuchTableError
 from pyiceberg.expressions import AlwaysTrue, And, EqualTo, In, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.literals import LongLiteral
-from pyiceberg.io.pyarrow import schema_to_pyarrow
+from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException, schema_to_pyarrow
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, UpsertResult
@@ -1152,3 +1152,87 @@ def test_upsert_unchanged_frame_with_nan_row(catalog: Catalog) -> None:
 
     assert_upsert_result(res, 0, 0)
     assert len(list(tbl.snapshots())) == 1
+
+
+_TIME_TYPES = (
+    ("time", pa.time64("ns"), pa.time64("us")),
+    ("timestamp", pa.timestamp("ns"), pa.timestamp("us")),
+    ("timestamptz", pa.timestamp("ns", "UTC"), pa.timestamp("us", "UTC")),
+)
+
+
+@pytest.mark.parametrize("update", [False, True])
+def test_upsert_ns_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch, update: bool) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    for name, ns, us in _TIME_TYPES:
+        table = catalog.create_table(f"default.{name}", pa.schema([("k", us), ("v", pa.int64())]))
+        values = [1001, 2999] if name == "time" else [-1, 2999]
+        frame = pa.table({"k": pa.chunked_array([[values[0]], [values[1]]], type=ns), "v": [1, 2]})
+        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+        assert_upsert_result(table.upsert(frame, join_cols=["k"], when_matched_update_all=update), 0, 0)
+        stored = table.scan().to_arrow()
+        assert sorted(stored["k"].cast(pa.int64()).to_pylist()) == [value // 1000 for value in values]
+        assert frame["k"].type == ns
+        assert_upsert_result(table.upsert(stored, join_cols=["k"]), 0, 0)
+
+
+def test_upsert_duplicate_keys_after_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table("default.duplicates", pa.schema([("id", pa.int64()), ("ts", pa.timestamp("us"))]))
+    frame = pa.table({"id": [1, 1], "ts": pa.array([-999, -1], pa.timestamp("ns"))})
+    with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        table.upsert(frame, join_cols=["id", "ts"])
+    assert table.current_snapshot() is None
+
+
+def test_upsert_ns_non_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("t", pa.time64("us")),
+            ("nested", pa.struct([("ts", pa.timestamp("us", "UTC"))])),
+            ("events", pa.list_(pa.timestamp("us"))),
+            ("times", pa.map_(pa.string(), pa.time64("us"))),
+        ]
+    )
+    table = catalog.create_table("default.non_keys", schema)
+    frame = pa.table(
+        {
+            "id": [1, 2],
+            "t": pa.array([1999, None], pa.time64("ns")),
+            "nested": pa.array([{"ts": -1}, None], pa.struct([("ts", pa.timestamp("ns", "UTC"))])),
+            "events": pa.array([[], [-1, 1999], None], pa.list_(pa.timestamp("ns"))).slice(1),
+            "times": pa.array([[("a", 1999)], None], pa.map_(pa.string(), pa.time64("ns"))),
+        }
+    )
+    with table.transaction() as tx:
+        assert_upsert_result(tx.upsert(frame, join_cols=["id"]), 0, 2)
+        assert_upsert_result(tx.upsert(frame, join_cols=["id"]), 0, 0)
+        changed = frame.set_column(1, "t", pa.array([2001, None], pa.time64("ns")))
+        assert_upsert_result(tx.upsert(changed, join_cols=["id"]), 1, 0)
+    stored = table.scan().to_arrow().sort_by("id")
+    assert stored["t"].cast(pa.int64()).to_pylist() == [2, None]
+    assert stored["nested"].flatten()[0].cast(pa.int64()).to_pylist() == [-1, None]
+    assert stored["events"].combine_chunks().values.cast(pa.int64()).to_pylist() == [-1, 1]
+    assert stored["times"].combine_chunks().items.cast(pa.int64()).to_pylist() == [1]
+
+
+def test_upsert_without_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "false")
+    for name, ns, us in _TIME_TYPES:
+        table = catalog.create_table(f"default.{name}", pa.schema([("k", us)]))
+        with pytest.raises(UnsupportedPyArrowTypeException, match="unsupported type"):
+            table.upsert(pa.table({"k": pa.array([1000], ns)}), join_cols=["k"])
+        assert table.current_snapshot() is None
+        frame = pa.table({"k": pa.array([1, 2], us)})
+        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+        assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 0)
+
+
+def test_upsert_preserves_v3_nanoseconds(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "false")
+    frame = pa.table({"id": [1, 2], "ts": pa.array([1001, 1002], pa.timestamp("ns"))})
+    table = catalog.create_table("default.v3", frame.schema, properties={"format-version": "3"})
+    assert_upsert_result(table.upsert(frame, join_cols=["ts"], when_not_matched_insert_all=False), 0, 0)
+    assert table.current_snapshot() is None
