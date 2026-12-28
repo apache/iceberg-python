@@ -155,7 +155,7 @@ You can also set the FileIO explicitly:
 
 | Key        | Example                          | Description                                                                                     |
 | ---------- | -------------------------------- | ----------------------------------------------------------------------------------------------- |
-| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `FileIO` |
 
 For the FileIO there are several configuration options available:
 
@@ -442,7 +442,7 @@ Alternatively, you can also directly set the catalog implementation:
 | Key             | Example                      | Description                                                                                      |
 | --------------- | ---------------------------- | ------------------------------------------------------------------------------------------------ |
 | type            | rest                         | Type of catalog, one of `rest`, `sql`, `hive`, `glue`, `dymamodb`. Default to `rest`             |
-| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `Catalog` |
 
 ### REST Catalog
 
