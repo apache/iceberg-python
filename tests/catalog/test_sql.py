@@ -742,6 +742,17 @@ def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
                     call()
 
 
+def test_create_table_transaction_in_nested_namespace(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("level1.level2")
+
+        table = catalog.create_table_transaction("level1.level2.my_table", table_schema_simple).commit_transaction()
+
+        assert table.name() == ("level1", "level2", "my_table")
+        assert table.location() == f"file://{warehouse}/level1.level2/my_table"
+        assert catalog.list_tables("level1.level2") == [("level1", "level2", "my_table")]
+
+
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
     with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
         catalog.create_namespace("ns", {"comment": "this is a test description"})
