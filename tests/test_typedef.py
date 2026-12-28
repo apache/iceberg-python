@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 from datetime import date
+from decimal import Decimal
 from typing import Annotated
 
 import pytest
@@ -87,6 +88,32 @@ def test_record_equality_with_nan() -> None:
 
     assert Record(float("nan")) != Record(1.0)
     assert Record(1, float("nan")) != Record(2, float("nan"))
+
+
+def test_record_equality_distinguishes_signed_zero() -> None:
+    # The writer puts -0.0 and 0.0 in separate identity partitions, so the
+    # partition records must not compare equal or share a set slot.
+    assert Record(-0.0) == Record(-0.0)
+    assert Record(-0.0) != Record(0.0)
+    assert Record(Record(-0.0)) != Record(Record(0.0))
+    assert len({Record(-0.0), Record(0.0)}) == 2
+    assert Record(-0.0) in {Record(-0.0)}
+
+
+def test_record_hash_is_consistent_with_equality() -> None:
+    # Equal records must hash equal, or set and dict lookups by partition
+    # record miss. Hashing the repr broke this for values whose string form
+    # differs while the values compare equal.
+    for left, right in [
+        (Record(1), Record(1.0)),
+        (Record(Decimal("1.0")), Record(Decimal("1.00"))),
+        (Record(1, "a"), Record(1.0, "a")),
+        (Record([1, float("nan")]), Record([1.0, float("nan")])),
+        (Record({"k": Decimal("2.0")}), Record({"k": Decimal("2.00")})),
+    ]:
+        assert left == right
+        assert hash(left) == hash(right)
+        assert len({left, right}) == 1
 
 
 def test_record_equality_compares_nested_records_once() -> None:

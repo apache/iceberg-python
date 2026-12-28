@@ -247,8 +247,49 @@ def _is_nan(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
+def _is_negative_zero(value: Any) -> bool:
+    return isinstance(value, float) and value == 0.0 and math.copysign(1.0, value) < 0
+
+
 def _same_value(a: Any, b: Any) -> bool:
-    return a is b or a == b or (_is_nan(a) and _is_nan(b))
+    if a is b:
+        return True
+    if _is_nan(a) or _is_nan(b):
+        return _is_nan(a) and _is_nan(b)
+    # Java's Float/Double natural order distinguishes -0.0 from 0.0, and the
+    # writer puts them in separate identity partitions, so records must too.
+    if _is_negative_zero(a) or _is_negative_zero(b):
+        return _is_negative_zero(a) and _is_negative_zero(b)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return len(a) == len(b) and all(key in b and _same_value(value, b[key]) for key, value in a.items())
+    return bool(a == b)
+
+
+_NAN_HASH_SENTINEL = object()
+_NEGATIVE_ZERO_HASH_SENTINEL = object()
+
+
+def _hashable_value(value: Any) -> Any:
+    """Normalize a record value so equal values hash equal, mirroring _same_value."""
+    if _is_nan(value):
+        return _NAN_HASH_SENTINEL
+    if _is_negative_zero(value):
+        return _NEGATIVE_ZERO_HASH_SENTINEL
+    if isinstance(value, Record):
+        return tuple(_hashable_value(item) for item in value._data)
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable_value(item) for item in value)
+    if isinstance(value, dict):
+        return frozenset((_hashable_value(key), _hashable_value(item)) for key, item in value.items())
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_hashable_value(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    # Numbers hash by value in Python (1, 1.0 and Decimal("1.00") agree), as
+    # do str, bytes, UUID and None, so they need no normalization.
+    return value
 
 
 class Record(StructProtocol):
@@ -274,7 +315,7 @@ class Record(StructProtocol):
         return self._data[pos]
 
     def __eq__(self, other: object) -> bool:
-        """Compare records, treating NaN floats at the same position as equal."""
+        """Compare records, treating NaN floats as equal and -0.0 as distinct from 0.0."""
         if not isinstance(other, Record) or len(self._data) != len(other._data):
             return False
         return all(_same_value(a, b) for a, b in zip(self._data, other._data, strict=True))
@@ -288,8 +329,8 @@ class Record(StructProtocol):
         return len(self._data)
 
     def __hash__(self) -> int:
-        """Return hash value of the Record class."""
-        return hash(str(self))
+        """Return hash value of the Record class, consistent with __eq__."""
+        return hash(tuple(_hashable_value(value) for value in self._data))
 
 
 TableVersion: TypeAlias = Literal[1, 2, 3]
