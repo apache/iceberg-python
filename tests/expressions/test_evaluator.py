@@ -122,11 +122,11 @@ def _single_value_metrics_file(
     value: int,
     *,
     record_count: int = 100,
-    field_type: PrimitiveType = LongType(),
+    field_type: PrimitiveType | None = None,
     lower_bounds: Mapping[int, bytes] | None = None,
     upper_bounds: Mapping[int, bytes] | None = None,
 ) -> DataFile:
-    value_bytes = _to_byte_buffer(field_type, value)
+    value_bytes = _to_byte_buffer(LongType() if field_type is None else field_type, value)
     return DataFile.from_args(
         file_path=f"file-{value}.parquet",
         file_format=FileFormat.PARQUET,
