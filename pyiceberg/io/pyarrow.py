@@ -54,7 +54,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -670,17 +670,18 @@ class PyArrowFileIO(FileIO):
         from pyarrow.fs import HadoopFileSystem
 
         hdfs_kwargs: dict[str, Any] = {}
+        if user := self.properties.get(HDFS_USER):
+            hdfs_kwargs["user"] = user
+        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
+            hdfs_kwargs["kerb_ticket"] = kerb_ticket
         if netloc:
-            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}")
+            query = f"/?{urlencode(hdfs_kwargs, safe='/', quote_via=quote)}" if hdfs_kwargs else ""
+            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}{query}")
         if host := self.properties.get(HDFS_HOST):
             hdfs_kwargs["host"] = host
         if port := self.properties.get(HDFS_PORT):
             # port should be an integer type
             hdfs_kwargs["port"] = int(port)
-        if user := self.properties.get(HDFS_USER):
-            hdfs_kwargs["user"] = user
-        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
-            hdfs_kwargs["kerb_ticket"] = kerb_ticket
 
         return HadoopFileSystem(**hdfs_kwargs)
 
