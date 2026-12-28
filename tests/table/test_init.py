@@ -45,7 +45,7 @@ from pyiceberg.expressions import (
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
-from pyiceberg.manifest import DataFile, FileFormat
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import ToOutputFile
@@ -615,6 +615,91 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
     assert table.scan(row_filter="id >= 3").count() == 12
     for limit, expected in [(1, 1), (4, 4), (12, 12), (20, 12)]:
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
+
+
+def _corrupt_column(table: Table, name: str) -> None:
+    """Overwrite a column in all data files, so that reading it fails."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for task in table.scan().plan_files():
+        with table.io.new_input(task.file.file_path).open() as input_stream:
+            content = bytearray(input_stream.read())
+        row_group = pq.read_metadata(pa.BufferReader(bytes(content))).row_group(0)
+        for column in map(row_group.column, range(row_group.num_columns)):
+            if column.path_in_schema == name:
+                start = column.dictionary_page_offset or column.data_page_offset
+                content[start : start + column.total_compressed_size] = bytes(column.total_compressed_size)
+        with table.io.new_output(task.file.file_path).create(overwrite=True) as output_stream:
+            output_stream.write(content)
+
+
+def test_data_scan_count_only_reads_filter_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "text", StringType(), required=False),
+        NestedField(
+            3,
+            "point",
+            StructType(NestedField(4, "x", LongType(), required=False), NestedField(5, "y", LongType(), required=False)),
+            required=False,
+        ),
+    )
+    table = catalog.create_table("default.count_columns", schema=schema)
+    rows = [{"id": i, "text": f"text-{i}", "point": {"x": i, "y": None if i < 2 else i}} for i in range(5)]
+    table.append(pa.Table.from_pylist(rows, schema=table.schema().as_arrow()))
+    with table.update_schema() as update:
+        update.add_column("added", LongType())
+
+    _corrupt_column(table, "text")
+    with pytest.raises(OSError):
+        table.scan(row_filter="id >= 3").to_arrow()
+
+    for row_filter, limit, expected in [
+        ("id >= 3", None, 2),
+        ("id >= 1", 2, 2),
+        ("point.y is null", None, 2),
+        ("id >= 3 and point.y = 4", None, 1),
+        ("id >= 3 and added is null", None, 2),
+        ("id >= 3 and added = 1", None, 0),
+    ]:
+        assert table.scan(row_filter=row_filter, limit=limit).count() == expected, row_filter
+
+    # The selected fields are not read, but have to exist
+    assert table.scan(row_filter="id >= 3", selected_fields=("text",)).count() == 2
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(row_filter="id >= 3", selected_fields=("unknown",)).count()
+
+
+def test_data_scan_count_with_positional_deletes_only_reads_filter_columns(
+    catalog: Catalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "text", StringType(), required=False))
+    table = catalog.create_table("default.count_columns_deletes", schema=schema)
+    table.append(pa.Table.from_pylist([{"id": i, "text": f"text-{i}"} for i in range(5)], schema=schema.as_arrow()))
+    _corrupt_column(table, "text")
+
+    data_file = next(iter(table.scan().plan_files())).file
+    delete_path = str(tmp_path / "deletes.parquet")
+    pq.write_table(pa.table({"file_path": [data_file.file_path] * 2, "pos": [0, 4]}), delete_path)
+    delete_file = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES, file_path=delete_path, file_format=FileFormat.PARQUET
+    )
+
+    for row_filter, expected in [(AlwaysTrue(), 3), (EqualTo("id", 3), 1), (EqualTo("id", 4), 0)]:
+        scan = table.scan(row_filter=row_filter)
+        tasks = [FileScanTask(data_file, delete_files={delete_file}, residual=row_filter)]
+        monkeypatch.setattr(scan, "plan_files", lambda tasks=tasks: tasks)
+        with pytest.raises(OSError):
+            scan.to_arrow()
+        assert scan.count() == expected, row_filter
 
 
 def test_scan_rejects_negative_limit(catalog: Catalog) -> None:

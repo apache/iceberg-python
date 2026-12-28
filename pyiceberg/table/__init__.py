@@ -2841,10 +2841,13 @@ class DataScan(TableScan):
             else:
                 from pyiceberg.io.pyarrow import ArrowScan
 
+                # Reject invalid selected fields, even though they are not read
+                self.projection()
+
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
-                    projected_schema=self.projection(),
+                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
