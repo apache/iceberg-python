@@ -140,7 +140,7 @@ These properties control conflict detection behavior during concurrent writes.
 
 ### Scan options
 
-Pass option values as strings in `table.scan()`.
+PyIceberg reads these settings only from `table.scan(options={"key": "value"})`. Pass each value as a string.
 
 | Key                            | Options          | Default | Description                                                                 |
 | ------------------------------ | ---------------- | ------- | --------------------------------------------------------------------------- |
