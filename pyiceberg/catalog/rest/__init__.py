@@ -1502,7 +1502,10 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: TableAlreadyExistsError, 404: NoSuchNamespaceError})
+            error_handler: dict[int, type[Exception]] = {409: TableAlreadyExistsError}
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
         return TableResponse.model_validate_json(response.text)
 
     @override
