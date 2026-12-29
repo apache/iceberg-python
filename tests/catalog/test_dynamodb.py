@@ -363,7 +363,6 @@ def test_drop_non_iceberg_table(_dynamodb: boto3.client, _bucket_initialize: Non
             DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
         }
         item.update({_add_property_prefix(key): {"S": val} for key, val in properties.items()})
-        # pylint: disable=W0212
         test_catalog._put_dynamo_item(
             item=item,
             condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
@@ -390,7 +389,6 @@ def test_drop_iceberg_table_without_metadata_location(
     test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
     test_catalog.create_namespace(namespace=database_name)
 
-    # pylint: disable=W0212
     test_catalog._put_dynamo_item(
         item={
             DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
