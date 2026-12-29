@@ -5890,6 +5890,101 @@ def test_append_fixed_size_list_of_structs(catalog: InMemoryCatalog) -> None:
     assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
+def test_append_nested_struct_field_with_sanitized_name(catalog: InMemoryCatalog) -> None:
+    """A struct below a nested list or map keeps the values of a field whose name is sanitized on write."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("first-name", pa.string()), pa.field("age", pa.int64())])
+    value = {"first-name": "Ada", "age": 36}
+    data = pa.table(
+        {
+            "list_of_lists": pa.array([[[value], None], None], type=pa.list_(pa.list_(struct_type))),
+            "map_of_lists": pa.array([[("k", [value]), ("n", None)], None], type=pa.map_(pa.string(), pa.list_(struct_type))),
+            "list_of_maps": pa.array([[[("k", value)], None], None], type=pa.list_(pa.map_(pa.string(), struct_type))),
+            "dictionary_keys": pa.array(
+                [[("k", [value])], None], type=pa.map_(pa.dictionary(pa.int32(), pa.string()), pa.list_(struct_type))
+            ),
+        }
+    )
+    tbl = catalog.create_table("default.nested_sanitized_names", schema=data.schema)
+
+    tbl.append(data)
+
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
+
+
+def test_scan_renamed_struct_field_in_nested_list_and_map(catalog: InMemoryCatalog) -> None:
+    """A struct below a nested list or map is projected by field ID, also after a rename."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.string())])
+    value = {"a": "A", "b": "B"}
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "items": pa.array([[[value]], [[value]]], type=pa.list_(pa.list_(struct_type))),
+            "props": pa.array([[("k", [value])], [("k", [value])]], type=pa.map_(pa.string(), pa.list_(struct_type))),
+        }
+    )
+    tbl = catalog.create_table("default.nested_rename", schema=data.schema)
+    tbl.append(data)
+
+    with tbl.update_schema() as update:
+        update.rename_column("items.element.element.a", "renamed")
+        update.rename_column("props.value.element.a", "renamed")
+
+    renamed = {"renamed": "A", "b": "B"}
+    expected = {"id": 2, "items": [[renamed]], "props": [("k", [renamed])]}
+    assert tbl.scan(row_filter="id = 2").to_arrow().to_pylist() == [expected]
+
+    # A copy-on-write delete keeps the values of the remaining rows
+    tbl.delete("id = 1")
+    assert tbl.scan().to_arrow().to_pylist() == [expected]
+
+
+def test_append_downcasts_nanoseconds_in_list_and_map(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nanosecond values below a list or map are truncated to microseconds, as in a top-level column."""
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")
+    catalog.create_namespace("default")
+    offsets = pa.array([0, 1], pa.int32())
+    for name, arrow_type, expected in [
+        ("time", pa.time64("ns"), time(microsecond=1)),
+        ("timestamp", pa.timestamp("ns"), datetime(1970, 1, 1, microsecond=1)),
+    ]:
+        values = pa.array([1001], type=arrow_type)
+        data = pa.table(
+            {
+                "flat": values,
+                "items": pa.ListArray.from_arrays(offsets, values),
+                "props": pa.MapArray.from_arrays(offsets, pa.array(["k"]), values),
+            }
+        )
+        tbl = catalog.create_table(f"default.nested_nanoseconds_{name}", schema=data.schema)
+
+        tbl.append(data)
+
+        assert tbl.scan().to_arrow().to_pylist() == [{"flat": expected, "items": [expected], "props": [("k", expected)]}]
+
+
+def test_filtered_batch_reader_with_map(catalog: InMemoryCatalog) -> None:
+    """A row filter gives the map keys a validity bitmap, which must not reach the cast of the batch reader."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("x", pa.string())])
+    key, value = {"x": "k"}, {"x": "v"}
+    for name, map_type, entry in [
+        ("string_long", pa.map_(pa.string(), pa.int64()), ("k", 1)),
+        ("string_list", pa.map_(pa.string(), pa.list_(pa.int64())), ("k", [1])),
+        ("string_struct", pa.map_(pa.string(), struct_type), ("k", value)),
+        ("struct_long", pa.map_(struct_type, pa.int64()), (key, 1)),
+        ("struct_struct", pa.map_(struct_type, struct_type), (key, value)),
+    ]:
+        data = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "props": pa.array([[entry], [entry], None], map_type)})
+        tbl = catalog.create_table(f"default.filtered_map_{name}", schema=data.schema)
+        tbl.append(data)
+
+        result = tbl.scan(row_filter="id >= 2").to_arrow_batch_reader().read_all()
+
+        assert result.to_pylist() == data.slice(1).to_pylist()
+
+
 def test__to_requested_schema_null_map_of_structs() -> None:
     requested_schema = Schema(
         NestedField(

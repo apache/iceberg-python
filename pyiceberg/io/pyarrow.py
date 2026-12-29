@@ -2546,7 +2546,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         return pa.StructArray.from_arrays(
             arrays=field_arrays,
             fields=fields,
-            mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) else None,
+            # Casting a map aborts if its struct keys have a validity bitmap: https://github.com/apache/arrow/issues/51029
+            mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) and struct_array.null_count else None,
         )
 
     def field(self, field: NestedField, _: pa.Array | None, field_array: pa.Array | None) -> pa.Array | None:
@@ -2555,25 +2556,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     def list(self, list_type: ListType, list_array: pa.Array | None, value_array: pa.Array | None) -> pa.Array | None:
         if isinstance(list_array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) and value_array is not None:
             list_initializer = pa.large_list if isinstance(list_array, pa.LargeListArray) else pa.list_
-            if isinstance(value_array, pa.StructArray):
-                # This can be removed once this has been fixed:
-                # https://github.com/apache/arrow/issues/38809
-                # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
-                if isinstance(list_array, pa.FixedSizeListArray):
-                    array_type = pa.list_(value_array.type, list_array.type.list_size)
-                    buffers = list_array.buffers()[:1]
-                else:
-                    array_type = list_initializer(value_array.type)
-                    buffers = list_array.buffers()[:2]
-                list_array = pa.Array.from_buffers(
-                    array_type,
-                    len(list_array),
-                    buffers,
-                    list_array.null_count,
-                    list_array.offset,
-                    [value_array],
-                )
             value_array = self._cast_if_needed(list_type.element_field, value_array)
+            # Casting the original list would match nested struct fields by name, so rebuild it around the projected values
+            # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
+            if isinstance(list_array, pa.FixedSizeListArray):
+                array_type = pa.list_(value_array.type, list_array.type.list_size)
+                buffers = list_array.buffers()[:1]
+            else:
+                array_type = list_initializer(value_array.type)
+                buffers = list_array.buffers()[:2]
+            list_array = pa.Array.from_buffers(
+                array_type,
+                len(list_array),
+                buffers,
+                list_array.null_count,
+                list_array.offset,
+                [value_array],
+            )
             arrow_field = list_initializer(self._construct_field(list_type.element_field, value_array.type))
             return list_array.cast(arrow_field)
         return None
@@ -2588,21 +2587,25 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 cast(pa.DataType, self._construct_field(map_type.key_field, key_result.type)),
                 cast(pa.DataType, self._construct_field(map_type.value_field, value_result.type)),
             )
-            if isinstance(value_result, pa.StructArray):
-                # Arrow does not allow reordering of fields, therefore we have to copy the array :(
-                entries = pa.StructArray.from_arrays(
-                    [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            if not pa.types.is_nested(key_result.type) and not pa.types.is_dictionary(key_result.type):
+                # A row filter leaves a validity bitmap on the keys, which aborts a later cast of the map in PyArrow < 26:
+                # https://github.com/apache/arrow/issues/51029
+                key_result = pa.Array.from_buffers(
+                    key_result.type, len(key_result), [None, *key_result.buffers()[1:]], 0, key_result.offset
                 )
-                # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
-                return pa.Array.from_buffers(
-                    arrow_field,
-                    len(map_array),
-                    map_array.buffers()[:2],
-                    map_array.null_count,
-                    map_array.offset,
-                    [entries],
-                )
-            return map_array.cast(arrow_field)
+            # Arrow does not allow reordering of fields, therefore we have to copy the array :(
+            entries = pa.StructArray.from_arrays(
+                [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            )
+            # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
+            return pa.Array.from_buffers(
+                arrow_field,
+                len(map_array),
+                map_array.buffers()[:2],
+                map_array.null_count,
+                map_array.offset,
+                [entries],
+            )
         return None
 
     def primitive(self, _: PrimitiveType, array: pa.Array | None) -> pa.Array | None:
