@@ -818,10 +818,13 @@ class HiveCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Hive table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
         try:
             with self._client as open_client:
+                self._validate_iceberg_table(self._fetch_hive_table(open_client, database_name, table_name))
                 open_client.drop_table(dbname=database_name, name=table_name, deleteData=False)
         except NoSuchObjectException as e:
             # When the namespace doesn't exist, it throws the same error
