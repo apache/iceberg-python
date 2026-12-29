@@ -37,7 +37,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Properties
-from pyiceberg.types import LongType, NestedField
+from pyiceberg.types import LongType, NestedField, TimestampNanoType, TimestamptzNanoType
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewMetadata
@@ -330,6 +330,32 @@ y  long  comment
 z  long
 """
     )
+
+
+@pytest.mark.parametrize(
+    ("field_type", "type_name", "default"),
+    [
+        (TimestampNanoType(), "timestamp_ns", "2024-01-01T00:00:00.123456789"),
+        (TimestamptzNanoType(), "timestamptz_ns", "2024-01-01T00:00:00.123456789+00:00"),
+    ],
+)
+def test_schema_json_nanosecond_defaults(
+    catalog: InMemoryCatalog, field_type: TimestampNanoType | TimestamptzNanoType, type_name: str, default: str
+) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    catalog.create_table(
+        identifier=TEST_TABLE_IDENTIFIER,
+        schema=Schema(NestedField(1, "ts", field_type, initial_default=default, write_default=default)),
+        properties={"format-version": "3"},
+    )
+
+    result = CliRunner().invoke(run, ["--output", "json", "schema", ".".join(TEST_TABLE_IDENTIFIER)])
+
+    assert result.exit_code == 0, result.output
+    (field,) = json.loads(result.output)["fields"]
+    assert field["type"] == type_name
+    assert field["initial-default"] == default
+    assert field["write-default"] == default
 
 
 def test_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
