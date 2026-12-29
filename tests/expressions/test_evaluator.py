@@ -1497,6 +1497,19 @@ def test_strict_comparison_without_nan_count(field_type: PrimitiveType, predicat
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain NaN"
 
 
+def test_delete_equal_preserves_zero_with_other_sign(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.signed_zero_equal",
+        Schema(NestedField(1, "id", LongType()), NestedField(2, "x", DoubleType())),
+    )
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64()), "x": pa.array([-0.0, 0.0], pa.float64())}))
+
+    tbl.delete(EqualTo("x", 0.0))
+
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
+
+
 def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))

@@ -1045,6 +1045,21 @@ def test_expr_less_than_or_equal_to_pyarrow(bound_reference: BoundReference) -> 
     )
 
 
+def test_arrow_filter_signed_zero_equality() -> None:
+    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
+    ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
+    table = pa.table({"x": [-0.0, 0.0, 5.0], "id": [1, 2, 3]})
+
+    for expr, expected in [
+        (BoundEqualTo(ref, literal(0.0)), [2]),
+        (BoundEqualTo(ref, literal(-0.0)), [1]),
+        (BoundNotEqualTo(ref, literal(0.0)), [1, 3]),
+        (BoundIn(ref, {literal(0.0), literal(5.0)}), [2, 3]),
+        (BoundNotIn(ref, {literal(0.0), literal(5.0)}), [1]),
+    ]:
+        assert table.filter(expression_to_pyarrow(expr))["id"].to_pylist() == expected
+
+
 def test_expr_in_to_pyarrow(bound_reference: BoundReference) -> None:
     assert repr(expression_to_pyarrow(BoundIn(bound_reference, {literal("hello"), literal("world")}))) in (
         """<pyarrow.compute.Expression is_in(foo, {value_set=large_string:[
