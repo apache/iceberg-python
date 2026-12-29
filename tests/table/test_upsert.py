@@ -1501,3 +1501,80 @@ def test_upsert_with_invalid_difference_cols(catalog: Catalog) -> None:
             when_not_matched_insert_all=False,
             difference_cols=[],
         )
+
+
+def test_upsert_with_difference_cols_on_branch_after_schema_evolution(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_difference_cols_on_branch_after_schema_evolution"
+    _drop_table(catalog, identifier)
+
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), required=True),
+        NestedField(2, "version", IntegerType(), required=True),
+        NestedField(3, "payload", StringType(), required=False),
+        identifier_field_ids=[1],
+    )
+    tbl = catalog.create_table(identifier, schema=schema)
+    initial_rows = pa.Table.from_pylist(
+        [
+            {"id": 1, "version": 1, "payload": "a"},
+            {"id": 2, "version": 1, "payload": "b"},
+        ],
+        schema=schema_to_pyarrow(schema),
+    )
+    tbl.append(initial_rows)
+
+    base_snapshot = tbl.current_snapshot()
+    assert base_snapshot is not None
+    tbl.manage_snapshots().create_branch(base_snapshot.snapshot_id, "audit").create_branch(
+        base_snapshot.snapshot_id, "audit_all_cols"
+    ).commit()
+
+    with tbl.update_schema() as update:
+        update.add_column("note", StringType())
+
+    evolved_arrow_schema = schema_to_pyarrow(tbl.schema())
+
+    # Unchanged tracked column (None -> None) on branch whose snapshot predates the new column
+    noop_df = pa.Table.from_pylist(
+        [{"id": 1, "version": 99, "payload": "ignored", "note": None}],
+        schema=evolved_arrow_schema,
+    )
+    res = tbl.upsert(noop_df, join_cols=["id"], difference_cols=["note"], branch="audit")
+    assert_upsert_result(res, expected_updated=0, expected_inserted=0)
+    assert tbl.metadata.snapshot_by_name("audit") == base_snapshot
+
+    # Changed tracked column on id=2 and new row id=3; id=1 stays skipped
+    update_df = pa.Table.from_pylist(
+        [
+            {"id": 1, "version": 99, "payload": "ignored", "note": None},
+            {"id": 2, "version": 2, "payload": "b_updated", "note": "reviewed"},
+            {"id": 3, "version": 1, "payload": "c", "note": "new"},
+        ],
+        schema=evolved_arrow_schema,
+    )
+    res = tbl.upsert(update_df, join_cols=["id"], difference_cols=["note"], branch="audit")
+    assert_upsert_result(res, expected_updated=1, expected_inserted=1)
+
+    audit_rows = sorted(tbl.scan().use_ref("audit").to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert audit_rows == [
+        {"id": 1, "version": 1, "payload": "a", "note": None},
+        {"id": 2, "version": 2, "payload": "b_updated", "note": "reviewed"},
+        {"id": 3, "version": 1, "payload": "c", "note": "new"},
+    ]
+
+    # Main branch remains untouched
+    main_rows = sorted(tbl.scan().to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert main_rows == [
+        {"id": 1, "version": 1, "payload": "a", "note": None},
+        {"id": 2, "version": 1, "payload": "b", "note": None},
+    ]
+
+    # Upsert without difference_cols on a branch whose snapshot predates the new column also works
+    res = tbl.upsert(update_df, join_cols=["id"], branch="audit_all_cols")
+    assert_upsert_result(res, expected_updated=2, expected_inserted=1)
+    audit_all_rows = sorted(tbl.scan().use_ref("audit_all_cols").to_arrow().to_pylist(), key=lambda r: r["id"])
+    assert audit_all_rows == [
+        {"id": 1, "version": 99, "payload": "ignored", "note": None},
+        {"id": 2, "version": 2, "payload": "b_updated", "note": "reviewed"},
+        {"id": 3, "version": 1, "payload": "c", "note": "new"},
+    ]
