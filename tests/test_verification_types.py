@@ -104,6 +104,7 @@ def _case_error(case: dict[str, Any]) -> str | None:
     return None
 
 
+@pytest.mark.filterwarnings("default:Advisory failure:UserWarning")
 def test_types() -> None:
     root = Path(os.environ["ICEBERG_VERIFICATION_DIR"]) / "table-spec" / "types"
     errors = {}
