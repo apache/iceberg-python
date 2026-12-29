@@ -75,7 +75,7 @@ from pyiceberg.expressions.literals import (
     TimestampNanoLiteral,
     literal,
 )
-from pyiceberg.partitioning import _to_partition_representation
+from pyiceberg.partitioning import PartitionField, PartitionSpec, _to_partition_representation
 from pyiceberg.schema import Accessor
 from pyiceberg.transforms import (
     BucketTransform,
@@ -624,6 +624,22 @@ def test_bucket_transform_deserialize() -> None:
     assert transform == BucketTransform(num_buckets=22)
 
 
+def test_bucket_transform_rejects_non_positive_counts() -> None:
+    for count in (0, -1):
+        with pytest.raises(ValueError, match="Invalid number of buckets"):
+            BucketTransform(num_buckets=count)
+    with pytest.raises(ValueError, match="Invalid number of buckets"):
+        parse_transform("bucket[0]")
+
+
+def test_truncate_transform_rejects_non_positive_widths() -> None:
+    for width in (0, -1):
+        with pytest.raises(ValueError, match="Invalid truncate width"):
+            TruncateTransform(width=width)
+    with pytest.raises(ValueError, match="Invalid truncate width"):
+        parse_transform("truncate[0]")
+
+
 def test_bucket_transform_str() -> None:
     assert str(BucketTransform(num_buckets=22)) == "bucket[22]"
 
@@ -646,10 +662,24 @@ def test_unknown_transform_deserialize() -> None:
 
 def test_unknown_transform_str() -> None:
     assert str(UnknownTransform("unknown")) == "unknown"
+    # The original name is kept, so that it is written back unchanged
+    assert str(UnknownTransform("zorder[3]")) == "zorder[3]"
 
 
 def test_unknown_transform_repr() -> None:
     assert repr(UnknownTransform("unknown")) == "UnknownTransform(transform='unknown')"
+
+
+def test_unknown_transform_equality() -> None:
+    # Like Java, unknown transforms are equal only if their original names are
+    assert UnknownTransform("zorder[3]") == UnknownTransform("zorder[3]")
+    assert hash(UnknownTransform("zorder[3]")) == hash(UnknownTransform("zorder[3]"))
+    assert UnknownTransform("zorder[3]") != UnknownTransform("other")
+    assert hash(UnknownTransform("zorder[3]")) != hash(UnknownTransform("other"))
+    assert UnknownTransform("zorder[3]") != IdentityTransform()
+    assert PartitionSpec(PartitionField(1, 1000, UnknownTransform("zorder[3]"), "p")) != PartitionSpec(
+        PartitionField(1, 1000, UnknownTransform("other"), "p")
+    )
 
 
 def test_void_transform_serialize() -> None:

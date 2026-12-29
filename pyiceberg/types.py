@@ -94,6 +94,20 @@ def _parse_decimal_type(decimal: Any) -> tuple[int, int]:
     return decimal
 
 
+def _check_present(v: dict[str, Any], key: str) -> None:
+    # The constructors fill in defaults, so a missing key is only visible on the raw input
+    if key not in v and key.replace("-", "_") not in v:
+        raise ValueError(f"Cannot parse missing field: {key}")
+
+
+def _check_fields_required_present(fields: Any) -> Any:
+    if isinstance(fields, (list, tuple)):
+        for field in fields:
+            if isinstance(field, dict):
+                _check_present(field, "required")
+    return fields
+
+
 def _parse_fixed_type(fixed: Any) -> int:
     if isinstance(fixed, str):
         return FIXED_PARSER.match(fixed)
@@ -241,10 +255,13 @@ class IcebergType(IcebergBaseModel):
         if isinstance(v, dict) and cls == IcebergType:
             complex_type = v.get("type")
             if complex_type == "list":
+                _check_present(v, "element-required")
                 return ListType(**v)
             if complex_type == "map":
+                _check_present(v, "value-required")
                 return MapType(**v)
             if complex_type == "struct":
+                _check_present(v, "fields")
                 return StructType(**v)
             return NestedField(**v)
         return handler(v)
@@ -558,6 +575,11 @@ class StructType(IcebergType):
         super().__init__(**data)
         self._hash = hash(self.fields)
 
+    @field_validator("fields", mode="before")
+    @classmethod
+    def check_required_present(cls, fields: Any) -> Any:
+        return _check_fields_required_present(fields)
+
     def field(self, field_id: int) -> NestedField | None:
         for field in self.fields:
             if field.field_id == field_id:
@@ -632,7 +654,7 @@ class ListType(IcebergType):
         data["element"] = element or data["element_type"]
         data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
-        self._hash = hash(data.values())
+        self._hash = hash(self.__getnewargs__())
 
     @cached_property
     def element_field(self) -> NestedField:

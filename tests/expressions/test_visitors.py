@@ -2172,12 +2172,13 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     [
         (StringType(), BinaryType(), b"abc"),
         (BinaryType(), StringType(), "abc"),
+        (BinaryType(), StringType(), "abcd"),
     ],
 )
 def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
     file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
 ) -> None:
-    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal must not be converted."""
     table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
     file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
 

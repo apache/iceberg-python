@@ -19,6 +19,7 @@ import base64
 import contextlib
 import copy
 import getpass
+import os
 import re
 import struct
 import sys
@@ -1097,7 +1098,7 @@ def test_rename_table_from_does_not_exists() -> None:
     with pytest.raises(NoSuchTableError) as exc_info:
         catalog.rename_table(("default", "does_not_exists"), ("default", "new_table"))
 
-    assert "Table does not exist: does_not_exists" in str(exc_info.value)
+    assert "Table does not exist: default.does_not_exists" in str(exc_info.value)
 
 
 def test_rename_table_to_namespace_does_not_exists(hive_table: HiveTable) -> None:
@@ -1270,11 +1271,20 @@ def test_drop_table_does_not_exists() -> None:
     assert "Table does not exists: does_not_exists" in str(exc_info.value)
 
 
-def test_purge_table() -> None:
+def test_purge_table(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
-    with pytest.raises(NotImplementedError):
-        catalog.purge_table(("default", "does_not_exists"))
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.get_database.return_value = hive_database
+    client.get_table_req.side_effect = lambda _: GetTableResult(table=client.create_table.call_args[0][0])
+    table = catalog.create_table(("default", "table"), schema=table_schema_simple)
+    assert os.path.exists(table.metadata_location)
+
+    catalog.purge_table(("default", "table"))
+
+    client.drop_table.assert_called_with(dbname="default", name="table", deleteData=False)
+    assert not os.path.exists(table.metadata_location)
 
 
 def test_create_database() -> None:
@@ -1292,8 +1302,8 @@ def test_create_database() -> None:
             locationUri=None,
             parameters={"property": "true"},
             privileges=None,
-            ownerName=None,
-            ownerType=None,
+            ownerName=getpass.getuser(),
+            ownerType=PrincipalType.USER,
             catalogName=None,
             createTime=None,
             managedLocationUri=None,
@@ -1323,6 +1333,34 @@ def test_create_database_with_java_owner() -> None:
     assert called_database.ownerName == "javaberg"
     assert called_database.ownerType == PrincipalType.USER
     assert called_database.parameters == {"property": "true"}
+
+
+def test_create_database_with_java_owner_without_owner_type() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace("default", {"hive.metastore.database.owner": "javaberg"})
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == "javaberg"
+    assert called_database.ownerType is None
+    assert called_database.parameters == {}
+
+
+def test_create_database_defaults_owner_to_current_user() -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().create_database.return_value = None
+
+    catalog.create_namespace("default")
+
+    called_database: HiveDatabase = catalog._client.__enter__().create_database.call_args[0][0]
+    assert called_database.ownerName == getpass.getuser()
+    assert called_database.ownerType == PrincipalType.USER
+    assert called_database.parameters == {}
 
 
 def test_create_database_rejects_owner_type_without_owner() -> None:
@@ -1390,6 +1428,19 @@ def test_load_namespace_properties_includes_owner(hive_database: HiveDatabase) -
     }
 
 
+def test_load_namespace_properties_with_none_parameters(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.parameters = None
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+
+    assert catalog.load_namespace_properties("default2") == {"location": database.locationUri}
+    assert database.parameters is None
+
+
 def test_load_namespace_properties_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
@@ -1431,6 +1482,24 @@ def test_update_namespace_properties(hive_database: HiveDatabase) -> None:
             remote_dbname=None,
         ),
     )
+
+
+def test_update_namespace_properties_with_none_parameters(hive_database: HiveDatabase) -> None:
+    database = deepcopy(hive_database)
+    database.parameters = None
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_database.return_value = database
+    catalog._client.__enter__().alter_database.return_value = None
+
+    assert catalog.update_namespace_properties(
+        namespace="default", removals={"does_not_exists"}, updates={"label": "core"}
+    ) == PropertiesUpdateSummary(removed=[], updated=["label"], missing=["does_not_exists"])
+
+    altered_database: HiveDatabase = catalog._client.__enter__().alter_database.call_args[0][1]
+    assert altered_database.parameters == {"label": "core"}
 
 
 def test_update_namespace_properties_removes_owner(hive_database: HiveDatabase) -> None:

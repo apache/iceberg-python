@@ -24,13 +24,14 @@ from google.cloud.bigquery import Client, Dataset, DatasetReference, TableRefere
 from google.cloud.bigquery import Table as BQTable
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
 from google.cloud.bigquery.schema import SerDeInfo, StorageDescriptor
-from google.cloud.exceptions import Conflict
+from google.cloud.exceptions import BadRequest, Conflict
 from google.oauth2 import service_account
 from typing_extensions import override
 
 from pyiceberg.catalog import WAREHOUSE_LOCATION, MetastoreCatalog, PropertiesUpdateSummary
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NamespaceNotEmptyError,
     NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
@@ -202,6 +203,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: If the BigQuery table with the name is not an Iceberg table, such as a view.
         """
         dataset_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
@@ -211,6 +213,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
                 table_id=table_name,
             )
             table = self.client.get_table(table_ref)
+            if not self._is_iceberg_table(table):
+                raise NoSuchIcebergTableError(f"Table is not a valid Iceberg table: {dataset_name}.{table_name}")
             return self._convert_bigquery_table_to_iceberg_table(identifier, table)
         except NotFound as e:
             raise NoSuchTableError(f"Table does not exist: {dataset_name}.{table_name}") from e
@@ -260,6 +264,11 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.delete_dataset(dataset)
         except NotFound as e:
             raise NoSuchNamespaceError(f"Namespace {namespace} does not exist.") from e
+        except BadRequest as e:
+            # BigQuery reports a dataset that still has tables as in use, which Java maps to the same error
+            if any(error.get("reason") == "resourceInUse" for error in e.errors):
+                raise NamespaceNotEmptyError(f"Namespace {database_name} is not empty") from e
+            raise
 
     @override
     def list_tables(self, namespace: str | Identifier) -> list[Identifier]:
@@ -454,15 +463,6 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
                     parameters["totalSize"] = summary.get(TOTAL_FILE_SIZE)
 
         return parameters
-
-    def _default_storage_location(self, location: str | None, dataset_ref: DatasetReference) -> str | None:
-        if location:
-            return location
-        dataset = self.client.get_dataset(dataset_ref)
-        if dataset and dataset.external_catalog_dataset_options:
-            return dataset.external_catalog_dataset_options.default_storage_location_uri
-
-        raise ValueError("Could not find default storage location")
 
     def _get_default_warehouse_location_for_dataset(self, database_name: str) -> str:
         if warehouse_path := self.properties.get(WAREHOUSE_LOCATION):

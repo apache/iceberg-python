@@ -109,7 +109,7 @@ from pyiceberg.table.update.snapshot import ManageSnapshots, UpdateSnapshot, _Fa
 from pyiceberg.table.update.sorting import UpdateSortOrder
 from pyiceberg.table.update.spec import UpdateSpec
 from pyiceberg.table.update.statistics import UpdateStatistics
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import (
     EMPTY_DICT,
     ArrowStreamExportable,
@@ -388,6 +388,12 @@ class Transaction:
         Returns:
             The alter table builder.
         """
+        if updates := self._upgrade_table_version_updates(format_version):
+            return self._apply(updates)
+
+        return self
+
+    def _upgrade_table_version_updates(self, format_version: int) -> tuple[TableUpdate, ...]:
         if format_version not in {1, 2}:
             raise ValueError(f"Unsupported table format version: {format_version}")
 
@@ -395,14 +401,17 @@ class Transaction:
             raise ValueError(f"Cannot downgrade v{self.table_metadata.format_version} table to v{format_version}")
 
         if format_version > self.table_metadata.format_version:
-            return self._apply((UpgradeFormatVersionUpdate(format_version=format_version),))
+            return (UpgradeFormatVersionUpdate(format_version=format_version),)
 
-        return self
+        return ()
 
     def set_properties(self, properties: Properties = EMPTY_DICT, **kwargs: Any) -> Transaction:
         """Set properties.
 
         When a property is already set, it will be overwritten.
+
+        Setting the `format-version` property upgrades the table to that format
+        version instead of storing it as a property.
 
         Args:
             properties: The properties set on the table.
@@ -413,8 +422,20 @@ class Transaction:
         """
         if properties and kwargs:
             raise ValueError("Cannot pass both properties and kwargs")
-        updates = properties or kwargs
-        return self._apply((SetPropertiesUpdate(updates=updates),))
+        updates = dict(properties or kwargs)
+        table_updates: tuple[TableUpdate, ...] = ()
+        if TableProperties.FORMAT_VERSION in updates:
+            if (format_version := property_as_int(updates, TableProperties.FORMAT_VERSION)) is None:
+                raise ValueError(
+                    f"Invalid table property {TableProperties.FORMAT_VERSION}: {updates[TableProperties.FORMAT_VERSION]!r}"
+                )
+            table_updates += self._upgrade_table_version_updates(format_version)
+            del updates[TableProperties.FORMAT_VERSION]
+        if updates:
+            table_updates += (SetPropertiesUpdate(updates=updates),)
+        if table_updates:
+            return self._apply(table_updates)
+        return self
 
     def _set_ref_snapshot(
         self,
@@ -689,10 +710,15 @@ class Transaction:
         if not isinstance(df, pa.Table):
             raise ValueError(f"Expected PyArrow table, got: {df}")
 
-        if self.table_metadata.spec().is_unpartitioned():
+        non_void_fields = [
+            (pos, field)
+            for pos, field in enumerate(self.table_metadata.spec().fields)
+            if not isinstance(field.transform, VoidTransform)
+        ]
+        if not non_void_fields:
             raise ValueError("Cannot apply dynamic overwrite on an unpartitioned table.")
 
-        for field in self.table_metadata.spec().fields:
+        for _, field in non_void_fields:
             if not isinstance(field.transform, IdentityTransform):
                 raise ValueError(
                     f"For now dynamic overwrite does not support a table with non-identity-transform field "
@@ -718,10 +744,9 @@ class Transaction:
             )
         )
 
-        partitions_to_overwrite = {data_file.partition for data_file in data_files}
-        partitions_fields = [
-            self.table_metadata.schema().find_field(field.source_id).name for field in self.table_metadata.spec().fields
-        ]
+        # data_file.partition is positional over spec.fields, including void fields, so project to the active ones
+        partitions_to_overwrite = {Record(*(data_file.partition[pos] for pos, _ in non_void_fields)) for data_file in data_files}
+        partitions_fields = [self.table_metadata.schema().find_field(field.source_id).name for _, field in non_void_fields]
         delete_filter = self._build_partition_predicate(
             partition_records=partitions_to_overwrite, partition_fields=partitions_fields
         )
@@ -844,7 +869,7 @@ class Transaction:
 
         A delete may produce zero or more snapshots based on the operation:
 
-            - DELETE: In case existing Parquet files can be dropped completely.
+            - DELETE: In case existing Parquet files can be dropped completely, also when a rewrite leaves no rows.
             - OVERWRITE: In case existing Parquet files need to be rewritten to drop rows that match the delete filter.
 
         Args:
@@ -1676,6 +1701,7 @@ class Table:
 
         The incremental append scan returns the rows added by append snapshots in a snapshot
         range that match the provided row_filter, projected onto the table's current schema.
+        Non-append snapshots in the range are skipped, so this is not a changelog scan.
 
         Args:
             from_snapshot_id_exclusive:

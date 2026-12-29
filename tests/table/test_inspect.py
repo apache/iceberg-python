@@ -215,6 +215,21 @@ def test_inspect_files_of_empty_table_with_uuid_column(catalog: InMemoryCatalog)
     assert tbl.inspect.all_files().num_rows == 0
 
 
+def test_inspect_entries_and_partitions_with_uuid_on_table_without_snapshots(catalog: InMemoryCatalog) -> None:
+    schema = Schema(NestedField(1, "u", UUIDType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="u"))
+    tbl = catalog.create_table("default.uuid_no_snapshots", schema, partition_spec=spec)
+
+    entries = tbl.inspect.entries()
+    partitions = tbl.inspect.partitions()
+    assert entries.num_rows == 0
+    assert partitions.num_rows == 0
+
+    tbl.append(pa.table({"u": pa.array([uuid.UUID(int=1).bytes], pa.uuid())}))
+    assert entries.schema == tbl.inspect.entries().schema
+    assert partitions.schema == tbl.inspect.partitions().schema
+
+
 def test_inspect_files_and_entries_with_uuid_in_list_and_map(catalog: InMemoryCatalog) -> None:
     schema = Schema(
         NestedField(1, "l", ListType(2, UUIDType(), element_required=False), required=False),

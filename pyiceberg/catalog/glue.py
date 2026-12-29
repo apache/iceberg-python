@@ -251,6 +251,7 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
                 },
             },
         )
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
@@ -874,6 +875,9 @@ class GlueCatalog(MetastoreCatalog):
 
         try:
             self.drop_table(from_identifier)
+        except NoSuchTableError:
+            # A retried DeleteTable can find the source already gone. Keep the destination.
+            pass
         except Exception as e:
             log_message = f"Failed to drop old table {from_database_name}.{from_table_name}. "
 

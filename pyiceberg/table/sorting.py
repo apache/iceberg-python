@@ -23,7 +23,7 @@ from pydantic import BeforeValidator, Field, ValidationInfo
 
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.schema import Schema
-from pyiceberg.transforms import IdentityTransform, SerializedTransform, SingleSourceField, Transform
+from pyiceberg.transforms import IdentityTransform, SerializedTransform, SingleSourceField, Transform, UnknownTransform
 from pyiceberg.typedef import IcebergBaseModel
 from pyiceberg.types import IcebergType
 
@@ -156,7 +156,8 @@ class SortOrder(IcebergBaseModel):
                 raise ValidationError(f"Cannot find source column for sort field: {field}")
             if not source_field.field_type.is_primitive:
                 raise ValidationError(f"Cannot sort by non-primitive source field: {source_field}")
-            if not field.transform.can_transform(source_field.field_type):
+            # Like Java, a transform this version does not know is assumed valid for its source
+            if not isinstance(field.transform, UnknownTransform) and not field.transform.can_transform(source_field.field_type):
                 raise ValidationError(
                     f"Invalid source field {source_field.name} with type {source_field.field_type} "
                     + f"for transform: {field.transform}"

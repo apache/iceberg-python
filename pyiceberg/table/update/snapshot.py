@@ -25,7 +25,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Generic
 
 from pyiceberg.avro.codecs import AvroCompressionCodec
@@ -41,8 +41,10 @@ from pyiceberg.expressions.visitors import (
     ROWS_MUST_MATCH,
     _InclusiveMetricsEvaluator,
     _StrictMetricsEvaluator,
+    expression_evaluator,
     inclusive_projection,
     manifest_evaluator,
+    residual_evaluator_of,
 )
 from pyiceberg.io import FileIO, OutputFile
 from pyiceberg.manifest import (
@@ -304,6 +306,10 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
 
         return self._process_manifests(added_manifests.result() + delete_manifests.result() + existing_manifests.result())
 
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation to write in the snapshot summary."""
+        return self._operation
+
     def _summary(self, snapshot_properties: dict[str, str] = EMPTY_DICT) -> Summary:
         from pyiceberg.table import TableProperties
 
@@ -339,7 +345,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         )
 
         return update_snapshot_summaries(
-            summary=Summary(operation=self._operation, **ssc.build(), **snapshot_properties),
+            summary=Summary(operation=self._snapshot_operation(), **ssc.build(), **snapshot_properties),
             previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
@@ -654,6 +660,35 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             schema, self._predicate, case_sensitive=self._case_sensitive
         ).eval
 
+        def _build_partition_evaluator(spec_id: int) -> Callable[[Record], bool]:
+            partition_schema = Schema(*self.spec(spec_id).partition_type(schema).fields)
+            return expression_evaluator(partition_schema, self.partition_filters[spec_id], self._case_sensitive)
+
+        partition_evaluators: dict[int, Callable[[Record], bool]] = KeyDefaultDict(_build_partition_evaluator)
+
+        @lru_cache(maxsize=128)
+        def _residual_metrics_evaluator(spec_id: int, partition: Record) -> Callable[[DataFile], bool]:
+            residual_evaluator = residual_evaluator_of(self.spec(spec_id), self._predicate, self._case_sensitive, schema)
+            residual = residual_evaluator.residual_for(partition)
+            return _StrictMetricsEvaluator(schema, residual, case_sensitive=self._case_sensitive).eval
+
+        def _evaluate(spec_id: int, data_file: DataFile) -> tuple[bool, bool]:
+            """Return whether all rows of the file match the predicate and, if not, whether some rows might match."""
+            if strict_metrics_evaluator(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            if inclusive_metrics_evaluator(data_file) == ROWS_MIGHT_NOT_MATCH:
+                return False, False
+            if self.spec(spec_id).is_unpartitioned():
+                # Without a partition the residual is the predicate itself, which the bounds could not decide
+                return False, True
+            # The column bounds cannot decide, for example because they are truncated. Like Java's ManifestFilterManager,
+            # let the partition of the file decide what it can, and evaluate the metrics on the rest of the predicate.
+            if not partition_evaluators[spec_id](data_file.partition):
+                return False, False
+            if _residual_metrics_evaluator(spec_id, data_file.partition)(data_file) == ROWS_MUST_MATCH:
+                return True, False
+            return False, True
+
         existing_manifests = []
         total_deleted_entries = []
         partial_rewrites_needed = False
@@ -681,10 +716,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 # if it was planned originally and concurrently added files survive.
                                 if explicit_files is not None:
                                     should_delete = entry.data_file in explicit_files
+                                    might_match = False
                                 elif self._planned_delete_files is not None:
                                     should_delete = entry.data_file in self._planned_delete_files
+                                    might_match = False
                                 else:
-                                    should_delete = strict_metrics_evaluator(entry.data_file) == ROWS_MUST_MATCH
+                                    should_delete, might_match = _evaluate(manifest_file.partition_spec_id, entry.data_file)
 
                                 if should_delete:
                                     # Based on the metadata, it can be dropped right away
@@ -693,11 +730,7 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
                                 else:
                                     # Based on the metadata, we cannot determine if it can be deleted
                                     existing_entries.append(_copy_with_new_status(entry, ManifestEntryStatus.EXISTING))
-                                    if (
-                                        explicit_files is None
-                                        and self._planned_delete_files is None
-                                        and inclusive_metrics_evaluator(entry.data_file) != ROWS_MIGHT_NOT_MATCH
-                                    ):
+                                    if might_match:
                                         partial_rewrites_needed = True
 
                             if len(deleted_entries) > 0:
@@ -838,106 +871,129 @@ class _MergeAppendFiles(_FastAppendFiles):
 
 
 class _OverwriteFiles(_SnapshotProducer["_OverwriteFiles"]):
-    """Overwrites data from the table. This will produce an OVERWRITE snapshot.
+    """Overwrites data from the table.
 
-    Data and delete files were added and removed in a logical overwrite operation.
+    Data and delete files were added and removed in a logical overwrite operation. The snapshot operation
+    follows the data files that were changed, see ``_snapshot_operation``.
     """
 
-    def _existing_manifests(self) -> list[ManifestFile]:
-        """Determine if there are any existing manifest files."""
-        existing_files = []
+    def _snapshot_operation(self) -> Operation:
+        """Return the operation that matches the data files added and removed, like Java's BaseOverwriteFiles.
 
-        manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
-        if snapshot := self._transaction.table_metadata.snapshot_by_name(name=self._target_branch):
-            for manifest_file in snapshot.manifests(io=self._io):
-                if not (
-                    manifest_file.has_added_files()
-                    or manifest_file.has_existing_files()
-                    or manifest_file.added_snapshot_id == self._snapshot_id
-                ):
-                    continue
-
-                # Manifest does not contain rows that match the files to delete partitions
-                if not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
-                    existing_files.append(manifest_file)
-                    continue
-
-                entries_to_write: set[ManifestEntry] = set()
-                found_deleted_entries: set[ManifestEntry] = set()
-
-                for entry in manifest_file.fetch_manifest_entry(io=self._io, discard_deleted=True):
-                    if entry.data_file in self._deleted_data_files:
-                        found_deleted_entries.add(entry)
-                    else:
-                        entries_to_write.add(entry)
-
-                # Is the intercept the empty set?
-                if len(found_deleted_entries) == 0:
-                    existing_files.append(manifest_file)
-                    continue
-
-                # Delete all files from manifest
-                if len(entries_to_write) == 0:
-                    continue
-
-                # We have to rewrite the manifest file without the deleted data files
-                with self.new_manifest_writer(self.spec(manifest_file.partition_spec_id)) as writer:
-                    for entry in entries_to_write:
-                        writer.add_entry(
-                            ManifestEntry.from_args(
-                                status=ManifestEntryStatus.EXISTING,
-                                snapshot_id=entry.snapshot_id,
-                                sequence_number=entry.sequence_number,
-                                file_sequence_number=entry.file_sequence_number,
-                                data_file=entry.data_file,
-                            )
-                        )
-                existing_files.append(writer.to_manifest_file())
-
-        return existing_files
-
-    def _deleted_entries(self) -> list[ManifestEntry]:
-        """To determine if we need to record any deleted entries.
-
-        With a full overwrite all the entries are considered deleted.
-        With partial overwrites we have to use the predicate to evaluate
-        which entries are affected.
+        A commit that only removes data files is a DELETE, for example when a delete rewrites a file and no
+        row is left. A commit that only adds data files is an APPEND. A row filter from ``delete_by_predicate``
+        counts as removing data files. Delete files are not data files, so a commit that adds delete files
+        stays an OVERWRITE. Everything else is an OVERWRITE, also on a branch without snapshots.
         """
-        if self._parent_snapshot_id is not None:
-            previous_snapshot = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
-            if previous_snapshot is None:
-                # This should never happen since you cannot overwrite an empty table
-                raise ValueError(f"Could not find the previous snapshot: {self._parent_snapshot_id}")
+        adds_data_files = any(data_file.content == DataFileContent.DATA for data_file in self._added_data_files)
+        deletes_data_files = self._predicate != AlwaysFalse() or any(
+            data_file.content == DataFileContent.DATA for data_file in self._deleted_data_files
+        )
+        if deletes_data_files and not adds_data_files:
+            return Operation.DELETE
+        if adds_data_files and not deletes_data_files:
+            return Operation.APPEND
+        return Operation.OVERWRITE
 
-            executor = ExecutorFactory.get_or_create()
-            manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
+    @cached_property
+    def _compute_overwrites(self) -> tuple[list[ManifestFile], list[ManifestEntry]]:
+        """Read every parent manifest once and classify its entries.
 
-            def _get_entries(manifest: ManifestFile) -> list[ManifestEntry]:
-                if not (manifest.has_added_files() or manifest.has_existing_files()):
-                    return []
-                if not manifest_evaluators[manifest.partition_spec_id](manifest):
-                    return []
+        Returns:
+            - The manifests that are kept, or rewritten without the deleted data files.
+            - The manifest entries that are deleted by the overwrite.
+        """
+        if self._parent_snapshot_id is None:
+            self._validate_required_deletes([])
+            return [], []
 
-                return [
-                    ManifestEntry.from_args(
-                        status=ManifestEntryStatus.DELETED,
-                        snapshot_id=self._snapshot_id,
-                        sequence_number=entry.sequence_number,
-                        file_sequence_number=entry.file_sequence_number,
-                        data_file=entry.data_file,
+        previous_snapshot = self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+        if previous_snapshot is None:
+            # This should never happen since you cannot overwrite an empty table
+            raise ValueError(f"Could not find the previous snapshot: {self._parent_snapshot_id}")
+
+        executor = ExecutorFactory.get_or_create()
+        manifest_evaluators: dict[int, Callable[[ManifestFile], bool]] = KeyDefaultDict(self._build_manifest_evaluator)
+
+        def _classify(
+            manifest: ManifestFile,
+        ) -> tuple[ManifestFile, list[ManifestEntry], list[ManifestEntry]]:
+            # A manifest that does not match the partitions of the files to delete is kept as-is.
+            if not manifest_evaluators[manifest.partition_spec_id](manifest):
+                return manifest, [], []
+            deleted: list[ManifestEntry] = []
+            kept: list[ManifestEntry] = []
+            for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True):
+                if entry.data_file.content == DataFileContent.DATA and entry.data_file in self._deleted_data_files:
+                    deleted.append(
+                        ManifestEntry.from_args(
+                            status=ManifestEntryStatus.DELETED,
+                            snapshot_id=self._snapshot_id,
+                            sequence_number=entry.sequence_number,
+                            file_sequence_number=entry.file_sequence_number,
+                            data_file=entry.data_file,
+                        )
                     )
-                    for entry in manifest.fetch_manifest_entry(self._io, discard_deleted=True)
-                    if entry.data_file.content == DataFileContent.DATA and entry.data_file in self._deleted_data_files
-                ]
+                else:
+                    kept.append(entry)
+            # Only hold on to the surviving entries when the manifest has to be rewritten
+            return manifest, deleted, kept if deleted else []
 
-            list_of_entries = executor.map(_get_entries, previous_snapshot.manifests(self._io))
-            deleted_entries = list(itertools.chain(*list_of_entries))
-        else:
-            deleted_entries = []
+        existing_manifests: list[ManifestFile] = []
+        deleted_entries: list[ManifestEntry] = []
+        manifests_to_rewrite: list[tuple[ManifestFile, list[ManifestEntry]]] = []
+
+        # Drop deleted-only manifests, they hold no live entries
+        live_manifests = [
+            manifest
+            for manifest in previous_snapshot.manifests(self._io)
+            if manifest.has_added_files() or manifest.has_existing_files() or manifest.added_snapshot_id == self._snapshot_id
+        ]
+
+        for manifest_file, manifest_deleted_entries, entries_to_write in executor.map(_classify, live_manifests):
+            if not manifest_deleted_entries:
+                existing_manifests.append(manifest_file)
+                continue
+
+            deleted_entries.extend(manifest_deleted_entries)
+
+            # Drop the manifest when all its files are deleted
+            if entries_to_write:
+                manifests_to_rewrite.append((manifest_file, entries_to_write))
 
         self._validate_required_deletes(deleted_entries)
 
-        return deleted_entries
+        # We have to rewrite the manifest files without the deleted data files
+        for manifest_file, entries_to_write in manifests_to_rewrite:
+            with self.new_manifest_writer(self.spec(manifest_file.partition_spec_id)) as writer:
+                for entry in entries_to_write:
+                    writer.add_entry(
+                        ManifestEntry.from_args(
+                            status=ManifestEntryStatus.EXISTING,
+                            snapshot_id=entry.snapshot_id,
+                            sequence_number=entry.sequence_number,
+                            file_sequence_number=entry.file_sequence_number,
+                            data_file=entry.data_file,
+                        )
+                    )
+            existing_manifests.append(writer.to_manifest_file())
+
+        return existing_manifests, deleted_entries
+
+    def _existing_manifests(self) -> list[ManifestFile]:
+        """Determine if there are any existing manifest files."""
+        return self._compute_overwrites[0]
+
+    def _deleted_entries(self) -> list[ManifestEntry]:
+        """To determine if we need to record any deleted entries."""
+        return self._compute_overwrites[1]
+
+    def _refresh_for_retry(self) -> None:
+        """Reset state for a retry attempt, clearing the cached overwrite computation."""
+        super()._refresh_for_retry()
+        # _compute_overwrites depends on _parent_snapshot_id, which changes on retry.
+        if "_compute_overwrites" in self.__dict__:
+            del self.__dict__["_compute_overwrites"]
 
     def _validate_required_deletes(self, deleted_entries: list[ManifestEntry]) -> None:
         """Validate that explicitly deleted data files exist in the parent snapshot.
@@ -996,9 +1052,7 @@ class UpdateSnapshot:
     def overwrite(self, commit_uuid: uuid.UUID | None = None) -> _OverwriteFiles:
         return _OverwriteFiles(
             commit_uuid=commit_uuid,
-            operation=Operation.OVERWRITE
-            if self._transaction.table_metadata.snapshot_by_name(name=self._branch) is not None
-            else Operation.APPEND,
+            operation=Operation.OVERWRITE,
             transaction=self._transaction,
             io=self._io,
             branch=self._branch,
