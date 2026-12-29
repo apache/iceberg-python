@@ -576,6 +576,16 @@ def test_rename_non_iceberg_table(
 
 
 @mock_aws
+def test_rename_plain_glue_table_without_parameters(_glue: "GlueClient", database_name: str, table_name: str) -> None:
+    catalog = GlueCatalog("glue", client=_glue)
+    catalog.create_namespace(database_name)
+    _glue.create_table(DatabaseName=database_name, TableInput={"Name": table_name, "TableType": "EXTERNAL_TABLE"})
+
+    with pytest.raises(NoSuchIcebergTableError, match="is not a valid iceberg table"):
+        catalog.rename_table((database_name, table_name), (database_name, f"{table_name}_new"))
+
+
+@mock_aws
 def test_create_table_transaction_non_iceberg_table(
     _glue: boto3.client,
     _bucket_initialize: None,

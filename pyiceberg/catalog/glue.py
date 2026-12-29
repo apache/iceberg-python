@@ -444,19 +444,10 @@ class GlueCatalog(MetastoreCatalog):
         if (table_name := glue_table.get("Name")) is None:
             raise ValueError("Glue table is missing Name property")
 
-        if (parameters := glue_table.get("Parameters")) is None:
-            raise ValueError("Glue table is missing Parameters property")
+        if not self.__is_iceberg_table(glue_table):
+            raise NoSuchIcebergTableError(f"Glue table {database_name}.{table_name} is not an Iceberg table")
 
-        if (glue_table_type := parameters.get(TABLE_TYPE)) is None:
-            raise NoSuchPropertyException(
-                f"Property {TABLE_TYPE} missing, could not determine type: {database_name}.{table_name}"
-            )
-
-        if glue_table_type.lower() != ICEBERG:
-            raise NoSuchIcebergTableError(
-                f"Property table_type is {glue_table_type}, expected {ICEBERG}: {database_name}.{table_name}"
-            )
-
+        parameters = glue_table["Parameters"]
         if (metadata_location := parameters.get(METADATA_LOCATION)) is None:
             raise NoSuchPropertyException(
                 f"Table property {METADATA_LOCATION} is missing, cannot find metadata for: {database_name}.{table_name}"
@@ -810,10 +801,8 @@ class GlueCatalog(MetastoreCatalog):
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
-        glue_table = self._get_glue_table(database_name=database_name, table_name=table_name)
-        if not self.__is_iceberg_table(glue_table):
-            raise NoSuchIcebergTableError(f"Glue table {database_name}.{table_name} is not an Iceberg table")
-        return self._convert_glue_to_iceberg(glue_table)
+
+        return self._convert_glue_to_iceberg(self._get_glue_table(database_name=database_name, table_name=table_name))
 
     @override
     def drop_table(self, identifier: str | Identifier) -> None:
