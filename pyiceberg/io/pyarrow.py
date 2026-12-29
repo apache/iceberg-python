@@ -2547,7 +2547,10 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
             arrays=field_arrays,
             fields=fields,
             # Casting a map aborts if its struct keys have a validity bitmap: https://github.com/apache/arrow/issues/51029
-            mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) and struct_array.null_count else None,
+            # A struct without projected fields takes its length from the mask
+            mask=struct_array.is_null()
+            if isinstance(struct_array, pa.StructArray) and (struct_array.null_count or not field_arrays)
+            else None,
         )
 
     def field(self, field: NestedField, _: pa.Array | None, field_array: pa.Array | None) -> pa.Array | None:
@@ -2588,8 +2591,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 cast(pa.DataType, self._construct_field(map_type.value_field, value_result.type)),
             )
             if not pa.types.is_nested(key_result.type) and not pa.types.is_dictionary(key_result.type):
-                # A row filter leaves a validity bitmap on the keys, which aborts a later cast of the map in PyArrow < 26:
-                # https://github.com/apache/arrow/issues/51029
+                # A row filter leaves a validity bitmap on the keys, which aborts a later cast of the map in PyArrow < 26.
+                # This can be removed once we require PyArrow >= 26: https://github.com/apache/arrow/issues/51029
                 key_result = pa.Array.from_buffers(
                     key_result.type, len(key_result), [None, *key_result.buffers()[1:]], 0, key_result.offset
                 )

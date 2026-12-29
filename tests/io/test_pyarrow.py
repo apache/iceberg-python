@@ -5985,6 +5985,65 @@ def test_filtered_batch_reader_with_map(catalog: InMemoryCatalog) -> None:
         assert result.to_pylist() == data.slice(1).to_pylist()
 
 
+@pytest.mark.parametrize(
+    "file_struct, requested_struct",
+    [
+        pytest.param(StructType(), StructType(), id="no_fields"),
+        pytest.param(StructType(NestedField(10, "a", StringType(), required=False)), StructType(), id="no_projected_fields"),
+        pytest.param(StructType(), StructType(NestedField(10, "a", StringType(), required=False)), id="added_field"),
+    ],
+)
+def test__to_requested_schema_struct_without_fields(file_struct: StructType, requested_struct: StructType) -> None:
+    """A struct without fields keeps its length, also as a list element or map value."""
+
+    file_value = {field.name: "x" for field in file_struct.fields}
+    expected_value = {field.name: None for field in requested_struct.fields}
+
+    def list_of(struct_type: StructType) -> ListType:
+        return ListType(element_id=2, element_type=struct_type, element_required=False)
+
+    def map_of(struct_type: StructType) -> MapType:
+        return MapType(key_id=2, key_type=StringType(), value_id=3, value_type=struct_type, value_required=False)
+
+    for file_type, requested_type, file_rows, expected in [
+        (file_struct, requested_struct, [file_value] * 2, [expected_value] * 2),
+        (list_of(file_struct), list_of(requested_struct), [[file_value] * 2, []], [[expected_value] * 2, []]),
+        (map_of(file_struct), map_of(requested_struct), [[("k", file_value)], []], [[("k", expected_value)], []]),
+    ]:
+        file_schema = Schema(NestedField(1, "col", file_type, required=False))
+        requested_schema = Schema(NestedField(1, "col", requested_type, required=False))
+        arrow_schema = schema_to_pyarrow(file_schema, include_field_ids=False)
+        batch = pa.RecordBatch.from_arrays([pa.array(file_rows, arrow_schema.field(0).type)], schema=arrow_schema)
+
+        result = _to_requested_schema(requested_schema, file_schema, batch)
+
+        assert result.column(0).to_pylist() == expected
+
+
+def test_scan_struct_after_dropping_its_last_field(catalog: InMemoryCatalog) -> None:
+    """A struct whose fields were all dropped keeps its rows."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("a", pa.string())])
+    value = {"a": "A"}
+    data = pa.table(
+        {
+            "flat": pa.array([value, value], struct_type),
+            "props": pa.array([[("k", value)], []], pa.map_(pa.string(), struct_type)),
+        }
+    )
+    tbl = catalog.create_table("default.struct_without_fields", schema=data.schema)
+    tbl.append(data)
+
+    with tbl.update_schema() as update:
+        update.delete_column("flat.a")
+        update.delete_column("props.value.a")
+
+    assert tbl.scan().to_arrow().to_pylist() == [
+        {"flat": {}, "props": [("k", {})]},
+        {"flat": {}, "props": []},
+    ]
+
+
 def test__to_requested_schema_null_map_of_structs() -> None:
     requested_schema = Schema(
         NestedField(
