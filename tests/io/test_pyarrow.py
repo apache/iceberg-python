@@ -6461,6 +6461,18 @@ def test_retry_strategy_not_found() -> None:
         io.new_input("s3://bucket/path/to/file")
 
 
+class NotARetryStrategy:
+    def __init__(self) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_retry_strategy_not_a_retry_strategy() -> None:
+    for impl in (f"{__name__}.NotARetryStrategy", "os.path.join"):
+        io = PyArrowFileIO(properties={S3_RETRY_STRATEGY_IMPL: impl})
+        with pytest.raises(ValueError, match=f"retry-strategy-impl should be a subclass of S3RetryStrategy, got: {impl}"):
+            io.new_input("s3://bucket/path/to/file")
+
+
 @pytest.mark.parametrize("format_version", [1, 2, 3])
 def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str) -> None:
     arrow_table = pa.table(
