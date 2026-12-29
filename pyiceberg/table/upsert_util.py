@@ -175,12 +175,13 @@ def get_rows_to_update(
         raise ValueError("Target table has duplicate rows, aborting upsert")
 
     if len(target_table) == 0:
-        return pa.Table.from_pylist([], schema=source_table.schema)
+        # When the target table is empty, there is nothing to update :)
+        return source_table.slice(length=0)
 
-    if len(source_table) == 0:
-        return pa.Table.from_pylist([], schema=source_table.schema)
-
-    # Create a unique index column for both tables
+    # We need to compare non_key_cols without a join as PyArrow
+    # 1. Cannot do a join when non-join columns have complex types
+    # 2. Cannot compare columns with complex types
+    # See: https://github.com/apache/arrow/issues/35785
     source_index_column_name = "__source_index"
     target_index_column_name = "__target_index"
 
@@ -199,7 +200,7 @@ def get_rows_to_update(
     )
     source_index = source_keys.append_column(source_index_column_name, pa.array(range(len(source_table))))
 
-    # Step 2: Prepare target index with join keys and a marker index
+    # Step 2: Prepare target index with join keys and a marker
     target_index = target_keys.append_column(target_index_column_name, pa.array(range(len(target_table))))
 
     # Step 3: Perform an inner join to find which rows from source exist in target
