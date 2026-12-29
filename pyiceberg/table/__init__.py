@@ -1093,10 +1093,17 @@ class Transaction:
             case_sensitive=case_sensitive,
         )
 
-        if branch is not None and branch != MAIN_BRANCH and branch in self.table_metadata.refs:
+        if branch is not None and branch in self.table_metadata.refs:
             matched_iceberg_record_batches_scan = matched_iceberg_record_batches_scan.use_ref(branch)
 
-        matched_iceberg_record_batches = matched_iceberg_record_batches_scan.to_arrow_batch_reader()
+        # Project against the current table schema (matching `df`) even when scanning a branch whose
+        # latest snapshot predates schema evolution.
+        projected_schema = project_schema(schema, selected_fields, case_sensitive, self.table_metadata.format_version)
+        matched_iceberg_record_batches = _to_arrow_batch_reader_via_file_scan_tasks(
+            matched_iceberg_record_batches_scan,
+            projected_schema,
+            matched_iceberg_record_batches_scan.plan_files(),
+        )
 
         batches_to_overwrite = []
         overwrite_predicates = []
