@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 from google.api_core.exceptions import BadRequest, Conflict, NotFound
 from google.cloud.bigquery import Dataset, DatasetReference, Table, TableReference
@@ -35,6 +36,7 @@ from pyiceberg.exceptions import (
     TableAlreadyExistsError,
 )
 from pyiceberg.schema import Schema
+from pyiceberg.types import TimestampNanoType
 
 
 def dataset_mock() -> Dataset:
@@ -95,6 +97,27 @@ def test_create_table_already_exists(
         catalog.create_table((gcp_dataset_name, table_name), table_schema_nested, location=f"file://{tmp_path}")
 
     assert not list(tmp_path.iterdir())
+
+
+def test_create_v3_table_from_pyarrow_schema(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.get_dataset.return_value = dataset_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock()]
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.FromInputFile.table_metadata")
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    write_metadata = mocker.patch("pyiceberg.catalog.ToOutputFile.table_metadata")
+    catalog = BigQueryMetastoreCatalog("test", **{"gcp.bigquery.project-id": "my-project", "warehouse": "gs://bucket/"})
+
+    catalog.create_table(
+        (gcp_dataset_name, table_name),
+        pa.schema([pa.field("ts", pa.timestamp("ns"))]),
+        properties={"format-version": "3"},
+    )
+
+    metadata = write_metadata.call_args.args[0]
+    assert metadata.format_version == 3
+    assert metadata.schema().find_type("ts") == TimestampNanoType()
 
 
 def test_drop_table_with_database_location(

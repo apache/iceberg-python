@@ -654,7 +654,7 @@ class ListType(IcebergType):
         data["element"] = element or data["element_type"]
         data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
-        self._hash = hash(data.values())
+        self._hash = hash(self.__getnewargs__())
 
     @cached_property
     def element_field(self) -> NestedField:

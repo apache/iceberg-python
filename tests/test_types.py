@@ -237,6 +237,11 @@ def test_list_type() -> None:
         True,
     )
     assert type_var == pickle.loads(pickle.dumps(type_var))
+    assert hash(type_var) == hash(eval(repr(type_var)))
+    assert len({ListType(1, StringType(), True), ListType(1, StringType(), True)}) == 1
+    assert hash(StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))) == hash(
+        StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))
+    )
 
 
 def test_map_type() -> None:

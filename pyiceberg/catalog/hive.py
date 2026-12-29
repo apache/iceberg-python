@@ -55,6 +55,7 @@ from hive_metastore.ttypes import Database as HiveDatabase
 from hive_metastore.ttypes import Table as HiveTable
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from thrift.protocol import TBinaryProtocol
+from thrift.Thrift import TException
 from thrift.transport import TSocket, TTransport
 from typing_extensions import override
 
@@ -764,7 +765,11 @@ class HiveCatalog(MetastoreCatalog):
             except WaitingForLockException as e:
                 raise CommitFailedException(f"Failed to acquire lock for {table_identifier}, state: {lock.state}") from e
             finally:
-                open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                if lock.lockid:
+                    try:
+                        open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                    except TException as e:
+                        logger.warning("Failed to unlock Hive lock %s for %s.%s: %s", lock.lockid, database_name, table_name, e)
 
         return CommitTableResponse(
             metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
@@ -958,7 +963,7 @@ class HiveCatalog(MetastoreCatalog):
         try:
             with self._client as open_client:
                 database = open_client.get_database(name=database_name)
-                properties = database.parameters
+                properties = dict(database.parameters or {})
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
@@ -991,7 +996,7 @@ class HiveCatalog(MetastoreCatalog):
         with self._client as open_client:
             try:
                 database = open_client.get_database(database_name)
-                parameters = database.parameters
+                parameters = dict(database.parameters or {})
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
 
