@@ -2834,6 +2834,8 @@ class DataScan(TableScan):
     def count(self) -> int:
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
+        # Reject invalid selected fields, even though they are not read
+        self.projection()
         # every task is a FileScanTask
         tasks = self.plan_files()
 
@@ -2853,7 +2855,7 @@ class DataScan(TableScan):
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
-                    projected_schema=self.projection(),
+                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
