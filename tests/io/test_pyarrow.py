@@ -8837,10 +8837,10 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
 
 @pytest.mark.parametrize(
     "codec, expected_level",
-    [("snappy", None), ("Snappy", None), ("uncompressed", None), ("zstd", 3), ("gzip", 3), ("brotli", 3), ("lz4", 3)],
+    [("snappy", None), ("uncompressed", None), ("lz4", None), ("zstd", 3), ("ZSTD", 3), ("gzip", 3), ("brotli", 3)],
 )
 def test_parquet_compression_level(tmp_path: Path, codec: str, expected_level: int | None) -> None:
-    """Like Java, write.parquet.compression-level is ignored for codecs that do not have levels."""
+    """Like Java, write.parquet.compression-level is only used for gzip, brotli and zstd."""
     kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec, "write.parquet.compression-level": "3"})
     assert kwargs["compression_level"] == expected_level
 
