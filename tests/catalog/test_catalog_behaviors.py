@@ -694,6 +694,55 @@ def test_purge_table_respects_gc_enabled(
     assert not table.io.new_input(metadata_location).exists()
 
 
+def test_purge_table_warns_about_data_files_outside_table_location(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier, caplog: pytest.LogCaptureFixture
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    # A sibling directory shares the table location as a name prefix, but is outside it
+    outside_path = f"{table.location().rstrip('/')}-backup/outside.parquet"
+    pa_schema = schema_to_pyarrow(table_schema_simple)
+    with table.io.new_output(outside_path).create() as output_stream:
+        pq.write_table(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=pa_schema), output_stream)
+    table.add_files([outside_path])
+    table.append(pa.Table.from_pydict({"foo": ["b"], "bar": [2], "baz": [False]}, schema=pa_schema))
+    inside_paths = [task.file.file_path for task in table.scan().plan_files() if task.file.file_path != outside_path]
+    assert inside_paths
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        catalog.purge_table(test_table_identifier)
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert outside_path in warnings[0]
+    assert not any(path in warnings[0] for path in inside_paths)
+    # Purge deletes the file, as Java does; this change only logs it
+    assert not table.io.new_input(outside_path).exists()
+
+
+def test_purge_table_does_not_warn_about_write_data_path(
+    catalog: Catalog,
+    table_schema_simple: Schema,
+    test_table_identifier: Identifier,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    data_path = f"file://{tmp_path.absolute().as_posix()}/data-elsewhere"
+    table = catalog.create_table(
+        test_table_identifier, table_schema_simple, properties={TableProperties.WRITE_DATA_PATH: data_path}
+    )
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert all(path.startswith(f"{data_path}/") for path in data_file_paths)
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        catalog.purge_table(test_table_identifier)
+
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == []
+    assert not any(table.io.new_input(path).exists() for path in data_file_paths)
+
+
 def test_purge_table_deletes_statistics_files(
     catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier
 ) -> None:

@@ -28,7 +28,7 @@ from unittest.mock import MagicMock
 import pytest
 from pytest_mock import MockerFixture
 
-from pyiceberg.catalog import Catalog, MetastoreCatalog, delete_data_files, load_catalog
+from pyiceberg.catalog import Catalog, MetastoreCatalog, _location_contains, delete_data_files, load_catalog
 from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.schema import Schema
@@ -201,6 +201,7 @@ class TestPurgeTableMissingManifests:
         table.metadata.snapshots = [missing_snapshot, live_snapshot]
         table.metadata.metadata_log = [prev_log]
         table.metadata.properties = {}
+        table.metadata.location = "s3://bucket"
 
         mocker.patch.object(catalog, "load_table", return_value=table)
         drop_mock = mocker.patch.object(catalog, "drop_table")
@@ -254,3 +255,60 @@ class TestPurgeTableMissingManifests:
 )
 def test_parse_metadata_version(file_name: str, version: int) -> None:
     assert MetastoreCatalog._parse_metadata_version(f"s3://bucket/db/tb/metadata/{file_name}") == version
+
+
+def test_location_contains() -> None:
+    location = "s3://bucket/warehouse/db/events"
+    cases = [
+        (location, f"{location}/data/00000-0.parquet", True),
+        (location, f"{location}/metadata/snap-1.avro", True),
+        (f"{location}/", f"{location}/data/00000-0.parquet", True),
+        (location, "s3a://bucket/warehouse/db/events/data/00000-0.parquet", True),
+        (location, "S3://bucket/warehouse/db/events/data/00000-0.parquet", True),
+        ("file:///w/db/events", "/w/db/events/data/0.parquet", True),
+        ("/w/db/events", "file:///w/db/events/data/0.parquet", True),
+        # A shared name prefix is not containment
+        (location, "s3://bucket/warehouse/db/events-backup/data/00000-0.parquet", False),
+        (location, "s3://bucket/warehouse/db/eventsX", False),
+        (location, location, False),
+        ("file:///w/db/events", "/w/db/events-backup/0.parquet", False),
+        (location, "gs://bucket/warehouse/db/events/data/00000-0.parquet", False),
+        (location, "s3://other-bucket/warehouse/db/events/data/00000-0.parquet", False),
+        ("abfss://c@acct.dfs.core.windows.net/db/events", "abfss://c@other.dfs.core.windows.net/db/events/data/0.parquet", False),
+        (location, "s3://bucket/warehouse/db/Events/data/00000-0.parquet", False),
+        (location, "s3://bucket/warehouse/db/events/../payroll/data/0.parquet", False),
+        (location, "s3://bucket/warehouse/db/events/./data/0.parquet", False),
+        (location, "s3://bucket/warehouse/db/events%2Fdata/0.parquet", False),
+        # "?" and "#" are part of the path, so they can't hide a ".." segment
+        (location, f"{location}/a#b", True),
+        ("/w/db/events", "/w/db/events/a#/../../x", False),
+        ("file:///w/db/events", "file:///w/db/events/a?/../../x", False),
+        ("", "/w/x", False),
+    ]
+    for root, path, contained in cases:
+        assert _location_contains(root, path) is contained, (root, path)
+
+
+def test_delete_data_files_warns_once_about_files_outside_table_location(caplog: pytest.LogCaptureFixture) -> None:
+    io = MagicMock()
+    entries = []
+    for i in range(12):
+        entry = MagicMock()
+        entry.data_file.file_path = f"s3://bucket/elsewhere/data-{i}.parquet"
+        entries.append(entry)
+    inside_entry = MagicMock()
+    inside_entry.data_file.file_path = "s3://bucket/db/tbl/data/inside.parquet"
+    manifest = MagicMock()
+    manifest.fetch_manifest_entry.return_value = [*entries, inside_entry]
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        delete_data_files(io, [manifest], table_locations=["s3://bucket/db/tbl"])
+
+    # Files outside the table location are still deleted
+    assert io.delete.call_count == 13
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "12 data file(s) outside the table location(s) s3://bucket/db/tbl" in warnings[0]
+    assert "s3://bucket/elsewhere/data-0.parquet" in warnings[0]
+    assert "and 2 more" in warnings[0]
+    assert "inside.parquet" not in warnings[0]

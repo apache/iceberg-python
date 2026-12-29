@@ -32,6 +32,7 @@ from typing import (
     Self,
     cast,
 )
+from urllib.parse import urlparse
 
 from typing_extensions import override
 
@@ -96,6 +97,8 @@ PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
 STATISTICS = "statistics"
 PARTITION_STATISTICS = "partition statistics"
+
+_MAX_LOGGED_OUTSIDE_FILES = 10
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -357,7 +360,39 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -> None:
+def _location_contains(location: str, path: str) -> bool:
+    """Check whether a path lies under a location, on a path separator boundary.
+
+    s3, s3a and s3n count as one scheme, and a path without a scheme is a local file. The bucket or host must
+    match exactly. Everything after the authority is compared as written, including any "?" or "#", because
+    FileIO implementations do not agree on dropping them. A path with a "." or ".." segment is never contained:
+    local file systems resolve those segments and object stores keep them as written.
+    """
+
+    def _split(uri: str) -> tuple[str, str, str]:
+        parsed = urlparse(uri)
+        if not parsed.scheme:
+            return "file", "", uri
+        scheme = parsed.scheme.lower()
+        rest = uri[len(parsed.scheme) + 1 :]
+        if rest.startswith("//"):
+            rest = rest[2 + len(parsed.netloc) :]
+        return ("s3" if scheme in ("s3a", "s3n") else scheme), parsed.netloc, rest
+
+    if not location:
+        return False
+    location_scheme, location_netloc, location_path = _split(location)
+    path_scheme, path_netloc, path_path = _split(path)
+    if (location_scheme, location_netloc) != (path_scheme, path_netloc):
+        return False
+    if any(segment in (".", "..") for segment in path_path.split("/")):
+        return False
+    return path_path.startswith(location_path.rstrip("/") + "/")
+
+
+def delete_data_files(
+    io: FileIO, manifests_to_delete: Iterable[ManifestFile], *, table_locations: Iterable[str] | None = None
+) -> None:
     """Delete data files linked to given manifests.
 
     Log warnings if failing to delete any file.
@@ -365,7 +400,12 @@ def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -
     Args:
         io: The FileIO used to delete the object.
         manifests_to_delete: The manifests that contain the paths of data files to be deleted.
+        table_locations: Locations the table writes data under. When given, one warning reports the data files
+            that are outside all of them. Those files are still deleted.
     """
+    locations = list(table_locations) if table_locations is not None else []
+    outside_count = 0
+    outside_shown: list[str] = []
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
         try:
@@ -376,11 +416,24 @@ def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -
         for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
+                if locations and not any(_location_contains(location, path) for location in locations):
+                    outside_count += 1
+                    if len(outside_shown) < _MAX_LOGGED_OUTSIDE_FILES:
+                        outside_shown.append(path)
                 try:
                     io.delete(path)
                 except OSError:
                     logger.warning("Failed to delete data file %s", path, exc_info=logger.isEnabledFor(logging.DEBUG))
                 deleted_files[path] = True
+    if outside_count:
+        more = outside_count - len(outside_shown)
+        logger.warning(
+            "Purge deleted or tried to delete %d data file(s) outside the table location(s) %s: %s%s",
+            outside_count,
+            ", ".join(locations),
+            ", ".join(outside_shown),
+            f" and {more} more" if more > 0 else "",
+        )
 
 
 def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Catalog | None:
@@ -1092,7 +1145,12 @@ class MetastoreCatalog(Catalog, ABC):
 
         # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
         if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
-            delete_data_files(io, manifests_to_delete)
+            # Files outside the table location are still deleted, as in Java, but logged: they can belong to
+            # another table, for example after add_files on files that live elsewhere
+            table_locations = {metadata.location}
+            if data_path := metadata.properties.get(TableProperties.WRITE_DATA_PATH):
+                table_locations.add(data_path)
+            delete_data_files(io, manifests_to_delete, table_locations=sorted(table_locations))
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)
