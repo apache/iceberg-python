@@ -4702,7 +4702,6 @@ def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMe
 
 
 def test_add_files_infers_partition_from_backslash_path(catalog: InMemoryCatalog, tmp_path: Path) -> None:
-    # os.path.join separates the directories with a backslash on Windows
     catalog.create_namespace("default")
     identifier = "default.add_files_backslash_path"
     catalog.create_table(
@@ -4710,6 +4709,7 @@ def test_add_files_infers_partition_from_backslash_path(catalog: InMemoryCatalog
         schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "region", StringType(), required=False)),
         partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region")),
     )
+    # os.path.join separates the directories with a backslash on Windows
     file_loc = os.path.join(tmp_path, "region=eu", "data.parquet")
     os.makedirs(os.path.dirname(file_loc))
     pq.write_table(pa.table({"id": pa.array([1], pa.int64())}), file_loc)
