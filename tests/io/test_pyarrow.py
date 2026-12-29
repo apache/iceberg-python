@@ -431,6 +431,24 @@ def test_deleting_hdfs_file_not_found() -> None:
         assert "Cannot delete file, does not exist:" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    "properties, expected_uri",
+    [
+        ({}, "hdfs://namenode:8020"),
+        ({"hdfs.user": "alice"}, "hdfs://namenode:8020/?user=alice"),
+        (
+            {"hdfs.user": "alice", "hdfs.kerberos_ticket": "/tmp/krb5 cc&1"},
+            "hdfs://namenode:8020/?user=alice&kerb_ticket=/tmp/krb5%20cc%261",
+        ),
+    ],
+)
+def test_hdfs_user_and_kerberos_ticket_with_location_host(properties: Properties, expected_uri: str) -> None:
+    with patch("pyarrow.fs.HadoopFileSystem") as mock_hdfs:
+        PyArrowFileIO(properties).new_input("hdfs://namenode:8020/warehouse/foo.txt")
+
+    mock_hdfs.from_uri.assert_called_once_with(expected_uri)
+
+
 def test_pyarrow_s3_session_properties() -> None:
     session_properties: Properties = {
         "s3.endpoint": "http://localhost:9000",
