@@ -21,7 +21,7 @@ from typing import cast
 
 import pytest
 from sqlalchemy import Engine, create_engine, event, inspect, text
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import ArgumentError, OperationalError
 
 from pyiceberg.catalog import load_catalog
 from pyiceberg.catalog.sql import (
@@ -491,6 +491,66 @@ def test_migration_to_v1_with_property_set(warehouse: Path, create_v0_db: Callab
         schema_version="v1",
     ) as catalog:
         assert "iceberg_type" in get_columns(catalog.engine)
+
+
+def test_migration_to_v1_raises_when_alter_table_fails(
+    tmp_path: Path, warehouse: Path, create_v0_db: Callable[[str], Engine]
+) -> None:
+    db_path = tmp_path / "test-v1-migrate-ro.db"
+    rw_engine = create_v0_db(f"sqlite:///{db_path.as_posix()}")
+    assert "iceberg_type" not in get_columns(rw_engine)
+
+    ro_engine = create_engine(f"sqlite:///file:{db_path.as_posix()}?mode=ro&uri=true")
+    try:
+        with pytest.raises(OperationalError, match="readonly"):
+            SqlCatalog(
+                name="test",
+                engine=ro_engine,
+                warehouse=f"file://{warehouse}",
+                init_catalog_tables="false",
+                schema_version="v1",
+            )
+        assert "iceberg_type" not in get_columns(rw_engine)
+    finally:
+        ro_engine.dispose()
+
+
+def test_migration_to_v1_succeeds_when_column_added_concurrently(
+    tmp_path: Path, warehouse: Path, create_v0_db: Callable[[str], Engine]
+) -> None:
+    uri = f"sqlite:///{(tmp_path / 'test-v1-migrate-race.db').as_posix()}"
+    engine = create_v0_db(uri)
+    other_engine = create_engine(uri)
+    injected = False
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def add_column_concurrently(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        nonlocal injected
+        if not injected and statement.startswith("ALTER TABLE iceberg_tables ADD COLUMN iceberg_type"):
+            injected = True
+            with other_engine.begin() as conn:
+                conn.execute(text("ALTER TABLE iceberg_tables ADD COLUMN iceberg_type VARCHAR(5)"))
+
+    try:
+        with SqlCatalog(
+            name="test",
+            engine=engine,
+            warehouse=f"file://{warehouse}",
+            init_catalog_tables="false",
+            schema_version="v1",
+        ) as catalog:
+            assert injected
+            assert catalog._schema_version == "v1"
+            assert "iceberg_type" in get_columns(catalog.engine)
+    finally:
+        other_engine.dispose()
 
 
 def test_invalid_schema_version_raises(warehouse: Path) -> None:

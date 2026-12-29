@@ -207,9 +207,9 @@ class SqlCatalog(MetastoreCatalog):
                 return
 
             # 2. Tables exist at this point, so detect the schema version with a probe.
+            probe_stmt = text("SELECT iceberg_type FROM iceberg_tables LIMIT 0")
             try:
-                stmt = text("SELECT iceberg_type FROM iceberg_tables LIMIT 0")
-                session.execute(stmt)
+                session.execute(probe_stmt)
                 self._schema_version = "v1"
                 return
             except (OperationalError, ProgrammingError):
@@ -221,8 +221,14 @@ class SqlCatalog(MetastoreCatalog):
                     stmt = text(f"ALTER TABLE {IcebergTables.__tablename__} ADD COLUMN iceberg_type VARCHAR(5)")
                     session.execute(stmt)
                     session.commit()
-                except (OperationalError, ProgrammingError):
+                except (OperationalError, ProgrammingError) as alter_error:
                     session.rollback()
+                    # Another process may have added the column between the probe and ALTER TABLE.
+                    try:
+                        session.execute(probe_stmt)
+                    except (OperationalError, ProgrammingError):
+                        session.rollback()
+                        raise alter_error from None
                 self._schema_version = "v1"
             else:
                 logger.warning(
