@@ -3828,6 +3828,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+PYARROW_CODECS_WITHOUT_LEVEL = {PYARROW_UNCOMPRESSED_CODEC, "snappy"}
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
@@ -3850,6 +3851,9 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
     if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
+    # Like Java, ignore the level for codecs that do not have one. PyArrow raises an error for them.
+    if compression_codec.lower() in PYARROW_CODECS_WITHOUT_LEVEL:
+        compression_level = None
 
     kwargs: dict[str, Any] = {
         "compression": compression_codec,
