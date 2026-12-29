@@ -97,8 +97,6 @@ PREVIOUS_METADATA = "previous metadata"
 METADATA = "metadata"
 STATISTICS = "statistics"
 PARTITION_STATISTICS = "partition statistics"
-
-_MAX_LOGGED_OUTSIDE_FILES = 10
 URI = "uri"
 LOCATION = "location"
 EXTERNAL_TABLE = "EXTERNAL_TABLE"
@@ -360,6 +358,35 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
+_MAX_LOGGED_OUTSIDE_FILES = 10
+
+
+def _split_location(uri: str) -> tuple[str, str, str]:
+    """Split a location into its scheme, its authority and everything after the authority, as written.
+
+    s3, s3a and s3n count as one scheme, and a path without a scheme is a local file.
+    """
+    parsed = urlparse(uri)
+    if not parsed.scheme:
+        return "file", "", uri
+    scheme = parsed.scheme.lower()
+    rest = uri[len(parsed.scheme) + 1 :]
+    if rest.startswith("//"):
+        rest = rest[2 + len(parsed.netloc) :]
+    return ("s3" if scheme in ("s3a", "s3n") else scheme), parsed.netloc, rest
+
+
+def _split_location_contains(location: tuple[str, str, str], path: tuple[str, str, str]) -> bool:
+    """Check whether a split path lies under a split location, on a path separator boundary."""
+    location_scheme, location_netloc, location_path = location
+    path_scheme, path_netloc, path_path = path
+    if (location_scheme, location_netloc) != (path_scheme, path_netloc):
+        return False
+    if any(segment in (".", "..") for segment in path_path.split("/")):
+        return False
+    return path_path.startswith(location_path.rstrip("/") + "/")
+
+
 def _location_contains(location: str, path: str) -> bool:
     """Check whether a path lies under a location, on a path separator boundary.
 
@@ -368,26 +395,9 @@ def _location_contains(location: str, path: str) -> bool:
     FileIO implementations do not agree on dropping them. A path with a "." or ".." segment is never contained:
     local file systems resolve those segments and object stores keep them as written.
     """
-
-    def _split(uri: str) -> tuple[str, str, str]:
-        parsed = urlparse(uri)
-        if not parsed.scheme:
-            return "file", "", uri
-        scheme = parsed.scheme.lower()
-        rest = uri[len(parsed.scheme) + 1 :]
-        if rest.startswith("//"):
-            rest = rest[2 + len(parsed.netloc) :]
-        return ("s3" if scheme in ("s3a", "s3n") else scheme), parsed.netloc, rest
-
     if not location:
         return False
-    location_scheme, location_netloc, location_path = _split(location)
-    path_scheme, path_netloc, path_path = _split(path)
-    if (location_scheme, location_netloc) != (path_scheme, path_netloc):
-        return False
-    if any(segment in (".", "..") for segment in path_path.split("/")):
-        return False
-    return path_path.startswith(location_path.rstrip("/") + "/")
+    return _split_location_contains(_split_location(location), _split_location(path))
 
 
 def delete_data_files(
@@ -404,6 +414,8 @@ def delete_data_files(
             that are outside all of them. Those files are still deleted.
     """
     locations = list(table_locations) if table_locations is not None else []
+    # Split each location once: a purge can read millions of manifest entries
+    split_locations = [_split_location(location) for location in locations if location]
     outside_count = 0
     outside_shown: list[str] = []
     deleted_files: dict[str, bool] = {}
@@ -416,10 +428,12 @@ def delete_data_files(
         for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
-                if locations and not any(_location_contains(location, path) for location in locations):
-                    outside_count += 1
-                    if len(outside_shown) < _MAX_LOGGED_OUTSIDE_FILES:
-                        outside_shown.append(path)
+                if locations:
+                    split_path = _split_location(path)
+                    if not any(_split_location_contains(location, split_path) for location in split_locations):
+                        outside_count += 1
+                        if len(outside_shown) < _MAX_LOGGED_OUTSIDE_FILES:
+                            outside_shown.append(path)
                 try:
                     io.delete(path)
                 except OSError:

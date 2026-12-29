@@ -306,7 +306,11 @@ def test_delete_data_files_warns_once_about_files_outside_table_location(caplog:
 
     # Files outside the table location are still deleted
     assert io.delete.call_count == 13
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pyiceberg.catalog" and record.levelno == logging.WARNING
+    ]
     assert len(warnings) == 1
     assert "12 data file(s) outside the table location(s) s3://bucket/db/tbl" in warnings[0]
     assert "s3://bucket/elsewhere/data-0.parquet" in warnings[0]

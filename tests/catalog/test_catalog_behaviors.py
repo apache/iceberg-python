@@ -712,7 +712,11 @@ def test_purge_table_warns_about_data_files_outside_table_location(
     with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
         catalog.purge_table(test_table_identifier)
 
-    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pyiceberg.catalog" and record.levelno == logging.WARNING
+    ]
     assert len(warnings) == 1
     assert outside_path in warnings[0]
     assert not any(path in warnings[0] for path in inside_paths)
@@ -739,7 +743,11 @@ def test_purge_table_does_not_warn_about_write_data_path(
     with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
         catalog.purge_table(test_table_identifier)
 
-    assert [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING] == []
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pyiceberg.catalog" and record.levelno == logging.WARNING
+    ] == []
     assert not any(table.io.new_input(path).exists() for path in data_file_paths)
 
 
