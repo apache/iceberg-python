@@ -122,11 +122,10 @@ def _single_value_metrics_file(
     value: int,
     *,
     record_count: int = 100,
-    field_type: PrimitiveType | None = None,
     lower_bounds: Mapping[int, bytes] | None = None,
     upper_bounds: Mapping[int, bytes] | None = None,
 ) -> DataFile:
-    value_bytes = _to_byte_buffer(LongType() if field_type is None else field_type, value)
+    value_bytes = _to_byte_buffer(LongType(), value)
     return DataFile.from_args(
         file_path=f"file-{value}.parquet",
         file_format=FileFormat.PARQUET,
@@ -963,9 +962,9 @@ def test_inclusive_metrics_evaluator_prunes_nanosecond_timestamp_files(field_typ
 
     # The three file bounds share a microsecond but differ at nanosecond precision.
     target = 1_735_689_600_000_000_001
-    assert not evaluator.eval(_single_value_metrics_file(target - 1, field_type=field_type))
-    assert evaluator.eval(_single_value_metrics_file(target, field_type=field_type))
-    assert not evaluator.eval(_single_value_metrics_file(target + 1, field_type=field_type))
+    assert not evaluator.eval(_single_value_metrics_file(target - 1))
+    assert evaluator.eval(_single_value_metrics_file(target))
+    assert not evaluator.eval(_single_value_metrics_file(target + 1))
 
 
 def test_inclusive_metrics_evaluator_not_equals(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
