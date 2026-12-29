@@ -410,7 +410,7 @@ else:
 
 def _retry_hook(retry_state: RetryCallState) -> None:
     rest_catalog: RestCatalog = retry_state.args[0]
-    rest_catalog._refresh_token()  # pylint: disable=protected-access
+    rest_catalog._refresh_token()
 
 
 def _user_agent() -> str:

@@ -1303,7 +1303,7 @@ class Transaction:
                 try:
                     for attempt in range(num_retries + 1):
                         try:
-                            self._table._do_commit(  # pylint: disable=W0212
+                            self._table._do_commit(
                                 updates=self._updates,
                                 requirements=self._requirements,
                             )
@@ -1477,7 +1477,7 @@ class CreateTableTransaction(Transaction):
             The table with the updates applied.
         """
         if len(self._updates) > 0:
-            self._table._do_commit(  # pylint: disable=W0212
+            self._table._do_commit(
                 updates=self._updates,
                 requirements=(AssertCreate(),),
             )
