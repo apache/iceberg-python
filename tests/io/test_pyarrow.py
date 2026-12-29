@@ -3321,6 +3321,52 @@ def test_read_all_delete_files_from_external_packed_deletion_vectors(
     assert sorted(result.column("id").to_pylist()) == expected_rows
 
 
+def test_scan_task_iterator(example_task: FileScanTask, table_schema_simple: Schema) -> None:
+    scan = ArrowScan(
+        table_metadata=TableMetadataV2(
+            location="file://a/b/c.json",
+            last_column_id=3,
+            schemas=[table_schema_simple],
+            current_schema_id=table_schema_simple.schema_id,
+            partition_specs=[PartitionSpec()],
+        ),
+        io=PyArrowFileIO(),
+        projected_schema=table_schema_simple,
+        row_filter=AlwaysTrue(),
+    )
+
+    result = scan.to_table(iter([example_task]))
+
+    assert result.to_pydict() == {"foo": ["a", "b", "c"], "bar": [1, 2, 3], "baz": [True, False, None]}
+
+
+def test_scan_task_generator_multiple_files(example_task: FileScanTask, table_schema_simple: Schema, tmp_path: Path) -> None:
+    arrow_schema = schema_to_pyarrow(table_schema_simple)
+    second_file = _write_table_to_data_file(
+        str(tmp_path / "second.parquet"),
+        arrow_schema,
+        pa.table({"foo": ["d", "e", "f"], "bar": [4, 5, 6], "baz": [False, True, None]}, schema=arrow_schema),
+    )
+    second_file.spec_id = 0
+    scan = ArrowScan(
+        table_metadata=TableMetadataV2(
+            location="file://a/b/c.json",
+            last_column_id=3,
+            schemas=[table_schema_simple],
+            current_schema_id=table_schema_simple.schema_id,
+            partition_specs=[PartitionSpec()],
+        ),
+        io=PyArrowFileIO(),
+        projected_schema=table_schema_simple.select("bar"),
+        row_filter=GreaterThan("bar", 1),
+        limit=4,
+    )
+
+    batches = list(scan.to_record_batches(task for task in [example_task, FileScanTask(second_file)]))
+
+    assert pa.Table.from_batches(batches).to_pydict() == {"bar": [2, 3, 4, 5]}
+
+
 def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_simple: Schema) -> None:
     # Determine file format from the file extension
     file_format = FileFormat.PARQUET if deletes_file.endswith(".parquet") else FileFormat.ORC
@@ -3338,7 +3384,7 @@ def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_
             DataFile.from_args(content=DataFileContent.POSITION_DELETES, file_path=deletes_file, file_format=file_format)
         },
     )
-    with_deletes = ArrowScan(
+    scan = ArrowScan(
         table_metadata=TableMetadataV2(
             location=metadata_location,
             last_column_id=1,
@@ -3350,7 +3396,7 @@ def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_
         io=load_file_io(),
         projected_schema=table_schema_simple,
         row_filter=AlwaysTrue(),
-    ).to_table(tasks=[example_task_with_delete])
+    )
 
     # ORC uses 'string' while Parquet uses 'large_string' for string columns
     expected_foo_type = "string" if file_format == FileFormat.ORC else "large_string"
@@ -3363,7 +3409,8 @@ foo: [["a","c"]]
 bar: [[1,3]]
 baz: [[true,null]]"""
 
-    assert str(with_deletes) == expected_str
+    for tasks in ([example_task_with_delete], iter([example_task_with_delete])):
+        assert str(scan.to_table(tasks)) == expected_str
 
 
 def test_delete_duplicates(deletes_file: str, request: pytest.FixtureRequest, table_schema_simple: Schema) -> None:
