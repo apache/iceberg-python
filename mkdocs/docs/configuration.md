@@ -461,6 +461,8 @@ catalog:
       cabundle: /absolute/path/to/cabundle.pem
 ```
 
+`ssl.cabundle` takes precedence over the `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` environment variables, which apply when it is not set.
+
 <!-- markdown-link-check-disable -->
 
 | Key                 | Example                          | Description                                                                                        |
