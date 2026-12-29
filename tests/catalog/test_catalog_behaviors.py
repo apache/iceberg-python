@@ -1490,6 +1490,30 @@ def test_union_by_name_promotes_int_column_to_long_for_uint32(catalog: Catalog) 
         update.union_by_name(pa.schema([("m", pa.map_(pa.uint32(), pa.string()))]))
 
 
+def test_add_files_rejects_duplicate_local_path_and_file_uri(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    file_path = tmp_path / "source.parquet"
+    pq.write_table(pa.table({"id": [42]}), file_path)
+    absolute_path = str(file_path)
+    file_uri = file_path.as_uri()
+
+    table = catalog.create_table("default.local_path_duplicates", schema=schema)
+    with pytest.raises(ValueError, match="File paths must be unique"):
+        table.add_files([absolute_path, file_uri])
+    assert table.scan().to_arrow().to_pylist() == []
+
+    for name, first, second in (
+        ("path_first", absolute_path, file_uri),
+        ("uri_first", file_uri, absolute_path),
+    ):
+        table = catalog.create_table(f"default.{name}", schema=schema)
+        table.add_files([first])
+        with pytest.raises(ValueError, match="already referenced by table"):
+            table.add_files([second])
+        assert table.scan().to_arrow().to_pylist() == [{"id": 42}]
+
+
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
 def test_add_files_with_unsigned_integer_columns(catalog: Catalog, tmp_path: Path, with_field_ids: bool) -> None:
     # Files written by other tools can store unsigned integers: uint32 and uint64 go under long columns, uint16 under an
