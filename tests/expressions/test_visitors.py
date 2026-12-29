@@ -104,7 +104,9 @@ from pyiceberg.types import (
     NestedField,
     PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
     TimeType,
     UUIDType,
@@ -2227,3 +2229,28 @@ def test_resolve_missing_columns_handles_every_allowed_type_change() -> None:
                 resolve_missing_columns(bound_expr, file_schema)
 
     assert (IntegerType(), LongType()) in changes
+
+
+def test_resolve_missing_columns_keeps_temporal_widening_predicates() -> None:
+    """Predicates on Iceberg v3 temporal widening promotions keep the table type so literals are not truncated."""
+    for file_type, table_type, first, second in (
+        (DateType(), TimestampType(), "2024-01-02T12:00:00", "2024-01-02T18:00:00"),
+        (DateType(), TimestampNanoType(), "2024-01-02T12:00:00.000000500", "2024-01-02T18:00:00.000000500"),
+        (TimestampType(), TimestampNanoType(), "2024-01-02T12:00:00.000000500", "2024-01-02T12:00:00.000000750"),
+        (
+            TimestamptzType(),
+            TimestamptzNanoType(),
+            "2024-01-02T12:00:00.000000500+00:00",
+            "2024-01-02T12:00:00.000000750+00:00",
+        ),
+    ):
+        table_schema = Schema(NestedField(field_id=1, name="t", field_type=table_type, required=False), schema_id=1)
+        file_schema = Schema(NestedField(field_id=1, name="t", field_type=file_type, required=False))
+
+        for predicate in (EqualTo("t", first), LessThan("t", first), GreaterThan("t", first), In("t", [first, second])):
+            bound_expr = visit(predicate, visitor=BindVisitor(schema=table_schema, case_sensitive=True))
+            resolved = resolve_missing_columns(bound_expr, file_schema)
+
+            assert resolved == bound_expr
+            assert isinstance(resolved, BoundPredicate)
+            assert resolved.term.ref().field.field_type == table_type

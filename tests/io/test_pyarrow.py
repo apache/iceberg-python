@@ -1447,6 +1447,63 @@ def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
     assert filtered["id"].to_pylist() == [value.bytes]
 
 
+def test_row_filter_widens_temporal_file_columns_without_narrowing_literals() -> None:
+    """Temporal widening keeps predicates bound to the table type so time-of-day and nanoseconds are not truncated."""
+    from datetime import UTC, date, datetime
+
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+    from pyiceberg.types import TimestampNanoType, TimestamptzNanoType
+
+    cases = [
+        (
+            DateType(),
+            TimestampType(),
+            pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32()),
+            "2020-01-01T12:00:00",
+            [date(2020, 1, 1)],
+        ),
+        (
+            DateType(),
+            TimestampNanoType(),
+            pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32()),
+            "2020-01-01T12:00:00.000000500",
+            [date(2020, 1, 1)],
+        ),
+        (
+            TimestampType(),
+            TimestampNanoType(),
+            pa.array([datetime(2020, 1, 1, 0, 0, 0), datetime(2020, 1, 1, 0, 0, 0, 1)], type=pa.timestamp("us")),
+            "2020-01-01T00:00:00.000000500",
+            [datetime(2020, 1, 1, 0, 0, 0)],
+        ),
+        (
+            TimestamptzType(),
+            TimestamptzNanoType(),
+            pa.array(
+                [
+                    datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC),
+                    datetime(2020, 1, 1, 0, 0, 0, 1, tzinfo=UTC),
+                ],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            "2020-01-01T00:00:00.000000500+00:00",
+            [datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC)],
+        ),
+    ]
+    for file_type, table_type, values, lit, expected_lt in cases:
+        table_schema = Schema(NestedField(1, "c", table_type, required=False))
+        file_schema = Schema(NestedField(1, "c", file_type, required=False))
+        arrow_table = pa.table({"c": values})
+
+        for predicate, expected in (
+            (EqualTo("c", lit), []),
+            (LessThan("c", lit), expected_lt),
+        ):
+            resolved = resolve_missing_columns(bind(table_schema, predicate, case_sensitive=True), file_schema)
+            filtered = arrow_table.filter(expression_to_pyarrow(resolved, file_schema))
+            assert filtered["c"].to_pylist() == expected, (file_type, table_type, predicate)
+
+
 def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
     """Row filters on uuid columns compare the values in the data files, also in nested fields and with nulls."""
     first, second, third = (uuid.UUID(int=value) for value in (1, 2**127 - 1, 2**127))

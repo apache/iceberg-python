@@ -63,6 +63,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, L, LiteralValue, Record, StructProtocol
 from pyiceberg.types import (
     BinaryType,
+    DateType,
     DecimalType,
     DoubleType,
     FloatType,
@@ -71,7 +72,9 @@ from pyiceberg.types import (
     LongType,
     PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
     TimestamptzType,
 )
 from pyiceberg.utils.datetime import micros_to_timestamp, micros_to_timestamptz
@@ -986,8 +989,10 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    integer to long, float to double, and decimal precision promotions, or when its literal must not be converted to the
-    file's type, which is the case after a change between string and binary. Every other predicate is bound to the file's type.
+    integer to long, float to double, decimal precision, and temporal widening promotions (date to timestamp or
+    timestamp_ns, timestamp to timestamp_ns, and timestamptz to timestamptz_ns), or when its literal must not be converted
+    to the file's type, which is the case after a change between string and binary. Every other predicate is bound to the
+    file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
@@ -1009,6 +1014,12 @@ def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
     if isinstance(file_type, IntegerType) and isinstance(table_type, LongType):
         return True
     if isinstance(file_type, FloatType) and isinstance(table_type, DoubleType):
+        return True
+    if isinstance(file_type, DateType) and isinstance(table_type, (TimestampType, TimestampNanoType)):
+        return True
+    if isinstance(file_type, TimestampType) and isinstance(table_type, TimestampNanoType):
+        return True
+    if isinstance(file_type, TimestamptzType) and isinstance(table_type, TimestamptzNanoType):
         return True
     return (
         isinstance(file_type, DecimalType)
