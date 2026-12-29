@@ -811,7 +811,7 @@ class RestCatalog(Catalog):
 
     def _create_token_session(self) -> Session:
         """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
-        session = Session()
+        session = _RestSession()
         if (connection_adapter := _create_connection_adapter(self.properties)) is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
