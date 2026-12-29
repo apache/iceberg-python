@@ -268,23 +268,29 @@ def _same_value(a: Any, b: Any) -> bool:
 
 
 _NAN_HASH_SENTINEL = object()
-_NEGATIVE_ZERO_HASH_SENTINEL = object()
 
 
 def _hashable_value(value: Any) -> Any:
     """Normalize a record value so equal values hash equal, mirroring _same_value."""
     if _is_nan(value):
         return _NAN_HASH_SENTINEL
-    if _is_negative_zero(value):
-        return _NEGATIVE_ZERO_HASH_SENTINEL
+    # -0.0 needs no sentinel: it hashes the same as 0.0, and unequal values
+    # may share a hash. __eq__ keeps them apart in sets and dicts.
     if isinstance(value, Record):
-        return tuple(_hashable_value(item) for item in value._data)
+        # Use the record's own hash: subclasses such as DataFile define
+        # equality and hashing by file path alone, and their other fields
+        # may hold unhashable values such as LazyDict statistics.
+        return value
     if isinstance(value, (list, tuple)):
         return tuple(_hashable_value(item) for item in value)
     if isinstance(value, dict):
-        return frozenset((_hashable_value(key), _hashable_value(item)) for key, item in value.items())
+        # Keys are already hashable and dict equality treats -0.0 and 0.0 as
+        # one key, so leave keys as they are and normalize only the values.
+        return frozenset((key, _hashable_value(item)) for key, item in value.items())
     if isinstance(value, (set, frozenset)):
-        return frozenset(_hashable_value(item) for item in value)
+        # Members are already hashable, and set equality likewise treats
+        # -0.0 and 0.0 as one member.
+        return frozenset(value)
     if isinstance(value, bytearray):
         return bytes(value)
     # Numbers hash by value in Python (1, 1.0 and Decimal("1.00") agree), as
