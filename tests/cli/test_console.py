@@ -332,32 +332,6 @@ z  long
     )
 
 
-@pytest.mark.parametrize(
-    ("field_type", "type_name", "default"),
-    [
-        (TimestampNanoType(), "timestamp_ns", "2024-01-01T00:00:00.123456789"),
-        (TimestamptzNanoType(), "timestamptz_ns", "2024-01-01T00:00:00.123456789+00:00"),
-    ],
-)
-def test_schema_json_nanosecond_defaults(
-    catalog: InMemoryCatalog, field_type: TimestampNanoType | TimestamptzNanoType, type_name: str, default: str
-) -> None:
-    catalog.create_namespace(TEST_TABLE_NAMESPACE)
-    catalog.create_table(
-        identifier=TEST_TABLE_IDENTIFIER,
-        schema=Schema(NestedField(1, "ts", field_type, initial_default=default, write_default=default)),
-        properties={"format-version": "3"},
-    )
-
-    result = CliRunner().invoke(run, ["--output", "json", "schema", ".".join(TEST_TABLE_IDENTIFIER)])
-
-    assert result.exit_code == 0, result.output
-    (field,) = json.loads(result.output)["fields"]
-    assert field["type"] == type_name
-    assert field["initial-default"] == default
-    assert field["write-default"] == default
-
-
 def test_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
     # pylint: disable=unused-argument
 
@@ -948,6 +922,36 @@ def test_json_schema(catalog: InMemoryCatalog) -> None:
         '{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},'
         '{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}\n'
     )
+
+
+@pytest.mark.parametrize(
+    ("field_type", "type_name", "initial_default", "write_default"),
+    [
+        (TimestampNanoType(), "timestamp_ns", "2024-01-01T00:00:00.123456789", "2024-01-01T00:00:00.987654321"),
+        (TimestamptzNanoType(), "timestamptz_ns", "2024-01-01T00:00:00.123456789+00:00", "2024-01-01T00:00:00.987654321+00:00"),
+    ],
+)
+def test_json_schema_nanosecond_defaults(
+    catalog: InMemoryCatalog,
+    field_type: TimestampNanoType | TimestamptzNanoType,
+    type_name: str,
+    initial_default: str,
+    write_default: str,
+) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    catalog.create_table(
+        identifier=TEST_TABLE_IDENTIFIER,
+        schema=Schema(NestedField(1, "ts", field_type, initial_default=initial_default, write_default=write_default)),
+        properties={"format-version": "3"},
+    )
+
+    result = CliRunner().invoke(run, ["--output=json", "schema", ".".join(TEST_TABLE_IDENTIFIER)])
+
+    assert result.exit_code == 0, result.output
+    (field,) = json.loads(result.output)["fields"]
+    assert field["type"] == type_name
+    assert field["initial-default"] == initial_default
+    assert field["write-default"] == write_default
 
 
 def test_json_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
