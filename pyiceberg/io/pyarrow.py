@@ -3676,6 +3676,11 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
     """
     from pyiceberg.utils.bin_packing import PackingIterator
 
+    if tbl.num_rows == 0:
+        return iter(())
+    if tbl.nbytes == 0:
+        return iter([tbl.to_batches()])
+
     avg_row_size_bytes = tbl.nbytes / tbl.num_rows
     target_rows_per_file = max(1, int(target_file_size / avg_row_size_bytes))
     batches = tbl.to_batches(max_chunksize=target_rows_per_file)
