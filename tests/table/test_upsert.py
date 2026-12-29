@@ -825,6 +825,29 @@ def test_upsert_with_uuid_join_keys(catalog: Catalog) -> None:
             assert rows["v"].to_pylist() == [1, 3, 9]
 
 
+def test_upsert_with_view_types(catalog: Catalog) -> None:
+    identifier = "default.test_upsert_with_view_types"
+    schema = pa.schema([("k", pa.string()), ("j", pa.int64()), ("v", pa.binary())])
+    view_schema = pa.schema([("k", pa.string_view()), ("j", pa.int64()), ("v", pa.binary_view())])
+
+    # a view column can be a join column or a value column
+    for join_cols in (["k"], ["j"], ["k", "j"]):
+        _drop_table(catalog, identifier)
+        table = catalog.create_table(identifier, schema)
+        table.append(pa.Table.from_pylist([{"k": "a", "j": 1, "v": b"1"}, {"k": "b", "j": 2, "v": b"2"}], schema=schema))
+
+        # the first key is unchanged, the second is updated and the third is new
+        source = pa.Table.from_pylist(
+            [{"k": "a", "j": 1, "v": b"1"}, {"k": "b", "j": 2, "v": b"9"}, {"k": "c", "j": 3, "v": b"3"}], schema=schema
+        ).cast(view_schema)
+        result = table.upsert(source, join_cols=join_cols)
+        assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+
+        rows = table.scan().to_arrow().sort_by("j")
+        assert rows["k"].to_pylist() == ["a", "b", "c"]
+        assert rows["v"].to_pylist() == [b"1", b"9", b"3"]
+
+
 def test_upsert_with_nulls(catalog: Catalog) -> None:
     identifier = "default.test_upsert_with_nulls"
     _drop_table(catalog, identifier)

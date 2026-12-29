@@ -1019,8 +1019,13 @@ class Transaction:
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
-        from pyiceberg.io.pyarrow import expression_to_pyarrow
+        from pyiceberg.io.pyarrow import _ConvertViewTypes, expression_to_pyarrow, visit_pyarrow
         from pyiceberg.table import upsert_util
+
+        # PyArrow has no group by, take or filter kernels for view types, and the writer stores them as large types
+        arrow_schema = visit_pyarrow(df.schema, _ConvertViewTypes())
+        if arrow_schema != df.schema:
+            df = df.cast(arrow_schema)
 
         if join_cols is None:
             join_cols = []
