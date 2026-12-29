@@ -18,7 +18,8 @@
 
 import contextlib
 import math
-from datetime import date, datetime
+import time
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pyarrow as pa
@@ -35,6 +36,7 @@ from pyiceberg.expressions import (
     EqualTo,
     GreaterThanOrEqual,
     LessThan,
+    LessThanOrEqual,
 )
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -769,37 +771,87 @@ def test_inspect_manifests(spark: SparkSession, session_catalog: Catalog, format
 def test_inspect_metadata_log_entries(
     spark: SparkSession, session_catalog: Catalog, arrow_table_with_null: pa.Table, format_version: int
 ) -> None:
-    from pandas.testing import assert_frame_equal
+    def assert_matches_spark(entries: pa.Table, spark_entries: DataFrame) -> None:
+        actual = entries.drop(["properties"])
+        expected = spark_entries.select(*actual.column_names).toArrow().cast(actual.schema)
+        assert actual.sort_by("file") == expected.sort_by("file")
 
     identifier = "default.table_metadata_log_entries"
     with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier=identifier)
 
-    tbl = _create_table(session_catalog, identifier, properties={"format-version": format_version})
+    tbl = _create_table(session_catalog, identifier, properties={"format-version": format_version, "key1": "value1"})
+    initial_properties = dict(tbl.metadata.properties)
 
-    # Write some data
-    tbl.append(arrow_table_with_null)
-    tbl.append(arrow_table_with_null)
-    tbl.append(arrow_table_with_null)
+    def append_after_commit() -> None:
+        # The REST catalog timestamps commits and the client timestamps snapshots. Clock skew can
+        # otherwise make a snapshot appear in the previous metadata entry.
+        delay = (tbl.metadata.last_updated_ms + 1) / 1000 - time.time()
+        if delay > 0:
+            time.sleep(delay)
+        tbl.append(arrow_table_with_null)
+
+    append_after_commit()
+    with tbl.transaction() as tx:
+        tx.set_properties({"key2": "value2"})
+    updated_properties = dict(tbl.metadata.properties)
+    append_after_commit()
+    with tbl.transaction() as tx:
+        tx.remove_properties("key1")
+    final_properties = dict(tbl.metadata.properties)
+    append_after_commit()
 
     df = tbl.inspect.metadata_log_entries()
-    spark_df = spark.sql(f"SELECT * FROM {identifier}.metadata_log_entries")
-    lhs = df.to_pandas()
-    rhs = spark_df.toPandas()
+    spark_df = spark.table(f"{identifier}.metadata_log_entries")
+    assert_matches_spark(df, spark_df)
 
-    # Timestamp in the last row of `metadata_log_entries` table is based on when the table was read
-    # Therefore, the timestamp of the last row for pyiceberg dataframe and spark dataframe will be different
-    left_before_last, left_last = lhs[:-1], lhs[-1:]
-    right_before_last, right_last = rhs[:-1], rhs[-1:]
+    log_files = [entry.metadata_file for entry in tbl.metadata.metadata_log] + [tbl.metadata_location]
+    assert df["file"].to_pylist() == log_files
+    assert [dict(row["properties"]) for row in df.to_pylist()] == [
+        initial_properties,
+        initial_properties,
+        updated_properties,
+        updated_properties,
+        final_properties,
+        final_properties,
+    ]
 
-    # compare all rows except for the last row
-    assert_frame_equal(left_before_last, right_before_last, check_dtype=False)
-    # compare the last row, except for the timestamp
-    for column in df.column_names:
-        for left, right in zip(left_last[column], right_last[column], strict=True):
-            if column == "timestamp":
-                continue
-            assert left == right, f"Difference in column {column}: {left} != {right}"
+    historical_entry = tbl.metadata.metadata_log[1]
+    historical_ts = datetime.fromtimestamp(historical_entry.timestamp_ms / 1000.0, tz=UTC)
+    historical_ts_iso = historical_ts.isoformat()
+    historical_ts_spark = historical_ts.isoformat(sep=" ")
+    first_snapshot = tbl.metadata.snapshots[0]
+    not_in_filter = f"latest_snapshot_id NOT IN ({first_snapshot.snapshot_id}, {tbl.metadata.snapshots[1].snapshot_id})"
+
+    filter_cases: list[tuple[str | BooleanExpression, str]] = [
+        (f"file = '{historical_entry.metadata_file}'", f"file = '{historical_entry.metadata_file}'"),
+        (EqualTo("file", tbl.metadata_location), f"file = '{tbl.metadata_location}'"),
+        (f"timestamp <= '{historical_ts_iso}'", f"timestamp <= CAST('{historical_ts_spark}' AS TIMESTAMP)"),
+        (
+            LessThanOrEqual("timestamp", historical_entry.timestamp_ms * 1000),
+            f"timestamp <= CAST('{historical_ts_spark}' AS TIMESTAMP)",
+        ),
+        ("latest_snapshot_id IS NULL", "latest_snapshot_id IS NULL"),
+        (not_in_filter, not_in_filter),
+        (EqualTo("latest_snapshot_id", first_snapshot.snapshot_id), f"latest_snapshot_id = {first_snapshot.snapshot_id}"),
+        (
+            GreaterThanOrEqual("latest_sequence_number", first_snapshot.sequence_number),
+            f"latest_sequence_number >= {first_snapshot.sequence_number}",
+        ),
+        (
+            f"file = '{tbl.metadata_location}' OR latest_snapshot_id IS NULL",
+            f"file = '{tbl.metadata_location}' OR latest_snapshot_id IS NULL",
+        ),
+    ]
+
+    for row_filter, spark_where in filter_cases:
+        filtered_df = tbl.inspect.metadata_log_entries(row_filter=row_filter)
+        assert filtered_df.num_rows > 0, row_filter
+        assert_matches_spark(filtered_df, spark_df.where(spark_where))
+
+        # Filtering preserves log order and the properties of each matching file.
+        matching_files = set(filtered_df["file"].to_pylist())
+        assert filtered_df == df.filter([file in matching_files for file in log_files]), row_filter
 
 
 @pytest.mark.integration
