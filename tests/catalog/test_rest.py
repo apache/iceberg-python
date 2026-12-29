@@ -868,17 +868,32 @@ def test_sigv4_sign_request_keeps_repeated_query_params(rest_mock: Mocker) -> No
         },
     )
 
-    prepared = catalog._session.prepare_request(Request("GET", f"{TEST_URI}v1/namespaces?tag=b&tag=a&empty=&foo&foo=bar"))
     adapter = catalog._session.adapters[catalog.uri]
     assert isinstance(adapter, HTTPAdapter)
-    with mock.patch("botocore.auth.SigV4Auth.add_auth", autospec=True) as add_auth:
-        adapter.add_headers(prepared)
+    for request, expected_url in (
+        (
+            Request("GET", f"{TEST_URI}v1/namespaces?tag=b&tag=a&empty=&foo&foo=bar"),
+            f"{TEST_URI}v1/namespaces?tag=b&tag=a&empty=&foo&foo=bar",
+        ),
+        (
+            Request(
+                "GET",
+                f"{TEST_URI}v1/namespaces",
+                params=[("tag", "b"), ("tag", "a"), ("empty", ""), ("foo", ""), ("foo", "bar")],
+            ),
+            f"{TEST_URI}v1/namespaces?tag=b&tag=a&empty=&foo=&foo=bar",
+        ),
+    ):
+        prepared = catalog._session.prepare_request(request)
+        with mock.patch("botocore.auth.SigV4Auth.add_auth", autospec=True) as add_auth:
+            adapter.add_headers(prepared)
 
-    signed_request = add_auth.call_args.args[1]
-    canonical_query_string = SigV4Auth(Credentials("id", "secret"), "execute-api", "us-west-2").canonical_query_string(
-        signed_request
-    )
-    assert canonical_query_string == "empty=&foo=&foo=bar&tag=a&tag=b"
+        signed_request = add_auth.call_args.args[1]
+        canonical_query_string = SigV4Auth(Credentials("id", "secret"), "execute-api", "us-west-2").canonical_query_string(
+            signed_request
+        )
+        assert prepared.url == expected_url
+        assert canonical_query_string == "empty=&foo=&foo=bar&tag=a&tag=b"
 
 
 def test_sigv4_adapter_default_retry_config(rest_mock: Mocker) -> None:
