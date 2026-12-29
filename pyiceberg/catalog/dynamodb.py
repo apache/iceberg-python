@@ -317,14 +317,26 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
+
+        dynamo_table_item = self._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+        self._validate_iceberg_table_item(dynamo_table_item=dynamo_table_item)
+
+        if not (version := dynamo_table_item.get(DYNAMODB_COL_VERSION)) or not version.get("S"):
+            raise NoSuchPropertyException(f"Iceberg required property {DYNAMODB_COL_VERSION} is missing: {dynamo_table_item}")
+
+        condition_expression = f"attribute_exists({DYNAMODB_COL_IDENTIFIER}) AND {DYNAMODB_COL_VERSION} = :v"
+        expression_attribute_values = {":v": version}
 
         try:
             self._delete_dynamo_item(
                 namespace=database_name,
                 identifier=f"{database_name}.{table_name}",
-                condition_expression=f"attribute_exists({DYNAMODB_COL_IDENTIFIER})",
+                condition_expression=condition_expression,
+                expression_attribute_values=expression_attribute_values,
             )
         except ConditionalCheckFailedException as e:
             raise NoSuchTableError(f"Table does not exist: {database_name}.{table_name}") from e
@@ -732,7 +744,16 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
-    def _delete_dynamo_item(self, namespace: str, identifier: str, condition_expression: str) -> None:
+    def _delete_dynamo_item(
+        self,
+        namespace: str,
+        identifier: str,
+        condition_expression: str,
+        expression_attribute_values: dict[str, Any] | None = None,
+    ) -> None:
+        delete_kwargs: dict[str, Any] = {}
+        if expression_attribute_values:
+            delete_kwargs["ExpressionAttributeValues"] = expression_attribute_values
         try:
             self.dynamodb.delete_item(
                 TableName=self.dynamodb_table_name,
@@ -745,6 +766,7 @@ class DynamoDbCatalog(MetastoreCatalog):
                     },
                 },
                 ConditionExpression=condition_expression,
+                **delete_kwargs,
             )
         except self.dynamodb.exceptions.ConditionalCheckFailedException as e:
             raise ConditionalCheckFailedException(
@@ -760,26 +782,39 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
-    def _convert_dynamo_table_item_to_iceberg_table(self, dynamo_table_item: dict[str, Any]) -> Table:
+    def _validate_iceberg_table_item(
+        self, dynamo_table_item: dict[str, Any], *, require_all_properties: bool = False
+    ) -> dict[str, str]:
         table_dict = _convert_dynamo_item_to_regular_dict(dynamo_table_item)
 
-        for prop in [_add_property_prefix(prop) for prop in (TABLE_TYPE, METADATA_LOCATION)] + [
-            DYNAMODB_COL_IDENTIFIER,
-            DYNAMODB_COL_NAMESPACE,
-            DYNAMODB_COL_CREATED_AT,
-        ]:
+        required_properties = [_add_property_prefix(TABLE_TYPE)]
+        if require_all_properties:
+            required_properties.append(_add_property_prefix(METADATA_LOCATION))
+        required_properties += [DYNAMODB_COL_IDENTIFIER, DYNAMODB_COL_NAMESPACE]
+        if require_all_properties:
+            required_properties.append(DYNAMODB_COL_CREATED_AT)
+
+        for prop in required_properties:
             if prop not in table_dict:
                 raise NoSuchPropertyException(f"Iceberg required property {prop} is missing: {dynamo_table_item}")
 
         table_type = table_dict[_add_property_prefix(TABLE_TYPE)]
         identifier = table_dict[DYNAMODB_COL_IDENTIFIER]
-        metadata_location = table_dict[_add_property_prefix(METADATA_LOCATION)]
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
         if table_type.lower() != ICEBERG:
             raise NoSuchIcebergTableError(
                 f"Property table_type is {table_type}, expected {ICEBERG}: {database_name}.{table_name}"
             )
+
+        return table_dict
+
+    def _convert_dynamo_table_item_to_iceberg_table(self, dynamo_table_item: dict[str, Any]) -> Table:
+        table_dict = self._validate_iceberg_table_item(dynamo_table_item=dynamo_table_item, require_all_properties=True)
+
+        identifier = table_dict[DYNAMODB_COL_IDENTIFIER]
+        metadata_location = table_dict[_add_property_prefix(METADATA_LOCATION)]
+        database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
         io = load_file_io(properties=self.properties, location=metadata_location)
         file = io.new_input(metadata_location)

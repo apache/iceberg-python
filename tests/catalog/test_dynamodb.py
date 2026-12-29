@@ -345,6 +345,164 @@ def test_drop_non_exist_table(_bucket_initialize: None, database_name: str, tabl
         test_catalog.drop_table(identifier)
 
 
+@pytest.mark.parametrize(
+    ("properties", "expected_exception"),
+    [
+        ({TABLE_TYPE: "non-iceberg-table-type", METADATA_LOCATION: "test-metadata-location"}, NoSuchIcebergTableError),
+        ({METADATA_LOCATION: "test-metadata-location"}, NoSuchPropertyException),
+    ],
+)
+@mock_aws
+def test_drop_non_iceberg_table(
+    _dynamodb: boto3.client,
+    _bucket_initialize: None,
+    database_name: str,
+    table_name: str,
+    properties: dict[str, str],
+    expected_exception: type[Exception],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    item = {
+        DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+        DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        DYNAMODB_COL_VERSION: {"S": "test-version"},
+        DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+    }
+    item.update({_add_property_prefix(key): {"S": val} for key, val in properties.items()})
+    # pylint: disable=W0212
+    test_catalog._put_dynamo_item(
+        item=item,
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    with pytest.raises(expected_exception):
+        test_catalog.drop_table(identifier)
+
+    response = _dynamodb.get_item(
+        TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+        Key={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        },
+    )
+    assert "Item" in response
+
+
+@mock_aws
+def test_drop_iceberg_table_without_metadata_location(
+    _dynamodb: boto3.client, _bucket_initialize: None, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    # pylint: disable=W0212
+    test_catalog._put_dynamo_item(
+        item={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            DYNAMODB_COL_VERSION: {"S": "test-version"},
+            DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+            _add_property_prefix(TABLE_TYPE): {"S": "ICEBERG"},
+        },
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    test_catalog.drop_table(identifier)
+
+    response = _dynamodb.get_item(
+        TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+        Key={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        },
+    )
+    assert "Item" not in response
+
+
+@pytest.mark.parametrize("version", [None, {"S": ""}])
+@mock_aws
+def test_drop_iceberg_table_without_version(
+    _dynamodb: boto3.client,
+    _bucket_initialize: None,
+    database_name: str,
+    table_name: str,
+    version: dict[str, str] | None,
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    item = {
+        DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+        DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+        _add_property_prefix(TABLE_TYPE): {"S": "ICEBERG"},
+        _add_property_prefix(METADATA_LOCATION): {"S": "test-metadata-location"},
+    }
+    if version is not None:
+        item[DYNAMODB_COL_VERSION] = version
+
+    # pylint: disable=W0212
+    test_catalog._put_dynamo_item(
+        item=item,
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    with pytest.raises(NoSuchPropertyException):
+        test_catalog.drop_table(identifier)
+
+    response = _dynamodb.get_item(
+        TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+        Key={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        },
+    )
+    assert "Item" in response
+
+
+@pytest.mark.parametrize("operation", ["load_table", "rename_table"])
+@pytest.mark.parametrize("missing_property", [METADATA_LOCATION, DYNAMODB_COL_CREATED_AT])
+@mock_aws
+def test_non_iceberg_table_missing_property_raises_no_such_property(
+    _bucket_initialize: None,
+    database_name: str,
+    table_name: str,
+    operation: str,
+    missing_property: str,
+) -> None:
+    identifier = (database_name, table_name)
+    new_identifier = (database_name, f"{table_name}_new")
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    item = {
+        DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+        DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        DYNAMODB_COL_VERSION: {"S": "test-version"},
+        DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+        _add_property_prefix(TABLE_TYPE): {"S": "non-iceberg-table-type"},
+        _add_property_prefix(METADATA_LOCATION): {"S": "test-metadata-location"},
+    }
+    del item[_add_property_prefix(missing_property) if missing_property == METADATA_LOCATION else missing_property]
+
+    # pylint: disable=W0212
+    test_catalog._put_dynamo_item(
+        item=item,
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    with pytest.raises(NoSuchPropertyException):
+        if operation == "load_table":
+            test_catalog.load_table(identifier)
+        else:
+            test_catalog.rename_table(identifier, new_identifier)
+
+
 @mock_aws
 def test_rename_table(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_nested: Schema, database_name: str, table_name: str
