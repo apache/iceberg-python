@@ -123,51 +123,87 @@ def _values_differ(
     return cast(pa.Array | pa.ChunkedArray, pc.invert(equal))
 
 
-def get_rows_to_update(source_table: pa.Table, target_table: pa.Table, join_cols: list[str]) -> pa.Table:
+def _normalize_difference_cols(difference_cols: list[str], join_cols_set: set[str]) -> list[str]:
+    """Validate and deduplicate ``difference_cols``, excluding join columns."""
+    if len(difference_cols) == 0:
+        raise ValueError("Difference columns cannot be empty")
+    normalized = list(dict.fromkeys(col for col in difference_cols if col not in join_cols_set))
+    if not normalized:
+        raise ValueError("Difference columns must contain at least one non-join column")
+    return normalized
+
+
+def get_rows_to_update(
+    source_table: pa.Table,
+    target_table: pa.Table,
+    join_cols: list[str],
+    difference_cols: list[str] | None = None,
+) -> pa.Table:
     """
     Return a table with rows that need to be updated in the target table based on the join columns.
 
     The table is joined on the identifier columns, and then checked if there are any updated rows.
-    Those are selected and everything is renamed correctly.
+    If ``difference_cols`` is provided, only those columns are compared for changes; otherwise all
+    non-join columns are compared. Column names are matched case-sensitively.
+
+    Args:
+        source_table: Incoming PyArrow table containing candidate rows.
+        target_table: Existing PyArrow table containing matched rows (may be projected to
+            ``join_cols`` and ``difference_cols``).
+        join_cols: Column names used to match rows between ``source_table`` and ``target_table``.
+        difference_cols: Optional subset of column names to compare for changes. Any join columns
+            included are ignored; raises ``ValueError`` if empty, missing from either table, or
+            containing only join columns.
     """
     all_columns = set(source_table.column_names)
-    join_cols_set = set(join_cols)
+    join_cols_list = list(dict.fromkeys(join_cols))
+    join_cols_set = set(join_cols_list)
 
-    non_key_cols = list(all_columns - join_cols_set)
+    if difference_cols is not None:
+        non_key_cols = _normalize_difference_cols(difference_cols, join_cols_set)
+        missing_in_source = [col for col in non_key_cols if col not in all_columns]
+        if missing_in_source:
+            raise ValueError(f"Difference columns not found in source table: {missing_in_source}")
+        target_columns = set(target_table.column_names)
+        missing_in_target = [col for col in non_key_cols if col not in target_columns]
+        if missing_in_target:
+            raise ValueError(f"Difference columns not found in target table: {missing_in_target}")
+    else:
+        non_key_cols = list(all_columns - join_cols_set)
 
-    if has_duplicate_rows(target_table, join_cols):
+    if has_duplicate_rows(target_table, join_cols_list):
         raise ValueError("Target table has duplicate rows, aborting upsert")
 
     if len(target_table) == 0:
-        # When the target table is empty, there is nothing to update :)
-        return source_table.slice(length=0)
+        return pa.Table.from_pylist([], schema=source_table.schema)
 
-    # We need to compare non_key_cols without a join as PyArrow
-    # 1. Cannot do a join when non-join columns have complex types
-    # 2. Cannot compare columns with complex types
-    # See: https://github.com/apache/arrow/issues/35785
+    if len(source_table) == 0:
+        return pa.Table.from_pylist([], schema=source_table.schema)
+
+    # Create a unique index column for both tables
     source_index_column_name = "__source_index"
     target_index_column_name = "__target_index"
 
-    if source_index_column_name in join_cols or target_index_column_name in join_cols:
+    if source_index_column_name in join_cols_set or target_index_column_name in join_cols_set:
         raise ValueError(
             f"{source_index_column_name} and {target_index_column_name} are reserved for joining "
             f"DataFrames, and cannot be used as column names"
         ) from None
 
     # Step 1: Prepare source index with join keys and a marker index
-    # Cast to target table schema, so we can do the join
+    # Cast join columns to the target table schema to perform the join
     # See: https://github.com/apache/arrow/issues/37542
+    target_join = target_table.select(join_cols_list)
     source_keys, target_keys = _null_safe_join_keys(
-        source_table.cast(target_table.schema).select(join_cols_set), target_table.select(join_cols_set), list(join_cols_set)
+        source_table.select(join_cols_list).cast(target_join.schema), target_join, join_cols_list
     )
     source_index = source_keys.append_column(source_index_column_name, pa.array(range(len(source_table))))
 
-    # Step 2: Prepare target index with join keys and a marker
+    # Step 2: Prepare target index with join keys and a marker index
     target_index = target_keys.append_column(target_index_column_name, pa.array(range(len(target_table))))
 
     # Step 3: Perform an inner join to find which rows from source exist in target
-    matching_indices = source_index.join(target_index, keys=list(join_cols_set), join_type="inner")
+    matching_indices = source_index.join(target_index, keys=join_cols_list, join_type="inner")
 
     # Step 4: Compare the matched rows column by column
     source_indices = matching_indices[source_index_column_name]
