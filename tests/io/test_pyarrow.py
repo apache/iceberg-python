@@ -1477,9 +1477,11 @@ def test_row_filter_is_null_on_required_field_of_null_struct() -> None:
     struct_type = pa.struct([pa.field("x", pa.int64(), nullable=False)])
     arrow_table = pa.table({"s": pa.array([{"x": 1}, None], type=struct_type)})
 
-    bound_filter = bind(schema(required=False), IsNull("s.x"), case_sensitive=True)
-    resolved_filter = resolve_missing_columns(bound_filter, schema(required=True))
-    assert arrow_table.filter(expression_to_pyarrow(resolved_filter, schema(required=True)))["s"].to_pylist() == [None]
+    for row_filter, expected in ((IsNull("s.x"), [None]), (NotNull("s.x"), [{"x": 1}])):
+        bound_filter = bind(schema(required=False), row_filter, case_sensitive=True)
+        resolved_filter = resolve_missing_columns(bound_filter, schema(required=True))
+        filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, schema(required=True)))
+        assert filtered["s"].to_pylist() == expected
 
 
 def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
