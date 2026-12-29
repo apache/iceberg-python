@@ -391,7 +391,10 @@ def test_load_catalog_with_oauth2_numeric_options_from_configuration_file(
     monkeypatch.setattr("pyiceberg.catalog.get_env_config", lambda: config)
 
     # Without `expires_in` in the token response, the configured `expires_in` is used
-    for token_response in ({"access_token": "token", "expires_in": 3600}, {"access_token": "token"}):
+    for token_response in (
+        {"access_token": "token", "token_type": "Bearer", "expires_in": 3600},
+        {"access_token": "token", "token_type": "Bearer"},
+    ):
         rest_mock.post(token_url, json=token_response)
         load_catalog("oauth2")
         assert rest_mock.last_request.headers["Authorization"] == "Bearer token"
