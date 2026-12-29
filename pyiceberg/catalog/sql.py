@@ -820,8 +820,11 @@ class SqlCatalog(MetastoreCatalog):
 
         table_stmt = select(IcebergTables.table_namespace).where(IcebergTables.catalog_name == self.name)
         namespace_stmt = select(IcebergNamespaceProperties.namespace).where(IcebergNamespaceProperties.catalog_name == self.name)
+        namespace_tuple = Catalog.identifier_to_tuple(namespace)
         if namespace:
-            namespace_like = Catalog.namespace_to_string(namespace, NoSuchNamespaceError) + "%"
+            namespace_name = Catalog.namespace_to_string(namespace, NoSuchNamespaceError)
+            namespace_tuple = Catalog.identifier_to_tuple(namespace_name)
+            namespace_like = namespace_name + "%"
             table_stmt = table_stmt.where(IcebergTables.table_namespace.like(namespace_like))
             namespace_stmt = namespace_stmt.where(IcebergNamespaceProperties.namespace.like(namespace_like))
         stmt = union(
@@ -829,7 +832,6 @@ class SqlCatalog(MetastoreCatalog):
             namespace_stmt,
         )
         with Session(self.engine) as session:
-            namespace_tuple = Catalog.identifier_to_tuple(namespace)
             sub_namespaces_level_length = len(namespace_tuple) + 1
 
             return list(
