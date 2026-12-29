@@ -112,21 +112,18 @@ STRUCT_ROOT = -1
 
 
 def construct_reader(
-    file_schema: Schema | IcebergType,
-    read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT,
-    null_field_ids: frozenset[int] = frozenset(),
+    file_schema: Schema | IcebergType, read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT
 ) -> Reader:
     """Construct a reader from a file schema.
 
     Args:
         file_schema (Schema | IcebergType): The schema of the Avro file.
         read_types (Dict[int, Callable[..., StructProtocol]]): Constructors for structs for certain field-ids
-        null_field_ids (FrozenSet[int]): Fields written as a plain null (AvroSchemaConversion.null_field_ids).
 
     Raises:
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
-    return resolve_reader(file_schema, file_schema, read_types, null_field_ids=null_field_ids)
+    return resolve_reader(file_schema, file_schema, read_types)
 
 
 def construct_writer(file_schema: Schema | IcebergType) -> Writer:
@@ -245,6 +242,7 @@ def resolve_reader(
     read_schema: Schema | IcebergType,
     read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT,
     read_enums: dict[int, Callable[..., Enum]] = EMPTY_DICT,
+    *,
     null_field_ids: frozenset[int] = frozenset(),
 ) -> Reader:
     """Resolve the file and read schema to produce a reader.

@@ -444,9 +444,6 @@ def test_read_plain_null_field_with_converted_schema(decoder_class: Callable[[by
 
     conversion = AvroSchemaConversion()
     schema = conversion.avro_to_iceberg(avro_schema)
-    # The converted schema cannot tell a plain null from a null union, so the readers take the conversion's ids
-    for reader in (
-        construct_reader(schema, null_field_ids=conversion.null_field_ids),
-        resolve_reader(schema, schema, null_field_ids=conversion.null_field_ids),
-    ):
-        assert reader.read(decoder_class(output.getvalue())) == Record(None, "abc", 42)
+    # The converted schema cannot tell a plain null from a null union, so the reader takes the conversion's ids
+    reader = resolve_reader(schema, schema, null_field_ids=conversion.null_field_ids)
+    assert reader.read(decoder_class(output.getvalue())) == Record(None, "abc", 42)

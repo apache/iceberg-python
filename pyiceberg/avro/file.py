@@ -186,7 +186,9 @@ class AvroFile(Generic[D]):
             self.read_schema = self.schema
 
         null_field_ids = _avro_schema_string_to_iceberg(self.header.meta[_SCHEMA_KEY])[1]
-        self.reader = resolve_reader(self.schema, self.read_schema, self.read_types, self.read_enums, null_field_ids)
+        self.reader = resolve_reader(
+            self.schema, self.read_schema, self.read_types, self.read_enums, null_field_ids=null_field_ids
+        )
 
         return self
 
