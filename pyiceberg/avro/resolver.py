@@ -151,10 +151,10 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
         return field_result if field.required else OptionWriter(field_result)
 
     def list(self, list_type: ListType, element_result: Writer) -> Writer:
-        return ListWriter(element_result)
+        return ListWriter(element_result if list_type.element_required else OptionWriter(element_result))
 
     def map(self, map_type: MapType, key_result: Writer, value_result: Writer) -> Writer:
-        return MapWriter(key_result, value_result)
+        return MapWriter(key_result, value_result if map_type.value_required else OptionWriter(value_result))
 
     def visit_fixed(self, fixed_type: FixedType) -> Writer:
         return FixedWriter(len(fixed_type))

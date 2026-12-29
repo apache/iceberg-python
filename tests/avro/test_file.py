@@ -912,3 +912,31 @@ def test_write_v2_data_file_referenced_data_file_via_resolver() -> None:
             ("s3://bucket/deletes-v2.parquet", ref, None),
             ("s3://bucket/deletes-v3.parquet", ref, None),
         ]
+
+
+def test_write_optional_list_elements_and_map_values() -> None:
+    list_field = NestedField(1, "numbers", ListType(2, LongType(), element_required=False), required=True)
+    map_field = NestedField(3, "scores", MapType(4, StringType(), 5, LongType(), value_required=False), required=True)
+    note_field = NestedField(6, "note", StringType(), required=False)
+    file_schema = Schema(list_field, map_field, schema_id=1)
+
+    record_schemas: list[tuple[Schema | None, Record]] = [
+        (None, Record([1, None, 3], {"a": 7, "b": None})),
+        (Schema(list_field, map_field, note_field), Record([1, None, 3], {"a": 7, "b": None}, "dropped")),
+    ]
+    for record_schema, record in record_schemas:
+        with TemporaryDirectory() as tmpdir:
+            path = f"{tmpdir}/optional.avro"
+            with avro.AvroOutputFile[Record](
+                PyArrowFileIO().new_output(path), file_schema, "optional", record_schema=record_schema
+            ) as out:
+                out.write_block([record])
+
+            with avro.AvroFile[Record](PyArrowFileIO().new_input(path), file_schema, {-1: Record}) as avro_reader:
+                assert avro_reader.header.get_schema() == file_schema
+                assert list(avro_reader) == [Record([1, None, 3], {"a": 7, "b": None})]
+
+            with open(path, "rb") as fo:
+                assert list(reader(fo=fo)) == [
+                    {"numbers": [1, None, 3], "scores": [{"key": "a", "value": 7}, {"key": "b", "value": None}]}
+                ]
