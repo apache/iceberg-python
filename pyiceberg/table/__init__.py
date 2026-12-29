@@ -976,6 +976,7 @@ class Transaction:
         case_sensitive: bool = True,
         branch: str | None = MAIN_BRANCH,
         snapshot_properties: dict[str, str] = EMPTY_DICT,
+        difference_cols: list[str] | None = None,
     ) -> UpsertResult:
         """Shorthand API for performing an upsert to an iceberg table.
 
@@ -989,6 +990,9 @@ class Transaction:
             case_sensitive: Bool indicating if the match should be case-sensitive
             branch: Branch Reference to run the upsert operation
             snapshot_properties: Custom properties to be added to the snapshot summary
+            difference_cols: Optional subset of top-level columns used to detect whether a matched row needs
+                to be updated. If not provided, all non-key columns are compared. Join columns included in
+                ``difference_cols`` are ignored; raises ``ValueError`` if empty or if no non-join columns remain.
 
         To learn more about the identifier-field-ids: https://iceberg.apache.org/spec/#identifier-field-ids
 
@@ -1034,15 +1038,28 @@ class Transaction:
         if len(join_cols) == 0:
             raise ValueError("Join columns could not be found, please set identifier-field-ids or pass in explicitly.")
 
+        if not when_matched_update_all and not when_not_matched_insert_all:
+            raise ValueError("no upsert options selected...exiting")
+
+        schema = self.table_metadata.schema()
         if not case_sensitive:
             # The join columns select columns of the dataframe, which carry the names of the table schema
-            schema = self.table_metadata.schema()
             join_cols = [
                 schema.find_column_name(schema.find_field(col, case_sensitive=False).field_id) or col for col in join_cols
             ]
 
-        if not when_matched_update_all and not when_not_matched_insert_all:
-            raise ValueError("no upsert options selected...exiting")
+        if difference_cols is not None:
+            if len(difference_cols) == 0:
+                raise ValueError("Difference columns cannot be empty")
+            top_level_cols = {field.name for field in schema.fields}
+            resolved_difference_cols: list[str] = []
+            for col in difference_cols:
+                field = schema.find_field(col, case_sensitive=case_sensitive)
+                resolved_name = schema.find_column_name(field.field_id) or col
+                if resolved_name not in top_level_cols:
+                    raise ValueError(f"Difference column '{col}' must be a top-level column")
+                resolved_difference_cols.append(resolved_name)
+            difference_cols = upsert_util._normalize_difference_cols(resolved_difference_cols, set(join_cols))
 
         if upsert_util.has_duplicate_rows(df, join_cols):
             raise ValueError("Duplicate rows found in source dataset based on the key columns. No upsert executed")
@@ -1062,14 +1079,21 @@ class Transaction:
 
         # We must use Transaction.table_metadata for the scan. This includes all uncommitted - but relevant - changes.
 
+        selected_fields: tuple[str, ...] = ("*",)
+        if not when_matched_update_all:
+            selected_fields = tuple(dict.fromkeys(join_cols))
+        elif difference_cols is not None:
+            selected_fields = tuple(dict.fromkeys([*join_cols, *difference_cols]))
+
         matched_iceberg_record_batches_scan = DataScan(
             table_metadata=self.table_metadata,
             io=self._table.io,
             row_filter=matched_predicate,
+            selected_fields=selected_fields,
             case_sensitive=case_sensitive,
         )
 
-        if branch in self.table_metadata.refs:
+        if branch is not None and branch != MAIN_BRANCH and branch in self.table_metadata.refs:
             matched_iceberg_record_batches_scan = matched_iceberg_record_batches_scan.use_ref(branch)
 
         matched_iceberg_record_batches = matched_iceberg_record_batches_scan.to_arrow_batch_reader()
@@ -1086,7 +1110,7 @@ class Transaction:
                 # values have actually changed. We don't want to do just a blanket overwrite for matched
                 # rows if the actual non-key column data hasn't changed.
                 # this extra step avoids unnecessary IO and writes
-                rows_to_update = upsert_util.get_rows_to_update(df, rows, join_cols)
+                rows_to_update = upsert_util.get_rows_to_update(df, rows, join_cols, difference_cols=difference_cols)
 
                 if len(rows_to_update) > 0:
                     # build the match predicate filter
@@ -1925,6 +1949,7 @@ class Table:
         case_sensitive: bool = True,
         branch: str | None = MAIN_BRANCH,
         snapshot_properties: dict[str, str] = EMPTY_DICT,
+        difference_cols: list[str] | None = None,
     ) -> UpsertResult:
         """Shorthand API for performing an upsert to an iceberg table.
 
@@ -1938,6 +1963,9 @@ class Table:
             case_sensitive: Bool indicating if the match should be case-sensitive
             branch: Branch Reference to run the upsert operation
             snapshot_properties: Custom properties to be added to the snapshot summary
+            difference_cols: Optional subset of top-level columns used to detect whether a matched row needs
+                to be updated. If not provided, all non-key columns are compared. Join columns included in
+                ``difference_cols`` are ignored; raises ``ValueError`` if empty or if no non-join columns remain.
 
         To learn more about the identifier-field-ids: https://iceberg.apache.org/spec/#identifier-field-ids
 
@@ -1971,6 +1999,7 @@ class Table:
                 case_sensitive=case_sensitive,
                 branch=branch,
                 snapshot_properties=snapshot_properties,
+                difference_cols=difference_cols,
             )
 
     def append(
