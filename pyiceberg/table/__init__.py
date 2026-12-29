@@ -1127,18 +1127,19 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
+    def _find_data_files(self, file_paths: list[str], branch: str | None = None, *, canonicalize: bool = False) -> list[DataFile]:
         """Return the live data files in a branch whose paths are in `file_paths`."""
         snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
 
-        candidates = {_canonical_file_path(file_path) for file_path in file_paths}
+        candidates = {_canonical_file_path(file_path) for file_path in file_paths} if canonicalize else set(file_paths)
         io = self._table.io
         data_manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
 
         def path_filter(data_file: DataFile) -> bool:
-            return _canonical_file_path(data_file.file_path) in candidates
+            candidate = _canonical_file_path(data_file.file_path) if canonicalize else data_file.file_path
+            return candidate in candidates
 
         executor = ExecutorFactory.get_or_create()
         entries = chain.from_iterable(
@@ -1175,7 +1176,7 @@ class Transaction:
             raise ValueError("File paths must be unique")
 
         if check_duplicate_files:
-            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch, canonicalize=True)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
@@ -1187,7 +1188,9 @@ class Transaction:
             if check_duplicate_files:
 
                 def validate_duplicate_files() -> None:
-                    referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
+                    referenced_files = [
+                        data_file.file_path for data_file in self._find_data_files(file_paths, branch, canonicalize=True)
+                    ]
                     if referenced_files:
                         raise ValidationException(
                             f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}"

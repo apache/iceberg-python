@@ -1514,6 +1514,24 @@ def test_add_files_rejects_duplicate_local_path_and_file_uri(catalog: Catalog, t
         assert table.scan().to_arrow().to_pylist() == [{"id": 42}]
 
 
+def test_delete_files_keeps_other_local_path_spelling(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    file_path = tmp_path / "source.parquet"
+    pq.write_table(pa.table({"id": [42]}), file_path)
+    absolute_path = str(file_path)
+    file_uri = file_path.as_uri()
+
+    table = catalog.create_table("default.local_path_duplicate_delete", schema=schema)
+    table.add_files([absolute_path], check_duplicate_files=False)
+    table.add_files([file_uri], check_duplicate_files=False)
+    assert {task.file.file_path for task in table.scan().plan_files()} == {absolute_path, file_uri}
+
+    table.delete_files([absolute_path])
+
+    assert [task.file.file_path for task in table.scan().plan_files()] == [file_uri]
+
+
 @pytest.mark.parametrize("with_field_ids", [False, True], ids=["name-mapping", "field-ids"])
 def test_add_files_with_unsigned_integer_columns(catalog: Catalog, tmp_path: Path, with_field_ids: bool) -> None:
     # Files written by other tools can store unsigned integers: uint32 and uint64 go under long columns, uint16 under an
