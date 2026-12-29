@@ -810,8 +810,10 @@ class GlueCatalog(MetastoreCatalog):
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
-
-        return self._convert_glue_to_iceberg(self._get_glue_table(database_name=database_name, table_name=table_name))
+        glue_table = self._get_glue_table(database_name=database_name, table_name=table_name)
+        if not self.__is_iceberg_table(glue_table):
+            raise NoSuchIcebergTableError(f"Glue table {database_name}.{table_name} is not an Iceberg table")
+        return self._convert_glue_to_iceberg(glue_table)
 
     @override
     def drop_table(self, identifier: str | Identifier) -> None:
@@ -1100,7 +1102,7 @@ class GlueCatalog(MetastoreCatalog):
 
     @staticmethod
     def __is_iceberg_table(table: "TableTypeDef") -> bool:
-        return table.get("Parameters", {}).get(TABLE_TYPE, "").lower() == ICEBERG
+        return (table.get("Parameters") or {}).get(TABLE_TYPE, "").lower() == ICEBERG
 
     def _get_default_warehouse_location(self, database_name: str, table_name: str) -> str:
         """Override the default warehouse location to follow Hive-style conventions."""
