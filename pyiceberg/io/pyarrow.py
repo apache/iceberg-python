@@ -1069,10 +1069,21 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
     def visit_not_null(self, term: BoundTerm) -> pc.Expression:
         return cast(pc.Expression, pc.field(self._get_field_name(term)).is_valid())
 
+    def _equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
+        field = self._get_field(term)
+        value = literal.value
+        comparison = field == _convert_scalar(value, term.ref().field.field_type)
+        if isinstance(value, float) and value == 0.0:
+            # Arrow's equality treats signed zeros alike, while is_in distinguishes them.
+            comparison = comparison & (pc.divide(pc.scalar(1.0), field) == math.copysign(math.inf, value))
+        return comparison
+
     def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
-        return self._get_field(term) == _convert_scalar(literal.value, term.ref().field.field_type)
+        return self._equal(term, literal)
 
     def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:
+        if isinstance(literal.value, float) and literal.value == 0.0:
+            return ~self._equal(term, literal)
         return self._get_field(term) != _convert_scalar(literal.value, term.ref().field.field_type)
 
     def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> pc.Expression:

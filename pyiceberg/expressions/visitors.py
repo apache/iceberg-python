@@ -1770,9 +1770,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
         # Rows must match when Min == X == Max.
-        # Parquet may widen a file of plain zeros to bounds [-0.0, 0.0], so compare
-        # by value (0.0 == -0.0). Signed-zero handling for EqualTo / single-literal In
-        # is tracked in https://github.com/apache/iceberg-python/issues/4763.
+        # Parquet can widen zero bounds to [-0.0, 0.0]. In that case the
+        # bounds cannot prove that every row has the requested sign.
         field_id = term.ref().field.field_id
 
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
@@ -1785,7 +1784,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             lower = _from_byte_buffer(field.field_type, lower_bytes)
             upper = _from_byte_buffer(field.field_type, upper_bytes)
 
-            if lower != literal.value or upper != literal.value:
+            if not _in_literal_set(lower, {literal.value}) or not _in_literal_set(upper, {literal.value}):
                 return ROWS_MIGHT_NOT_MATCH
             return ROWS_MUST_MATCH
 
