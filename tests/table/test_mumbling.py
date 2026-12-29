@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from pyiceberg.table._mumbling import MAX_CARDINALITY, MAX_CONTAINER_COUNT, MumblingBitmap, _decode_descriptors
+from pyiceberg.table._mumbling import _MAX_CARDINALITY, _MAX_CONTAINER_COUNT, MumblingBitmap, _decode_descriptors
 
 FIXTURES = Path(__file__).parent / "mumbling"
 
@@ -127,13 +127,13 @@ def test_trailing_bytes_ignored() -> None:
 
 
 def test_header_limits() -> None:
-    assert MumblingBitmap(_header(MAX_CARDINALITY, 0)).cardinality == MAX_CARDINALITY
-    MumblingBitmap(_bitmap(0, MAX_CONTAINER_COUNT, bytes([0x00, 0x00, 0x00]) * (MAX_CONTAINER_COUNT // 256)))
+    assert MumblingBitmap(_header(_MAX_CARDINALITY, 0)).cardinality == _MAX_CARDINALITY
+    MumblingBitmap(_bitmap(0, _MAX_CONTAINER_COUNT, bytes([0x00, 0x00, 0x00]) * (_MAX_CONTAINER_COUNT // 256)))
 
     with pytest.raises(ValueError, match="Invalid cardinality: 2097153"):
-        MumblingBitmap(_header(MAX_CARDINALITY + 1, 0))
+        MumblingBitmap(_header(_MAX_CARDINALITY + 1, 0))
     with pytest.raises(ValueError, match="Invalid container count: 8193"):
-        MumblingBitmap(_header(0, MAX_CONTAINER_COUNT + 1))
+        MumblingBitmap(_header(0, _MAX_CONTAINER_COUNT + 1))
 
 
 def test_unsupported_version() -> None:

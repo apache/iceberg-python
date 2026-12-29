@@ -26,8 +26,8 @@ _DENSE_CONTAINER_BIT = 0x20
 _RESERVED_TYPE_BITS = 0xC0
 _DENSE_CONTAINER_SIZE = 32
 _MAX_BIT_WIDTH = 8
-MAX_CONTAINER_COUNT = 8_192
-MAX_CARDINALITY = 2_097_152
+_MAX_CONTAINER_COUNT = 8_192
+_MAX_CARDINALITY = 2_097_152
 
 
 class MumblingBitmap:
@@ -50,10 +50,10 @@ class MumblingBitmap:
 
         cardinality = int.from_bytes(data[1:4], byteorder="little")
         container_count = int.from_bytes(data[4:6], byteorder="little")
-        if container_count > MAX_CONTAINER_COUNT:
-            raise ValueError(f"Invalid container count: {container_count} (must be <= {MAX_CONTAINER_COUNT})")
-        if cardinality > MAX_CARDINALITY:
-            raise ValueError(f"Invalid cardinality: {cardinality} (must be <= {MAX_CARDINALITY})")
+        if container_count > _MAX_CONTAINER_COUNT:
+            raise ValueError(f"Invalid container count: {container_count} (must be <= {_MAX_CONTAINER_COUNT})")
+        if cardinality > _MAX_CARDINALITY:
+            raise ValueError(f"Invalid cardinality: {cardinality} (must be <= {_MAX_CARDINALITY})")
 
         descriptors, bytes_read = _decode_descriptors(data, _HEADER_SIZE, container_count)
         offsets = [_HEADER_SIZE + bytes_read]
