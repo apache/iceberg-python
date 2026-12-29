@@ -4701,10 +4701,10 @@ def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMe
     assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
 
 
-def test_add_files_infers_partition_from_native_hive_style_path(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+def test_add_files_infers_partition_from_backslash_path(catalog: InMemoryCatalog, tmp_path: Path) -> None:
     # os.path.join separates the directories with a backslash on Windows
     catalog.create_namespace("default")
-    identifier = "default.add_files_native_hive_style_path"
+    identifier = "default.add_files_backslash_path"
     catalog.create_table(
         identifier,
         schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "region", StringType(), required=False)),
@@ -8593,7 +8593,7 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     file_path = tmp_path / partition_path / "data.parquet"
     file_path.parent.mkdir(parents=True)
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
-    table.add_files([file_path.as_posix()])
+    table.add_files([str(file_path)])
 
     assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
     assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
