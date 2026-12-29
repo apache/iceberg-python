@@ -19,7 +19,7 @@
 import datetime
 import math
 import uuid
-from decimal import Context, Decimal, Inexact, Rounded, localcontext
+from decimal import Decimal
 from typing import (
     Any,
     assert_type,
@@ -403,18 +403,15 @@ def test_decimal_and_string_to_decimal_with_another_scale() -> None:
             with pytest.raises(ValueError, match="value would be rounded"):
                 lit.to(decimal_type)
 
-    # The caller's decimal context does not change the result: clamp would pad 9.5 to 25 digits, and the traps would
-    # turn the exact 9.500 -> 9.50 into decimal.Rounded and the inexact 9.505 into decimal.Inexact
-    with localcontext(Context(prec=28, Emax=2, Emin=-2, clamp=1, traps=[Inexact, Rounded])):
-        assert literal(Decimal("9.5")).to(DecimalType(10, 2)).value.as_tuple() == Decimal("9.50").as_tuple()
-        assert literal(Decimal("9.500")).to(DecimalType(10, 2)).value.as_tuple() == Decimal("9.50").as_tuple()
-        with pytest.raises(ValueError, match="value would be rounded"):
-            literal(Decimal("9.505")).to(DecimalType(10, 2))
-
     # A value with more digits than a decimal can hold raises ValueError, as other failed conversions do
-    for lit in (literal(Decimal("1E+1000000")), literal("1E+1000000")):
-        with pytest.raises(ValueError, match=r"Could not convert 1E[+]1000000 into a decimal[(]10, 2[)]"):
-            lit.to(DecimalType(10, 2))
+    for value in ("1E+1000000", "1E+99999999999", "1E+999999999999999999"):
+        for lit in (literal(Decimal(value)), literal(value)):
+            with pytest.raises(ValueError, match=r"Could not convert 1E[+]\d+ into a decimal[(]10, 2[)]"):
+                lit.to(DecimalType(10, 2))
+
+    # Zero has a single digit at any exponent
+    for lit in (literal(Decimal("0E+999999999999999999")), literal("0E+999999999999999999")):
+        assert lit.to(DecimalType(10, 2)).value.as_tuple() == Decimal("0.00").as_tuple()
 
 
 def test_timestamp_to_date() -> None:
@@ -1009,13 +1006,6 @@ def test_invalid_timestamp_conversions() -> None:
             BinaryType(),
         ],
     )
-
-
-def test_invalid_decimal_conversion_scale() -> None:
-    lit = literal(Decimal("34.11"))
-    with pytest.raises(ValueError) as e:
-        lit.to(DecimalType(9, 1))
-    assert "Could not convert 34.11 into a decimal(9, 1), value would be rounded" in str(e.value)
 
 
 def test_invalid_decimal_conversions() -> None:

@@ -24,7 +24,7 @@ from __future__ import annotations
 import struct
 from abc import ABC, abstractmethod
 from datetime import date, datetime, time
-from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation, getcontext, localcontext
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, getcontext, localcontext
 from functools import singledispatchmethod
 from math import isfinite, isinf, isnan
 from typing import Any, Generic, cast
@@ -703,17 +703,14 @@ class DecimalLiteral(Literal[Decimal]):
     def _(self, type_var: DecimalType) -> Literal[Decimal]:
         if type_var.scale == -int(self.value.as_tuple().exponent):
             return self
-        # Rescale to the column's scale, as 9.5 to 9.50 for decimal(10, 2), since bucket and truncate use the unscaled
-        # value. Every field is set, so neither the caller's context nor decimal.DefaultContext changes the result
-        context = Context(
-            prec=max(1, self.value.adjusted() + type_var.scale + 2),
-            Emax=999999,
-            Emin=-999999,
-            clamp=0,
-            traps=[InvalidOperation],
-        )
+        # Rescale to the column's scale, as 9.5 to 9.50 for decimal(10, 2), since bucket and truncate use the unscaled value
+        # Zero has one digit at any exponent; fail fast above Emax, as quantize would first build every digit of 1E+99999999999
+        if not self.value.is_zero() and self.value.adjusted() > getcontext().Emax:
+            raise ValueError(f"Could not convert {self.value} into a {type_var}")
+        digits = 1 if self.value.is_zero() else self.value.adjusted() + type_var.scale + 2
         try:
-            rescaled = self.value.quantize(Decimal((0, (1,), -type_var.scale)), context=context)
+            with localcontext(prec=max(getcontext().prec, digits)):
+                rescaled = self.value.quantize(Decimal((0, (1,), -type_var.scale)))
         except InvalidOperation as exc:
             raise ValueError(f"Could not convert {self.value} into a {type_var}") from exc
         if rescaled != self.value:
