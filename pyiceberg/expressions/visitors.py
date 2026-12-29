@@ -1579,14 +1579,9 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         # not_starts_with will match unless all values must start with the prefix. This happens when
         # the lower and upper bounds both start with the prefix.
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if lower_bound_bytes is not None and upper_bound_bytes is not None:
-            lower_bound = self._lower_bound(field)
-            upper_bound = self._upper_bound(field)
-            if lower_bound is None or upper_bound is None:
-                return ROWS_MIGHT_MATCH
-
+        lower_bound = self._lower_bound(field)
+        upper_bound = self._upper_bound(field)
+        if lower_bound is not None and upper_bound is not None:
             # if lower is shorter than the prefix then lower doesn't start with the prefix
             if len(lower_bound) < len_prefix:
                 return ROWS_MIGHT_MATCH
@@ -1777,13 +1772,10 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        upper_bytes = self.upper_bounds.get(field_id)
-        if lower_bytes is not None and upper_bytes is not None:
-            field = term.ref().field
-            lower = self._lower_bound(field)
-            upper = self._upper_bound(field)
-
+        field = term.ref().field
+        lower = self._lower_bound(field)
+        upper = self._upper_bound(field)
+        if lower is not None and upper is not None:
             if lower != literal.value or upper != literal.value:
                 return ROWS_MIGHT_NOT_MATCH
             else:
@@ -1828,16 +1820,14 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field = term.ref().field
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        upper_bytes = self.upper_bounds.get(field_id)
-        if lower_bytes is not None and upper_bytes is not None:
+        lower = self._lower_bound(field)
+        upper = self._upper_bound(field)
+        if lower is not None and upper is not None:
             # similar to the implementation in eq, first check if the lower bound is in the set
-            lower = self._lower_bound(field)
             if not _in_literal_set(lower, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
             # check if the upper bound is in the set
-            upper = self._upper_bound(field)
             if not _in_literal_set(upper, literals):
                 return ROWS_MIGHT_NOT_MATCH
 
