@@ -113,7 +113,10 @@ class LegacyOAuth2AuthManager(AuthManager):
             raise ValueError("Cannot fetch access token from undefined auth_url")
 
         response = self._session.post(
-            url=self._auth_url, data=data, headers={**self._session.headers, "Content-type": "application/x-www-form-urlencoded"}
+            url=self._auth_url,
+            data=data,
+            headers={**self._session.headers, "Content-type": "application/x-www-form-urlencoded"},
+            auth=AuthManagerAdapter(NoopAuthManager()),
         )
         try:
             response.raise_for_status()

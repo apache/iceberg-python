@@ -1447,6 +1447,8 @@ def test_list_namespaces_token_expired_success_on_retries(rest_mock: Mocker, sta
     ]
     assert namespaces.call_count == 2
     assert tokens.call_count == 3
+    assert namespaces.request_history[1].headers["Authorization"] == f"Bearer {new_token}"
+    assert ["Authorization" in request.headers for request in tokens.request_history] == [False, False, False]
 
     assert catalog.list_namespaces() == [
         ("default",),
