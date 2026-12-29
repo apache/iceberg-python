@@ -2245,6 +2245,8 @@ class ArrowScan:
             ResolveError: When a required field cannot be found in the file
             ValueError: When a field type in the file cannot be projected to the schema type
         """
+        # Delete-file discovery and data reads both need to iterate over the tasks.
+        tasks = list(tasks)
         deletes_per_file = _read_all_delete_files(self._io, tasks)
 
         total_row_count = 0
