@@ -358,29 +358,30 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-_MAX_LOGGED_OUTSIDE_FILES = 10
+def _split_location(uri: str) -> tuple[str, str]:
+    """Split a location into its authority and everything after the authority, as written.
 
-
-def _split_location(uri: str) -> tuple[str, str, str]:
-    """Split a location into its scheme, its authority and everything after the authority, as written.
-
-    s3, s3a and s3n count as one scheme, and a path without a scheme is a local file.
+    The scheme is ignored so aliases such as s3/s3a/s3n, abfs/abfss, gs/gcs, cos/cosn, and hdfs/viewfs
+    compare equal without maintaining an alias map. A path without a scheme or starting with a Windows
+    drive letter compares as a local path.
     """
     parsed = urlparse(uri)
-    if not parsed.scheme:
-        return "file", "", uri
-    scheme = parsed.scheme.lower()
+    if not parsed.scheme or (len(parsed.scheme) == 1 and not uri[2:].startswith("//")):
+        return "", uri
     rest = uri[len(parsed.scheme) + 1 :]
     if rest.startswith("//"):
         rest = rest[2 + len(parsed.netloc) :]
-    return ("s3" if scheme in ("s3a", "s3n") else scheme), parsed.netloc, rest
+    if parsed.scheme.lower() == "file" and len(rest) >= 3 and rest[0] == "/" and rest[1].isalpha() and rest[2] == ":":
+        # On Windows, file:///C:/path parses with a leading slash before the drive letter
+        rest = rest[1:]
+    return parsed.netloc, rest
 
 
-def _split_location_contains(location: tuple[str, str, str], path: tuple[str, str, str]) -> bool:
+def _split_location_contains(location: tuple[str, str], path: tuple[str, str]) -> bool:
     """Check whether a split path lies under a split location, on a path separator boundary."""
-    location_scheme, location_netloc, location_path = location
-    path_scheme, path_netloc, path_path = path
-    if (location_scheme, location_netloc) != (path_scheme, path_netloc):
+    location_netloc, location_path = location
+    path_netloc, path_path = path
+    if location_netloc != path_netloc:
         return False
     if any(segment in (".", "..") for segment in path_path.split("/")):
         return False
@@ -390,10 +391,11 @@ def _split_location_contains(location: tuple[str, str, str], path: tuple[str, st
 def _location_contains(location: str, path: str) -> bool:
     """Check whether a path lies under a location, on a path separator boundary.
 
-    s3, s3a and s3n count as one scheme, and a path without a scheme is a local file. The bucket or host must
-    match exactly. Everything after the authority is compared as written, including any "?" or "#", because
-    FileIO implementations do not agree on dropping them. A path with a "." or ".." segment is never contained:
-    local file systems resolve those segments and object stores keep them as written.
+    The scheme is ignored so aliases such as s3/s3a/s3n, abfs/abfss, gs/gcs, cos/cosn, and hdfs/viewfs
+    compare equal. A path without a scheme or starting with a Windows drive letter is treated as a local file.
+    The bucket or host must match exactly. Everything after the authority is compared as written, including
+    any "?" or "#", because FileIO implementations do not agree on dropping them. A path with a "." or ".."
+    segment is never contained: local file systems resolve those segments and object stores keep them as written.
     """
     if not location:
         return False
@@ -416,8 +418,7 @@ def delete_data_files(
     locations = list(table_locations) if table_locations is not None else []
     # Split each location once: a purge can read millions of manifest entries
     split_locations = [_split_location(location) for location in locations if location]
-    outside_count = 0
-    outside_shown: list[str] = []
+    outside_files: list[str] = []
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
         try:
@@ -431,22 +432,18 @@ def delete_data_files(
                 if locations:
                     split_path = _split_location(path)
                     if not any(_split_location_contains(location, split_path) for location in split_locations):
-                        outside_count += 1
-                        if len(outside_shown) < _MAX_LOGGED_OUTSIDE_FILES:
-                            outside_shown.append(path)
+                        outside_files.append(path)
                 try:
                     io.delete(path)
                 except OSError:
                     logger.warning("Failed to delete data file %s", path, exc_info=logger.isEnabledFor(logging.DEBUG))
                 deleted_files[path] = True
-    if outside_count:
-        more = outside_count - len(outside_shown)
+    if outside_files:
         logger.warning(
-            "Purge deleted or tried to delete %d data file(s) outside the table location(s) %s: %s%s",
-            outside_count,
+            "Purge deleted or tried to delete %d data file(s) outside the table location(s) %s: %s",
+            len(outside_files),
             ", ".join(locations),
-            ", ".join(outside_shown),
-            f" and {more} more" if more > 0 else "",
+            ", ".join(outside_files),
         )
 
 

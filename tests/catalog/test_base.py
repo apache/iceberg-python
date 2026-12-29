@@ -265,14 +265,18 @@ def test_location_contains() -> None:
         (f"{location}/", f"{location}/data/00000-0.parquet", True),
         (location, "s3a://bucket/warehouse/db/events/data/00000-0.parquet", True),
         (location, "S3://bucket/warehouse/db/events/data/00000-0.parquet", True),
+        ("abfs://c@acct.dfs.core.windows.net/db/events", "abfss://c@acct.dfs.core.windows.net/db/events/data/0.parquet", True),
+        ("gs://bucket/warehouse/db/events", "gcs://bucket/warehouse/db/events/data/0.parquet", True),
+        (location, "gs://bucket/warehouse/db/events/data/00000-0.parquet", True),
         ("file:///w/db/events", "/w/db/events/data/0.parquet", True),
         ("/w/db/events", "file:///w/db/events/data/0.parquet", True),
+        ("file:///C:/w/db/events", "C:/w/db/events/data/0.parquet", True),
         # A shared name prefix is not containment
         (location, "s3://bucket/warehouse/db/events-backup/data/00000-0.parquet", False),
         (location, "s3://bucket/warehouse/db/eventsX", False),
         (location, location, False),
         ("file:///w/db/events", "/w/db/events-backup/0.parquet", False),
-        (location, "gs://bucket/warehouse/db/events/data/00000-0.parquet", False),
+        ("C:/w/db/events", "D:/w/db/events/data/0.parquet", False),
         (location, "s3://other-bucket/warehouse/db/events/data/00000-0.parquet", False),
         ("abfss://c@acct.dfs.core.windows.net/db/events", "abfss://c@other.dfs.core.windows.net/db/events/data/0.parquet", False),
         (location, "s3://bucket/warehouse/db/Events/data/00000-0.parquet", False),
@@ -313,6 +317,6 @@ def test_delete_data_files_warns_once_about_files_outside_table_location(caplog:
     ]
     assert len(warnings) == 1
     assert "12 data file(s) outside the table location(s) s3://bucket/db/tbl" in warnings[0]
-    assert "s3://bucket/elsewhere/data-0.parquet" in warnings[0]
-    assert "and 2 more" in warnings[0]
+    for i in range(12):
+        assert f"s3://bucket/elsewhere/data-{i}.parquet" in warnings[0]
     assert "inside.parquet" not in warnings[0]
