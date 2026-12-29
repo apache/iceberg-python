@@ -1604,6 +1604,8 @@ class RestCatalog(Catalog):
     ) -> View:
         self._check_endpoint(Capability.V1_UPDATE_VIEW)
         iceberg_schema = self._convert_schema_if_needed(schema)
+        if not isinstance(schema, Schema):
+            iceberg_schema = assign_fresh_schema_ids(iceberg_schema)
 
         namespace_and_view = self._split_identifier_for_path(identifier, IdentifierKind.VIEW)
         if self.table_exists(identifier):

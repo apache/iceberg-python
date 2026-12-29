@@ -32,6 +32,7 @@ from typing import Any, cast
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
 
+import pyarrow as pa
 import pytest
 from pydantic import ValidationError
 from requests import Request
@@ -91,7 +92,7 @@ from pyiceberg.table.metadata import TableMetadataV1
 from pyiceberg.table.sorting import SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, RecursiveDict
-from pyiceberg.types import IntegerType, NestedField, StringType, StructType
+from pyiceberg.types import IntegerType, LongType, NestedField, StringType, StructType
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewMetadata, ViewVersion
@@ -2275,6 +2276,39 @@ def test_create_view_200(rest_mock: Mocker, table_schema_simple: Schema, example
     )
     assert actual == expected
     assert actual.config == example_view_metadata_rest_json["config"]
+
+
+def test_replace_view_with_pyarrow_schema(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
+    rest_mock.head(f"{TEST_URI}v1/namespaces/fokko/tables/fokko2", status_code=404)
+    rest_mock.get(f"{TEST_URI}v1/namespaces/fokko/views/fokko2", json=example_view_metadata_rest_json)
+    replace_view = rest_mock.post(f"{TEST_URI}v1/namespaces/fokko/views/fokko2", json=example_view_metadata_rest_json)
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    view_version = ViewVersion(
+        schema_id=1,
+        representations=[{"type": "sql", "sql": "SELECT * FROM prod.db.table", "dialect": "spark"}],
+        default_namespace=["default"],
+    )
+
+    new_schema = pa.schema([pa.field("id", pa.int64()), pa.field("point", pa.struct([pa.field("x", pa.int64())]))])
+    catalog.replace_view(("fokko", "fokko2"), new_schema, view_version)
+    add_schema, add_view_version, _ = replace_view.request_history[0].json()["updates"]
+    assert Schema.model_validate(add_schema["schema"]) == Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "point", StructType(NestedField(3, "x", LongType(), required=False)), required=False),
+    )
+    assert add_view_version["view-version"]["schema-id"] == 2
+
+    current_schema = pa.schema(
+        [
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("y", pa.int64(), nullable=False, metadata={"doc": "comment"}),
+            pa.field("z", pa.int64(), nullable=False),
+        ]
+    )
+    catalog.replace_view(("fokko", "fokko2"), current_schema, view_version)
+    updates = replace_view.request_history[1].json()["updates"]
+    assert [update["action"] for update in updates] == ["add-view-version", "set-current-view-version"]
+    assert updates[0]["view-version"]["schema-id"] == 1
 
 
 def test_create_view_name_is_not_encoded_in_body(
