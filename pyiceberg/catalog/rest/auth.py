@@ -70,6 +70,15 @@ class BasicAuthManager(AuthManager):
         return f"Basic {self._token}"
 
 
+class _WithoutAuthorization(AuthBase):
+    """Remove the Authorization header from a request, also if it is set in the session headers."""
+
+    def __call__(self, r: PreparedRequest) -> PreparedRequest:
+        """Remove the Authorization header."""
+        r.headers.pop("Authorization", None)
+        return r
+
+
 class LegacyOAuth2AuthManager(AuthManager):
     """Legacy OAuth2 AuthManager implementation.
 
@@ -115,8 +124,8 @@ class LegacyOAuth2AuthManager(AuthManager):
         response = self._session.post(
             url=self._auth_url,
             data=data,
-            headers={"Content-type": "application/x-www-form-urlencoded", "Authorization": None},
-            auth=AuthManagerAdapter(NoopAuthManager()),
+            headers={**self._session.headers, "Content-type": "application/x-www-form-urlencoded"},
+            auth=_WithoutAuthorization(),
         )
         try:
             response.raise_for_status()
