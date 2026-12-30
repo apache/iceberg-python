@@ -1275,11 +1275,53 @@ def test_row_filter_decimal_literal_wider_than_column(catalog: InMemoryCatalog) 
     # 1000.00 needs one more digit than decimal(5, 2) holds, but every value is below it
     for row_filter, expected in [
         ("amt < 1000.00", [1, 2]),
+        ("amt < 1000.0", [1, 2]),
         ("amt > -1000.00", [1, 2]),
         ("amt < 50.00", [1]),
         ("amt IN (1.25, 1000.00)", [1]),
     ]:
         assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
+def test_row_filter_decimal_literal_with_another_scale(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "item", StringType(), required=False),
+        NestedField(2, "price", DecimalType(10, 2), required=False),
+    )
+    data = pa.table(
+        {
+            "item": ["tea", "cake", "pie"],
+            "price": pa.array([Decimal("9.50"), Decimal("12.25"), Decimal("3.00")], pa.decimal128(10, 2)),
+        }
+    )
+    specs = [
+        PartitionSpec(),
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=BucketTransform(8), name="price_bucket")),
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=TruncateTransform(10), name="price_trunc")),
+    ]
+    for i, spec in enumerate(specs):
+        table = catalog.create_table(f"default.test_decimal_literal_with_another_scale_{i}", schema=schema, partition_spec=spec)
+        table.append(data)
+
+        # 9.5 is the same value as 9.50, and bucket and truncate must see the unscaled value of 9.50 to keep its file
+        for row_filter, expected in [
+            ("price > 9.5", ["cake"]),
+            ("price = 9.5", ["tea"]),
+            ("price in (9.5, 12.25)", ["cake", "tea"]),
+            (GreaterThan("price", Decimal("9.5")), ["cake"]),
+            (EqualTo("price", Decimal("9.5")), ["tea"]),
+            (In("price", [Decimal("9.5"), Decimal("12.250")]), ["cake", "tea"]),
+        ]:
+            assert sorted(table.scan(row_filter=row_filter).to_arrow()["item"].to_pylist()) == expected, (spec, row_filter)
+        # Only the file holding 9.50 is planned, so the partitions are still pruned
+        assert len(list(table.scan(row_filter="price = 9.5").plan_files())) == 1, spec
+        # 9.505 has no exact value in decimal(10, 2)
+        with pytest.raises(ValueError, match="value would be rounded"):
+            table.scan(row_filter="price = 9.505").to_arrow()
+
+        table.delete("price = 9.5")
+        assert sorted(table.scan().to_arrow()["item"].to_pylist()) == ["cake", "pie"], spec
 
 
 def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:

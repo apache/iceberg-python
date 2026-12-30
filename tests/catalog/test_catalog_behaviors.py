@@ -1889,6 +1889,26 @@ def test_list_namespaces_fuzzy_match(catalog: Catalog) -> None:
     assert catalog.list_namespaces("db_.ns1") == [("db_", "ns1", "ns2")]
 
 
+def test_list_namespaces_normalizes_parent_whitespace(catalog: Catalog) -> None:
+    for namespace in ("sales", "sales.daily", "sales.daily.hourly", "sales_other", "sales_other.child"):
+        catalog.create_namespace(namespace)
+
+    for parent in (" sales ", (" sales ",)):
+        assert catalog.list_namespaces(parent) == [("sales", "daily")]
+
+    for nested_parent in ("sales. daily ", (" sales ", " daily ")):
+        assert catalog.list_namespaces(nested_parent) == [("sales", "daily", "hourly")]
+
+    root_namespaces = [("sales",), ("sales_other",)]
+    assert sorted(catalog.list_namespaces()) == root_namespaces
+    assert sorted(catalog.list_namespaces(())) == root_namespaces
+    assert catalog.list_namespaces("") == []
+
+    for invalid_parent in (" ", (" ",)):
+        with pytest.raises(NoSuchNamespaceError, match="only whitespace"):
+            catalog.list_namespaces(invalid_parent)
+
+
 def test_list_non_existing_namespaces(catalog: Catalog) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.list_namespaces("does_not_exist")

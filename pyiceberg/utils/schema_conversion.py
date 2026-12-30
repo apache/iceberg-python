@@ -84,6 +84,10 @@ AvroType = str | Any
 
 
 class AvroSchemaConversion:
+    def __init__(self) -> None:
+        # Fields written as a plain "null": optional, but without a union branch in the file
+        self.null_field_ids: frozenset[int] = frozenset()
+
     def avro_to_iceberg(self, avro_schema: dict[str, Any]) -> Schema:
         """Convert an Apache Avro into an Apache Iceberg schema equivalent.
 
@@ -129,6 +133,7 @@ class AvroSchemaConversion:
         Returns:
             Equivalent Iceberg schema.
         """
+        self.null_field_ids = frozenset()
         return Schema(*[self._convert_field(field) for field in avro_schema["fields"]], schema_id=1)
 
     def iceberg_to_avro(self, schema: Schema, schema_name: str | None = None) -> AvroType:
@@ -232,11 +237,16 @@ class AvroSchemaConversion:
             raise ValueError(f"Cannot convert field, missing {FIELD_ID_PROP}: {field}")
 
         plain_type, required = self._resolve_union(field["type"])
+        field_type = self._convert_schema(plain_type)
+        if required and isinstance(field_type, UnknownType):
+            # A plain null is optional, as in Java's AvroSchemaUtil.isOptional
+            self.null_field_ids |= {field[FIELD_ID_PROP]}
+            required = False
 
         return NestedField(
             field_id=field[FIELD_ID_PROP],
             name=field["name"],
-            field_type=self._convert_schema(plain_type),
+            field_type=field_type,
             required=required,
             doc=field.get("doc"),
         )
@@ -295,32 +305,16 @@ class AvroSchemaConversion:
 
         return StructType(*[self._convert_field(field) for field in record_type["fields"]])
 
-    def _convert_element_type(self, avro_type: str | list[str | dict[str, Any]] | dict[str, Any]) -> tuple[IcebergType, bool]:
-        """
-        Convert the type of a list element or a map value, and resolve if it is required.
-
-        An unknown type is always optional, also when it is written as a plain null.
-
-        Args:
-            avro_type: The Avro type of the element or value.
-
-        Returns:
-            A tuple containing the Iceberg type and if required.
-        """
-        plain_type, required = self._resolve_union(avro_type)
-        iceberg_type = self._convert_schema(plain_type)
-        return iceberg_type, required and not isinstance(iceberg_type, UnknownType)
-
     def _convert_array_type(self, array_type: dict[str, Any]) -> ListType:
         if "element-id" not in array_type:
             raise ValueError(f"Cannot convert array-type, missing element-id: {array_type}")
 
-        element_type, element_required = self._convert_element_type(array_type["items"])
+        element = self._convert_field({"name": "element", "type": array_type["items"], FIELD_ID_PROP: array_type["element-id"]})
 
         return ListType(
             element_id=array_type["element-id"],
-            element_type=element_type,
-            element_required=element_required,
+            element_type=element.field_type,
+            element_required=element.required,
         )
 
     def _convert_map_type(self, map_type: dict[str, Any]) -> MapType:
@@ -350,14 +344,14 @@ class AvroSchemaConversion:
 
         Returns: A MapType.
         """
-        value_type, value_required = self._convert_element_type(map_type["values"])
+        value = self._convert_field({"name": "value", "type": map_type["values"], FIELD_ID_PROP: map_type["value-id"]})
         return MapType(
             key_id=map_type["key-id"],
             # Avro only supports string keys
             key_type=StringType(),
             value_id=map_type["value-id"],
-            value_type=value_type,
-            value_required=value_required,
+            value_type=value.field_type,
+            value_required=value.required,
         )
 
     def _convert_logical_type(self, avro_logical_type: dict[str, Any]) -> IcebergType:
@@ -473,16 +467,13 @@ class AvroSchemaConversion:
         if len(fields) != 2:
             raise ValueError(f"Invalid key-value pair schema: {avro_type['items']}")
         key = self._convert_field(next(filter(lambda f: f["name"] == "key", fields)))
-        value = next(filter(lambda f: f["name"] == "value", fields))
-        if FIELD_ID_PROP not in value:
-            raise ValueError(f"Cannot convert field, missing {FIELD_ID_PROP}: {value}")
-        value_type, value_required = self._convert_element_type(value["type"])
+        value = self._convert_field(next(filter(lambda f: f["name"] == "value", fields)))
         return MapType(
             key_id=key.field_id,
             key_type=key.field_type,
-            value_id=value[FIELD_ID_PROP],
-            value_type=value_type,
-            value_required=value_required,
+            value_id=value.field_id,
+            value_type=value.field_type,
+            value_required=value.required,
         )
 
     def _convert_fixed_type(self, avro_type: dict[str, Any]) -> FixedType:
