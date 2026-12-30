@@ -175,7 +175,7 @@ class _UpdateMapping(NameMappingVisitor[list[MappedField], MappedField]):
     def _remove_reassigned_names(field: MappedField, assignments: dict[str, int]) -> MappedField | None:
         removed_names = set()
         for name in field.names:
-            if (assigned_id := assignments.get(name)) and assigned_id != field.field_id:
+            if (assigned_id := assignments.get(name)) is not None and assigned_id != field.field_id:
                 removed_names.add(name)
 
         remaining_names = [f for f in field.names if f not in removed_names]
