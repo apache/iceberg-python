@@ -36,6 +36,7 @@ from pytest_lazy_fixtures import lf
 from sqlalchemy.exc import IntegrityError
 
 from pyiceberg.catalog import Catalog, delete_files
+from pyiceberg.conversions import to_bytes
 from pyiceberg.exceptions import (
     CommitFailedException,
     NamespaceAlreadyExistsError,
@@ -47,7 +48,7 @@ from pyiceberg.exceptions import (
     ViewAlreadyExistsError,
 )
 from pyiceberg.exceptions import ValidationError as IcebergValidationError
-from pyiceberg.expressions import NotEqualTo
+from pyiceberg.expressions import EqualTo, In, NotEqualTo, NotIn
 from pyiceberg.io import FileIO, InputFile, OutputFile, load_file_io
 from pyiceberg.io.pyarrow import _dataframe_to_data_files, schema_to_pyarrow
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
@@ -2349,6 +2350,53 @@ def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> N
     # Each row is written once, although -0.0 and 0.0 compare equal
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3]
     assert sorted(tbl.scan(row_filter="value = 0").to_arrow()["id"].to_pylist()) == [1, 2]
+
+
+def test_scan_signed_zero_matches_either_zero(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "x", DoubleType(), required=False),
+    )
+    values = [-0.0, 0.0, 5.0]
+    identity = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="x"))
+    for name, partition_spec in [("unpartitioned", UNPARTITIONED_PARTITION_SPEC), ("identity", identity)]:
+        tbl = catalog.create_table(f"default.signed_zero_{name}", schema=iceberg_schema, partition_spec=partition_spec)
+        # One file per value, so every file holds a single zero
+        for i, value in enumerate(values):
+            tbl.append(pa.Table.from_pydict({"id": [i], "x": [value]}, schema=schema_to_pyarrow(iceberg_schema)))
+
+        # Row predicates compare by value, so -0.0 == 0.0
+        for zero in (0.0, -0.0):
+            for row_filter, matches in [
+                (EqualTo("x", zero), lambda v, zero=zero: v == zero),
+                (NotEqualTo("x", zero), lambda v, zero=zero: v != zero),
+                (In("x", [zero, 5.0]), lambda v, zero=zero: v in (zero, 5.0)),
+                (NotIn("x", [zero, 5.0]), lambda v, zero=zero: v not in (zero, 5.0)),
+            ]:
+                expected = len([value for value in values if matches(value)])
+                scan = tbl.scan(row_filter=row_filter)
+                assert scan.to_arrow().num_rows == scan.count() == expected, (name, row_filter)
+
+        # A file of a single zero has the bounds [-0.0, 0.0]
+        files = tbl.inspect.files().to_pylist()
+        zero_files = [file for file in files if file["readable_metrics"]["x"]["lower_bound"] == 0.0]
+        assert len(zero_files) == 2, name
+        for file in zero_files:
+            assert dict(file["lower_bounds"])[2] == to_bytes(DoubleType(), -0.0), name
+            assert dict(file["upper_bounds"])[2] == to_bytes(DoubleType(), 0.0), name
+
+        if partition_spec.is_unpartitioned():
+            continue
+        # The -0.0 and 0.0 partitions are written to separate files, and each manifest summary covers both zeros
+        assert sorted(str(file["partition"]["x"]) for file in files) == ["-0.0", "0.0", "5.0"]
+        zero_summaries = [
+            summary
+            for manifest in tbl.inspect.manifests().to_pylist()
+            for summary in manifest["partition_summaries"]
+            if summary["lower_bound"] in ("-0.0", "0.0")
+        ]
+        assert [(summary["lower_bound"], summary["upper_bound"]) for summary in zero_summaries] == [("-0.0", "0.0")] * 2
 
 
 def test_append_with_partition_fields_on_one_source_column(catalog: Catalog) -> None:

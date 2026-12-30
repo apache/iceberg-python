@@ -39,6 +39,8 @@ from functools import singledispatch
 from struct import Struct
 from typing import (
     Any,
+    TypeVar,
+    cast,
 )
 
 from pyiceberg.typedef import UTF8, L
@@ -96,6 +98,8 @@ _LONG_STRUCT = Struct("<q")
 _FLOAT_STRUCT = Struct("<f")
 _DOUBLE_STRUCT = Struct("<d")
 
+T = TypeVar("T")
+
 # Scaled bounds are not range checked: a bound can be wider than the data, and Python ints keep comparisons exact
 _MICROS_PER_DAY = 86_400 * 1_000_000
 _NANOS_PER_DAY = 86_400 * 1_000_000_000
@@ -114,6 +118,17 @@ def handle_none(func: Callable) -> Callable:  # type: ignore
         return func(primitive_type, value_str)
 
     return wrapper
+
+
+def _to_bound(value: T, upper: bool) -> T:
+    """Return the value to write as a lower or upper bound, which is the value itself except for a float zero.
+
+    A zero lower bound is written as -0.0 and a zero upper bound as 0.0, so the bounds cover both zeros, as the spec
+    requires and Parquet does: https://iceberg.apache.org/spec/#bounds-for-float-and-double
+    """
+    if isinstance(value, float) and value == 0.0:
+        return cast(T, 0.0 if upper else -0.0)
+    return value
 
 
 @singledispatch

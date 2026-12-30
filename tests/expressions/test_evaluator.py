@@ -1442,10 +1442,11 @@ def test_strict_not_equal_and_not_in_with_mixed_nulls_and_matching_bounds() -> N
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: bounds prove the non-null value is 5"
 
 
-def test_strict_in_does_not_match_zero_with_other_sign() -> None:
+def test_metrics_evaluators_match_either_zero() -> None:
+    # -0.0 == 0.0 in row predicates, and a file of zeros may have the bounds [-0.0, 0.0]
     schema = Schema(NestedField(1, "x", DoubleType(), required=False))
 
-    for zero, other_zero in [(0.0, -0.0), (-0.0, 0.0)]:
+    for lower, upper in [(0.0, 0.0), (-0.0, -0.0), (-0.0, 0.0)]:
         data_file = DataFile.from_args(
             file_path="file.parquet",
             file_format=FileFormat.PARQUET,
@@ -1455,15 +1456,17 @@ def test_strict_in_does_not_match_zero_with_other_sign() -> None:
             value_counts={1: 1},
             null_value_counts={1: 0},
             nan_value_counts={1: 0},
-            lower_bounds={1: to_bytes(DoubleType(), zero)},
-            upper_bounds={1: to_bytes(DoubleType(), zero)},
+            lower_bounds={1: to_bytes(DoubleType(), lower)},
+            upper_bounds={1: to_bytes(DoubleType(), upper)},
         )
-
-        should_read = _StrictMetricsEvaluator(schema, In("x", {other_zero, 5.0})).eval(data_file)
-        assert should_read == ROWS_MIGHT_NOT_MATCH, f"Should not match: {zero} is not in {{{other_zero}, 5.0}}"
-
-        should_read = _StrictMetricsEvaluator(schema, In("x", {zero, 5.0})).eval(data_file)
-        assert should_read == ROWS_MUST_MATCH, f"Should match: {zero} is in {{{zero}, 5.0}}"
+        for zero in (0.0, -0.0):
+            bounds = (lower, upper, zero)
+            assert _StrictMetricsEvaluator(schema, EqualTo("x", zero)).eval(data_file) == ROWS_MUST_MATCH, bounds
+            assert _StrictMetricsEvaluator(schema, In("x", {zero, 5.0})).eval(data_file) == ROWS_MUST_MATCH, bounds
+            assert _StrictMetricsEvaluator(schema, NotEqualTo("x", zero)).eval(data_file) == ROWS_MIGHT_NOT_MATCH, bounds
+            assert _StrictMetricsEvaluator(schema, NotIn("x", {zero, 5.0})).eval(data_file) == ROWS_MIGHT_NOT_MATCH, bounds
+            assert _InclusiveMetricsEvaluator(schema, EqualTo("x", zero)).eval(data_file) == ROWS_MIGHT_MATCH, bounds
+            assert _InclusiveMetricsEvaluator(schema, In("x", {zero, 5.0})).eval(data_file) == ROWS_MIGHT_MATCH, bounds
 
 
 @pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
@@ -1497,14 +1500,16 @@ def test_strict_comparison_without_nan_count(field_type: PrimitiveType, predicat
     assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain NaN"
 
 
-def test_delete_in_keeps_zero_with_other_sign(catalog: Catalog) -> None:
+def test_delete_in_removes_zero_with_other_sign(catalog: Catalog) -> None:
     catalog.create_namespace("default")
-    tbl = catalog.create_table("default.signed_zero_in", Schema(NestedField(1, "x", DoubleType(), required=False)))
-    tbl.append(pa.table({"x": pa.array([0.0], pa.float64())}))
+    # A file of only 0.0 is dropped, while a file that also holds 1.0 is rewritten
+    for name, values, expected in [("only_zero", [0.0], []), ("mixed", [0.0, 1.0], [1.0])]:
+        tbl = catalog.create_table(f"default.signed_zero_{name}", Schema(NestedField(1, "x", DoubleType(), required=False)))
+        tbl.append(pa.table({"x": pa.array(values, pa.float64())}))
 
-    tbl.delete(In("x", {-0.0, 5.0}))
+        tbl.delete(In("x", {-0.0, 5.0}))
 
-    assert tbl.scan().to_arrow()["x"].to_pylist() == [0.0]
+        assert tbl.scan().to_arrow()["x"].to_pylist() == expected, name
 
 
 def test_strict_not_equal_and_not_in_with_all_nulls() -> None:

@@ -35,7 +35,7 @@ from pydantic_core import to_json
 
 from pyiceberg.avro.codecs import AVRO_CODEC_KEY, AvroCompressionCodec
 from pyiceberg.avro.file import AvroFile, AvroOutputFile
-from pyiceberg.conversions import to_bytes
+from pyiceberg.conversions import _to_bound, to_bytes
 from pyiceberg.encryption.io import EncryptedInputFile
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.exceptions import ValidationError
@@ -754,8 +754,8 @@ class PartitionFieldStats:
 
     def to_summary(self) -> PartitionFieldSummary:
         if isinstance(self._type, PrimitiveType):
-            lower_bound = to_bytes(self._type, self._min) if self._min is not None else None
-            upper_bound = to_bytes(self._type, self._max) if self._max is not None else None
+            lower_bound = to_bytes(self._type, _to_bound(self._min, upper=False)) if self._min is not None else None
+            upper_bound = to_bytes(self._type, _to_bound(self._max, upper=True)) if self._max is not None else None
         else:
             lower_bound = None
             upper_bound = None
@@ -773,12 +773,6 @@ class PartitionFieldStats:
             else:
                 self._max = max(self._max, value)
                 self._min = min(self._min, value)
-                if isinstance(value, float) and value == 0.0:
-                    # min and max keep whichever zero came first, but bounds must order -0.0 below 0.0
-                    if math.copysign(1.0, value) < 0 and self._min == 0.0:
-                        self._min = value
-                    elif math.copysign(1.0, value) > 0 and self._max == 0.0:
-                        self._max = value
 
 
 def construct_partition_summaries(spec: PartitionSpec, schema: Schema, partitions: list[Record]) -> list[PartitionFieldSummary]:

@@ -70,7 +70,7 @@ from pyarrow.fs import (
 )
 from typing_extensions import override
 
-from pyiceberg.conversions import to_bytes
+from pyiceberg.conversions import _to_bound, to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
@@ -1042,16 +1042,23 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return field_ref
 
     def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
+        field = self._get_field(term)
+        field_type = term.ref().field.field_type
+        if isinstance(field_type, (FloatType, DoubleType)) and 0.0 in literals:
+            # is_in tells -0.0 and 0.0 apart, but -0.0 == 0.0, so x IN (0.0) matches both zeros. The validity check
+            # keeps a null row from making the result null, so NOT IN still keeps it
+            is_zero = (field == _convert_scalar(0.0, field_type)) & field.is_valid()
+            literals = {literal for literal in literals if literal != 0.0}
+            if not literals:
+                return is_zero
+            return field.isin(pa.array(list(literals), type=_literal_arrow_type(field_type, literals))) | is_zero
         pyarrow_literals = pa.array(
-            [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
+            [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(field_type, literals)
         )
-        return self._get_field(term).isin(pyarrow_literals)
+        return field.isin(pyarrow_literals)
 
     def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
-        pyarrow_literals = pa.array(
-            [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
-        )
-        return ~self._get_field(term).isin(pyarrow_literals)
+        return ~self.visit_in(term, literals)
 
     def visit_is_nan(self, term: BoundTerm) -> pc.Expression:
         ref = pc.field(self._get_field_name(term))
@@ -2820,25 +2827,19 @@ class StatsAggregator:
             self.current_min = val
         elif val is not None:
             self.current_min = min(self.current_min, val)
-            if isinstance(val, float) and val == 0.0 and math.copysign(1.0, val) < 0 and self.current_min == 0.0:
-                # min keeps the existing zero on a tie, but bounds must order -0.0 below 0.0
-                self.current_min = val
 
     def update_max(self, val: Any | None) -> None:
         if self.current_max is None:
             self.current_max = val
         elif val is not None:
             self.current_max = max(self.current_max, val)
-            if isinstance(val, float) and val == 0.0 and math.copysign(1.0, val) > 0 and self.current_max == 0.0:
-                # max keeps the existing zero on a tie, but bounds must order -0.0 below 0.0
-                self.current_max = val
 
     def min_as_bytes(self) -> bytes | None:
         if self.current_min is None:
             return None
 
         return self.serialize(
-            self.current_min
+            _to_bound(self.current_min, upper=False)
             if self.trunc_length is None
             else TruncateTransform(width=self.trunc_length).transform(self.primitive_type)(self.current_min)
         )
@@ -2859,7 +2860,7 @@ class StatsAggregator:
             return self.serialize(b_result) if b_result is not None else None
         if self.trunc_length is not None:
             raise ValueError(f"{self.primitive_type} cannot be truncated")
-        return self.serialize(self.current_max)
+        return self.serialize(_to_bound(self.current_max, upper=True))
 
 
 DEFAULT_TRUNCATION_LENGTH = 16

@@ -89,6 +89,17 @@ def test_record_equality_with_nan() -> None:
     assert Record(1, float("nan")) != Record(2, float("nan"))
 
 
+def test_record_equality_with_signed_zero() -> None:
+    # -0.0 and 0.0 are different partition values, and equality must agree with the hash
+    assert Record(0.0) != Record(-0.0)
+    assert Record(Record(0.0)) != Record(Record(-0.0))
+    assert len({Record(0.0), Record(-0.0)}) == 2
+    assert Record(-0.0) == Record(-0.0)
+    assert hash(Record(-0.0)) == hash(Record(-0.0))
+    assert hash(Record(float("nan"))) == hash(Record(-float("nan")))
+    assert Record(float("nan")) == Record(-float("nan"))
+
+
 def test_record_equality_compares_nested_records_once() -> None:
     calls = 0
 

@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -27,6 +26,7 @@ from pyiceberg.expressions import AlwaysTrue, BooleanExpression
 from pyiceberg.manifest import DataFile, DataFileContent, ManifestContent, ManifestFile, PartitionFieldSummary
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.snapshots import Snapshot, ancestors_of
+from pyiceberg.typedef import _partition_value_key
 from pyiceberg.types import IcebergType, PrimitiveType
 from pyiceberg.utils.concurrent import ExecutorFactory
 
@@ -37,13 +37,6 @@ if TYPE_CHECKING:
     from pyiceberg.types import NestedField
 
 ALWAYS_TRUE = AlwaysTrue()
-
-
-def _partition_value_key(value: Any) -> Any:
-    """Return a key that groups partition values like Java: NaN equals NaN, and -0.0 differs from 0.0."""
-    if isinstance(value, float):
-        return (float, "NaN" if math.isnan(value) else value.hex())
-    return value
 
 
 def _readable_bound(field_type: IcebergType, bound: bytes | None) -> Any | None:
