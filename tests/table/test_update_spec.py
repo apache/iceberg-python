@@ -17,6 +17,7 @@
 import pytest
 
 from pyiceberg.catalog import Catalog
+from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -33,6 +34,16 @@ def _partitioned_table(catalog: Catalog, format_version: str) -> Table:
     table = catalog.create_table("default.t", schema=schema, properties={"format-version": format_version})
     table.update_spec().add_field("ts", YearTransform(), "yr").commit()
     return table
+
+
+@pytest.mark.parametrize("format_version", ["1", "2"])
+def test_stale_spec_cannot_reuse_partition_field_id(catalog: Catalog, format_version: str) -> None:
+    table = _partitioned_table(catalog, format_version)
+    update = table.update_spec().add_identity("id")
+    table.update_spec().add_identity("ts").commit()
+
+    with pytest.raises(CommitFailedException, match="last assigned partition id has changed"):
+        update.commit()
 
 
 @pytest.mark.parametrize("format_version", ["1", "2"])

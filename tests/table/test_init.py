@@ -637,6 +637,86 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
 
 
+def _corrupt_column(table: Table, name: str) -> None:
+    """Overwrite a column in all data files, so that reading it fails."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for task in table.scan().plan_files():
+        with table.io.new_input(task.file.file_path).open() as input_stream:
+            content = bytearray(input_stream.read())
+        row_group = pq.read_metadata(pa.BufferReader(bytes(content))).row_group(0)
+        for column in map(row_group.column, range(row_group.num_columns)):
+            if column.path_in_schema == name:
+                start = column.dictionary_page_offset or column.data_page_offset
+                content[start : start + column.total_compressed_size] = bytes(column.total_compressed_size)
+        with table.io.new_output(task.file.file_path).create(overwrite=True) as output_stream:
+            output_stream.write(content)
+
+
+def test_data_scan_count_only_reads_filter_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "text", StringType(), required=False),
+        NestedField(
+            3,
+            "point",
+            StructType(NestedField(4, "x", LongType(), required=False), NestedField(5, "y", LongType(), required=False)),
+            required=False,
+        ),
+    )
+    table = catalog.create_table("default.count_columns", schema=schema)
+    rows = [{"id": i, "text": f"text-{i}", "point": {"x": i, "y": None if i < 2 else i}} for i in range(5)]
+    table.append(pa.Table.from_pylist(rows, schema=table.schema().as_arrow()))
+    with table.update_schema() as update:
+        update.add_column("added", LongType())
+
+    _corrupt_column(table, "text")
+    with pytest.raises(OSError):
+        table.scan(row_filter="id >= 3").to_arrow()
+
+    for row_filter, limit, expected in [
+        ("id >= 3", None, 2),
+        ("id >= 1", 2, 2),
+        ("point.y is null", None, 2),
+        ("id >= 3 and point.y = 4", None, 1),
+        ("id >= 3 and added is null", None, 2),
+        ("id >= 3 and added = 1", None, 0),
+    ]:
+        assert table.scan(row_filter=row_filter, limit=limit).count() == expected, row_filter
+
+    # The selected fields are not read, but have to exist
+    assert table.scan(row_filter="id >= 3", selected_fields=("text",)).count() == 2
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(row_filter="id >= 3", selected_fields=("unknown",)).count()
+    # Also when the count comes from metadata only
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(selected_fields=("unknown",)).count()
+
+
+def test_data_scan_count_with_positional_deletes_only_reads_filter_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "text", StringType(), required=False))
+    table = catalog.create_table("default.count_columns_deletes", schema=schema, properties={"format-version": "2"})
+    table.append(pa.Table.from_pylist([{"id": i, "text": f"text-{i}"} for i in range(5)], schema=schema.as_arrow()))
+    _corrupt_column(table, "text")
+
+    data_file = next(iter(table.scan().plan_files())).file
+    for pos in (0, 4):
+        commit_partition_position_delete(table, Record(), data_file.file_path, pos=pos)
+
+    for row_filter, expected in [(AlwaysTrue(), 3), (EqualTo("id", 3), 1), (EqualTo("id", 4), 0)]:
+        scan = table.scan(row_filter=row_filter)
+        with pytest.raises(OSError):
+            scan.to_arrow()
+        assert scan.count() == expected, row_filter
+
+
 def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
     import pyarrow as pa
 
