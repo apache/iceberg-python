@@ -520,7 +520,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
     if (
-        base_metadata.format_version >= 2
+        isinstance(base_metadata, (TableMetadataV2, TableMetadataV3))
         and update.snapshot.sequence_number is not None
         and update.snapshot.sequence_number < base_metadata.last_sequence_number
     ):

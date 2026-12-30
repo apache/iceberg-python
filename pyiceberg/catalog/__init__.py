@@ -541,7 +541,7 @@ class Catalog(ABC):
         """
         table = self.load_table(identifier)
         format_version = int(properties.get(TableProperties.FORMAT_VERSION, table.metadata.format_version))
-        iceberg_schema = self._convert_schema_if_needed(schema, format_version)  # type: ignore
+        iceberg_schema = self._convert_schema_if_needed(schema, format_version)  # ty: ignore[invalid-argument-type]
         return ReplaceTableTransaction(table, iceberg_schema, location, partition_spec, sort_order, properties)
 
     def create_or_replace_table_transaction(
