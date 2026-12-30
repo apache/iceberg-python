@@ -227,7 +227,7 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         super().__init__(operation=operation, **data)
         self._additional_properties = data
 
-    def __getitem__(self, key: str, /) -> Any | None:  # type: ignore
+    def __getitem__(self, key: str, /) -> Any | None:  # ty: ignore[incompatible-method-override]
         """Return a key as it is a map."""
         if key.lower() == "operation":
             return self.operation

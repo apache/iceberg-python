@@ -1395,7 +1395,7 @@ class RestCatalog(Catalog):
         )
         return Table(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {
@@ -1418,7 +1418,7 @@ class RestCatalog(Catalog):
         credential_config = self._resolve_storage_credentials(table_response.storage_credentials, credential_location)
         return StagedTable(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {

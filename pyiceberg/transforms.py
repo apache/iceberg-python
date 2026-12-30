@@ -313,7 +313,7 @@ class BucketTransform(Transform[S, int]):
         if isinstance(pred, BoundEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
         if isinstance(pred, BoundIn):  # NotIn can't be projected
-            return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
+            return _set_apply_transform(name, pred, transformer)
         # - Comparison predicates can't be projected, notEq can't be projected
         # - Small ranges can be projected:
         #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
@@ -329,7 +329,7 @@ class BucketTransform(Transform[S, int]):
         if isinstance(pred, BoundNotEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
         if isinstance(pred, BoundNotIn):
-            return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
+            return _set_apply_transform(name, pred, transformer)
         # no strict projection for comparison or equality
         return None
 
@@ -1282,8 +1282,8 @@ def _remove_transform(partition_name: str, pred: BoundPredicate) -> UnboundPredi
         return pred.as_unbound(Reference(partition_name))
     if isinstance(pred, BoundLiteralPredicate):
         return pred.as_unbound(Reference(partition_name), pred.literal)
-    if isinstance(pred, (BoundIn, BoundNotIn)):
-        return pred.as_unbound(Reference(partition_name), pred.literals)  # type: ignore
+    if isinstance(pred, BoundSetPredicate):
+        return pred.as_unbound(Reference(partition_name), pred.literals)
     raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
 
 
