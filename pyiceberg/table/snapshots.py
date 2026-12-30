@@ -561,11 +561,9 @@ def latest_ancestor_before_timestamp(table_metadata: TableMetadata, timestamp_ms
         The latest ancestor snapshot older than the timestamp, or None if not found.
     """
     result: Snapshot | None = None
-    result_timestamp: int = 0
 
     for ancestor in ancestors_of(table_metadata.current_snapshot(), table_metadata):
-        if timestamp_ms > ancestor.timestamp_ms > result_timestamp:
+        if ancestor.timestamp_ms < timestamp_ms and (result is None or ancestor.timestamp_ms > result.timestamp_ms):
             result = ancestor
-            result_timestamp = ancestor.timestamp_ms
 
     return result
