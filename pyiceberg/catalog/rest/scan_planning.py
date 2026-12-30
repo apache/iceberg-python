@@ -199,11 +199,15 @@ class PlanTableScanRequest(IcebergBaseModel):
     min_rows_requested: int | None = Field(alias="min-rows-requested", default=None)
 
     @model_validator(mode="after")
-    def _validate_snapshot_fields(self) -> PlanTableScanRequest:
+    def _validate_request(self) -> PlanTableScanRequest:
+        if self.snapshot_id is not None and (self.start_snapshot_id is not None or self.end_snapshot_id is not None):
+            raise ValueError("Cannot specify both snapshot-id and start-snapshot-id/end-snapshot-id")
         if self.start_snapshot_id is not None and self.end_snapshot_id is None:
             raise ValueError("end-snapshot-id is required when start-snapshot-id is specified")
-        if self.snapshot_id is not None and self.start_snapshot_id is not None:
-            raise ValueError("Cannot specify both snapshot-id and start-snapshot-id")
+        if self.end_snapshot_id is not None and self.start_snapshot_id is None:
+            raise ValueError("start-snapshot-id is required when end-snapshot-id is specified")
+        if self.min_rows_requested is not None and self.min_rows_requested < 0:
+            raise ValueError("min-rows-requested must not be negative")
         return self
 
 
