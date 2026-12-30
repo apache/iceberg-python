@@ -402,9 +402,22 @@ def test_partition_from_path_url_encoded_value() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="foo"), spec_id=0)
 
     assert spec._partition_from_path("s3://bucket/table/data/foo=a%2Bb/00000-0.parquet", schema) == Record("a+b")
-    # only %XX is unescaped, like Spark's partition discovery
-    assert spec._partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a+b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a+b/00000-0.parquet", schema) == Record("a b")
     assert spec._partition_from_path("s3://bucket/table/data/foo=a%20b/00000-0.parquet", schema) == Record("a b")
+    assert spec._partition_from_path("s3://bucket/table/data/foo=a+b%20c%2Bd/00000-0.parquet", schema) == Record("a b c+d")
+
+
+def test_partition_from_path_roundtrip_url_encoded_field_name_and_value() -> None:
+    schema = Schema(NestedField(field_id=1, name="source", field_type=StringType(), required=False))
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="other str+bucket"),
+        spec_id=0,
+    )
+
+    path = spec.partition_to_path(Record("New York"), schema)
+
+    assert path == "other+str%2Bbucket=New+York"
+    assert spec._partition_from_path(f"s3://bucket/table/data/{path}/00000-0.parquet", schema) == Record("New York")
 
 
 def test_partition_type(table_schema_simple: Schema) -> None:
