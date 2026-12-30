@@ -437,7 +437,7 @@ class GlueCatalog(MetastoreCatalog):
             if glue_catalog_id := properties.get(GLUE_ID):
                 _register_glue_catalog_id_with_glue_client(self.glue, glue_catalog_id)
 
-    def _convert_glue_to_iceberg(self, glue_table: "TableTypeDef") -> Table:
+    def _validate_iceberg_table(self, glue_table: "TableTypeDef") -> None:
         if (database_name := glue_table.get("DatabaseName")) is None:
             raise ValueError("Glue table is missing DatabaseName property")
 
@@ -447,7 +447,12 @@ class GlueCatalog(MetastoreCatalog):
         if not self.__is_iceberg_table(glue_table):
             raise NoSuchIcebergTableError(f"Glue table {database_name}.{table_name} is not an Iceberg table")
 
+    def _convert_glue_to_iceberg(self, glue_table: "TableTypeDef") -> Table:
+        self._validate_iceberg_table(glue_table)
+        database_name = glue_table["DatabaseName"]
+        table_name = glue_table["Name"]
         parameters = glue_table["Parameters"]
+
         if (metadata_location := parameters.get(METADATA_LOCATION)) is None:
             raise NoSuchPropertyException(
                 f"Table property {METADATA_LOCATION} is missing, cannot find metadata for: {database_name}.{table_name}"
@@ -652,6 +657,7 @@ class GlueCatalog(MetastoreCatalog):
                 properties=properties,
             )
 
+        self._check_table_does_not_exist(identifier)
         staged_table = self._create_staged_table(
             identifier=identifier,
             schema=schema,
@@ -813,8 +819,10 @@ class GlueCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: If the table is not marked as Iceberg.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
+        self._validate_iceberg_table(self._get_glue_table(database_name, table_name))
         try:
             self.glue.delete_table(DatabaseName=database_name, Name=table_name)
         except self.glue.exceptions.EntityNotFoundException as e:

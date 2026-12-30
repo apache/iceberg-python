@@ -61,15 +61,16 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
 
     def __init__(self, transaction: Transaction, case_sensitive: bool = True) -> None:
         super().__init__(transaction)
-        self._name_to_field = {field.name: field for field in transaction.table_metadata.spec().fields}
+        base = transaction.table_metadata
+        self._base_spec_id = base.default_spec_id
+        self._base_last_partition_id = base.last_partition_id
+        self._name_to_field = {field.name: field for field in base.spec().fields}
         self._name_to_added_field = {}
-        self._transform_to_field = {
-            (field.source_id, repr(field.transform)): field for field in transaction.table_metadata.spec().fields
-        }
+        self._transform_to_field = {(field.source_id, repr(field.transform)): field for field in base.spec().fields}
         self._transform_to_added_field = {}
         self._adds = []
         self._deletes = set()
-        self._last_assigned_partition_id = transaction.table_metadata.last_partition_id or PARTITION_FIELD_ID_START - 1
+        self._last_assigned_partition_id = self._base_last_partition_id or PARTITION_FIELD_ID_START - 1
         self._renames = {}
         self._transaction = transaction
         self._case_sensitive = case_sensitive
@@ -189,11 +190,9 @@ class UpdateSpec(UpdateTableMetadata["UpdateSpec"]):
             else:
                 updates = (SetDefaultSpecUpdate(spec_id=new_spec.spec_id),)
 
-            required_last_assigned_partitioned_id = self._transaction.table_metadata.last_partition_id
-            default_spec_id = self._transaction.table_metadata.default_spec_id
             requirements = (
-                AssertLastAssignedPartitionId(last_assigned_partition_id=required_last_assigned_partitioned_id),
-                AssertDefaultSpecId(default_spec_id=default_spec_id),
+                AssertLastAssignedPartitionId(last_assigned_partition_id=self._base_last_partition_id),
+                AssertDefaultSpecId(default_spec_id=self._base_spec_id),
             )
 
         return updates, requirements

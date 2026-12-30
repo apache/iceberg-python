@@ -38,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _RestSession, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -138,7 +138,7 @@ class S3V4RestSigner(S3RequestSigner):
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
-        self._session = requests.Session()
+        self._session = _RestSession()
         # The signer calls the catalog, so it needs the same TLS settings.
         if ssl_config := self.properties.get(SSL):
             if not isinstance(ssl_config, dict):

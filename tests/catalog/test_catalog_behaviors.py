@@ -128,9 +128,13 @@ def test_create_table_raises_error_when_table_already_exists(
 ) -> None:
     namespace = Catalog.namespace_from(test_table_identifier)
     catalog.create_namespace(namespace)
-    catalog.create_table(test_table_identifier, table_schema_nested)
+    table = catalog.create_table(test_table_identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         catalog.create_table(test_table_identifier, table_schema_nested)
+    catalog.create_table_if_not_exists(test_table_identifier, table_schema_nested)
+
+    metadata_file = Path(table.metadata_location[len("file://") :])
+    assert list(metadata_file.parent.iterdir()) == [metadata_file]
 
 
 def test_create_table_transaction_raises_error_when_table_already_exists(
@@ -476,6 +480,30 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     catalog.create_namespace(namespace)
     table = catalog.create_table(test_table_identifier, pyarrow_table.schema)
     table.append(pyarrow_table)
+
+
+def test_scan_mixed_dictionary_and_plain_string_batches(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b"])}))
+
+    scanned = table.scan().to_arrow()
+    assert scanned.schema.field("s").type == pa.string()
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b"]
+
+
+def test_scan_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a", "b"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b", "c"]).dictionary_encode()}))
+
+    scanned = table.scan().to_arrow()
+    assert pa.types.is_dictionary(scanned.schema.field("s").type)
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b", "b", "c"]
 
 
 @pytest.mark.parametrize(
@@ -1887,6 +1915,26 @@ def test_list_namespaces_fuzzy_match(catalog: Catalog) -> None:
     assert catalog.list_namespaces("db.ns1") == [("db", "ns1", "ns2")]
 
     assert catalog.list_namespaces("db_.ns1") == [("db_", "ns1", "ns2")]
+
+
+def test_list_namespaces_normalizes_parent_whitespace(catalog: Catalog) -> None:
+    for namespace in ("sales", "sales.daily", "sales.daily.hourly", "sales_other", "sales_other.child"):
+        catalog.create_namespace(namespace)
+
+    for parent in (" sales ", (" sales ",)):
+        assert catalog.list_namespaces(parent) == [("sales", "daily")]
+
+    for nested_parent in ("sales. daily ", (" sales ", " daily ")):
+        assert catalog.list_namespaces(nested_parent) == [("sales", "daily", "hourly")]
+
+    root_namespaces = [("sales",), ("sales_other",)]
+    assert sorted(catalog.list_namespaces()) == root_namespaces
+    assert sorted(catalog.list_namespaces(())) == root_namespaces
+    assert catalog.list_namespaces("") == []
+
+    for invalid_parent in (" ", (" ",)):
+        with pytest.raises(NoSuchNamespaceError, match="only whitespace"):
+            catalog.list_namespaces(invalid_parent)
 
 
 def test_list_non_existing_namespaces(catalog: Catalog) -> None:

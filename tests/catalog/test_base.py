@@ -61,6 +61,17 @@ def test_load_catalog_impl_does_not_exist() -> None:
     assert "Could not initialize Catalog: pyiceberg.does.not.exist.Catalog" in str(exc_info.value)
 
 
+class NotACatalog:
+    def __init__(self, name: str, **properties: str) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_load_catalog_impl_not_a_catalog() -> None:
+    for impl in (f"{__name__}.NotACatalog", "os.path.join"):
+        with pytest.raises(ValueError, match=f"py-catalog-impl should be a subclass of Catalog, got: {impl}"):
+            load_catalog("catalog", **{"py-catalog-impl": impl})
+
+
 def test_load_catalog_impl_from_config(mocker: MockerFixture) -> None:
     mock_env_config = mocker.MagicMock()
     mock_env_config.get_catalog_config.return_value = {

@@ -2815,8 +2815,10 @@ class DataScan(TableScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's DataScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
@@ -2832,6 +2834,8 @@ class DataScan(TableScan):
     def count(self) -> int:
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
+        # Reject invalid selected fields, even though they are not read
+        self.projection()
         # every task is a FileScanTask
         tasks = self.plan_files()
 
@@ -2851,7 +2855,7 @@ class DataScan(TableScan):
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
-                    projected_schema=self.projection(),
+                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
@@ -3023,8 +3027,10 @@ class IncrementalAppendScan(BaseScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:

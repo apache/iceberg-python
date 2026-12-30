@@ -34,6 +34,7 @@ from pyiceberg.io import (
 )
 from pyiceberg.io.fsspec import FsspecFileIO
 from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.typedef import Properties
 
 
 def test_custom_local_input_file() -> None:
@@ -307,6 +308,17 @@ def test_load_file_io_does_not_exist() -> None:
         load_file_io({PY_IO_IMPL: "pyiceberg.does.not.exist.FileIO"})
 
     assert "Could not initialize FileIO: pyiceberg.does.not.exist.FileIO" in str(exc_info.value)
+
+
+class NotAFileIO:
+    def __init__(self, properties: Properties) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_load_file_io_not_a_file_io() -> None:
+    for impl in (f"{__name__}.NotAFileIO", "os.path.join"):
+        with pytest.raises(ValueError, match=f"py-io-impl should be a subclass of FileIO, got: {impl}"):
+            load_file_io({PY_IO_IMPL: impl})
 
 
 def test_load_file_io_warehouse() -> None:

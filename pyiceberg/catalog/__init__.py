@@ -391,6 +391,8 @@ def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Cat
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, Catalog)):
+            raise ValueError(f"py-catalog-impl should be a subclass of Catalog, got: {catalog_impl}")
         return class_(name, **properties)
     except ModuleNotFoundError:
         logger.warning("Could not initialize Catalog: %s", catalog_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
@@ -1032,19 +1034,23 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        self._check_table_does_not_exist(identifier)
+        return CreateTableTransaction(
+            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
+        )
+
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
+        """Raise TableAlreadyExistsError if the name is taken, before any data or metadata file is written."""
         try:
             self.load_table(identifier)
         except NoSuchIcebergTableError:
             # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
-            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            # reports as absent; refuse it here rather than at commit, after the files are written.
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
         except NoSuchTableError:
             pass
         else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def table_exists(self, identifier: str | Identifier) -> bool:

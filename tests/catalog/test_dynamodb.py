@@ -216,9 +216,12 @@ def test_create_duplicated_table(
         "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
     )
     test_catalog.create_namespace(namespace=database_name)
-    test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         test_catalog.create_table(identifier, table_schema_nested)
+
+    metadata_files = boto3.client("s3").list_objects_v2(Bucket=BUCKET_NAME)["Contents"]
+    assert [f"s3://{BUCKET_NAME}/{file['Key']}" for file in metadata_files] == [table.metadata_location]
 
 
 @mock_aws
@@ -343,6 +346,73 @@ def test_drop_non_exist_table(_bucket_initialize: None, database_name: str, tabl
     test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
     with pytest.raises(NoSuchTableError):
         test_catalog.drop_table(identifier)
+
+
+@mock_aws
+def test_drop_non_iceberg_table(_dynamodb: boto3.client, _bucket_initialize: None, database_name: str, table_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    cases = [
+        ({TABLE_TYPE: "non-iceberg-table-type", METADATA_LOCATION: "test-metadata-location"}, NoSuchIcebergTableError),
+        ({METADATA_LOCATION: "test-metadata-location"}, NoSuchPropertyException),
+    ]
+    for index, (properties, expected_exception) in enumerate(cases):
+        identifier = (database_name, f"{table_name}_{index}")
+        item = {
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{identifier[1]}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            DYNAMODB_COL_VERSION: {"S": "test-version"},
+            DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+        }
+        item.update({_add_property_prefix(key): {"S": val} for key, val in properties.items()})
+        test_catalog._put_dynamo_item(
+            item=item,
+            condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+        )
+
+        with pytest.raises(expected_exception):
+            test_catalog.drop_table(identifier)
+
+        response = _dynamodb.get_item(
+            TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+            Key={
+                DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{identifier[1]}"},
+                DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            },
+        )
+        assert "Item" in response
+
+
+@mock_aws
+def test_drop_iceberg_table_without_metadata_location(
+    _dynamodb: boto3.client, _bucket_initialize: None, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    test_catalog._put_dynamo_item(
+        item={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            DYNAMODB_COL_VERSION: {"S": "test-version"},
+            DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+            _add_property_prefix(TABLE_TYPE): {"S": "ICEBERG"},
+        },
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    test_catalog.drop_table(identifier)
+
+    response = _dynamodb.get_item(
+        TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+        Key={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        },
+    )
+    assert "Item" not in response
 
 
 @mock_aws
