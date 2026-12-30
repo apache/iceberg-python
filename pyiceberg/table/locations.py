@@ -197,11 +197,11 @@ class ObjectStoreLocationProvider(LocationProvider):
 def _import_location_provider(
     location_provider_impl: str, table_location: str, table_properties: Properties
 ) -> LocationProvider | None:
+    from pyiceberg.table import TableProperties
+
     try:
         path_parts = location_provider_impl.split(".")
         if len(path_parts) < 2:
-            from pyiceberg.table import TableProperties
-
             raise ValueError(
                 f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be full path "
                 f"(module.CustomLocationProvider), got: {location_provider_impl}"
@@ -209,6 +209,11 @@ def _import_location_provider(
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, LocationProvider)):
+            raise ValueError(
+                f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be a subclass of LocationProvider, "
+                f"got: {location_provider_impl}"
+            )
         return class_(table_location, table_properties)
     except ModuleNotFoundError:
         logger.warning(

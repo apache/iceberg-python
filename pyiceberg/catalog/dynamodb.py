@@ -317,8 +317,15 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
+
+        dynamo_table_item = self._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+        _check_iceberg_table_type(
+            _convert_dynamo_item_to_regular_dict(dynamo_table_item), database_name=database_name, table_name=table_name
+        )
 
         try:
             self._delete_dynamo_item(
@@ -771,15 +778,11 @@ class DynamoDbCatalog(MetastoreCatalog):
             if prop not in table_dict:
                 raise NoSuchPropertyException(f"Iceberg required property {prop} is missing: {dynamo_table_item}")
 
-        table_type = table_dict[_add_property_prefix(TABLE_TYPE)]
         identifier = table_dict[DYNAMODB_COL_IDENTIFIER]
         metadata_location = table_dict[_add_property_prefix(METADATA_LOCATION)]
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
-        if table_type.lower() != ICEBERG:
-            raise NoSuchIcebergTableError(
-                f"Property table_type is {table_type}, expected {ICEBERG}: {database_name}.{table_name}"
-            )
+        _check_iceberg_table_type(table_dict, database_name=database_name, table_name=table_name)
 
         io = load_file_io(properties=self.properties, location=metadata_location)
         file = io.new_input(metadata_location)
@@ -978,6 +981,13 @@ def _convert_dynamo_item_to_regular_dict(dynamo_json: dict[str, Any]) -> dict[st
         regular_json[column_name] = column_value
 
     return regular_json
+
+
+def _check_iceberg_table_type(table_dict: dict[str, str], database_name: str, table_name: str) -> None:
+    if (table_type := table_dict.get(_add_property_prefix(TABLE_TYPE))) is None:
+        raise NoSuchPropertyException(f"Iceberg required property {_add_property_prefix(TABLE_TYPE)} is missing: {table_dict}")
+    if table_type.lower() != ICEBERG:
+        raise NoSuchIcebergTableError(f"Property table_type is {table_type}, expected {ICEBERG}: {database_name}.{table_name}")
 
 
 def _add_property_prefix(prop: str) -> str:

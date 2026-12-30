@@ -27,6 +27,7 @@ import threading
 import uuid
 from collections.abc import Generator
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -48,6 +49,7 @@ from hive_metastore.ttypes import (
     SerDeInfo,
     SkewedInfo,
     StorageDescriptor,
+    UnlockRequest,
 )
 from hive_metastore.ttypes import Database as HiveDatabase
 from hive_metastore.ttypes import Table as HiveTable
@@ -71,6 +73,7 @@ from pyiceberg.catalog.hive import (
     _HiveClient,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
     NoSuchIcebergTableError,
@@ -1235,15 +1238,49 @@ def test_list_namespaces() -> None:
     catalog._client.__enter__().get_all_databases.assert_called()
 
 
-def test_drop_table() -> None:
+def test_drop_table(hive_table: HiveTable) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().get_all_databases.return_value = ["namespace1", "namespace2"]
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
 
     catalog.drop_table(("default", "table"))
 
     catalog._client.__enter__().drop_table.assert_called_with(dbname="default", name="table", deleteData=False)
+
+
+@pytest.mark.parametrize(
+    ("table_parameters", "expected_exception"),
+    [
+        ({"EXTERNAL": "TRUE"}, NoSuchPropertyException),
+        ({"EXTERNAL": "TRUE", "table_type": "hive"}, NoSuchIcebergTableError),
+    ],
+)
+def test_drop_table_rejects_non_iceberg_table(
+    hive_table: HiveTable, table_parameters: dict[str, str], expected_exception: type[Exception]
+) -> None:
+    non_iceberg_table = copy.deepcopy(hive_table)
+    non_iceberg_table.parameters = table_parameters
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=non_iceberg_table)
+
+    with pytest.raises(expected_exception):
+        catalog.drop_table(("default", "hive_table"))
+
+    catalog._client.__enter__().drop_table.assert_not_called()
+
+
+def test_drop_table_disappears_before_drop(hive_table: HiveTable) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+
+    catalog._client = MagicMock()
+    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().drop_table.side_effect = NoSuchObjectException(message="does_not_exists")
+
+    with pytest.raises(NoSuchTableError):
+        catalog.drop_table(("default", "table"))
 
 
 def test_drop_table_from_self_identifier(hive_table: HiveTable) -> None:
@@ -1263,7 +1300,7 @@ def test_drop_table_does_not_exists() -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
 
     catalog._client = MagicMock()
-    catalog._client.__enter__().drop_table.side_effect = NoSuchObjectException(message="does_not_exists")
+    catalog._client.__enter__().get_table_req.side_effect = NoSuchObjectException(message="does_not_exists")
 
     with pytest.raises(NoSuchTableError) as exc_info:
         catalog.drop_table(("default", "does_not_exists"))
@@ -1773,6 +1810,75 @@ def test_hive_wait_for_lock() -> None:
     with pytest.raises(WaitingForLockException):
         catalog._wait_for_lock("db", "tbl", lockid, catalog._client)
     assert catalog._client.check_lock.call_count == 5
+
+
+def test_hive_unlock_failure_preserves_lock_timeout(
+    table_schema_simple: Schema, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL, **{LOCK_CHECK_RETRIES: "1"})
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.get_table_req.side_effect = NoSuchObjectException(message="table not found")
+    waiting = LockResponse(lockid=123, state=LockState.WAITING)
+    client.lock.return_value = waiting
+    client.check_lock.return_value = waiting
+    client.unlock.side_effect = MetaException(message="unlock unavailable")
+
+    transaction = catalog.create_table_transaction(("default", "lock_timeout"), table_schema_simple, location=tmp_path.as_uri())
+    with pytest.raises(CommitFailedException, match="Failed to acquire lock"):
+        transaction.commit_transaction()
+
+    client.check_lock.assert_called_once()
+    client.unlock.assert_called_once_with(UnlockRequest(lockid=123))
+    client.create_table.assert_not_called()
+    client.alter_table_with_environment_context.assert_not_called()
+    assert "Failed to unlock Hive lock 123 for default.lock_timeout: MetaException(message='unlock unavailable')" in caplog.text
+
+
+def test_hive_unlock_failure_preserves_commit_error(
+    table_schema_simple: Schema, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.get_table_req.side_effect = NoSuchObjectException(message="table not found")
+    client.lock.return_value = LockResponse(lockid=123, state=LockState.ACQUIRED)
+    create_error = AlreadyExistsException(message="concurrent table creation")
+    client.create_table.side_effect = create_error
+    client.unlock.side_effect = MetaException(message="unlock unavailable")
+
+    transaction = catalog.create_table_transaction(("default", "commit_error"), table_schema_simple, location=tmp_path.as_uri())
+    with pytest.raises(TableAlreadyExistsError) as exc_info:
+        transaction.commit_transaction()
+
+    assert exc_info.value.__cause__ is create_error
+    client.create_table.assert_called_once()
+    client.unlock.assert_called_once_with(UnlockRequest(lockid=123))
+    assert "Failed to unlock Hive lock 123 for default.commit_error: MetaException(message='unlock unavailable')" in caplog.text
+
+
+def test_hive_unlock_after_successful_commit(
+    table_schema_simple: Schema, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for table_name, unlock_error in (
+        ("commit_control", None),
+        ("commit_unlock_error", MetaException(message="unlock unavailable")),
+    ):
+        catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+        catalog._client = MagicMock()
+        client = catalog._client.__enter__()
+        client.get_table_req.side_effect = NoSuchObjectException(message="table not found")
+        client.lock.return_value = LockResponse(lockid=123, state=LockState.ACQUIRED)
+        client.unlock.side_effect = unlock_error
+
+        caplog.clear()
+        identifier = ("default", table_name)
+        transaction = catalog.create_table_transaction(identifier, table_schema_simple, location=(tmp_path / table_name).as_uri())
+        assert transaction.commit_transaction().name() == identifier
+        client.lock.assert_called_once()
+        client.create_table.assert_called_once()
+        client.unlock.assert_called_once_with(UnlockRequest(lockid=123))
+        assert ("Failed to unlock Hive lock 123" in caplog.text) == (unlock_error is not None)
 
 
 def test_hive_lock_check_java_millisecond_properties() -> None:

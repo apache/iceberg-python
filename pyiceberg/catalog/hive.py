@@ -55,6 +55,7 @@ from hive_metastore.ttypes import Database as HiveDatabase
 from hive_metastore.ttypes import Table as HiveTable
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from thrift.protocol import TBinaryProtocol
+from thrift.Thrift import TException
 from thrift.transport import TSocket, TTransport
 from typing_extensions import override
 
@@ -775,7 +776,11 @@ class HiveCatalog(MetastoreCatalog):
             except WaitingForLockException as e:
                 raise CommitFailedException(f"Failed to acquire lock for {table_identifier}, state: {lock.state}") from e
             finally:
-                open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                if lock.lockid:
+                    try:
+                        open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                    except TException as e:
+                        logger.warning("Failed to unlock Hive lock %s for %s.%s: %s", lock.lockid, database_name, table_name, e)
 
         return CommitTableResponse(
             metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
@@ -813,10 +818,13 @@ class HiveCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Hive table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
         try:
             with self._client as open_client:
+                self._validate_iceberg_table(self._fetch_hive_table(open_client, database_name, table_name))
                 open_client.drop_table(dbname=database_name, name=table_name, deleteData=False)
         except NoSuchObjectException as e:
             # When the namespace doesn't exist, it throws the same error

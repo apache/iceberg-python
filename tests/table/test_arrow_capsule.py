@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pyiceberg.catalog.memory import InMemoryCatalog
+from pyiceberg.io.pyarrow import PYARROW_PARQUET_FIELD_ID_KEY
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
@@ -202,3 +203,40 @@ def test_incremental_append_scan_supports_arrow_c_stream(catalog: InMemoryCatalo
     consumed = pa.table(tbl.incremental_append_scan(from_snapshot_id_exclusive=first_snapshot_id))
 
     assert _rows(consumed) == _rows(_data([3], ["us"]))
+
+
+def test_scan_to_arrow_batch_reader_has_no_field_ids(catalog: InMemoryCatalog) -> None:
+    tbl = catalog.create_table("default.batch_reader_field_ids", schema=SCHEMA)
+    tbl.append(_data([1, 2, 3], ["us", "eu", "us"]))
+
+    for scan in (tbl.scan(), tbl.incremental_append_scan()):
+        schema = scan.to_arrow_batch_reader().schema
+        assert all(PYARROW_PARQUET_FIELD_ID_KEY not in (field.metadata or {}) for field in schema)
+
+
+def test_append_batch_reader_matches_columns_by_name(catalog: InMemoryCatalog) -> None:
+    """The source and destination give the same names to different field ids."""
+    src = catalog.create_table(
+        "default.batch_reader_src",
+        schema=Schema(
+            NestedField(1, "last", StringType(), required=False), NestedField(2, "first", StringType(), required=False)
+        ),
+    )
+    src.append(pa.table({"last": ["Lovelace"], "first": ["Ada"]}))
+    dst = catalog.create_table(
+        "default.batch_reader_dst",
+        schema=Schema(
+            NestedField(1, "first", StringType(), required=False), NestedField(2, "last", StringType(), required=False)
+        ),
+    )
+
+    dst.append(src.scan().to_arrow())
+    expected = dst.scan().to_arrow().to_pylist()
+    assert expected == [{"first": "Ada", "last": "Lovelace"}]
+
+    dst.overwrite(src.scan().to_arrow_batch_reader())
+    assert dst.scan().to_arrow().to_pylist() == expected
+
+    incremental = src.incremental_append_scan()
+    dst.overwrite(incremental.to_arrow_batch_reader())
+    assert dst.scan().to_arrow().to_pylist() == expected
