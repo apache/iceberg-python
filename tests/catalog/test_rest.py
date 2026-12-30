@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint: disable=redefined-outer-name,unused-argument
 from __future__ import annotations
 
 import base64

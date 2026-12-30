@@ -131,7 +131,7 @@ pip install "git+https://github.com/apache/iceberg-python.git#egg=pyiceberg[pyar
 make lint
 ```
 
-`prek` will automatically fix the violations such as import orders, formatting etc. Pylint errors you need to fix yourself.
+`prek` will automatically fix the violations such as import orders, formatting etc. Errors that cannot be fixed automatically need to be fixed manually.
 
 In addition to manually running `make lint`, you can install the pre-commit hooks in your local repo with `prek install`. By doing this, linting is run automatically every time you make a commit.
 

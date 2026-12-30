@@ -196,7 +196,7 @@ class BoundTerm(Term, Bound, ABC):
         """Return the bound reference."""
 
     @abstractmethod
-    def eval(self, struct: StructProtocol) -> Any:  # pylint: disable=W0613
+    def eval(self, struct: StructProtocol) -> Any:
         """Return the value at the referenced field's position in an object that abides by the StructProtocol."""
 
 
@@ -568,7 +568,7 @@ class BoundUnaryPredicate(BoundPredicate, ABC):
 
 
 class BoundIsNull(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         if term.ref().field.required:
             return AlwaysFalse()
         return super().__new__(cls)
@@ -583,7 +583,7 @@ class BoundIsNull(BoundUnaryPredicate):
 
 
 class BoundNotNull(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         if term.ref().field.required:
             return AlwaysTrue()
         return super().__new__(cls)
@@ -628,7 +628,7 @@ class NotNull(UnaryPredicate):
 
 
 class BoundIsNaN(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         bound_type = term.ref().field.field_type
         if isinstance(bound_type, (FloatType, DoubleType)):
             return super().__new__(cls)
@@ -644,7 +644,7 @@ class BoundIsNaN(BoundUnaryPredicate):
 
 
 class BoundNotNaN(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         bound_type = term.ref().field.field_type
         if isinstance(bound_type, (FloatType, DoubleType)):
             return super().__new__(cls)
@@ -783,7 +783,7 @@ class BoundSetPredicate(BoundPredicate, ABC):
 
 
 class BoundIn(BoundSetPredicate):
-    def __new__(cls, term: BoundTerm, literals: set[LiteralValue]) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm, literals: set[LiteralValue]) -> BooleanExpression:
         count = len(literals)
         if count == 0:
             return AlwaysFalse()
@@ -805,7 +805,7 @@ class BoundIn(BoundSetPredicate):
 
 
 class BoundNotIn(BoundSetPredicate):
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls,
         term: BoundTerm,
         literals: set[LiteralValue],
@@ -834,7 +834,7 @@ class In(SetPredicate):
     ) -> None:
         super().__init__(term, literals, **kwargs)
 
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
     ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
@@ -870,7 +870,7 @@ class NotIn(SetPredicate, ABC):
     ) -> None:
         super().__init__(term, literals, **kwargs)
 
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
     ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
@@ -963,7 +963,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
 class BoundLiteralPredicate(BoundPredicate, ABC):
     literal: LiteralValue
 
-    def __init__(self, term: BoundTerm, literal: LiteralValue):  # pylint: disable=W0621
+    def __init__(self, term: BoundTerm, literal: LiteralValue):
         super().__init__(term=term, literal=literal)
 
     def __eq__(self, other: object) -> bool:

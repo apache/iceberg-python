@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=protected-access
 import json
 from collections.abc import Callable
 from io import BytesIO
@@ -380,7 +379,7 @@ def test_read_struct_lambda(decoder_class: Callable[[bytes], BinaryDecoder]) -> 
     result = StructReader(
         ((0, IntegerReader()),),
         Record,
-        struct,  # pylint: disable=unnecessary-lambda
+        struct,
     ).read(decoder)
     assert repr(result) == "Record[12]"
 

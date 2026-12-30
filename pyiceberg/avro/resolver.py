@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=arguments-renamed,unused-argument
 import builtins
 from collections.abc import Callable
 from enum import Enum

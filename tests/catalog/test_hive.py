@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint: disable=protected-access,redefined-outer-name
 import base64
 import contextlib
 import copy

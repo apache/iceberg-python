@@ -251,7 +251,6 @@ def test_create_v1_table(
     assert table.format_version == 1
     assert properties == {"format-version": "1", "owner": "etl", "enabled": True}
 
-    # pylint: disable=W0212
     item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
     assert item[_add_property_prefix("owner")] == {"S": "etl"}
     assert item[_add_property_prefix("enabled")] == {"S": "true"}
@@ -568,7 +567,6 @@ def test_fail_on_rename_table_with_missing_required_params(_bucket_initialize: N
     test_catalog.create_namespace(namespace=new_database_name)
 
     # Missing required params
-    # pylint: disable=W0212
     test_catalog._put_dynamo_item(
         item={
             DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
@@ -594,7 +592,6 @@ def test_fail_on_rename_non_iceberg_table(
     test_catalog.create_namespace(namespace=new_database_name)
 
     # Wrong TABLE_TYPE param
-    # pylint: disable=W0212
     test_catalog._put_dynamo_item(
         item={
             DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},

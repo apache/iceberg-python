@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=broad-except,redefined-builtin,redefined-outer-name
 import logging
 from collections.abc import Callable
 from datetime import datetime
@@ -125,7 +124,7 @@ def _catalog_and_output(ctx: Context) -> tuple[Catalog, Output]:
 @click.pass_context
 @click.argument("parent", required=False)
 @catch_exception()
-def list(ctx: Context, parent: str | None) -> None:  # pylint: disable=redefined-builtin
+def list(ctx: Context, parent: str | None) -> None:
     """List tables or namespaces."""
     catalog, output = _catalog_and_output(ctx)
 
