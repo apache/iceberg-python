@@ -30,7 +30,7 @@ PYTEST_ARGS ?= -v -x  # Override with e.g. PYTEST_ARGS="-vv --tb=short"
 COVERAGE ?= 0      # Set COVERAGE=1 to enable coverage: make test COVERAGE=1
 COVERAGE_FAIL_UNDER ?= 85  # Minimum coverage % to pass: make coverage-report COVERAGE_FAIL_UNDER=70
 KEEP_COMPOSE ?= 0  # Set KEEP_COMPOSE=1 to keep containers after integration tests
-ICEBERG_VERIFICATION_REF ?= 92e62c0a598741372a258c7b0c03f7960ea33c43  # apache/iceberg-verification commit
+ICEBERG_VERIFICATION_REF ?= 3f83b79df5a93e046cc40dbbbe8955c4965de0f7  # apache/iceberg-verification commit
 ICEBERG_VERIFICATION_DIR ?= .iceberg-verification
 
 # Set Python argument for uv commands if PYTHON is specified
@@ -158,7 +158,7 @@ test-verification: ## Run the apache/iceberg-verification fixtures at ICEBERG_VE
 		git -C $(ICEBERG_VERIFICATION_DIR) fetch -q --depth 1 https://github.com/apache/iceberg-verification.git $(ICEBERG_VERIFICATION_REF) && \
 		git -C $(ICEBERG_VERIFICATION_DIR) checkout -q --detach FETCH_HEAD; \
 	fi
-	ICEBERG_VERIFICATION_DIR=$(abspath $(ICEBERG_VERIFICATION_DIR)) $(TEST_RUNNER) pytest tests/test_verification_types.py $(PYTEST_ARGS)
+	ICEBERG_VERIFICATION_DIR=$(abspath $(ICEBERG_VERIFICATION_DIR)) $(TEST_RUNNER) pytest tests/test_verification_types.py tests/test_verification_position_deletes.py $(PYTEST_ARGS)
 
 test-coverage: ## Run all tests with coverage and report
 	$(MAKE) COVERAGE=1 test test-integration test-s3 test-adls test-gcs
