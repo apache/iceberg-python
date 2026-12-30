@@ -296,6 +296,8 @@ exclude = ["vendor/", "tests/"]
 extra-paths = ["vendor"]
 
 [tool.ty.analysis]
+# Only "ty: ignore[rule]" comments suppress errors
+respect-type-ignore-comments = false
 # griffe and mkdocs_gen_files are only installed with the docs dependency group
 allowed-unresolved-imports = ["griffe", "mkdocs_gen_files"]
 

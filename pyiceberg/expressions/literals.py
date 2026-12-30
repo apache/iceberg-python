@@ -100,7 +100,7 @@ def _check_nanos_range(nanos: int, source: int | str) -> int:
     return nanos
 
 
-class Literal(IcebergRootModel[L], ABC, Generic[L]):  # type: ignore
+class Literal(IcebergRootModel[L], ABC, Generic[L]):  # ty: ignore[invalid-generic-class]
     """Literal which has a value and can be converted between types."""
 
     root: L = Field()
