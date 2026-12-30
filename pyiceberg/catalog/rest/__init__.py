@@ -1619,7 +1619,8 @@ class RestCatalog(Catalog):
         # Check if schema already exists in view metadata by comparing structure
         schema_id = None
         for existing_schema in current_view.metadata.schemas:
-            if existing_schema == iceberg_schema:
+            comparable_schema = existing_schema if isinstance(schema, Schema) else assign_fresh_schema_ids(existing_schema)
+            if comparable_schema == iceberg_schema:
                 schema_id = existing_schema.schema_id
                 break
 

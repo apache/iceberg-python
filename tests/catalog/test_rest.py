@@ -85,14 +85,14 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, load_file_io
 from pyiceberg.partitioning import PartitionField, PartitionSpec
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table import Table
 from pyiceberg.table.labels import FieldLabel, Labels
 from pyiceberg.table.metadata import TableMetadataV1
 from pyiceberg.table.sorting import SortField, SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform
 from pyiceberg.typedef import Identifier, RecursiveDict
-from pyiceberg.types import IntegerType, LongType, NestedField, StringType, StructType
+from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewMetadata, ViewVersion
@@ -2309,6 +2309,51 @@ def test_replace_view_with_pyarrow_schema(rest_mock: Mocker, example_view_metada
     updates = replace_view.request_history[1].json()["updates"]
     assert [update["action"] for update in updates] == ["add-view-version", "set-current-view-version"]
     assert updates[0]["view-version"]["schema-id"] == 1
+
+
+def test_replace_view_with_pyarrow_schema_reuses_non_sequential_ids(
+    rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]
+) -> None:
+    existing_schema = Schema(
+        NestedField(10, "id", LongType(), required=False),
+        NestedField(
+            4,
+            "points",
+            ListType(7, StructType(NestedField(21, "x", LongType(), required=False)), element_required=False),
+            required=False,
+        ),
+        NestedField(30, "tags", MapType(12, StringType(), 11, StringType(), value_required=False), required=False),
+        schema_id=5,
+    )
+    view_metadata = {**example_view_metadata_rest_json["metadata"]}
+    view_metadata["schemas"] = [*view_metadata["schemas"], existing_schema.model_dump(by_alias=True)]
+    view_json = {**example_view_metadata_rest_json, "metadata": view_metadata}
+    rest_mock.head(f"{TEST_URI}v1/namespaces/fokko/tables/fokko2", status_code=404)
+    rest_mock.get(f"{TEST_URI}v1/namespaces/fokko/views/fokko2", json=view_json)
+    replace_view = rest_mock.post(f"{TEST_URI}v1/namespaces/fokko/views/fokko2", json=view_json)
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    view_version = ViewVersion(
+        schema_id=1,
+        representations=[{"type": "sql", "sql": "SELECT * FROM prod.db.table", "dialect": "spark"}],
+        default_namespace=["default"],
+    )
+
+    same_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("points", pa.list_(pa.struct([pa.field("x", pa.int64())]))),
+            pa.field("tags", pa.map_(pa.string(), pa.string())),
+        ]
+    )
+    catalog.replace_view(("fokko", "fokko2"), same_schema, view_version)
+    updates = replace_view.request_history[0].json()["updates"]
+    assert [update["action"] for update in updates] == ["add-view-version", "set-current-view-version"]
+    assert updates[0]["view-version"]["schema-id"] == 5
+
+    catalog.replace_view(("fokko", "fokko2"), assign_fresh_schema_ids(existing_schema), view_version)
+    updates = replace_view.request_history[1].json()["updates"]
+    assert updates[0]["action"] == "add-schema"
+    assert updates[1]["view-version"]["schema-id"] == 6
 
 
 def test_create_view_name_is_not_encoded_in_body(
