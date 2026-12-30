@@ -830,22 +830,31 @@ def test_upsert_with_view_types(catalog: Catalog) -> None:
     schema = pa.schema([("k", pa.string()), ("j", pa.int64()), ("v", pa.binary())])
     view_schema = pa.schema([("k", pa.string_view()), ("j", pa.int64()), ("v", pa.binary_view())])
 
-    # a view column can be a join column or a value column
-    for join_cols in (["k"], ["j"], ["k", "j"]):
+    # a view column can be a join column or a value column, with matched rows updated or left as they are
+    cases = [(join_cols, update_all) for update_all in (True, False) for join_cols in (["k"], ["j"], ["k", "j"])]
+    for join_cols, when_matched_update_all in cases:
         _drop_table(catalog, identifier)
         table = catalog.create_table(identifier, schema)
         table.append(pa.Table.from_pylist([{"k": "a", "j": 1, "v": b"1"}, {"k": "b", "j": 2, "v": b"2"}], schema=schema))
 
-        # the first key is unchanged, the second is updated and the third is new
+        # the first key is unchanged, the second has a new value and the third is new
         source = pa.Table.from_pylist(
             [{"k": "a", "j": 1, "v": b"1"}, {"k": "b", "j": 2, "v": b"9"}, {"k": "c", "j": 3, "v": b"3"}], schema=schema
         ).cast(view_schema)
-        result = table.upsert(source, join_cols=join_cols)
-        assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+        result = table.upsert(source, join_cols=join_cols, when_matched_update_all=when_matched_update_all)
+        assert_upsert_result(result, expected_updated=1 if when_matched_update_all else 0, expected_inserted=1)
 
         rows = table.scan().to_arrow().sort_by("j")
         assert rows["k"].to_pylist() == ["a", "b", "c"]
-        assert rows["v"].to_pylist() == [b"1", b"9", b"3"]
+        assert rows["v"].to_pylist() == [b"1", b"9" if when_matched_update_all else b"2", b"3"]
+
+        if not when_matched_update_all:
+            # replaying the batch inserts nothing and commits no snapshot
+            snapshot_id = table.metadata.current_snapshot_id
+            result = table.upsert(source, join_cols=join_cols, when_matched_update_all=False)
+            assert_upsert_result(result, expected_updated=0, expected_inserted=0)
+            assert table.metadata.current_snapshot_id == snapshot_id
+            assert table.scan().to_arrow().sort_by("j") == rows
 
 
 def test_upsert_with_nulls(catalog: Catalog) -> None:
