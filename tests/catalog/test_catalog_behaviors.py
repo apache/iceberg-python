@@ -506,6 +506,93 @@ def test_scan_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, 
     assert sorted(scanned["s"].to_pylist()) == ["a", "b", "b", "c"]
 
 
+@pytest.mark.parametrize("plain_first", [True, False])
+def test_scan_mixed_nested_dictionary_and_plain_batches(
+    catalog: Catalog, test_table_identifier: Identifier, plain_first: bool
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+
+    def make_batch(encode_mixed: bool) -> pa.Table:
+        maybe_dict = (lambda arr: arr.dictionary_encode()) if encode_mixed else (lambda arr: arr)
+        struct_arr = pa.StructArray.from_arrays(
+            [
+                pa.array(["k1", None, "k2"]).dictionary_encode(),
+                maybe_dict(pa.array(["a", None, "b"])),
+            ],
+            names=["kept", "mixed"],
+            mask=pa.array([False, False, True]),
+        )
+        list_arr = pa.ListArray.from_arrays(
+            pa.array([0, 2, 2, 3], type=pa.int32()),
+            maybe_dict(pa.array(["x", None, "y"])),
+            mask=pa.array([False, False, True]),
+        )
+        map_arr = pa.MapArray.from_arrays(
+            pa.array([0, 1, 1, 2], type=pa.int32()),
+            pa.array(["mk1", "mk2"]),
+            maybe_dict(pa.array(["mv1", "mv2"])),
+        )
+        return pa.table(
+            {
+                "id": pa.array([0, 1, 2] if encode_mixed else [3, 4, 5], type=pa.int32()),
+                "st": struct_arr,
+                "lst": list_arr,
+                "mp": map_arr,
+            }
+        )
+
+    plain_batch = make_batch(encode_mixed=False)
+    dict_batch = make_batch(encode_mixed=True)
+    table = catalog.create_table(test_table_identifier, schema=plain_batch.schema)
+
+    first, second = (plain_batch, dict_batch) if plain_first else (dict_batch, plain_batch)
+    table.append(first)
+    table.append(second)
+
+    scanned = table.scan().to_arrow().sort_by("id")
+    st_type = scanned.schema.field("st").type
+    assert pa.types.is_struct(st_type)
+    assert pa.types.is_dictionary(st_type.field("kept").type)
+    assert st_type.field("mixed").type == pa.string()
+    assert scanned.schema.field("lst").type.value_type == pa.string()
+    assert scanned.schema.field("mp").type.item_type == pa.string()
+
+    assert scanned.to_pylist() == [
+        {"id": 0, "st": {"kept": "k1", "mixed": "a"}, "lst": ["x", None], "mp": [("mk1", "mv1")]},
+        {"id": 1, "st": {"kept": None, "mixed": None}, "lst": [], "mp": []},
+        {"id": 2, "st": None, "lst": None, "mp": [("mk2", "mv2")]},
+        {"id": 3, "st": {"kept": "k1", "mixed": "a"}, "lst": ["x", None], "mp": [("mk1", "mv1")]},
+        {"id": 4, "st": {"kept": None, "mixed": None}, "lst": [], "mp": []},
+        {"id": 5, "st": None, "lst": None, "mp": [("mk2", "mv2")]},
+    ]
+
+
+def test_scan_nested_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    plain_schema = pa.schema(
+        [
+            pa.field("st", pa.struct([pa.field("s", pa.string())])),
+            pa.field("lst", pa.list_(pa.string())),
+        ]
+    )
+    table = catalog.create_table(test_table_identifier, schema=plain_schema)
+
+    for values in (["a", "b"], ["b", "c"]):
+        enc = pa.array(values).dictionary_encode()
+        table.append(
+            pa.table(
+                {
+                    "st": pa.StructArray.from_arrays([enc], ["s"]),
+                    "lst": pa.ListArray.from_arrays(pa.array([0, 1, 2], type=pa.int32()), enc),
+                }
+            )
+        )
+
+    scanned = table.scan().to_arrow()
+    assert pa.types.is_dictionary(scanned.schema.field("st").type.field("s").type)
+    assert pa.types.is_dictionary(scanned.schema.field("lst").type.value_type)
+
+
 @pytest.mark.parametrize(
     "schema,expected",
     [
