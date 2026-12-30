@@ -1232,3 +1232,30 @@ def test_upsert_after_renaming_join_column(catalog: Catalog) -> None:
         {"city_name": "Amsterdam", "population": 950000},
         {"city_name": "Berlin", "population": 3432000},
     ]
+
+
+def test_values_differ_nested_nan() -> None:
+    """Nested lists, structs, and maps treat matching NaN values as equal."""
+    from pyiceberg.table.upsert_util import _values_differ
+
+    nan = float("nan")
+    list_type = pa.list_(pa.float64())
+    assert _values_differ(
+        pa.array([[nan], [nan], [1.0]], type=list_type), pa.array([[nan], [1.0], [1.0, 2.0]], type=list_type)
+    ).to_pylist() == [
+        False,
+        True,
+        True,
+    ]
+
+    struct_type = pa.struct([("x", pa.float64()), ("y", pa.int64())])
+    assert _values_differ(
+        pa.array([{"x": nan, "y": 1}, {"x": nan, "y": 1}], type=struct_type),
+        pa.array([{"x": nan, "y": 1}, {"x": nan, "y": 2}], type=struct_type),
+    ).to_pylist() == [False, True]
+
+    map_type = pa.map_(pa.string(), pa.float64())
+    assert _values_differ(
+        pa.array([[("k", nan)], [("k", nan)]], type=map_type),
+        pa.array([[("k", nan)], [("k", None)]], type=map_type),
+    ).to_pylist() == [False, True]

@@ -96,6 +96,20 @@ def has_duplicate_rows(df: pa.Table, join_cols: list[str]) -> bool:
     return len(keys.group_by(join_cols).aggregate([([], "count_all")]).filter(pc.field("count_all") > 1)) > 0
 
 
+def _py_values_equal(left: Any, right: Any) -> bool:
+    if left is None or right is None:
+        return left is right
+    if _is_nan(left) and _is_nan(right):
+        return True
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_py_values_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(_py_values_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_py_values_equal(left[k], right[k]) for k in left)
+    return bool(left == right)
+
+
 def _values_differ(
     source_values: pa.Array | pa.ChunkedArray, target_values: pa.Array | pa.ChunkedArray
 ) -> pa.Array | pa.ChunkedArray:
@@ -107,7 +121,10 @@ def _values_differ(
         source_list = source_values.to_pylist()
         target_list = target_values.to_pylist()
         return pa.array(
-            [source_value != target_value for source_value, target_value in zip(source_list, target_list, strict=True)],
+            [
+                not _py_values_equal(source_value, target_value)
+                for source_value, target_value in zip(source_list, target_list, strict=True)
+            ],
             type=pa.bool_(),
         )
 
