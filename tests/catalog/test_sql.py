@@ -287,7 +287,9 @@ def create_tables_elsewhere_once(catalog_uri: str, error_class: type[DBAPIError]
         nonlocal created
         if not created:
             created = True
-            SqlCatalogBaseTable.metadata.create_all(bind=create_engine(catalog_uri))
+            engine = create_engine(catalog_uri)
+            SqlCatalogBaseTable.metadata.create_all(bind=engine)
+            engine.dispose()
             if error_class is not None:
                 raise error_class("CREATE TABLE", None, Exception("table already exists"))
 
@@ -298,10 +300,11 @@ def test_creation_when_tables_are_created_concurrently(alchemy_engine: Engine, c
     confirm_no_tables_exist(alchemy_engine)
 
     # SQLite rejects the CREATE TABLE with an OperationalError.
-    with before_catalog_table_create(create_tables_elsewhere_once(catalog_uri)):
-        catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
-
-    confirm_all_tables_exist(catalog)
+    with (
+        before_catalog_table_create(create_tables_elsewhere_once(catalog_uri)),
+        load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri) as catalog,
+    ):
+        confirm_all_tables_exist(catalog)
 
 
 def test_creation_when_tables_are_created_concurrently_with_postgres_errors(
@@ -312,22 +315,21 @@ def test_creation_when_tables_are_created_concurrently_with_postgres_errors(
     for error_class in (ProgrammingError, IntegrityError):
         confirm_no_tables_exist(alchemy_engine)
 
-        with before_catalog_table_create(create_tables_elsewhere_once(catalog_uri, error_class)):
-            catalog = load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
+        with (
+            before_catalog_table_create(create_tables_elsewhere_once(catalog_uri, error_class)),
+            load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri) as catalog,
+        ):
+            confirm_all_tables_exist(catalog)
 
-        confirm_all_tables_exist(catalog)
 
-
-def test_creation_raises_when_create_table_fails_and_table_does_not_exist(
-    alchemy_engine: Engine, catalog_name: str, catalog_uri: str
-) -> None:
+def test_creation_raises_when_create_table_fails_and_table_does_not_exist(alchemy_engine: Engine, catalog_name: str) -> None:
     confirm_no_tables_exist(alchemy_engine)
 
     def fail(*args: object, **kwargs: object) -> None:
         raise ProgrammingError("CREATE TABLE", None, Exception("permission denied for schema public"))
 
     with before_catalog_table_create(fail), pytest.raises(ProgrammingError, match="permission denied"):
-        load_catalog_for_catalog_table_creation(catalog_name=catalog_name, catalog_uri=catalog_uri)
+        SqlCatalog(catalog_name, engine=alchemy_engine)
 
 
 class TestSqlCatalogClose:
