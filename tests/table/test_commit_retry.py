@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import uuid
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -23,8 +24,9 @@ import pytest
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.schema import Schema
-from pyiceberg.table import TableProperties, Transaction
+from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
+from pyiceberg.typedef import Record
 from pyiceberg.types import LongType, NestedField, StringType
 
 
@@ -395,6 +397,113 @@ def test_file_overwrite_validates_concurrent_file_delete(
     assert sorted(result["value"].to_pylist()) == expected_values
 
 
+def commit_partition_position_delete(
+    table: Table, partition: Record, file_path: str, pos: int, row: dict[str, Any] | None = None
+) -> None:
+    """PyIceberg cannot write delete files, so commit one without path bounds, as other engines write them.
+
+    If ``row`` is given, it is stored as the deleted row, which gives the delete file bounds on the data columns.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from pyiceberg.conversions import to_bytes
+    from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestWriter, ManifestWriterV2
+    from pyiceberg.partitioning import PartitionSpec
+    from pyiceberg.table.update.snapshot import _OverwriteFiles
+
+    class DeleteManifestWriter(ManifestWriterV2):
+        def content(self) -> ManifestContent:
+            return ManifestContent.DELETES
+
+        @property
+        def _meta(self) -> dict[str, str]:
+            return {**super()._meta, "content": "deletes"}
+
+    def new_delete_manifest_writer(producer: _OverwriteFiles, spec: PartitionSpec) -> ManifestWriter:
+        return DeleteManifestWriter(
+            spec, producer.schema(), producer.new_manifest_output(), producer._snapshot_id, producer._compression
+        )
+
+    columns: dict[str, list[Any]] = {"file_path": [file_path], "pos": [pos]}
+    bounds = None
+    if row is not None:
+        columns["row"] = [row]
+        bounds = {field.field_id: to_bytes(field.field_type, row[field.name]) for field in table.schema().fields}
+
+    delete_path = table.location_provider().new_data_location(f"pos-delete-{uuid.uuid4()}.parquet")
+    with table.io.new_output(delete_path).create() as output:
+        pq.write_table(pa.table(columns), output)
+    delete_file = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path=delete_path,
+        file_format=FileFormat.PARQUET,
+        partition=partition,
+        record_count=1,
+        file_size_in_bytes=len(table.io.new_input(delete_path)),
+        lower_bounds=bounds,
+        upper_bounds=bounds,
+        spec_id=table.spec().spec_id,
+    )
+
+    with (
+        patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer),
+        table.transaction() as transaction,
+        transaction.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.append_data_file(delete_file)
+
+
+def test_file_overwrite_validates_position_delete_followed_by_another_commit(catalog: Catalog) -> None:
+    """A file replacement must fail on a concurrent delete for that file, also when it is not in the latest snapshot."""
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import _dataframe_to_data_files
+
+    catalog.create_namespace("default")
+    identifier = "default.position_delete_before_head"
+    table = catalog.create_table(identifier, schema=_test_schema(), properties={"format-version": "2"})
+    table.append(pa.table({"x": [1, 2]}))
+    file_to_replace = next(task.file for task in table.scan().plan_files())
+    table.append(pa.table({"x": [3, 4]}))
+
+    replacing_table = catalog.load_table(identifier)
+    commit_partition_position_delete(catalog.load_table(identifier), Record(), file_to_replace.file_path, pos=0)
+    # Drops the other file, so the latest snapshot adds neither data files nor delete files
+    catalog.load_table(identifier).delete("x >= 3")
+
+    replacement = pa.table({"x": [1, 20]})
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        with replacing_table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+            overwrite.delete_data_file(file_to_replace)
+            for data_file in _dataframe_to_data_files(tx.table_metadata, replacement, replacing_table.io):
+                overwrite.append_data_file(data_file)
+
+    assert catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist() == [2]
+
+
+def test_partial_delete_validates_concurrent_delete_outside_the_filter(catalog: Catalog) -> None:
+    """A retried partial delete must fail when a concurrent delete file applies to a rewritten file, whatever its bounds."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "k", LongType(), required=False), NestedField(2, "v", StringType(), required=False))
+    identifier = "default.concurrent_delete_outside_the_filter"
+    table = catalog.create_table(identifier, schema=schema, properties={"format-version": "2"})
+    table.append(pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]}))
+    data_file = next(iter(table.scan().plan_files())).file
+
+    deleting_table = catalog.load_table(identifier)
+
+    # The delete file stores the deleted row (2, 'b'), so its bounds can't match k = 1.
+    commit_partition_position_delete(table, Record(), data_file.file_path, pos=1, row={"k": 2, "v": "b"})
+
+    with pytest.raises(ValidationException, match="found new delete for replace data file"):
+        deleting_table.delete("k = 1")
+
+    assert catalog.load_table(identifier).scan().to_arrow()["k"].to_pylist() == [1, 3]
+
+
 def test_concurrent_overwrite_append_retries_successfully(catalog: Catalog) -> None:
     """Append after a concurrent overwrite should succeed via retry."""
     catalog.create_namespace("default")
@@ -729,14 +838,15 @@ def test_validate_concurrency_skips_when_commit_window_is_empty(catalog: Catalog
     # CommitWindow where base == head means no concurrent commits occurred
     assert table.metadata.current_snapshot_id is not None
     current = table.metadata.snapshot_by_id(table.metadata.current_snapshot_id)
-    producer._commit_window = CommitWindow(base=current, head=current)
+    assert current is not None
+    producer._commit_window = CommitWindow(head=current, base_id=current.snapshot_id)
 
     # Should not raise (validation is skipped)
     producer._validate_concurrency()
 
 
-def test_validate_concurrency_raises_on_missing_starting_snapshot(catalog: Catalog) -> None:
-    """CommitWindow.resolve should raise when starting_snapshot_id cannot be resolved."""
+def test_commit_window_keeps_missing_starting_snapshot_id(catalog: Catalog) -> None:
+    """CommitWindow.resolve should record a starting snapshot the refreshed metadata does not expose."""
     catalog.create_namespace("default")
     schema = _test_schema()
     table = catalog.create_table("default.missing_starting_test", schema=schema)
@@ -747,8 +857,159 @@ def test_validate_concurrency_raises_on_missing_starting_snapshot(catalog: Catal
 
     from pyiceberg.table.update.snapshot import CommitWindow
 
-    with pytest.raises(ValidationException, match="Cannot find starting snapshot"):
-        CommitWindow.resolve(table.metadata, base_id=99999999, branch="main")
+    window = CommitWindow.resolve(table.metadata, base_id=99999999, branch="main")
+
+    assert window.base_id == 99999999
+    assert window.head is not None
+    assert not window.is_empty()
+
+
+def _hiding_snapshots(rebuild: Any, hidden_ids: Callable[[Any], set[int]]) -> Any:
+    def patched_rebuild(self_tx: Any) -> None:
+        metadata_cls = type(self_tx._table.metadata)
+        original_snapshot_by_id = metadata_cls.snapshot_by_id
+        hidden = hidden_ids(self_tx)
+
+        def snapshot_by_id(self_md: Any, snapshot_id: int) -> Any:
+            return None if snapshot_id in hidden else original_snapshot_by_id(self_md, snapshot_id)
+
+        with patch.object(metadata_cls, "snapshot_by_id", snapshot_by_id):
+            rebuild(self_tx)
+
+    return patched_rebuild
+
+
+def _hiding_starting_snapshot(rebuild: Any) -> Any:
+    """Hide only the starting snapshot, as a catalog that keeps older history but drops the base would."""
+
+    def hidden_ids(self_tx: Any) -> set[int]:
+        return {self_tx._snapshot_producers[0]._starting_snapshot_id}
+
+    return _hiding_snapshots(rebuild, hidden_ids)
+
+
+def _hiding_all_but_head(rebuild: Any) -> Any:
+    """Expose only the current snapshot, as a catalog with no reachable history would."""
+
+    def hidden_ids(self_tx: Any) -> set[int]:
+        metadata = self_tx._table.metadata
+        return {snapshot.snapshot_id for snapshot in metadata.snapshots if snapshot.snapshot_id != metadata.current_snapshot_id}
+
+    return _hiding_snapshots(rebuild, hidden_ids)
+
+
+def test_append_retry_without_starting_snapshot(catalog: Catalog) -> None:
+    """An append retries on catalogs that only expose the current snapshot."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_append_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_append_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_append_test")
+    tbl2 = catalog.load_table("default.hidden_history_append_test")
+
+    tbl1.append(df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+        tbl2.append(df)
+
+    assert len(catalog.load_table("default.hidden_history_append_test").scan().to_arrow()) == 9
+
+
+def test_delete_retry_without_starting_snapshot_succeeds(catalog: Catalog) -> None:
+    """A delete retries when the history between the starting snapshot and the head is still reachable."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    other_df = pa.table({"x": [10, 20, 30]})
+    table = catalog.load_table("default.hidden_history_delete_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_test")
+
+    tbl1.append(other_df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        tbl2.delete("x == 1")
+
+    result = catalog.load_table("default.hidden_history_delete_test").scan().to_arrow()
+    assert sorted(result.column("x").to_pylist()) == [2, 3, 10, 20, 30]
+
+
+def test_delete_retry_with_missing_starting_snapshot_raises_on_conflict(catalog: Catalog) -> None:
+    """A delete still detects a conflicting commit when the starting snapshot is hidden."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_conflict_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_delete_conflict_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_conflict_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_conflict_test")
+
+    tbl1.delete("x == 1")
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_starting_snapshot(original_rebuild)):
+        with pytest.raises(ValidationException, match="Deleted data files were found matching the filter"):
+            tbl2.delete("x == 1")
+
+
+def test_delete_retry_without_history_raises_validation_exception(catalog: Catalog) -> None:
+    """A delete cannot validate when two concurrent commits leave the history unresolvable."""
+    catalog.create_namespace("default")
+    schema = _test_schema()
+    catalog.create_table("default.hidden_history_delete_unresolvable_test", schema=schema)
+
+    import pyarrow as pa
+
+    import pyiceberg.table as _table_module
+
+    df = pa.table({"x": [1, 2, 3]})
+    table = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    table.append(df)
+
+    tbl1 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    tbl2 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+    tbl3 = catalog.load_table("default.hidden_history_delete_unresolvable_test")
+
+    tbl1.append(df)
+    tbl2.append(df)
+
+    RuntimeTransaction = _table_module.Transaction
+    original_rebuild = RuntimeTransaction._rebuild_snapshot_updates
+
+    with patch.object(RuntimeTransaction, "_rebuild_snapshot_updates", _hiding_all_but_head(original_rebuild)):
+        with pytest.raises(ValidationException, match="Cannot determine history between starting snapshot"):
+            tbl3.delete("x == 1")
 
 
 def test_mixed_delete_overwrite_retries_successfully(catalog: Catalog) -> None:
