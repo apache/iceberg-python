@@ -1293,9 +1293,9 @@ class RestCatalog(Catalog):
 
         Each part of the namespace is URL-encoded using `urllib.parse.quote`
         (ensuring characters like '/' are encoded) and then joined by the
-        configured namespace separator.
+        URL-encoded configured namespace separator.
         """
-        return self._namespace_separator.join(quote(part, safe="") for part in namespace)
+        return quote(self._namespace_separator, safe="").join(quote(part, safe="") for part in namespace)
 
     def _fetch_config(self) -> None:
         params = {}
