@@ -15,6 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
@@ -510,6 +511,21 @@ def test_rename_table_wraps_dynamodb_errors(
         pytest.raises(GenericDynamoDbError, match="try again"),
     ):
         test_catalog.rename_table(identifier, new_identifier)
+
+
+@pytest.mark.parametrize("metadata_read", ["_convert_dynamo_table_item_to_iceberg_table", "load_table"])
+def test_rename_table_passes_through_metadata_throttling(
+    _dynamodb: "DynamoDBClient", tmp_path: Path, table_schema_simple: Schema, metadata_read: str
+) -> None:
+    catalog = DynamoDbCatalog("test_ddb_catalog", client=_dynamodb, warehouse=tmp_path.as_uri())
+    catalog.create_namespace("default")
+    catalog.create_table("default.old_table", table_schema_simple)
+    error = ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "GetObject")
+
+    with mock.patch.object(catalog, metadata_read, side_effect=error), pytest.raises(ClientError) as raised:
+        catalog.rename_table("default.old_table", "default.new_table")
+
+    assert raised.value is error
 
 
 @mock_aws
