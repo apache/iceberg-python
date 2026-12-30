@@ -701,6 +701,18 @@ def test_ancestors_between_ids_missing_from_snapshot(table_v2: Table) -> None:
     ] == [snapshot_id, ancestor_snapshot_id]
 
 
+def test_latest_ancestor_at_epoch() -> None:
+    from pyiceberg.table.metadata import TableMetadataV2
+
+    before = Snapshot(snapshot_id=1, timestamp_ms=-1, manifest_list="before.avro")
+    epoch = Snapshot(snapshot_id=2, parent_snapshot_id=1, timestamp_ms=0, manifest_list="epoch.avro")
+    metadata = TableMetadataV2.model_construct(current_snapshot_id=2, snapshots=[before, epoch])
+
+    assert latest_ancestor_before_timestamp(metadata, 1) == epoch
+    assert latest_ancestor_before_timestamp(metadata, 0) == before
+    assert latest_ancestor_before_timestamp(metadata, -1) is None
+
+
 def test_latest_ancestor_before_timestamp() -> None:
     from pyiceberg.table.metadata import TableMetadataV2
 
