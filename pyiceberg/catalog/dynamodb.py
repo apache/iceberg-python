@@ -318,19 +318,17 @@ class DynamoDbCatalog(MetastoreCatalog):
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
             CommitFailedException: When the table is changed or dropped while it is being dropped.
-            NoSuchPropertyException: When the table has no version.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
         dynamo_table_item = self._get_iceberg_table_item(database_name=database_name, table_name=table_name)
-        if not (version := dynamo_table_item.get(DYNAMODB_COL_VERSION)) or not version.get("S"):
-            raise NoSuchPropertyException(f"Iceberg required property {DYNAMODB_COL_VERSION} is missing: {dynamo_table_item}")
+        version = dynamo_table_item[DYNAMODB_COL_VERSION]
 
         try:
             self._delete_dynamo_item(
                 namespace=database_name,
                 identifier=f"{database_name}.{table_name}",
-                condition_expression=f"attribute_exists({DYNAMODB_COL_IDENTIFIER}) AND {DYNAMODB_COL_VERSION} = :v",
+                condition_expression=f"{DYNAMODB_COL_VERSION} = :v",
                 expression_attribute_values={":v": version},
             )
         except ConditionalCheckFailedException as e:
