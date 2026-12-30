@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     LiteralValue = IcebergLiteral[Any]
 else:
     # Use Any for runtime to avoid circular import - type checkers will use TYPE_CHECKING version
-    LiteralValue = Any  # type: ignore[assignment,misc]
+    LiteralValue = Any
 
 
 class FrozenDict(dict[Any, Any]):

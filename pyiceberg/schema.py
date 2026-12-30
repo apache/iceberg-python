@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0511
 from __future__ import annotations
 
 import builtins
@@ -25,7 +24,7 @@ from dataclasses import dataclass
 from functools import cached_property, partial, singledispatch
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
 
-from pydantic import Field, PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, field_validator, model_validator
 
 from pyiceberg.exceptions import ResolveError
 from pyiceberg.typedef import EMPTY_DICT, IcebergBaseModel, StructProtocol
@@ -55,6 +54,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    _check_fields_required_present,
 )
 
 if TYPE_CHECKING:
@@ -119,6 +119,11 @@ class Schema(IcebergBaseModel):
         schema_is_equal = all(lhs == rhs for lhs, rhs in zip(self.columns, other.columns, strict=True))
 
         return identifier_field_ids_is_equal and schema_is_equal
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def check_required_present(cls, fields: Any) -> Any:
+        return _check_fields_required_present(fields)
 
     @model_validator(mode="after")
     def check_schema(self) -> Schema:
@@ -186,9 +191,17 @@ class Schema(IcebergBaseModel):
         """
         return build_position_accessors(self)
 
+    @cached_property
+    def _lazy_struct(self) -> StructType:
+        """Return the schema as a struct.
+
+        This is calculated once when called for the first time. Subsequent calls to this method will use a cached struct.
+        """
+        return StructType(*self.fields)
+
     def as_struct(self) -> StructType:
         """Return the schema as a struct."""
-        return StructType(*self.fields)
+        return self._lazy_struct
 
     def as_arrow(self) -> pa.Schema:
         """Return the schema as an Arrow schema."""
@@ -692,7 +705,7 @@ def visit_with_partner(
 @visit_with_partner.register(Schema)
 def _(schema: Schema, partner: P, visitor: SchemaWithPartnerVisitor[P, T], accessor: PartnerAccessor[P]) -> T:
     struct_partner = accessor.schema_partner(partner)
-    return visitor.schema(schema, partner, visit_with_partner(schema.as_struct(), struct_partner, visitor, accessor))  # type: ignore
+    return visitor.schema(schema, partner, visit_with_partner(schema.as_struct(), struct_partner, visitor, accessor))
 
 
 @visit_with_partner.register(StructType)
@@ -702,7 +715,7 @@ def _(struct: StructType, partner: P, visitor: SchemaWithPartnerVisitor[P, T], a
         field_partner = accessor.field_partner(partner, field.field_id, field.name)
         visitor.before_field(field, field_partner)
         try:
-            field_result = visit_with_partner(field.field_type, field_partner, visitor, accessor)  # type: ignore
+            field_result = visit_with_partner(field.field_type, field_partner, visitor, accessor)
             field_results.append(visitor.field(field, field_partner, field_result))
         finally:
             visitor.after_field(field, field_partner)
@@ -715,7 +728,7 @@ def _(list_type: ListType, partner: P, visitor: SchemaWithPartnerVisitor[P, T], 
     element_partner = accessor.list_element_partner(partner)
     visitor.before_list_element(list_type.element_field, element_partner)
     try:
-        element_result = visit_with_partner(list_type.element_type, element_partner, visitor, accessor)  # type: ignore
+        element_result = visit_with_partner(list_type.element_type, element_partner, visitor, accessor)
     finally:
         visitor.after_list_element(list_type.element_field, element_partner)
 
@@ -727,14 +740,14 @@ def _(map_type: MapType, partner: P, visitor: SchemaWithPartnerVisitor[P, T], ac
     key_partner = accessor.map_key_partner(partner)
     visitor.before_map_key(map_type.key_field, key_partner)
     try:
-        key_result = visit_with_partner(map_type.key_type, key_partner, visitor, accessor)  # type: ignore
+        key_result = visit_with_partner(map_type.key_type, key_partner, visitor, accessor)
     finally:
         visitor.after_map_key(map_type.key_field, key_partner)
 
     value_partner = accessor.map_value_partner(partner)
     visitor.before_map_value(map_type.value_field, value_partner)
     try:
-        value_result = visit_with_partner(map_type.value_type, value_partner, visitor, accessor)  # type: ignore
+        value_result = visit_with_partner(map_type.value_type, value_partner, visitor, accessor)
     finally:
         visitor.after_map_value(map_type.value_field, value_partner)
     return visitor.map(map_type, partner, key_result, value_result)

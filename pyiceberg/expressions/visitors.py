@@ -69,6 +69,7 @@ from pyiceberg.types import (
     IcebergType,
     IntegerType,
     LongType,
+    NestedField,
     PrimitiveType,
     StringType,
     TimestampType,
@@ -979,8 +980,8 @@ class _MissingColumnResolver(_ColumnNameTranslator):
     """Resolves predicates on columns missing from the file and rebinds the ones on a file with another type.
 
     A predicate stays bound to the table schema only when the file's type would narrow its literal, which happens for
-    integer to long, float to double, and decimal precision promotions, or when its literal cannot be converted to the
-    file's type, which happens after a change between string and binary. Every other predicate is bound to the file's type.
+    integer to long, float to double, and decimal precision promotions, or when its literal must not be converted to the
+    file's type, which is the case after a change between string and binary. Every other predicate is bound to the file's type.
     """
 
     def _visit_present_column(self, predicate: BoundPredicate, file_column_name: str) -> BooleanExpression:
@@ -1012,7 +1013,7 @@ def _widens_literal(file_type: IcebergType, table_type: IcebergType) -> bool:
 
 
 def _is_string_binary_change(file_type: IcebergType, table_type: IcebergType) -> bool:
-    """Whether a column changed between string and binary, whose literals cannot convert into each other."""
+    """Whether a column changed between string and binary, whose literals must not be converted into each other."""
     return (isinstance(file_type, StringType) and isinstance(table_type, BinaryType)) or (
         isinstance(file_type, BinaryType) and isinstance(table_type, StringType)
     )
@@ -1114,12 +1115,15 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
     def _cast_if_necessary(self, iceberg_type: IcebergType, literal: L | set[L]) -> L | set[L]:
         if self.cast_int_to_date:
             iceberg_type_class = type(iceberg_type)
-            conversions = {TimestampType: micros_to_timestamp, TimestamptzType: micros_to_timestamptz}
+            conversions: dict[type[IcebergType], Callable[[Any], Any]] = {
+                TimestampType: micros_to_timestamp,
+                TimestamptzType: micros_to_timestamptz,
+            }
             if iceberg_type_class in conversions:
                 conversion_function = conversions[iceberg_type_class]
                 if isinstance(literal, set):
-                    return {conversion_function(lit) for lit in literal}  # type: ignore
-                return conversion_function(literal)  # type: ignore
+                    return {conversion_function(lit) for lit in literal}
+                return conversion_function(literal)
         return literal
 
     def visit_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
@@ -1261,6 +1265,28 @@ class _MetricsEvaluationVisitor(BoundBooleanExpressionVisitor[bool], ABC):
             # In the case of None or other non-numeric types
             return False
 
+    def _lower_bound(self, field: NestedField) -> Any:
+        """Decode the lower bound of a field, or return None if it is unknown."""
+        if (lower_bound_bytes := self.lower_bounds.get(field.field_id)) is None:
+            return None
+        try:
+            return _from_byte_buffer(field.field_type, lower_bound_bytes)
+        except UnicodeDecodeError as e:
+            # A string bound cut by bytes, like the binary bounds of a column changed to string, is not always valid
+            # UTF-8. Its longest valid prefix is still a lower bound.
+            return _from_byte_buffer(field.field_type, lower_bound_bytes[: e.start])
+
+    def _upper_bound(self, field: NestedField) -> Any:
+        """Decode the upper bound of a field, or return None if it is unknown."""
+        if (upper_bound_bytes := self.upper_bounds.get(field.field_id)) is None:
+            return None
+        try:
+            return _from_byte_buffer(field.field_type, upper_bound_bytes)
+        except UnicodeDecodeError:
+            # A string bound that is not valid UTF-8 is unknown. Its whole characters before a cut would sort below the
+            # values that continue them, so they are no upper bound.
+            return None
+
 
 class _InclusiveMetricsEvaluator:
     """Bind an inclusive metrics expression once and evaluate files without mutating prepared state."""
@@ -1358,10 +1384,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        if lower_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
-
+        lower_bound = self._lower_bound(field)
+        if lower_bound is not None:
             if self._is_nan(lower_bound):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
@@ -1381,9 +1405,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        if lower_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
+        lower_bound = self._lower_bound(field)
+        if lower_bound is not None:
             if self._is_nan(lower_bound):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
@@ -1403,15 +1426,13 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if upper_bound_bytes is not None:
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
-            if upper_bound <= literal.value:
-                if self._is_nan(upper_bound):
-                    # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                    return ROWS_MIGHT_MATCH
+        upper_bound = self._upper_bound(field)
+        if upper_bound is not None and upper_bound <= literal.value:
+            if self._is_nan(upper_bound):
+                # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
+                return ROWS_MIGHT_MATCH
 
-                return ROWS_CANNOT_MATCH
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1425,15 +1446,13 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if upper_bound_bytes is not None:
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
-            if upper_bound < literal.value:
-                if self._is_nan(upper_bound):
-                    # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
-                    return ROWS_MIGHT_MATCH
+        upper_bound = self._upper_bound(field)
+        if upper_bound is not None and upper_bound < literal.value:
+            if self._is_nan(upper_bound):
+                # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
+                return ROWS_MIGHT_MATCH
 
-                return ROWS_CANNOT_MATCH
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1447,9 +1466,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if not isinstance(field.field_type, PrimitiveType):
             raise ValueError(f"Expected PrimitiveType: {field.field_type}")
 
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        if lower_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
+        lower_bound = self._lower_bound(field)
+        if lower_bound is not None:
             if self._is_nan(lower_bound):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
@@ -1457,9 +1475,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if lower_bound > literal.value:
                 return ROWS_CANNOT_MATCH
 
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if upper_bound_bytes is not None:
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
+        upper_bound = self._upper_bound(field)
+        if upper_bound is not None:
             if self._is_nan(upper_bound):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
@@ -1490,9 +1507,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             return ROWS_CANNOT_MATCH
 
         idx = 0
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        if lower_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
+        lower_bound = self._lower_bound(field)
+        if lower_bound is not None:
             if self._is_nan(lower_bound):
                 # NaN indicates unreliable bounds. See the InclusiveMetricsEvaluator docs for more.
                 return ROWS_MIGHT_MATCH
@@ -1501,9 +1517,8 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if idx == len(sorted_literals):
                 return ROWS_CANNOT_MATCH
 
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if upper_bound_bytes is not None:
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
+        upper_bound = self._upper_bound(field)
+        if upper_bound is not None:
             # this is different from Java, here NaN is always larger
             if self._is_nan(upper_bound):
                 return ROWS_MIGHT_MATCH
@@ -1531,21 +1546,15 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         prefix = literal.value
         len_prefix = len(prefix)
 
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        if lower_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
+        lower_bound = self._lower_bound(field)
+        # truncate lower bound so that its length is not greater than the length of prefix
+        if lower_bound and lower_bound[:len_prefix] > prefix:
+            return ROWS_CANNOT_MATCH
 
-            # truncate lower bound so that its length is not greater than the length of prefix
-            if lower_bound and lower_bound[:len_prefix] > prefix:
-                return ROWS_CANNOT_MATCH
-
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if upper_bound_bytes is not None:
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
-
-            # truncate upper bound so that its length is not greater than the length of prefix
-            if upper_bound is not None and upper_bound[:len_prefix] < prefix:
-                return ROWS_CANNOT_MATCH
+        upper_bound = self._upper_bound(field)
+        # truncate upper bound so that its length is not greater than the length of prefix
+        if upper_bound is not None and upper_bound[:len_prefix] < prefix:
+            return ROWS_CANNOT_MATCH
 
         return ROWS_MIGHT_MATCH
 
@@ -1564,12 +1573,9 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         # not_starts_with will match unless all values must start with the prefix. This happens when
         # the lower and upper bounds both start with the prefix.
-        lower_bound_bytes = self.lower_bounds.get(field_id)
-        upper_bound_bytes = self.upper_bounds.get(field_id)
-        if lower_bound_bytes is not None and upper_bound_bytes is not None:
-            lower_bound = from_bytes(field.field_type, lower_bound_bytes)
-            upper_bound = from_bytes(field.field_type, upper_bound_bytes)
-
+        lower_bound = self._lower_bound(field)
+        upper_bound = self._upper_bound(field)
+        if lower_bound is not None and upper_bound is not None:
             # if lower is shorter than the prefix then lower doesn't start with the prefix
             if len(lower_bound) < len_prefix:
                 return ROWS_MIGHT_MATCH
@@ -1688,13 +1694,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        upper_bytes = self.upper_bounds.get(field_id)
-        if upper_bytes is not None:
-            field = term.ref().field
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
-
-            if upper < literal.value:
-                return ROWS_MUST_MATCH
+        upper = self._upper_bound(term.ref().field)
+        if upper is not None and upper < literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1706,13 +1708,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        upper_bytes = self.upper_bounds.get(field_id)
-        if upper_bytes is not None:
-            field = term.ref().field
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
-
-            if upper <= literal.value:
-                return ROWS_MUST_MATCH
+        upper = self._upper_bound(term.ref().field)
+        if upper is not None and upper <= literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1724,11 +1722,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        if lower_bytes is not None:
-            field = term.ref().field
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
-
+        lower = self._lower_bound(term.ref().field)
+        if lower is not None:
             if self._is_nan(lower):
                 # NaN indicates unreliable bounds.
                 # See the _StrictMetricsEvaluator docs for more.
@@ -1746,11 +1741,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        if lower_bytes is not None:
-            field = term.ref().field
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
-
+        lower = self._lower_bound(term.ref().field)
+        if lower is not None:
             if self._is_nan(lower):
                 # NaN indicates unreliable bounds.
                 # See the _StrictMetricsEvaluator docs for more.
@@ -1768,13 +1760,10 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        upper_bytes = self.upper_bounds.get(field_id)
-        if lower_bytes is not None and upper_bytes is not None:
-            field = term.ref().field
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
-
+        field = term.ref().field
+        lower = self._lower_bound(field)
+        upper = self._upper_bound(field)
+        if lower is not None and upper is not None:
             if lower != literal.value or upper != literal.value:
                 return ROWS_MIGHT_NOT_MATCH
             return ROWS_MUST_MATCH
@@ -1794,10 +1783,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field = term.ref().field
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        if lower_bytes is not None:
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
-
+        lower = self._lower_bound(field)
+        if lower is not None:
             if self._is_nan(lower):
                 # NaN indicates unreliable bounds.
                 # See the _StrictMetricsEvaluator docs for more.
@@ -1806,12 +1793,9 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if lower > literal.value:
                 return ROWS_MUST_MATCH
 
-        upper_bytes = self.upper_bounds.get(field_id)
-        if upper_bytes is not None:
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
-
-            if upper < literal.value:
-                return ROWS_MUST_MATCH
+        upper = self._upper_bound(field)
+        if upper is not None and upper < literal.value:
+            return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
 
@@ -1823,16 +1807,14 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field = term.ref().field
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        upper_bytes = self.upper_bounds.get(field_id)
-        if lower_bytes is not None and upper_bytes is not None:
+        lower = self._lower_bound(field)
+        upper = self._upper_bound(field)
+        if lower is not None and upper is not None:
             # similar to the implementation in eq, first check if the lower bound is in the set
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
             if lower not in literals:
                 return ROWS_MIGHT_NOT_MATCH
 
             # check if the upper bound is in the set
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
             if upper not in literals:
                 return ROWS_MIGHT_NOT_MATCH
 
@@ -1858,10 +1840,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field = term.ref().field
 
-        lower_bytes = self.lower_bounds.get(field_id)
-        if lower_bytes is not None:
-            lower = _from_byte_buffer(field.field_type, lower_bytes)
-
+        lower = self._lower_bound(field)
+        if lower is not None:
             if self._is_nan(lower):
                 # NaN indicates unreliable bounds.
                 # See the StrictMetricsEvaluator docs for more.
@@ -1871,10 +1851,8 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
             if len(literals) == 0:
                 return ROWS_MUST_MATCH
 
-        upper_bytes = self.upper_bounds.get(field_id)
-        if upper_bytes is not None:
-            upper = _from_byte_buffer(field.field_type, upper_bytes)
-
+        upper = self._upper_bound(field)
+        if upper is not None:
             if self._is_nan(upper):
                 # NaN indicates unreliable bounds.
                 # See the StrictMetricsEvaluator docs for more.

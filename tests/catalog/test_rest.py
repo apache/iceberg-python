@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint: disable=redefined-outer-name,unused-argument
 from __future__ import annotations
 
 import base64
@@ -36,11 +35,12 @@ import pytest
 from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
-from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError, HTTPError
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from requests_mock import Mocker
 
 import pyiceberg
-from pyiceberg.catalog import PropertiesUpdateSummary, load_catalog
+from pyiceberg.catalog import TOKEN, PropertiesUpdateSummary, load_catalog
 from pyiceberg.catalog.rest import (
     DEFAULT_ENDPOINTS,
     EMPTY_BODY_SHA256,
@@ -76,6 +76,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     OAuthError,
+    RESTError,
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
@@ -1620,6 +1621,25 @@ def test_update_namespace_properties_200(rest_mock: Mocker) -> None:
     assert response == PropertiesUpdateSummary(removed=[], updated=["prop"], missing=["abc"])
 
 
+@pytest.mark.parametrize(
+    "response_json",
+    [
+        {"removed": ["a", "b"], "updated": []},
+        {"removed": ["a", "b"], "updated": [], "missing": None},
+    ],
+)
+def test_update_namespace_properties_200_without_missing(rest_mock: Mocker, response_json: dict[str, Any]) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/properties",
+        json=response_json,
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    response = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).update_namespace_properties(("fokko",), {"a", "b"})
+
+    assert response == PropertiesUpdateSummary(removed=["a", "b"], updated=[], missing=[])
+
+
 def test_namespace_exists_200(rest_mock: Mocker) -> None:
     rest_mock.head(
         f"{TEST_URI}v1/namespaces/fokko",
@@ -2179,6 +2199,49 @@ def test_create_table_409(rest_mock: Mocker, table_schema_simple: Schema) -> Non
     assert "Table already exists" in str(e.value)
 
 
+def test_register_table_404(rest_mock: Mocker) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NoSuchNamespaceError) as e:
+        catalog.register_table(
+            identifier=("fokko", "registered_table"), metadata_location="s3://warehouse/database/table/metadata.json"
+        )
+    assert "Namespace does not exist" in str(e.value)
+
+
+def test_register_table_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/table/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_table(
+            identifier=("fokko", "registered_table"), metadata_location="s3://warehouse/database/table/metadata.json"
+        )
+
+
 def test_create_view_200(rest_mock: Mocker, table_schema_simple: Schema, example_view_metadata_rest_json: dict[str, Any]) -> None:
     rest_mock.post(
         f"{TEST_URI}v1/namespaces/fokko/views",
@@ -2227,12 +2290,35 @@ def test_create_view_name_is_not_encoded_in_body(
     view_version = ViewVersion(
         schema_id=1,
         summary={"engine-name": "spark", "engineVersion": "3.3"},
-        representations=[],
+        representations=[{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}],
         default_namespace=["default"],
     )
     for view_name in ["my view", "dept/view", "100%", "\u65e5\u672c"]:
         catalog.create_view(identifier=("fokko", view_name), schema=table_schema_simple, view_version=view_version)
         assert rest_mock.last_request.json()["name"] == view_name
+
+
+def test_create_view_with_multiple_queries_for_one_dialect(rest_mock: Mocker, table_schema_simple: Schema) -> None:
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    view_version = ViewVersion(
+        schema_id=1,
+        representations=[
+            {"type": "sql", "sql": "SELECT 1", "dialect": "spark"},
+            {"type": "sql", "sql": "SELECT 2", "dialect": "SPARK"},
+        ],
+        default_namespace=["default"],
+    )
+    with pytest.raises(ValueError, match="Cannot add multiple queries for dialect spark"):
+        catalog.create_view(identifier=("fokko", "fokko2"), schema=table_schema_simple, view_version=view_version)
+    assert not any(request.method == "POST" for request in rest_mock.request_history)
+
+
+def test_create_view_without_query(rest_mock: Mocker, table_schema_simple: Schema) -> None:
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    view_version = ViewVersion(schema_id=1, representations=[], default_namespace=["default"])
+    with pytest.raises(ValueError, match="Cannot create view without specifying a query"):
+        catalog.create_view(identifier=("fokko", "fokko2"), schema=table_schema_simple, view_version=view_version)
+    assert not any(request.method == "POST" for request in rest_mock.request_history)
 
 
 def test_create_view_409(
@@ -2259,13 +2345,99 @@ def test_create_view_409(
             view_version=ViewVersion(
                 schema_id=1,
                 summary={"engine-name": "spark", "engineVersion": "3.3"},
-                representations=[],
+                representations=[{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}],
                 default_namespace=[],
             ),
             location=None,
             properties={"owner": "fokko"},
         )
     assert "View already exists" in str(e.value)
+
+
+def test_register_view_404(rest_mock: Mocker) -> None:
+    rest_mock.head(
+        f"{TEST_URI}v1/namespaces/fokko/tables/registered_view",
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register-view",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NoSuchNamespaceError) as e:
+        catalog.register_view(
+            identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
+        )
+    assert "Namespace does not exist" in str(e.value)
+
+
+def test_register_view_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.head(
+        f"{TEST_URI}v1/namespaces/fokko/tables/registered_view",
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register-view",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/view/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_view(
+            identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
+        )
+
+
+def test_create_view_404(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/views",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    with pytest.raises(NoSuchNamespaceError) as e:
+        RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).create_view(
+            identifier=("fokko", "fokko2"),
+            schema=table_schema_simple,
+            view_version=ViewVersion(
+                schema_id=1,
+                summary={"engine-name": "spark", "engineVersion": "3.3"},
+                representations=[{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}],
+                default_namespace=[],
+            ),
+            location=None,
+            properties={"owner": "fokko"},
+        )
+    assert "Namespace does not exist" in str(e.value)
 
 
 def test_load_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -2818,11 +2990,32 @@ def test_request_session_with_ssl_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> 
         },
     }
     with pytest.raises(OSError) as e:
-        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
-        monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "path_to_environment_ca_bundle")
         # Missing namespace
         RestCatalog("rest", **catalog_properties)  # type: ignore
     assert "Could not find a suitable TLS CA certificate bundle, invalid path: path_to_ca_bundle" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "ssl_config, verify",
+    [
+        pytest.param({"cabundle": "/catalog.pem"}, "/catalog.pem", id="path"),
+        pytest.param({"cabundle": True}, DEFAULT_CA_BUNDLE_PATH, id="true"),
+        pytest.param({"cabundle": False}, False, id="false"),
+        # The environment applies when the CA bundle is empty or not set
+        pytest.param({"cabundle": ""}, "/environment.pem", id="empty"),
+        pytest.param({}, "/environment.pem", id="not-set"),
+    ],
+)
+def test_ssl_ca_bundle_takes_precedence_over_environment(
+    rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch, ssl_config: dict[str, str | bool], verify: str | bool
+) -> None:
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment.pem")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/environment.pem")
+
+    RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, ssl=ssl_config)  # type: ignore[arg-type]
+
+    assert rest_mock.last_request.verify == verify
 
 
 def test_request_session_with_ssl_client_cert() -> None:
@@ -2910,6 +3103,7 @@ def _local_rest_server_503_then_200(
     token_failures: int = 0,
     token_failure_status: int = 503,
     token_retry_after: str | None = None,
+    drop_connection: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Stand up a loopback HTTP server that returns failures before 200 for `/v1/namespaces` and `/oauth/tokens`.
 
@@ -2955,6 +3149,9 @@ def _local_rest_server_503_then_200(
                 state["namespace_calls"] += 1
                 state["idempotency_keys"].append(self.headers.get(IDEMPOTENCY_KEY_HEADER))
                 if state["namespace_calls"] <= num_failures:
+                    if drop_connection:
+                        self.close_connection = True
+                        return
                     self._respond(failure_status, b"", {"Retry-After": retry_after} if retry_after is not None else {})
                 else:
                     self._respond(200, json.dumps({"namespaces": [["foo"]]}).encode())
@@ -3177,6 +3374,69 @@ def test_session_never_retries_keyed_post_with_non_positive_key_lifetime() -> No
             assert server["namespace_calls"] == 1, lifetime
             # The key is still sent, only the retry is skipped.
             assert server["idempotency_keys"][0] is not None
+
+
+def test_session_does_not_retry_unkeyed_post() -> None:
+    # POST joins the retry allowed methods when a lifetime is advertised, but a POST
+    # without an Idempotency-Key is not safe to replay, so it must not be retried.
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M") as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        response = catalog._session.post(f"http://127.0.0.1:{server['port']}/v1/namespaces", json={})
+        assert response.status_code == 503
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
+
+
+def test_session_does_not_retry_unkeyed_post_on_read_error() -> None:
+    # Same as above, but the server drops the connection instead of responding.
+    # The request may have been processed, so it must not be sent again.
+    with _local_rest_server_503_then_200(num_failures=1, idempotency_key_lifetime="PT30M", drop_connection=True) as server:
+        catalog = RestCatalog(
+            "rest",
+            **{
+                "uri": f"http://127.0.0.1:{server['port']}/",
+                "token": TEST_TOKEN,
+                REST_CLIENT_MAX_RETRIES: "3",
+                REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+            },
+        )
+        with pytest.raises(ConnectionError):
+            catalog._session.post(f"http://127.0.0.1:{server['port']}/v1/namespaces", json={})
+        assert server["namespace_calls"] == 1
+        assert server["idempotency_keys"] == [None]
+
+
+def test_session_retries_unkeyed_post_on_429_and_503_with_retry_after_when_lifetime_advertised() -> None:
+    # Java parity: even with a lifetime advertised, an unkeyed POST still retries when
+    # the server says it was not processed, on 429 or on 503 with Retry-After.
+    for failure_status, retry_after in ((429, None), (503, "0")):
+        with _local_rest_server_503_then_200(
+            num_failures=1,
+            idempotency_key_lifetime="PT30M",
+            failure_status=failure_status,
+            retry_after=retry_after,
+        ) as server:
+            catalog = RestCatalog(
+                "rest",
+                **{
+                    "uri": f"http://127.0.0.1:{server['port']}/",
+                    "token": TEST_TOKEN,
+                    REST_CLIENT_MAX_RETRIES: "3",
+                    REST_CLIENT_RETRY_BACKOFF_FACTOR: "0",
+                },
+            )
+            response = catalog._session.post(f"http://127.0.0.1:{server['port']}/v1/namespaces", json={})
+            assert response.status_code == 200
+            assert server["namespace_calls"] == 2
+            assert server["idempotency_keys"] == [None, None]
 
 
 def test_session_key_lifetime_does_not_bound_unkeyed_requests() -> None:
@@ -3569,6 +3829,36 @@ def test_table_identifier_in_commit_table_request(
         rest_mock.last_request.text
         == """{"identifier":{"namespace":["namespace"],"name":"table_name"},"requirements":[],"updates":[]}"""
     )
+
+
+def test_commit_table_does_not_mutate_session_headers(rest_mock: Mocker, example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata_location = "s3://some_bucket/metadata.json"
+    table_token = "table-scoped-token"
+    rest_mock.post(
+        url=f"{TEST_URI}v1/namespaces/namespace/tables/table_name",
+        json={
+            "metadata": example_table_metadata_v2,
+            "metadata-location": metadata_location,
+        },
+        status_code=200,
+    )
+    catalog = RestCatalog("catalog_name", uri=TEST_URI, token=TEST_TOKEN)
+    session_auth = catalog._session.headers.get("Authorization")
+    table = Table(
+        identifier=("namespace", "table_name"),
+        metadata=None,  # type: ignore
+        metadata_location=metadata_location,
+        io=None,  # type: ignore
+        catalog=catalog,
+        config={TOKEN: table_token},
+    )
+
+    catalog.commit_table(table, (), ())
+
+    assert catalog._session.headers.get("Authorization") == session_auth
+    # The catalog AuthManager still authenticates the commit. The table token
+    # must not replace it.
+    assert rest_mock.last_request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
 
 
 def test_commit_table_error_mapping(rest_mock: Mocker) -> None:

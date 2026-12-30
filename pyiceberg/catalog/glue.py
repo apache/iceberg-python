@@ -239,18 +239,16 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
         if field.name in results:
             return
 
-        results[field.name] = cast(
-            "ColumnTypeDef",
-            {
-                "Name": field.name,
-                "Type": visit(field.field_type, _IcebergSchemaToGlueType()),
-                "Parameters": {
-                    ICEBERG_FIELD_ID: str(field.field_id),
-                    ICEBERG_FIELD_OPTIONAL: str(field.optional).lower(),
-                    ICEBERG_FIELD_CURRENT: str(is_current).lower(),
-                },
+        results[field.name] = {
+            "Name": field.name,
+            "Type": visit(field.field_type, _IcebergSchemaToGlueType()),
+            "Parameters": {
+                ICEBERG_FIELD_ID: str(field.field_id),
+                ICEBERG_FIELD_OPTIONAL: str(field.optional).lower(),
+                ICEBERG_FIELD_CURRENT: str(is_current).lower(),
             },
-        )
+        }
+        # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc
         elif field.name in glue_comments:
@@ -436,7 +434,7 @@ class GlueCatalog(MetastoreCatalog):
             if glue_catalog_id := properties.get(GLUE_ID):
                 _register_glue_catalog_id_with_glue_client(self.glue, glue_catalog_id)
 
-    def _convert_glue_to_iceberg(self, glue_table: "TableTypeDef") -> Table:
+    def _validate_iceberg_table(self, glue_table: "TableTypeDef") -> None:
         if (database_name := glue_table.get("DatabaseName")) is None:
             raise ValueError("Glue table is missing DatabaseName property")
 
@@ -455,6 +453,12 @@ class GlueCatalog(MetastoreCatalog):
             raise NoSuchIcebergTableError(
                 f"Property table_type is {glue_table_type}, expected {ICEBERG}: {database_name}.{table_name}"
             )
+
+    def _convert_glue_to_iceberg(self, glue_table: "TableTypeDef") -> Table:
+        self._validate_iceberg_table(glue_table)
+        database_name = glue_table["DatabaseName"]
+        table_name = glue_table["Name"]
+        parameters = glue_table["Parameters"]
 
         if (metadata_location := parameters.get(METADATA_LOCATION)) is None:
             raise NoSuchPropertyException(
@@ -660,6 +664,7 @@ class GlueCatalog(MetastoreCatalog):
                 properties=properties,
             )
 
+        self._check_table_does_not_exist(identifier)
         staged_table = self._create_staged_table(
             identifier=identifier,
             schema=schema,
@@ -821,8 +826,11 @@ class GlueCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Glue table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
+        self._validate_iceberg_table(self._get_glue_table(database_name, table_name))
         try:
             self.glue.delete_table(DatabaseName=database_name, Name=table_name)
         except self.glue.exceptions.EntityNotFoundException as e:
@@ -874,6 +882,9 @@ class GlueCatalog(MetastoreCatalog):
 
         try:
             self.drop_table(from_identifier)
+        except NoSuchTableError:
+            # A retried DeleteTable can find the source already gone. Keep the destination.
+            pass
         except Exception as e:
             log_message = f"Failed to drop old table {from_database_name}.{from_table_name}. "
 

@@ -37,6 +37,7 @@ The following literal types are supported:
 - Strings: `'hello world'`
 - Numbers: `42`, `-42`, `3.14`
 - Booleans: `true`, `false` (case insensitive)
+- Binary and fixed values: a hex string, such as `'00ff'`
 
 ## Comparison Operations
 

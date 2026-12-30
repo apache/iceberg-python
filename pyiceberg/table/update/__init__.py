@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from functools import singledispatch
 from types import TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeVar
 
 from pydantic import Field, computed_field, model_serializer
 
@@ -83,9 +83,9 @@ class UpdateTableMetadata(ABC, Generic[U]):
         if exctype is None and excinst is None and exctb is None:
             self.commit()
 
-    def __enter__(self) -> U:
+    def __enter__(self) -> Self:
         """Update the table."""
-        return self  # type: ignore
+        return self
 
 
 class AssignUUIDUpdate(IcebergBaseModel):
@@ -178,7 +178,7 @@ class SetStatisticsUpdate(IcebergBaseModel):
     action: Literal["set-statistics"] = Field(default="set-statistics")
     statistics: StatisticsFile
 
-    @computed_field(  # type: ignore[prop-decorator]
+    @computed_field(
         alias="snapshot-id",
         description="snapshot-id is **DEPRECATED for REMOVAL** since it contains redundant information. "
         "Use `statistics.snapshot-id` field instead.",
@@ -610,15 +610,7 @@ def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _Tab
         if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
 
-    snapshots = [
-        (
-            snapshot.model_copy(update={"parent_snapshot_id": None})
-            if snapshot.parent_snapshot_id in update.snapshot_ids
-            else snapshot
-        )
-        for snapshot in base_metadata.snapshots
-        if snapshot.snapshot_id not in update.snapshot_ids
-    ]
+    snapshots = [snapshot for snapshot in base_metadata.snapshots if snapshot.snapshot_id not in update.snapshot_ids]
     snapshot_log = [
         snapshot_log_entry
         for snapshot_log_entry in base_metadata.snapshot_log

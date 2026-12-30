@@ -43,7 +43,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Properties
-from pyiceberg.types import IntegerType
+from pyiceberg.types import IntegerType, NestedField
 from tests.conftest import (
     BUCKET_NAME,
     TABLE_METADATA_LOCATION_REGEX,
@@ -208,6 +208,33 @@ def test_create_v1_table(
     assert storage_descriptor["Location"] == f"s3://{BUCKET_NAME}/{database_name}.db/{table_name}"
 
 
+@pytest.mark.parametrize(
+    ("doc", "expected_comment"),
+    [(None, None), ("", None), ("Column description", "Column description")],
+    ids=["missing", "empty", "nonempty"],
+)
+@mock_aws
+def test_create_table_preserves_column_description(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    doc: str | None,
+    expected_comment: str | None,
+) -> None:
+    catalog = GlueCatalog("glue", client=_glue, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    identifier = (database_name, table_name)
+    catalog.create_namespace(database_name)
+    catalog.create_table(identifier, Schema(NestedField(1, "value", IntegerType(), doc=doc)))
+
+    assert catalog.load_table(identifier).schema().find_field(1).doc == doc
+
+    column = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["StorageDescriptor"]["Columns"][0]
+    assert ("Comment" in column) is (expected_comment is not None)
+    assert column.get("Comment") == expected_comment
+
+
 @mock_aws
 def test_create_table_with_default_warehouse(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_nested: Schema, database_name: str, table_name: str
@@ -355,9 +382,12 @@ def test_create_duplicated_table(
     identifier = (database_name, table_name)
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
     test_catalog.create_namespace(namespace=database_name)
-    test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         test_catalog.create_table(identifier, table_schema_nested)
+
+    metadata_files = boto3.client("s3").list_objects_v2(Bucket=BUCKET_NAME)["Contents"]
+    assert [f"s3://{BUCKET_NAME}/{file['Key']}" for file in metadata_files] == [table.metadata_location]
 
 
 @mock_aws
@@ -442,6 +472,39 @@ def test_drop_table_from_self_identifier(
         test_catalog.load_table(table.name())
 
 
+@pytest.mark.parametrize(
+    ("glue_table_type", "parameters", "expected_exception"),
+    [
+        ("EXTERNAL_TABLE", {"table_type": "noniceberg"}, NoSuchIcebergTableError),
+        ("EXTERNAL_TABLE", {}, NoSuchPropertyException),
+        ("VIRTUAL_VIEW", {}, NoSuchPropertyException),
+    ],
+)
+@mock_aws
+def test_drop_non_iceberg_table(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    glue_table_type: str,
+    parameters: dict[str, str],
+    expected_exception: type[Exception],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": glue_table_type, "Parameters": parameters},
+    )
+
+    with pytest.raises(expected_exception):
+        test_catalog.drop_table(identifier)
+
+    assert _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Name"] == table_name
+
+
 @mock_aws
 def test_drop_non_exist_table(_bucket_initialize: None, moto_endpoint_url: str, database_name: str, table_name: str) -> None:
     identifier = (database_name, table_name)
@@ -485,7 +548,15 @@ def test_rename_table_from_self_identifier(
     table = test_catalog.create_table(identifier, table_schema_nested)
     assert table.name() == identifier
     assert TABLE_METADATA_LOCATION_REGEX.match(table.metadata_location)
-    test_catalog.rename_table(table.name(), new_identifier)
+    delete_table = test_catalog.glue.delete_table
+
+    def retry_delete(**kwargs: Any) -> None:
+        delete_table(**kwargs)
+        if kwargs["Name"] == table_name:
+            delete_table(**kwargs)
+
+    with mock.patch.object(test_catalog.glue, "delete_table", side_effect=retry_delete):
+        test_catalog.rename_table(table.name(), new_identifier)
     new_table = test_catalog.load_table(new_identifier)
     assert new_table.name() == new_identifier
     # the metadata_location should not change
@@ -1320,14 +1391,15 @@ def test_commit_table_prunes_removed_properties(
     assert "test_b" not in table_info["Table"]["Parameters"]
 
 
+@pytest.mark.parametrize("doc", [None, ""], ids=["missing", "empty"])
 @mock_aws
 def test_commit_table_keeps_glue_column_comments(
     _glue: boto3.client,
     _bucket_initialize: None,
     moto_endpoint_url: str,
-    table_schema_nested: Schema,
     database_name: str,
     table_name: str,
+    doc: str | None,
 ) -> None:
     catalog_name = "glue"
     identifier = (database_name, table_name)
@@ -1335,7 +1407,8 @@ def test_commit_table_keeps_glue_column_comments(
         catalog_name, client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"}
     )
     test_catalog.create_namespace(namespace=database_name)
-    table = test_catalog.create_table(identifier=identifier, schema=table_schema_nested)
+    schema = Schema(NestedField(1, "foo", IntegerType(), doc=doc))
+    table = test_catalog.create_table(identifier=identifier, schema=schema)
 
     glue_table = _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]
     glue_table["StorageDescriptor"]["Columns"][0]["Comment"] = "comment set in Glue"

@@ -23,7 +23,7 @@ import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from types import TracebackType
@@ -357,18 +357,23 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def delete_data_files(io: FileIO, manifests_to_delete: list[ManifestFile]) -> None:
+def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -> None:
     """Delete data files linked to given manifests.
 
     Log warnings if failing to delete any file.
 
     Args:
         io: The FileIO used to delete the object.
-        manifests_to_delete: A list of manifest contains paths of data files to be deleted.
+        manifests_to_delete: The manifests that contain the paths of data files to be deleted.
     """
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
-        for entry in manifest_file.fetch_manifest_entry(io, discard_deleted=False):
+        try:
+            entries = manifest_file.fetch_manifest_entry(io, discard_deleted=False)
+        except FileNotFoundError:
+            logger.debug("Manifest file already deleted: %s", manifest_file.manifest_path)
+            continue
+        for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
                 try:
@@ -386,6 +391,8 @@ def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Cat
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, Catalog)):
+            raise ValueError(f"py-catalog-impl should be a subclass of Catalog, got: {catalog_impl}")
         return class_(name, **properties)
     except ModuleNotFoundError:
         logger.warning("Could not initialize Catalog: %s", catalog_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
@@ -951,7 +958,7 @@ class Catalog(ABC):
 
             downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
             if isinstance(schema, pa.Schema):
-                schema: Schema = visit_pyarrow(  # type: ignore
+                schema: Schema = visit_pyarrow(
                     schema,
                     _ConvertToIcebergWithoutIDs(
                         downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
@@ -1027,19 +1034,23 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        self._check_table_does_not_exist(identifier)
+        return CreateTableTransaction(
+            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
+        )
+
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
+        """Raise TableAlreadyExistsError if the name is taken, before any data or metadata file is written."""
         try:
             self.load_table(identifier)
         except NoSuchIcebergTableError:
             # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
-            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            # reports as absent; refuse it here rather than at commit, after the files are written.
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
         except NoSuchTableError:
             pass
         else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def table_exists(self, identifier: str | Identifier) -> bool:
@@ -1073,9 +1084,13 @@ class MetastoreCatalog(Catalog, ABC):
         io = load_file_io(self.properties, table.metadata_location)
         metadata = table.metadata
         manifest_lists_to_delete = set()
-        manifests_to_delete: list[ManifestFile] = []
+        manifests_to_delete: set[ManifestFile] = set()
         for snapshot in metadata.snapshots:
-            manifests_to_delete += snapshot.manifests(io, encryption_manager)
+            try:
+                manifests_to_delete.update(snapshot.manifests(io, encryption_manager))
+            except FileNotFoundError:
+                logger.debug("Manifest list file already deleted: %s", snapshot.manifest_list)
+                continue
             manifest_lists_to_delete.add(snapshot.manifest_list)
 
         manifest_paths_to_delete = {manifest.manifest_path for manifest in manifests_to_delete}

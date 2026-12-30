@@ -15,7 +15,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal, getcontext
@@ -75,7 +74,7 @@ from pyiceberg.expressions.literals import (
     TimestampNanoLiteral,
     literal,
 )
-from pyiceberg.partitioning import _to_partition_representation
+from pyiceberg.partitioning import PartitionField, PartitionSpec, _to_partition_representation
 from pyiceberg.schema import Accessor
 from pyiceberg.transforms import (
     BucketTransform,
@@ -610,7 +609,7 @@ class FauxModel(RootModel):
     root: Annotated[  # type: ignore
         Transform,
         BeforeValidator(parse_transform),
-        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
+        PlainSerializer(lambda c: str(c), return_type=str),
         WithJsonSchema({"type": "string"}, mode="serialization"),
     ]
 
@@ -622,6 +621,22 @@ def test_bucket_transform_serialize() -> None:
 def test_bucket_transform_deserialize() -> None:
     transform = FauxModel.model_validate_json('"bucket[22]"').root
     assert transform == BucketTransform(num_buckets=22)
+
+
+def test_bucket_transform_rejects_non_positive_counts() -> None:
+    for count in (0, -1):
+        with pytest.raises(ValueError, match="Invalid number of buckets"):
+            BucketTransform(num_buckets=count)
+    with pytest.raises(ValueError, match="Invalid number of buckets"):
+        parse_transform("bucket[0]")
+
+
+def test_truncate_transform_rejects_non_positive_widths() -> None:
+    for width in (0, -1):
+        with pytest.raises(ValueError, match="Invalid truncate width"):
+            TruncateTransform(width=width)
+    with pytest.raises(ValueError, match="Invalid truncate width"):
+        parse_transform("truncate[0]")
 
 
 def test_bucket_transform_str() -> None:
@@ -646,10 +661,24 @@ def test_unknown_transform_deserialize() -> None:
 
 def test_unknown_transform_str() -> None:
     assert str(UnknownTransform("unknown")) == "unknown"
+    # The original name is kept, so that it is written back unchanged
+    assert str(UnknownTransform("zorder[3]")) == "zorder[3]"
 
 
 def test_unknown_transform_repr() -> None:
     assert repr(UnknownTransform("unknown")) == "UnknownTransform(transform='unknown')"
+
+
+def test_unknown_transform_equality() -> None:
+    # Like Java, unknown transforms are equal only if their original names are
+    assert UnknownTransform("zorder[3]") == UnknownTransform("zorder[3]")
+    assert hash(UnknownTransform("zorder[3]")) == hash(UnknownTransform("zorder[3]"))
+    assert UnknownTransform("zorder[3]") != UnknownTransform("other")
+    assert hash(UnknownTransform("zorder[3]")) != hash(UnknownTransform("other"))
+    assert UnknownTransform("zorder[3]") != IdentityTransform()
+    assert PartitionSpec(PartitionField(1, 1000, UnknownTransform("zorder[3]"), "p")) != PartitionSpec(
+        PartitionField(1, 1000, UnknownTransform("other"), "p")
+    )
 
 
 def test_void_transform_serialize() -> None:

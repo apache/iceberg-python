@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=broad-except,redefined-builtin,redefined-outer-name
 import logging
 from collections.abc import Callable
 from datetime import datetime
@@ -39,8 +38,8 @@ from pyiceberg.utils.properties import property_as_int
 from pyiceberg.view import View
 
 
-def catch_exception() -> Callable:  # type: ignore
-    def decorator(func: Callable) -> Callable:  # type: ignore
+def catch_exception() -> Callable:
+    def decorator(func: Callable) -> Callable:
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
@@ -49,8 +48,7 @@ def catch_exception() -> Callable:  # type: ignore
                 ctx = click.get_current_context(silent=True)
                 if ctx is None:
                     raise
-                _, output = _catalog_and_output(ctx)
-                output.exception(e)
+                ctx.obj["output"].exception(e)
                 ctx.exit(1)
 
         return wrapper
@@ -107,24 +105,18 @@ def run(
     else:
         ctx.obj["output"] = JsonOutput(verbose=verbose)
 
-    if ctx.invoked_subcommand == "version":
-        return
-
-    try:
-        ctx.obj["catalog"] = load_catalog(catalog, **properties)
-    except Exception as e:
-        ctx.obj["output"].exception(e)
-        ctx.exit(1)
-
-    if not isinstance(ctx.obj["catalog"], Catalog):
-        ctx.obj["output"].exception(
-            ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
-        )
-        ctx.exit(1)
+    # The catalog is loaded when a command first needs it, so that --help works without one
+    ctx.obj["catalog_name"] = catalog
+    ctx.obj["catalog_properties"] = properties
 
 
 def _catalog_and_output(ctx: Context) -> tuple[Catalog, Output]:
-    """Small helper to set the types."""
+    """Return the catalog, loading it on first use, and the output."""
+    if "catalog" not in ctx.obj:
+        loaded = load_catalog(ctx.obj["catalog_name"], **ctx.obj["catalog_properties"])
+        if not isinstance(loaded, Catalog):
+            raise ValueError("Could not determine catalog type from uri. REST (http/https) and Hive (thrift) is supported")
+        ctx.obj["catalog"] = loaded
     return ctx.obj["catalog"], ctx.obj["output"]
 
 
@@ -132,7 +124,7 @@ def _catalog_and_output(ctx: Context) -> tuple[Catalog, Output]:
 @click.pass_context
 @click.argument("parent", required=False)
 @catch_exception()
-def list(ctx: Context, parent: str | None) -> None:  # pylint: disable=redefined-builtin
+def list(ctx: Context, parent: str | None) -> None:
     """List tables or namespaces."""
     catalog, output = _catalog_and_output(ctx)
 
@@ -327,7 +319,7 @@ def table(ctx: Context, identifier: str, purge: bool) -> None:
     output.text(f"Dropped table: {identifier}{purge_message}")
 
 
-@drop.command()  # type: ignore
+@drop.command()
 @click.argument("identifier")
 @click.pass_context
 @catch_exception()
@@ -425,7 +417,7 @@ def set() -> None:
     """Set a property on tables/namespaces."""
 
 
-@set.command()  # type: ignore
+@set.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.argument("property_value")
@@ -439,7 +431,7 @@ def namespace(ctx: Context, identifier: str, property_name: str, property_value:
     output.text(f"Updated {property_name} on {identifier}")
 
 
-@set.command()  # type: ignore
+@set.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.argument("property_value")
@@ -461,7 +453,7 @@ def remove() -> None:
     """Remove a property from tables/namespaces."""
 
 
-@remove.command()  # type: ignore
+@remove.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.pass_context
@@ -478,7 +470,7 @@ def namespace(ctx: Context, identifier: str, property_name: str) -> None:  # noq
         raise NoSuchPropertyException(f"Property {property_name} does not exist on {identifier}")
 
 
-@remove.command()  # type: ignore
+@remove.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.pass_context

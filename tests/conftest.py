@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 """This contains global pytest configurations.
 
 Fixtures contained in this file will be automatically used if provided as an argument
@@ -3372,9 +3371,8 @@ def does_support_purge_table(catalog: Catalog) -> bool:
 
     if isinstance(catalog, RestCatalog):
         return property_as_bool(catalog.properties, "supports_purge_table", True)
-    from pyiceberg.catalog.hive import HiveCatalog
 
-    return not isinstance(catalog, (HiveCatalog, NoopCatalog))
+    return not isinstance(catalog, NoopCatalog)
 
 
 def does_support_atomic_concurrent_updates(catalog: Catalog) -> bool:

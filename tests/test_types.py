@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0123,W0613
 import json
 import pickle
 import re
@@ -237,6 +236,11 @@ def test_list_type() -> None:
         True,
     )
     assert type_var == pickle.loads(pickle.dumps(type_var))
+    assert hash(type_var) == hash(eval(repr(type_var)))
+    assert len({ListType(1, StringType(), True), ListType(1, StringType(), True)}) == 1
+    assert hash(StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))) == hash(
+        StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))
+    )
 
 
 def test_map_type() -> None:
@@ -301,7 +305,31 @@ def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) ->
 )
 def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
-        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]})
+
+
+def test_schema_rejects_missing_required_keys() -> None:
+    for key, field_type in [
+        ("required", {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "int"}]}),
+        ("element-required", {"type": "list", "element-id": 2, "element": "int"}),
+        ("value-required", {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "int"}),
+        ("fields", {"type": "struct"}),
+    ]:
+        with pytest.raises(ValueError, match=f"Cannot parse missing field: {key}"):
+            Schema.model_validate(
+                {"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]}
+            )
+
+    with pytest.raises(ValueError, match="Cannot parse missing field: required"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": "int"}]})
+
+
+def test_schema_roundtrip_by_name() -> None:
+    schema = Schema(
+        NestedField(1, "list", ListType(2, IntegerType(), element_required=True), required=False),
+        NestedField(3, "map", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=True),
+    )
+    assert Schema.model_validate(schema.model_dump(by_alias=False)) == schema
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
@@ -526,6 +554,9 @@ def test_deserialization_fixed() -> None:
     fixed = FixedType.model_validate_json('"fixed[22]"')
     assert fixed == FixedType(22)
     assert len(fixed) == 22
+
+    for type_str in ["fixed[ 22 ]", "fixed[22 ]", "fixed[ 22]", "fixed[\t22\n]"]:
+        assert FixedType.model_validate(type_str) == FixedType(22)
 
 
 def test_deserialization_fixed_failure() -> None:
