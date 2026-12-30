@@ -162,13 +162,13 @@ left_ref = column + comparison_op + literal
 right_ref = literal + comparison_op + column
 comparison = left_ref | right_ref
 not_between_op = (NOT + BETWEEN).set_parse_action(lambda: "NOT_BETWEEN")
-between = column + (not_between_op | BETWEEN)("op") + literal + AND + literal
+between = column + (not_between_op | BETWEEN) + literal + AND + literal
 
 
 @between.set_parse_action
 def _(result: ParseResults) -> BooleanExpression:
     expr = And(GreaterThanOrEqual(result.column, result[2]), LessThanOrEqual(result.column, result[4]))
-    return ~expr if result[1].upper() == "NOT_BETWEEN" else expr
+    return ~expr if result[1] == "NOT_BETWEEN" else expr
 
 
 @left_ref.set_parse_action
