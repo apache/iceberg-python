@@ -1090,8 +1090,12 @@ def _manifests(io: FileIO, manifest_list: str, key_metadata: StandardKeyMetadata
         file = EncryptedInputFile(file, key_metadata)
     manifest_files = list(read_manifest_list(file))
 
-    # Wrappers that expose only public FileIO attributes have no safe cache scope.
-    scope = getattr(io, "_manifest_cache_scope", None)
+    # A wrapper may forward private attributes to a delegate but read from a different store.
+    # Only reuse manifests when this instance owns the scope, even for slotted wrappers.
+    try:
+        scope = object.__getattribute__(io, "__dict__").get("_manifest_cache_scope")
+    except AttributeError:
+        scope = None
     if scope is None:
         return tuple(manifest_files)
     return tuple(_manifest_cache.get_or_cache(scope, manifest_file) for manifest_file in manifest_files)
