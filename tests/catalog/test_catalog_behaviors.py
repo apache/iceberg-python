@@ -1513,6 +1513,14 @@ def test_add_files_rejects_duplicate_local_path_and_file_uri(catalog: Catalog, t
             table.add_files([second])
         assert table.scan().to_arrow().to_pylist() == [{"id": 42}]
 
+    percent_file = tmp_path / "a%20b.parquet"
+    pq.write_table(pa.table({"id": [42]}), percent_file)
+    percent_uri = percent_file.as_uri().replace("%25", "%")
+    table = catalog.create_table("default.literal_percent_duplicate", schema=schema)
+    table.add_files([str(percent_file)])
+    with pytest.raises(ValueError, match="already referenced by table"):
+        table.add_files([percent_uri])
+
 
 def test_delete_files_keeps_other_local_path_spelling(catalog: Catalog, tmp_path: Path) -> None:
     catalog.create_namespace("default")

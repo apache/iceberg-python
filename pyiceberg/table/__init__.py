@@ -32,7 +32,7 @@ from itertools import chain
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -3318,7 +3318,7 @@ def _canonical_file_path(file_path: str) -> str:
     """Normalize local path and file-URI spellings for duplicate checks."""
     parsed = urlparse(file_path)
     if parsed.scheme == "file":
-        local_path = unquote(parsed.path)
+        local_path = parsed.path
         if parsed.netloc and parsed.netloc != "localhost":
             local_path = f"//{parsed.netloc}{local_path}"
         elif os.name == "nt" and len(local_path) >= 3 and local_path[0] == "/" and local_path[2] == ":":
