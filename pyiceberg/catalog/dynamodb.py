@@ -172,13 +172,14 @@ class DynamoDbCatalog(MetastoreCatalog):
             return
 
         try:
-            self.dynamodb.create_table(
-                TableName=self.dynamodb_table_name,
-                AttributeDefinitions=CREATE_CATALOG_ATTRIBUTE_DEFINITIONS,
-                KeySchema=CREATE_CATALOG_KEY_SCHEMA,
-                GlobalSecondaryIndexes=CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES,
-                BillingMode=DYNAMODB_PAY_PER_REQUEST,
-            )
+            with _wrap_throttling_errors():
+                self.dynamodb.create_table(
+                    TableName=self.dynamodb_table_name,
+                    AttributeDefinitions=CREATE_CATALOG_ATTRIBUTE_DEFINITIONS,
+                    KeySchema=CREATE_CATALOG_KEY_SCHEMA,
+                    GlobalSecondaryIndexes=CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES,
+                    BillingMode=DYNAMODB_PAY_PER_REQUEST,
+                )
         except (
             self.dynamodb.exceptions.ResourceInUseException,
             self.dynamodb.exceptions.LimitExceededException,
@@ -188,7 +189,8 @@ class DynamoDbCatalog(MetastoreCatalog):
 
     def _dynamodb_table_exists(self) -> bool:
         try:
-            response = self.dynamodb.describe_table(TableName=self.dynamodb_table_name)
+            with _wrap_throttling_errors():
+                response = self.dynamodb.describe_table(TableName=self.dynamodb_table_name)
         except self.dynamodb.exceptions.ResourceNotFoundException:
             return False
         except self.dynamodb.exceptions.InternalServerError as e:

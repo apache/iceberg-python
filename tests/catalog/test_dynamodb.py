@@ -85,6 +85,29 @@ def test_create_dynamodb_catalog_with_table_name(_dynamodb: "DynamoDBClient", _b
     assert response["Table"]["TableName"] == native_table_name
 
 
+@pytest.mark.parametrize("operation", ["describe_table", "create_table"])
+def test_catalog_initialization_wraps_throttling(_dynamodb: "DynamoDBClient", operation: str) -> None:
+    error = ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, operation)
+    with (
+        mock.patch.object(_dynamodb, operation, side_effect=error) as request,
+        pytest.raises(GenericDynamoDbError, match="slow down") as raised,
+    ):
+        DynamoDbCatalog("test_ddb_catalog", client=_dynamodb)
+
+    request.assert_called_once()
+    assert raised.value.__cause__ is error
+
+
+@pytest.mark.parametrize("operation", ["describe_table", "create_table"])
+def test_catalog_initialization_passes_through_access_denied(_dynamodb: "DynamoDBClient", operation: str) -> None:
+    error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, operation)
+    with mock.patch.object(_dynamodb, operation, side_effect=error) as request, pytest.raises(ClientError) as raised:
+        DynamoDbCatalog("test_ddb_catalog", client=_dynamodb)
+
+    request.assert_called_once()
+    assert raised.value is error
+
+
 @mock_aws
 def test_create_table_with_database_location(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_nested: Schema, database_name: str, table_name: str
