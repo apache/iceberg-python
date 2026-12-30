@@ -2291,5 +2291,6 @@ class RestCatalog(Catalog):
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
+        super().close()
         self._session.close()
         self._close_auth_manager()

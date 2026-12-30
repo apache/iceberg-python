@@ -16,17 +16,21 @@
 # under the License.
 from __future__ import annotations
 
+import importlib
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Any
+from types import TracebackType
+from typing import Any, Self
 
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer
 
-from pyiceberg.typedef import IcebergBaseModel
+from pyiceberg.typedef import EMPTY_DICT, IcebergBaseModel, Properties
 
 logger = logging.getLogger(__name__)
+
+PY_METRICS_REPORTER_IMPL = "py-metrics-reporter-impl"
 
 # Snapshot summary keys not yet defined in pyiceberg.table.snapshots.
 _SUMMARY_CREATED_MANIFESTS_COUNT = "manifests-created"
@@ -217,9 +221,32 @@ class CommitReport(MetricsReport):
 class MetricsReporter(ABC):
     """Interface for reporting metrics emitted during Iceberg table operations."""
 
+    def initialize(self, properties: Properties) -> None:  # noqa: B027
+        """Initialize the reporter with catalog properties.
+
+        Custom implementations loaded via ``py-metrics-reporter-impl`` must provide a
+        no-argument constructor; ``initialize`` is called immediately after construction.
+        """
+
     @abstractmethod
     def report(self, report: MetricsReport) -> None:
         """Report a completed MetricsReport."""
+
+    def close(self) -> None:  # noqa: B027
+        """Release any resources held by the reporter."""
+
+    def __enter__(self) -> Self:
+        """Enter the context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Exit the context manager and close the reporter."""
+        self.close()
 
 
 class LoggingMetricsReporter(MetricsReporter):
@@ -229,7 +256,41 @@ class LoggingMetricsReporter(MetricsReporter):
         logger.info("Received metrics report: %s", report)
 
 
+def _import_metrics_reporter(impl: str, properties: Properties) -> MetricsReporter:
+    path_parts = impl.split(".")
+    if len(path_parts) < 2:
+        raise ValueError(f"{PY_METRICS_REPORTER_IMPL} should be full path (module.CustomMetricsReporter), got: {impl}")
+    module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
+    try:
+        module = importlib.import_module(module_name)
+        cls = getattr(module, class_name)
+    except (ModuleNotFoundError, AttributeError) as exc:
+        raise ValueError(f"Could not initialize MetricsReporter: {impl}") from exc
+
+    if not (isinstance(cls, type) and issubclass(cls, MetricsReporter)):
+        raise ValueError(f"{PY_METRICS_REPORTER_IMPL} should be a subclass of MetricsReporter, got: {impl}")
+
+    reporter = cls()
+    reporter.initialize(properties)
+    return reporter
+
+
+def load_metrics_reporter(properties: Properties = EMPTY_DICT) -> MetricsReporter:
+    """Load a MetricsReporter from catalog properties.
+
+    If ``py-metrics-reporter-impl`` is set, dynamically imports and initializes that class.
+    Otherwise defaults to :class:`LoggingMetricsReporter`.
+    """
+    if impl := properties.get(PY_METRICS_REPORTER_IMPL):
+        reporter = _import_metrics_reporter(impl, properties)
+        logger.info("Loaded MetricsReporter: %s", impl)
+        return reporter
+
+    return LoggingMetricsReporter()
+
+
 __all__ = [
+    "PY_METRICS_REPORTER_IMPL",
     "CommitMetricsResult",
     "CommitReport",
     "CounterResult",
@@ -239,4 +300,5 @@ __all__ = [
     "TimeUnit",
     "TimerResult",
     "Unit",
+    "load_metrics_reporter",
 ]

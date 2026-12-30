@@ -4261,6 +4261,24 @@ class TestRestCatalogClose:
         # Second close should not raise any exception
         catalog.close()
 
+    def test_rest_catalog_metrics_reporter_from_config_and_close(self, rest_mock: Mocker) -> None:
+        from pyiceberg.metrics import PY_METRICS_REPORTER_IMPL
+        from tests.table.test_commit_metrics import _RecordingMetricsReporter
+
+        reporter_impl = f"{_RecordingMetricsReporter.__module__}.{_RecordingMetricsReporter.__name__}"
+        rest_mock.get(
+            f"{TEST_URI}v1/config",
+            json={"defaults": {PY_METRICS_REPORTER_IMPL: reporter_impl}, "overrides": {}},
+            status_code=200,
+        )
+
+        with RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN) as catalog:
+            reporter = catalog.metrics_reporter()
+            assert isinstance(reporter, _RecordingMetricsReporter)
+            assert not reporter.closed
+
+        assert reporter.closed
+
     def test_rest_catalog_close_sigv4(self, rest_mock: Mocker) -> None:
         catalog = None
         rest_mock.get(

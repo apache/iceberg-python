@@ -17,16 +17,19 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.memory import InMemoryCatalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.exceptions import CommitFailedException
 from pyiceberg.expressions import EqualTo
 from pyiceberg.metrics import (
+    PY_METRICS_REPORTER_IMPL,
     CommitReport,
     LoggingMetricsReporter,
     MetricsReport,
@@ -35,20 +38,32 @@ from pyiceberg.metrics import (
 )
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
+from pyiceberg.typedef import Properties
 from pyiceberg.types import LongType, NestedField, StringType
 
 
 class _RecordingMetricsReporter(MetricsReporter):
     def __init__(self) -> None:
+        self.initialized_with: Properties | None = None
         self.reports: list[MetricsReport] = []
+        self.closed = False
+
+    def initialize(self, properties: Properties) -> None:
+        self.initialized_with = dict(properties)
 
     def report(self, report: MetricsReport) -> None:
         self.reports.append(report)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class _ExplodingReporter(MetricsReporter):
     def report(self, report: MetricsReport) -> None:
         raise RuntimeError("metrics backend unavailable")
+
+    def close(self) -> None:
+        raise RuntimeError("metrics close failed")
 
 
 def _sample_schema() -> Schema:
@@ -211,3 +226,57 @@ def test_full_table_name_formatting(table_v2: Table) -> None:
             catalog=NoopCatalog(catalog_name),
         )
         assert table._full_table_name() == expected
+
+
+def test_catalog_configured_metrics_reporter_end_to_end(tmp_path: Path) -> None:
+    reporter_impl = f"{_RecordingMetricsReporter.__module__}.{_RecordingMetricsReporter.__name__}"
+    with InMemoryCatalog(
+        "configured_cat",
+        warehouse=f"file://{tmp_path}",
+        **{PY_METRICS_REPORTER_IMPL: reporter_impl, "reporter-tag": "prod"},
+    ) as catalog:
+        catalog.create_namespace("ns")
+        table = catalog.create_table("ns.tbl", schema=_sample_schema())
+
+        reporter = catalog.metrics_reporter()
+        assert isinstance(reporter, _RecordingMetricsReporter)
+        assert table.metrics_reporter is reporter
+        assert reporter.initialized_with is not None
+        assert reporter.initialized_with["reporter-tag"] == "prod"
+        assert not reporter.closed
+
+        table.append(pa.table({"id": [1, 2], "name": ["a", "b"]}))
+        assert len(reporter.reports) == 1
+        report = reporter.reports[0]
+        assert isinstance(report, CommitReport)
+        assert report.table_name == "configured_cat.ns.tbl"
+        assert report.operation == "append"
+
+        # Explicit Table reporter overrides the catalog's configured reporter
+        override_reporter = _RecordingMetricsReporter()
+        override_table = _with_reporter(table, override_reporter)
+        assert override_table.metrics_reporter is override_reporter
+
+    assert reporter.closed
+
+
+def test_catalog_close_logs_reporter_close_error(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    reporter_impl = f"{_ExplodingReporter.__module__}.{_ExplodingReporter.__name__}"
+    catalog = InMemoryCatalog(
+        "exploding_close_cat",
+        warehouse=f"file://{tmp_path}",
+        **{PY_METRICS_REPORTER_IMPL: reporter_impl},
+    )
+    assert isinstance(catalog.metrics_reporter(), _ExplodingReporter)
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        catalog.close()
+
+    assert "Failed to close metrics reporter _ExplodingReporter" in caplog.text
+    assert "RuntimeError: metrics close failed" in caplog.text
+
+
+def test_catalog_close_does_not_instantiate_unused_reporter() -> None:
+    catalog = NoopCatalog("lazy_cat", **{PY_METRICS_REPORTER_IMPL: "nonexistent.module.Reporter"})
+    # Never accessed metrics_reporter(), so close() must not load or fail on it
+    catalog.close()
