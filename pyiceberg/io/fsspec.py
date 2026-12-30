@@ -575,6 +575,17 @@ class FsspecFileIO(FileIO):
         self._thread_locals = threading.local()
 
     @override
+    def canonical_file_path(self, location: str) -> str:
+        """Normalize local locations to the path the fsspec filesystem opens."""
+        parsed = urlparse(location)
+        if parsed.scheme not in ("", "file") and not (
+            len(location) >= 2 and location[1] == ":" and os.path.splitdrive(location)[0]
+        ):
+            return location
+        fs = self._get_fs_from_uri(parsed, location)
+        return os.path.normcase(fs._strip_protocol(location))
+
+    @override
     def new_input(self, location: str) -> FsspecInputFile:
         """Get an FsspecInputFile instance to read bytes from the file at the given location.
 

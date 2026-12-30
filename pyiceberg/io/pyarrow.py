@@ -466,6 +466,14 @@ class PyArrowFileIO(FileIO):
             return uri.scheme, uri.netloc, uri.path[1:]
         return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
+    @override
+    def canonical_file_path(self, location: str) -> str:
+        """Normalize only locations that PyArrow opens through its local filesystem."""
+        scheme, _, path = self.parse_location(location, self.properties)
+        if scheme != "file":
+            return location
+        return os.path.normcase(os.path.abspath(path))
+
     def _initialize_fs(self, scheme: str, netloc: str | None = None) -> FileSystem:
         """Initialize FileSystem for different scheme."""
         if scheme == "oss":

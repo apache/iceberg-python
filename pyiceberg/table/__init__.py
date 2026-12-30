@@ -19,7 +19,6 @@ from __future__ import annotations
 import itertools
 import logging
 import math
-import os
 import random
 import time
 import uuid
@@ -29,10 +28,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
-from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
-from urllib.parse import urlparse
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -1133,12 +1130,12 @@ class Transaction:
         if snapshot is None:
             return []
 
-        candidates = {_canonical_file_path(file_path) for file_path in file_paths} if canonicalize else set(file_paths)
         io = self._table.io
+        candidates = {_canonical_file_path(file_path, io) for file_path in file_paths} if canonicalize else set(file_paths)
         data_manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
 
         def path_filter(data_file: DataFile) -> bool:
-            candidate = _canonical_file_path(data_file.file_path) if canonicalize else data_file.file_path
+            candidate = _canonical_file_path(data_file.file_path, io) if canonicalize else data_file.file_path
             return candidate in candidates
 
         executor = ExecutorFactory.get_or_create()
@@ -1171,7 +1168,7 @@ class Transaction:
                 with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
-        canonical_paths = [_canonical_file_path(file_path) for file_path in file_paths]
+        canonical_paths = [_canonical_file_path(file_path, self._table.io) for file_path in file_paths]
         if len(canonical_paths) != len(set(canonical_paths)):
             raise ValueError("File paths must be unique")
 
@@ -3314,23 +3311,9 @@ class WriteTask:
         return f"00000-{self.task_id}-{self.write_uuid}.{extension}"
 
 
-def _canonical_file_path(file_path: str) -> str:
-    """Normalize local path and file-URI spellings for duplicate checks."""
-    parsed = urlparse(file_path)
-    if parsed.scheme == "file":
-        local_path = parsed.path
-        if parsed.netloc and parsed.netloc != "localhost":
-            local_path = f"//{parsed.netloc}{local_path}"
-        elif os.name == "nt" and len(local_path) >= 3 and local_path[0] == "/" and local_path[2] == ":":
-            local_path = local_path[1:]
-    elif parsed.scheme == "" or (len(file_path) >= 2 and file_path[1] == ":" and os.path.splitdrive(file_path)[0]):
-        local_path = file_path
-    else:
-        return file_path
-    try:
-        return os.path.normcase(str(Path(local_path).resolve()))
-    except OSError:
-        return os.path.normcase(os.path.normpath(local_path))
+def _canonical_file_path(file_path: str, io: FileIO) -> str:
+    """Return a normalized key for the file the active FileIO opens at ``file_path``."""
+    return io.canonical_file_path(file_path)
 
 
 def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list[str], io: FileIO) -> Iterable[DataFile]:
