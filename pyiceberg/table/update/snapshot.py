@@ -1753,7 +1753,8 @@ class ManageSnapshots(UpdateTableMetadata["ManageSnapshots"]):
         )
         for data_file in _added_data_files(snapshot, io):
             producer.append_data_file(data_file)
-        producer.commit()
+        self._transaction._register_snapshot_producer(producer)
+        self._transaction._stage(*producer._commit())
         return self
 
     def _is_current_ancestor(self, snapshot_id: int) -> bool:

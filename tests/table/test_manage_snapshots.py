@@ -852,6 +852,76 @@ def test_cherrypick_rejects_non_append_that_is_not_fast_forward(catalog: Catalog
         table.manage_snapshots().cherrypick(staged_delete.snapshot_id).commit()
 
 
+def test_cherrypick_replay_stages_until_commit(catalog: Catalog) -> None:
+    table = _cherrypick_table(catalog)
+    staged = _stage(table, [2])
+    table.append(pa.table({"x": [3]}))
+    head = table.current_snapshot()
+    assert head is not None
+
+    # Without .commit(), nothing is written to main.
+    table.manage_snapshots().cherrypick(staged.snapshot_id)
+    assert table.current_snapshot() == head
+    assert _main_rows(catalog.load_table("default.cherrypick")) == [1, 3]
+
+    # Raising inside the context manager aborts without committing.
+    with pytest.raises(RuntimeError, match="abort"), table.manage_snapshots() as ms:
+        ms.cherrypick(staged.snapshot_id)
+        raise RuntimeError("abort")
+
+    assert table.current_snapshot() == head
+    assert _main_rows(catalog.load_table("default.cherrypick")) == [1, 3]
+
+    table.manage_snapshots().cherrypick(staged.snapshot_id).commit()
+    assert _main_rows(table) == [1, 2, 3]
+
+
+def test_cherrypick_retry_on_concurrent_append_preserves_tag(catalog: Catalog) -> None:
+    table = _cherrypick_table(catalog)
+    first = table.current_snapshot()
+    assert first is not None
+    staged = _stage(table, [2])
+    table.append(pa.table({"x": [3]}))
+
+    stale = catalog.load_table("default.cherrypick")
+    other = catalog.load_table("default.cherrypick")
+    other.append(pa.table({"x": [4]}))
+
+    stale.manage_snapshots().create_tag(first.snapshot_id, "tagged").cherrypick(staged.snapshot_id).commit()
+
+    refreshed = catalog.load_table("default.cherrypick")
+    assert _main_rows(refreshed) == [1, 2, 3, 4]
+    assert "tagged" in refreshed.metadata.refs
+    assert refreshed.metadata.refs["tagged"].snapshot_id == first.snapshot_id
+
+
+def test_cherrypick_retry_rejects_concurrent_pick(catalog: Catalog) -> None:
+    table = _cherrypick_table(catalog)
+    staged = _stage(table, [2])
+    table.append(pa.table({"x": [3]}))
+
+    stale = catalog.load_table("default.cherrypick")
+    other = catalog.load_table("default.cherrypick")
+    other.manage_snapshots().cherrypick(staged.snapshot_id).commit()
+
+    with pytest.raises(CherrypickAncestorCommitException, match="already picked to create ancestor"):
+        stale.manage_snapshots().cherrypick(staged.snapshot_id).commit()
+
+
+def test_cherrypick_retry_rejects_concurrent_duplicate_wap(catalog: Catalog) -> None:
+    table = _cherrypick_table(catalog)
+    staged_1 = _stage(table, [2], wap_id="wap-1")
+    staged_2 = _stage(table, [3], wap_id="wap-1")
+    table.append(pa.table({"x": [4]}))
+
+    stale = catalog.load_table("default.cherrypick")
+    other = catalog.load_table("default.cherrypick")
+    other.manage_snapshots().cherrypick(staged_1.snapshot_id).commit()
+
+    with pytest.raises(DuplicateWAPCommitException, match="wap-1"):
+        stale.manage_snapshots().cherrypick(staged_2.snapshot_id).commit()
+
+
 def test_branch_write_preserves_retention(catalog_with_warehouse: Catalog) -> None:
     """Writing to a branch keeps the retention policy it was created with."""
     catalog_with_warehouse.create_namespace("branch_retention")
