@@ -704,15 +704,11 @@ class SetPredicate(UnboundPredicate, ABC):
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
-        # A one-shot iterable (generator, iterator) is already exhausted by
-        # __new__, so reuse the set it built instead of iterating again.
-        stashed = getattr(self, "_literal_set", None)
-        if stashed is not None and literals is not None and iter(literals) is literals:
-            literal_set = stashed
-        elif literals is None:
-            literal_set = set()
-        else:
-            literal_set = _to_literal_set(literals)
+        # __new__ already consumed the input. Even an iterable that returns a
+        # separate iterator may read from a single shared cursor.
+        literal_set = getattr(self, "_literal_set", None)
+        if literal_set is None:
+            literal_set = set() if literals is None else _to_literal_set(literals)
         self._literal_set = None
         super().__init__(term=_to_unbound_term(term), values=literal_set)
 
