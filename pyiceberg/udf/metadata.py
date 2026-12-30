@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Discriminator, Field, RootModel, Tag, model_serializer, model_validator
@@ -39,9 +40,9 @@ def _parse_udf_primitive_type(v: Any) -> Any:
 def _udf_type_tag(v: Any) -> str | None:
     if isinstance(v, (str, PrimitiveType)):
         return "primitive"
-    if isinstance(v, dict):
-        return v.get("type")
-    return getattr(v, "type", None)
+    # Primitive types are only encoded as strings
+    tag = v.get("type") if isinstance(v, dict) else getattr(v, "type", None)
+    return tag if tag in ("list", "map", "struct") else None
 
 
 def _lowercase(v: Any) -> Any:
@@ -169,7 +170,7 @@ class UdfRepresentation(
 class UdfDefinitionVersion(IcebergBaseModel):
     """A version of a UDF definition."""
 
-    version_id: int = Field(alias="version-id")
+    version_id: int = Field(alias="version-id", ge=0)
     """ID for the version"""
     representations: list[UdfRepresentation] = Field()
     """A list of representations of the function body"""
@@ -177,7 +178,7 @@ class UdfDefinitionVersion(IcebergBaseModel):
     """Whether the function returns the same result for the same input"""
     on_null_input: Literal["return-null", "call"] = Field(alias="on-null-input", default="call")
     """Behavior when any input is null"""
-    timestamp_ms: int = Field(alias="timestamp-ms")
+    timestamp_ms: int = Field(alias="timestamp-ms", ge=0)
     """Timestamp when the version was created (ms from epoch)"""
 
     @model_validator(mode="after")
@@ -216,7 +217,7 @@ class UdfDefinition(IcebergBaseModel):
     """Whether the return value may be null"""
     versions: list[UdfDefinitionVersion] = Field()
     """A list of known versions of the definition"""
-    current_version_id: int = Field(alias="current-version-id")
+    current_version_id: int = Field(alias="current-version-id", ge=0)
     """ID of the current version of the definition"""
     function_type: Literal["udf", "udtf"] = Field(alias="function-type")
     """Whether the function is a scalar (`udf`) or table (`udtf`) function"""
@@ -232,6 +233,11 @@ class UdfDefinition(IcebergBaseModel):
             if parameter.name in names:
                 raise ValueError(f"Invalid definition {self.definition_id!r}: duplicate parameter name {parameter.name}")
             names.add(parameter.name)
+
+        # Whitespace in type strings must not affect type equality
+        canonical_id = canonical_definition_id(self.parameters)
+        if "".join(self.definition_id.split()) != "".join(canonical_id.split()):
+            raise ValueError(f"Invalid definition {self.definition_id!r}: does not match parameter types {canonical_id!r}")
 
         if self.function_type == "udtf" and not (isinstance(self.return_type, UdfStructType) and self.return_type.fields):
             raise ValueError(f"Invalid definition {self.definition_id!r}: udtf must return a non-empty struct")
@@ -261,23 +267,36 @@ class UdfDefinitionVersionRef(IcebergBaseModel):
 
     definition_id: str = Field(alias="definition-id")
     """ID of the definition"""
-    version_id: int = Field(alias="version-id")
+    version_id: int = Field(alias="version-id", ge=0)
     """ID of the definition version"""
 
 
 class UdfDefinitionLogEntry(IcebergBaseModel):
     """A log entry of the current definition versions at a point in time."""
 
-    timestamp_ms: int = Field(alias="timestamp-ms")
+    timestamp_ms: int = Field(alias="timestamp-ms", ge=0)
     """Timestamp when the change was made (ms from epoch)"""
     definition_versions: list[UdfDefinitionVersionRef] = Field(alias="definition-versions")
     """The current version of each definition"""
+
+    @model_validator(mode="after")
+    def _validate(self) -> UdfDefinitionLogEntry:
+        if not self.definition_versions:
+            raise ValueError(f"Invalid definition-log entry at {self.timestamp_ms}: no definition-versions")
+        definition_ids: set[str] = set()
+        for ref in self.definition_versions:
+            if ref.definition_id in definition_ids:
+                raise ValueError(
+                    f"Invalid definition-log entry at {self.timestamp_ms}: duplicate definition-id {ref.definition_id!r}"
+                )
+            definition_ids.add(ref.definition_id)
+        return self
 
 
 class UdfMetadata(IcebergBaseModel):
     """The metadata for a UDF."""
 
-    function_uuid: str = Field(alias="function-uuid")
+    function_uuid: uuid.UUID = Field(alias="function-uuid")
     """A UUID that identifies the function, generated when the function is created."""
     format_version: Literal[1] = Field(alias="format-version")
     """An integer version number for the UDF format; must be 1"""

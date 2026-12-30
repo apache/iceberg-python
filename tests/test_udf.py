@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 import copy
+import uuid
 from typing import Any
 
 import pytest
@@ -37,7 +38,7 @@ from pyiceberg.udf.metadata import (
 
 def test_udf_metadata_scalar(example_udf_metadata_scalar: dict[str, Any]) -> None:
     metadata = UdfMetadata.model_validate(example_udf_metadata_scalar)
-    assert metadata.function_uuid == "42fd3f91-bc10-41c1-8a52-92b57dd0a9b2"
+    assert metadata.function_uuid == uuid.UUID("42fd3f91-bc10-41c1-8a52-92b57dd0a9b2")
     assert metadata.doc == "Overloaded scalar UDF for integer and float inputs"
     assert metadata.secure is False
     assert metadata.properties == {}
@@ -123,6 +124,7 @@ def test_invalid_udf_definition() -> None:
         ({"parameters": [{"name": "x", "type": "'int'"}]}, "must not contain quote characters"),
         ({"parameters": [{"name": "x", "type": "foo"}]}, "Type not recognized: foo"),
         ({"parameters": [{"name": "x", "type": {"type": "array", "element": "int"}}]}, "array"),
+        ({"parameters": [{"name": "x", "type": {"type": "primitive"}}]}, "input_value={'type': 'primitive'}"),
         (
             {
                 "definition-id": "struct<a:int,a:int>",
@@ -141,9 +143,14 @@ def test_invalid_udf_definition() -> None:
         ({"definition-id": "int,int", "parameters": [{"name": "x", "type": "int"}] * 2}, "duplicate parameter name x"),
         ({"function-type": "udtf"}, "udtf must return a non-empty struct"),
         ({"function-type": "udtf", "return-type": {"type": "struct", "fields": []}}, "udtf must return a non-empty struct"),
+        ({"definition-id": "string"}, "Invalid definition 'string': does not match parameter types 'int'"),
+        ({"definition-id": "int,int"}, "does not match parameter types 'int'"),
         ({"versions": []}, "no versions"),
         ({"versions": [{"version-id": 1, "representations": [sql], "timestamp-ms": 1}] * 2}, "duplicate version-id 1"),
         ({"current-version-id": 2}, "unknown current-version-id 2"),
+        ({"current-version-id": -1}, "current-version-id\n  Input should be greater than or equal to 0"),
+        ({"versions": [{"version-id": -1, "representations": [sql], "timestamp-ms": 1}]}, "version-id\n  Input should be"),
+        ({"versions": [{"version-id": 1, "representations": [sql], "timestamp-ms": -1}]}, "timestamp-ms\n  Input should be"),
         (
             {"versions": [{"version-id": 1, "representations": [], "timestamp-ms": 1}]},
             "Invalid definition version 1: no representations",
@@ -160,7 +167,7 @@ def test_invalid_udf_definition() -> None:
     # A udf may return an empty struct
     UdfDefinition.model_validate(_scalar_definition(**{"return-type": {"type": "struct", "fields": []}}))
 
-    # A non-canonical definition-id is accepted on read
+    # A definition-id differing from the canonical form only in whitespace is accepted
     definition = UdfDefinition.model_validate(
         _scalar_definition(**{"definition-id": "decimal(9,2)", "parameters": [{"name": "x", "type": "decimal(9,2)"}]})
     )
@@ -186,6 +193,7 @@ def test_unknown_udf_representation() -> None:
 def test_invalid_udf_metadata(example_udf_metadata_scalar: dict[str, Any]) -> None:
     int_definition, float_definition = example_udf_metadata_scalar["definitions"]
     cases: list[tuple[dict[str, Any], str]] = [
+        ({"function-uuid": "not-a-uuid"}, "function-uuid\n  Input should be a valid UUID"),
         ({"format-version": 2}, "format-version"),
         ({"definitions": []}, "no definitions"),
         ({"definitions": [int_definition, int_definition]}, "duplicate definition-id 'int'"),
@@ -197,6 +205,22 @@ def test_invalid_udf_metadata(example_udf_metadata_scalar: dict[str, Any]) -> No
                 ]
             },
             "duplicate specific-name 'add_one'",
+        ),
+        (
+            {"definition-log": [{"timestamp-ms": -1, "definition-versions": [{"definition-id": "int", "version-id": 1}]}]},
+            "timestamp-ms\n  Input should be greater than or equal to 0",
+        ),
+        (
+            {"definition-log": [{"timestamp-ms": 1, "definition-versions": [{"definition-id": "int", "version-id": -1}]}]},
+            "version-id\n  Input should be greater than or equal to 0",
+        ),
+        (
+            {"definition-log": [{"timestamp-ms": 1, "definition-versions": []}]},
+            "Invalid definition-log entry at 1: no definition-versions",
+        ),
+        (
+            {"definition-log": [{"timestamp-ms": 1, "definition-versions": [{"definition-id": "int", "version-id": 1}] * 2}]},
+            "Invalid definition-log entry at 1: duplicate definition-id 'int'",
         ),
     ]
     for overrides, match in cases:
