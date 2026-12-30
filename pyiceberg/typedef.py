@@ -243,12 +243,36 @@ class IcebergRootModel(RootModel[T], Generic[T]):
     model_config = ConfigDict(serialize_by_alias=True, frozen=True)
 
 
+_NAN_HASH_SENTINEL = object()
+_NEG_ZERO_HASH_SENTINEL = object()
+
+
 def _is_nan(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
+def _is_neg_zero(value: Any) -> bool:
+    return isinstance(value, float) and value == 0.0 and math.copysign(1.0, value) < 0
+
+
 def _same_value(a: Any, b: Any) -> bool:
-    return a is b or a == b or (_is_nan(a) and _is_nan(b))
+    if _is_nan(a) and _is_nan(b):
+        return True
+    if _is_neg_zero(a) != _is_neg_zero(b):
+        return False
+    return a is b or a == b
+
+
+def _hash_value(value: Any) -> Any:
+    if _is_nan(value):
+        return _NAN_HASH_SENTINEL
+    if _is_neg_zero(value):
+        return _NEG_ZERO_HASH_SENTINEL
+    if isinstance(value, list):
+        return tuple(_hash_value(v) for v in value)
+    if isinstance(value, dict):
+        return tuple(sorted((_hash_value(k), _hash_value(v)) for k, v in value.items()))
+    return value
 
 
 class Record(StructProtocol):
@@ -289,7 +313,7 @@ class Record(StructProtocol):
 
     def __hash__(self) -> int:
         """Return hash value of the Record class."""
-        return hash(str(self))
+        return hash(tuple(_hash_value(v) for v in self._data))
 
 
 TableVersion: TypeAlias = Literal[1, 2, 3]

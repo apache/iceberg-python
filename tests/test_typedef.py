@@ -173,3 +173,26 @@ def test_serialize_by_alias_default_and_override() -> None:
     m = Model(field_id=7)
     assert m.model_dump() == {"field-id": 7}
     assert m.model_dump(by_alias=False) == {"field_id": 7}
+
+
+def test_record_signed_zero_and_hash_equality() -> None:
+    from decimal import Decimal
+
+    assert Record(0.0) != Record(-0.0)
+    assert Record(0) != Record(-0.0)
+    assert Record(-0.0) == Record(-0.0)
+    assert hash(Record(-0.0)) == hash(Record(-0.0))
+    assert len({Record(0.0), Record(-0.0)}) == 2
+
+    assert Record(1) == Record(1.0)
+    assert hash(Record(1)) == hash(Record(1.0))
+    assert len({Record(1), Record(1.0)}) == 1
+    assert Record(1.0) in {Record(1)}
+
+    assert Record(Decimal("1.0")) == Record(Decimal("1.00"))
+    assert hash(Record(Decimal("1.0"))) == hash(Record(Decimal("1.00")))
+    assert len({Record(Decimal("1.0")), Record(Decimal("1.00"))}) == 1
+    assert Record(Decimal("1.00")) in {Record(Decimal("1.0"))}
+
+    assert Record(Record(1), float("nan")) == Record(Record(1.0), float("nan"))
+    assert hash(Record(Record(1), float("nan"))) == hash(Record(Record(1.0), float("nan")))
