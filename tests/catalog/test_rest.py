@@ -4196,10 +4196,9 @@ def test_custom_namespace_separator(rest_mock: Mocker) -> None:
     assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_url_path_segment}"
 
 
-def test_namespace_separator_is_url_encoded_in_path(rest_mock: Mocker) -> None:
-    # The separator is advertised in URL-encoded form, so a separator that is
-    # structural in a URL must stay encoded instead of splitting the path.
-    for separator, encoded_separator in [
+@pytest.mark.parametrize(
+    "separator,encoded_separator",
+    [
         ("#", "%23"),
         ("%23", "%23"),
         ("/", "%2F"),
@@ -4207,19 +4206,23 @@ def test_namespace_separator_is_url_encoded_in_path(rest_mock: Mocker) -> None:
         ("?", "%3F"),
         ("%1F", "%1F"),
         ("\x1f", "%1F"),
-    ]:
-        expected_url_path_segment = f"some{encoded_separator}namespace"
-        rest_mock.get(
-            f"{TEST_URI}v1/namespaces/{expected_url_path_segment}",
-            json={"namespace": ["some", "namespace"], "properties": {"prop": "yes"}},
-            status_code=200,
-            request_headers=TEST_HEADERS,
-        )
+    ],
+)
+def test_namespace_separator_is_url_encoded_in_path(rest_mock: Mocker, separator: str, encoded_separator: str) -> None:
+    # The separator is advertised in URL-encoded form, so a separator that is
+    # structural in a URL must stay encoded instead of splitting the path.
+    expected_url_path_segment = f"some{encoded_separator}namespace"
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/{expected_url_path_segment}",
+        json={"namespace": ["some", "namespace"], "properties": {"prop": "yes"}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
 
-        catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
-        catalog.load_namespace_properties(("some", "namespace"))
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, **{"namespace-separator": separator})
+    catalog.load_namespace_properties(("some", "namespace"))
 
-        assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_url_path_segment}"
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_url_path_segment}"
 
 
 @pytest.mark.filterwarnings(
