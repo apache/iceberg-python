@@ -16,6 +16,7 @@
 #  under the License.
 import importlib
 import inspect
+import zlib
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
@@ -76,6 +77,17 @@ from pyiceberg.types import (
 )
 from pyiceberg.utils import _zstd
 from pyiceberg.utils.schema_conversion import AvroSchemaConversion
+
+
+def test_deflate_block_has_no_trailing_bytes() -> None:
+    data = b"iceberg"
+    block, size = DeflateCodec.compress(data)
+    assert size == len(block)
+
+    decoder = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
+    assert decoder.decompress(block) == data
+    assert decoder.eof
+    assert decoder.unused_data == b""
 
 
 def get_deflate_compressor() -> None:
