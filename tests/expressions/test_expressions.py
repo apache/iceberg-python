@@ -19,6 +19,7 @@
 import copy
 import pickle
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
@@ -303,6 +304,19 @@ def test_in_not_in_with_iterator() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
     assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
+
+
+def test_in_not_in_with_single_pass_iterable() -> None:
+    # Like SQLAlchemy's ScalarResult, the iterable shares a cursor but is not its own iterator.
+    class Ids:
+        def __init__(self) -> None:
+            self.cursor = iter([1, 3])
+
+        def __iter__(self) -> Iterator[int]:
+            yield from self.cursor
+
+    assert In("id", Ids()) == In("id", [1, 3])
+    assert NotIn("id", values=Ids()) == NotIn("id", [1, 3])
 
 
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
