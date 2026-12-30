@@ -15,7 +15,7 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from time import time
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
@@ -117,7 +117,7 @@ def _exception_message(exception: Any) -> str:
 
 
 @contextmanager
-def _wrap_throttling_errors() -> Iterator[None]:
+def _wrap_throttling_errors() -> Generator[None]:
     """Raise a GenericDynamoDbError when DynamoDB throttles a request."""
     try:
         yield
