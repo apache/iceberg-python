@@ -115,6 +115,18 @@ def test_avro_to_iceberg(avro_schema_manifest_file_v1: dict[str, Any]) -> None:
     assert iceberg_schema == expected_iceberg_schema
 
 
+def test_original_field_names_round_trip() -> None:
+    schema = Schema(
+        NestedField(1, "order-id", StringType()),
+        NestedField(2, "details", StructType(NestedField(3, "unit price", IntegerType()))),
+    )
+    conversion = AvroSchemaConversion()
+    avro = conversion.iceberg_to_avro(schema, "orders")
+    assert isinstance(avro, dict)
+    assert avro["fields"][0]["name"] != "order-id"
+    assert conversion.avro_to_iceberg(avro).fields == schema.fields
+
+
 def test_avro_list_required_primitive() -> None:
     avro_schema = {
         "type": "record",
