@@ -772,15 +772,12 @@ def test_create_table_transaction_in_missing_nested_namespace_in_strict_mode(
         assert catalog.list_tables("level1") == []
 
 
-@pytest.mark.parametrize("identifier", ["ns.", "ns.sub.", ("ns", "sub", "")])
-def test_create_table_transaction_with_empty_table_name(
-    identifier: str | Identifier, warehouse: Path, table_schema_simple: Schema
-) -> None:
-    with (
-        SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog,
-        pytest.raises(ValueError, match="Missing table name in identifier"),
-    ):
-        catalog.create_table_transaction(identifier, table_schema_simple)
+def test_create_table_transaction_with_empty_table_name(warehouse: Path, table_schema_simple: Schema) -> None:
+    identifiers: list[str | Identifier] = ["ns.", "ns.sub.", ("ns", "sub", "")]
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        for identifier in identifiers:
+            with pytest.raises(ValueError, match="Missing table name in identifier"):
+                catalog.create_table_transaction(identifier, table_schema_simple)
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
