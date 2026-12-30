@@ -2339,6 +2339,81 @@ def _to_requested_schema(
     return pa.RecordBatch.from_struct_array(struct_array)
 
 
+def _decode_dictionary_map_keys(array: pa.Array, target_type: pa.DataType) -> pa.Array:
+    """Decode dictionary-encoded map keys and drop their validity bitmap before casting in PyArrow < 26.
+
+    Casting a map whose decoded keys carry a validity bitmap aborts in PyArrow < 26, even with zero nulls:
+    https://github.com/apache/arrow/issues/51029
+    """
+    if array.type == target_type:
+        return array
+    if isinstance(array, pa.MapArray) and pa.types.is_map(target_type):
+        keys = array.keys
+        if isinstance(keys, pa.DictionaryArray) and not pa.types.is_dictionary(target_type.key_type):
+            keys = keys.dictionary_decode()
+            if not pa.types.is_nested(keys.type) and keys.null_count == 0 and keys.buffers()[0] is not None:
+                keys = pa.Array.from_buffers(keys.type, len(keys), [None, *keys.buffers()[1:]], 0, keys.offset)
+        items = _decode_dictionary_map_keys(array.items, target_type.item_type)
+        if keys is array.keys and items is array.items:
+            return array
+        map_type = pa.map_(
+            array.type.key_field.with_type(keys.type),
+            array.type.item_field.with_type(items.type),
+        )
+        entries = pa.StructArray.from_arrays([keys, items], fields=[map_type.key_field, map_type.item_field])
+        return pa.Array.from_buffers(map_type, len(array), array.buffers()[:2], array.null_count, array.offset, [entries])
+    if isinstance(array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) and (
+        pa.types.is_list(target_type) or pa.types.is_large_list(target_type) or pa.types.is_fixed_size_list(target_type)
+    ):
+        values = _decode_dictionary_map_keys(array.values, target_type.value_type)
+        if values is array.values:
+            return array
+        if isinstance(array, pa.FixedSizeListArray):
+            list_type: pa.DataType = pa.list_(array.type.value_field.with_type(values.type), array.type.list_size)
+            buffers = array.buffers()[:1]
+        elif isinstance(array, pa.LargeListArray):
+            list_type = pa.large_list(array.type.value_field.with_type(values.type))
+            buffers = array.buffers()[:2]
+        else:
+            list_type = pa.list_(array.type.value_field.with_type(values.type))
+            buffers = array.buffers()[:2]
+        return pa.Array.from_buffers(list_type, len(array), buffers, array.null_count, array.offset, [values])
+    if isinstance(array, pa.StructArray) and pa.types.is_struct(target_type):
+        children: list[pa.Array] = []
+        fields: list[pa.Field] = []
+        changed = False
+        for i in range(array.type.num_fields):
+            src_field = array.type.field(i)
+            child = array.field(i)
+            target_idx = target_type.get_field_index(src_field.name)
+            new_child = _decode_dictionary_map_keys(child, target_type.field(target_idx).type) if target_idx >= 0 else child
+            changed = changed or new_child is not child
+            children.append(new_child)
+            fields.append(src_field.with_type(new_child.type))
+        if not changed:
+            return array
+        return pa.StructArray.from_arrays(children, fields=fields, mask=array.is_null() if array.null_count else None)
+    return array
+
+
+def _decode_batch_dictionary_map_keys(batch: pa.RecordBatch, target_schema: pa.Schema) -> pa.RecordBatch:
+    """Decode dictionary-encoded map keys in batch columns whose target type is not dictionary-encoded."""
+    columns: list[pa.Array] = []
+    fields: list[pa.Field] = []
+    changed = False
+    for i in range(batch.num_columns):
+        col = batch.column(i)
+        src_field = batch.schema.field(i)
+        target_idx = target_schema.get_field_index(src_field.name)
+        new_col = _decode_dictionary_map_keys(col, target_schema.field(target_idx).type) if target_idx >= 0 else col
+        changed = changed or new_col is not col
+        columns.append(new_col)
+        fields.append(src_field.with_type(new_col.type))
+    if not changed:
+        return batch
+    return pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields, metadata=batch.schema.metadata))
+
+
 _NsTimestamps = TypeVar("_NsTimestamps", pa.Array, pc.Expression)
 
 

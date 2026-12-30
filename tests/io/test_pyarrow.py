@@ -6074,6 +6074,41 @@ def test_filtered_batch_reader_with_map(catalog: InMemoryCatalog) -> None:
         assert result.to_pylist() == data.slice(1).to_pylist()
 
 
+def test_batch_reader_with_dictionary_map_keys(catalog: InMemoryCatalog) -> None:
+    """Dictionary-encoded map keys must decode without a validity bitmap before casting in PyArrow < 26."""
+    catalog.create_namespace("default")
+    dict_string = pa.dictionary(pa.int32(), pa.string())
+    dict_binary = pa.dictionary(pa.int32(), pa.binary())
+    dict_map = pa.map_(dict_string, pa.int64())
+    for name, map_type, entry in [
+        ("string_long", dict_map, [("k", 1)]),
+        ("binary_long", pa.map_(dict_binary, pa.int64()), [(b"k", 1)]),
+        ("nested_in_list", pa.list_(dict_map), [[("k", 1)]]),
+        ("nested_in_struct", pa.struct([pa.field("m", dict_map)]), {"m": [("k", 1)]}),
+        ("nested_in_map_value", pa.map_(pa.string(), dict_map), [("outer", [("k", 1)])]),
+    ]:
+        data = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "props": pa.array([entry, entry, None], map_type)})
+        tbl = catalog.create_table(f"default.dict_map_{name}", schema=data.schema)
+        tbl.append(data)
+
+        unfiltered = tbl.scan().to_arrow_batch_reader().read_all()
+        assert unfiltered.to_pylist() == data.to_pylist()
+
+        filtered = tbl.scan(row_filter="id >= 2").to_arrow_batch_reader().read_all()
+        assert filtered.to_pylist() == data.slice(1).to_pylist()
+
+        limited = tbl.scan(limit=2).to_arrow_batch_reader().read_all()
+        assert limited.to_pylist() == data.slice(0, 2).to_pylist()
+
+    dict_tbl = catalog.load_table("default.dict_map_string_long")
+    expected_filtered = [{"id": 2, "props": [("k", 1)]}, {"id": 3, "props": None}]
+    assert dict_tbl.scan(row_filter="id >= 2").to_arrow().to_pylist() == expected_filtered
+
+    dict_reader_result = dict_tbl.scan(row_filter="id >= 2").to_arrow_batch_reader(dictionary_columns=("props",)).read_all()
+    assert pa.types.is_dictionary(dict_reader_result.schema.field("props").type.key_type)
+    assert dict_reader_result.to_pylist() == expected_filtered
+
+
 @pytest.mark.parametrize(
     "file_struct, requested_struct",
     [

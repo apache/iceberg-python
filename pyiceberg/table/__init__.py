@@ -2662,7 +2662,7 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
     """Stream a scan into an Arrow ``RecordBatchReader`` given its planned ``FileScanTask``s."""
     import pyarrow as pa
 
-    from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
+    from pyiceberg.io.pyarrow import ArrowScan, _decode_batch_dictionary_map_keys, schema_to_pyarrow
 
     target_schema = schema_to_pyarrow(projected_schema, include_field_ids=include_field_ids)
     batches = ArrowScan(
@@ -2688,6 +2688,10 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
                 ],
                 metadata=cast(dict[bytes | str, bytes | str] | None, target_schema.metadata),
             )
+
+    if tuple(map(int, pa.__version__.split(".")[:2])) < (26, 0):
+        # This can be removed once we require PyArrow >= 26: https://github.com/apache/arrow/issues/51029
+        batches = (_decode_batch_dictionary_map_keys(batch, target_schema) for batch in batches)
 
     return pa.RecordBatchReader.from_batches(target_schema, batches).cast(target_schema)
 
