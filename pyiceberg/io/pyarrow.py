@@ -67,6 +67,7 @@ from pyarrow.fs import (
     FileInfo,
     FileSystem,
     FileType,
+    LocalFileSystem,
 )
 from typing_extensions import override
 
@@ -272,7 +273,7 @@ class UnsupportedPyArrowTypeException(Exception):
         super().__init__(*args)
 
 
-class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
+class PyArrowLocalFileSystem(LocalFileSystem):
     def open_output_stream(self, path: str, *args: Any, **kwargs: Any) -> pyarrow.NativeFile:
         # In LocalFileSystem, parent directories must be first created before opening an output stream
         self.create_dir(os.path.dirname(path), recursive=True)

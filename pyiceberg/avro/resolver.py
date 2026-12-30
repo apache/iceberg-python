@@ -234,7 +234,7 @@ def resolve_writer(
     """
     if record_schema == file_schema:
         return construct_writer(file_schema)
-    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())
 
 
 def resolve_reader(
@@ -258,7 +258,7 @@ def resolve_reader(
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
     resolver = ReadSchemaResolver(read_types, read_enums, null_field_ids)
-    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())
 
 
 class EnumReader(Reader):

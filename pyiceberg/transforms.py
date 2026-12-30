@@ -317,7 +317,7 @@ class BucketTransform(Transform[S, int]):
         # - Comparison predicates can't be projected, notEq can't be projected
         # - Small ranges can be projected:
         #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
-        return None  # type: ignore
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
@@ -331,7 +331,7 @@ class BucketTransform(Transform[S, int]):
         if isinstance(pred, BoundNotIn):
             return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
         # no strict projection for comparison or equality
-        return None  # type: ignore
+        return None
 
     def can_transform(self, source: IcebergType) -> bool:
         return isinstance(
@@ -460,7 +460,7 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
             return _truncate_number(name, pred, transformer)
         if isinstance(pred, BoundIn):  # NotIn can't be projected
             return _set_apply_transform(name, pred, transformer)
-        return None  # type: ignore
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
@@ -472,7 +472,7 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
             return _truncate_number_strict(name, pred, transformer)
         if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, transformer)
-        return None  # type: ignore
+        return None
 
     @property
     def dedup_name(self) -> str:
@@ -858,7 +858,7 @@ class TruncateTransform(Transform[S, S]):
             return pred.as_unbound(Reference(name))
         if isinstance(pred, BoundIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        if isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
+        if isinstance(field_type, (IntegerType, LongType, DecimalType)):
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
         elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
@@ -886,7 +886,7 @@ class TruncateTransform(Transform[S, S]):
                 return _truncate_number_strict(name, pred, self.transform(field_type))
             if isinstance(pred, BoundNotIn):
                 return _set_apply_transform(name, pred, self.transform(field_type))
-            return None  # type: ignore
+            return None
 
         if isinstance(pred, BoundLiteralPredicate):
             if isinstance(pred, BoundStartsWith):
@@ -907,7 +907,7 @@ class TruncateTransform(Transform[S, S]):
             return _truncate_array_strict(name, pred, self.transform(field_type))
         if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        return None  # type: ignore
+        return None
 
     @property
     def width(self) -> int:
