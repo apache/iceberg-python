@@ -556,6 +556,9 @@ def test_deserialization_fixed() -> None:
     assert fixed == FixedType(22)
     assert len(fixed) == 22
 
+    for type_str in ["fixed[ 22 ]", "fixed[22 ]", "fixed[ 22]", "fixed[\t22\n]"]:
+        assert FixedType.model_validate(type_str) == FixedType(22)
+
 
 def test_deserialization_fixed_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
