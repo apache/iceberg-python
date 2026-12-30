@@ -71,7 +71,7 @@ from pyiceberg.table.metadata import (
 )
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
-from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
     Snapshot,
@@ -109,7 +109,7 @@ from pyiceberg.table.update.snapshot import ManageSnapshots, UpdateSnapshot, _Fa
 from pyiceberg.table.update.sorting import UpdateSortOrder
 from pyiceberg.table.update.spec import UpdateSpec
 from pyiceberg.table.update.statistics import UpdateStatistics
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import (
     EMPTY_DICT,
     ArrowStreamExportable,
@@ -707,10 +707,15 @@ class Transaction:
         if not isinstance(df, pa.Table):
             raise ValueError(f"Expected PyArrow table, got: {df}")
 
-        if self.table_metadata.spec().is_unpartitioned():
+        non_void_fields = [
+            (pos, field)
+            for pos, field in enumerate(self.table_metadata.spec().fields)
+            if not isinstance(field.transform, VoidTransform)
+        ]
+        if not non_void_fields:
             raise ValueError("Cannot apply dynamic overwrite on an unpartitioned table.")
 
-        for field in self.table_metadata.spec().fields:
+        for _, field in non_void_fields:
             if not isinstance(field.transform, IdentityTransform):
                 raise ValueError(
                     f"For now dynamic overwrite does not support a table with non-identity-transform field "
@@ -736,10 +741,9 @@ class Transaction:
             )
         )
 
-        partitions_to_overwrite = {data_file.partition for data_file in data_files}
-        partitions_fields = [
-            self.table_metadata.schema().find_field(field.source_id).name for field in self.table_metadata.spec().fields
-        ]
+        # data_file.partition is positional over spec.fields, including void fields, so project to the active ones
+        partitions_to_overwrite = {Record(*(data_file.partition[pos] for pos, _ in non_void_fields)) for data_file in data_files}
+        partitions_fields = [self.table_metadata.schema().find_field(field.source_id).name for _, field in non_void_fields]
         delete_filter = self._build_partition_predicate(
             partition_records=partitions_to_overwrite, partition_fields=partitions_fields
         )
@@ -2428,6 +2432,7 @@ class TableScan(BaseScan):
         table_identifier: Identifier | None = None,
         table_config: Properties = EMPTY_DICT,
         encryption_manager: EncryptionManager | None = None,
+        ref: str | None = None,
     ):
         super().__init__(
             table_metadata=table_metadata,
@@ -2443,6 +2448,7 @@ class TableScan(BaseScan):
         self.catalog = catalog
         self.table_identifier = table_identifier
         self.table_config = table_config
+        self.ref = ref
 
     def snapshot(self) -> Snapshot | None:
         if self.snapshot_id is not None:
@@ -2451,7 +2457,7 @@ class TableScan(BaseScan):
 
     def projection(self) -> Schema:
         current_schema = self.table_metadata.schema()
-        if self.snapshot_id is not None:
+        if self.snapshot_id is not None and not self._reads_branch():
             snapshot = self.table_metadata.snapshot_by_id(self.snapshot_id)
             if snapshot is not None:
                 if snapshot.schema_id is not None:
@@ -2470,9 +2476,14 @@ class TableScan(BaseScan):
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
-            return self.update(snapshot_id=snapshot.snapshot_id)
+            return self.update(snapshot_id=snapshot.snapshot_id, ref=name)
 
         raise ValueError(f"Cannot scan unknown ref={name}")
+
+    def _reads_branch(self) -> bool:
+        # Like Java's SnapshotUtil.schemaFor(table, ref): a branch reads with the table schema, a tag with its snapshot's
+        ref = self.table_metadata.refs.get(self.ref) if self.ref is not None else None
+        return ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH
 
     @abstractmethod
     def count(self) -> int: ...
@@ -2798,8 +2809,10 @@ class DataScan(TableScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's DataScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
@@ -2815,6 +2828,8 @@ class DataScan(TableScan):
     def count(self) -> int:
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
+        # Reject invalid selected fields, even though they are not read
+        self.projection()
         # every task is a FileScanTask
         tasks = self.plan_files()
 
@@ -2834,7 +2849,7 @@ class DataScan(TableScan):
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
-                    projected_schema=self.projection(),
+                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
@@ -3006,8 +3021,10 @@ class IncrementalAppendScan(BaseScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:

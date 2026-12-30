@@ -55,6 +55,7 @@ from hive_metastore.ttypes import Database as HiveDatabase
 from hive_metastore.ttypes import Table as HiveTable
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from thrift.protocol import TBinaryProtocol
+from thrift.Thrift import TException
 from thrift.transport import TSocket, TTransport
 from typing_extensions import override
 
@@ -775,7 +776,11 @@ class HiveCatalog(MetastoreCatalog):
             except WaitingForLockException as e:
                 raise CommitFailedException(f"Failed to acquire lock for {table_identifier}, state: {lock.state}") from e
             finally:
-                open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                if lock.lockid:
+                    try:
+                        open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                    except TException as e:
+                        logger.warning("Failed to unlock Hive lock %s for %s.%s: %s", lock.lockid, database_name, table_name, e)
 
         return CommitTableResponse(
             metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
@@ -813,10 +818,13 @@ class HiveCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Hive table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
         try:
             with self._client as open_client:
+                self._validate_iceberg_table(self._fetch_hive_table(open_client, database_name, table_name))
                 open_client.drop_table(dbname=database_name, name=table_name, deleteData=False)
         except NoSuchObjectException as e:
             # When the namespace doesn't exist, it throws the same error
@@ -860,7 +868,7 @@ class HiveCatalog(MetastoreCatalog):
                     environment_context=EnvironmentContext(properties={DO_NOT_UPDATE_STATS: DO_NOT_UPDATE_STATS_DEFAULT}),
                 )
         except NoSuchObjectException as e:
-            raise NoSuchTableError(f"Table does not exist: {from_table_name}") from e
+            raise NoSuchTableError(f"Table does not exist: {from_database_name}.{from_table_name}") from e
         except InvalidOperationException as e:
             # A destination that is not an Iceberg table passes table_exists() and is refused here
             if f"new table {to_database_name}.{to_table_name} already exists".lower() in str(e).lower():
@@ -881,11 +889,15 @@ class HiveCatalog(MetastoreCatalog):
             AlreadyExistsError: If a namespace with the given name already exists.
         """
         database_name = self.identifier_to_database(namespace)
-        hive_database = HiveDatabase(name=database_name, parameters=properties)
+        hive_database = _annotate_namespace(HiveDatabase(name=database_name, parameters=properties), properties)
+        if hive_database.ownerName is None:
+            # Java defaults the owner to the current user, see HiveCatalog#convertToDatabase
+            hive_database.ownerName = getpass.getuser()
+            hive_database.ownerType = PrincipalType.USER
 
         try:
             with self._client as open_client:
-                open_client.create_database(_annotate_namespace(hive_database, properties))
+                open_client.create_database(hive_database)
         except AlreadyExistsException as e:
             raise NamespaceAlreadyExistsError(f"Database {database_name} already exists") from e
 
@@ -965,7 +977,7 @@ class HiveCatalog(MetastoreCatalog):
         try:
             with self._client as open_client:
                 database = open_client.get_database(name=database_name)
-                properties = database.parameters
+                properties = dict(database.parameters or {})
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
@@ -998,7 +1010,7 @@ class HiveCatalog(MetastoreCatalog):
         with self._client as open_client:
             try:
                 database = open_client.get_database(database_name)
-                parameters = database.parameters
+                parameters = dict(database.parameters or {})
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
 

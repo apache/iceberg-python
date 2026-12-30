@@ -73,8 +73,10 @@ _SCHEMA_KEY = "avro.schema"
 
 
 @lru_cache(maxsize=32)
-def _avro_schema_string_to_iceberg(avro_schema_string: str) -> Schema:
-    return AvroSchemaConversion().avro_to_iceberg(json.loads(avro_schema_string))
+def _avro_schema_string_to_iceberg(avro_schema_string: str) -> tuple[Schema, frozenset[int]]:
+    conversion = AvroSchemaConversion()
+    schema = conversion.avro_to_iceberg(json.loads(avro_schema_string))
+    return schema, conversion.null_field_ids
 
 
 class AvroFileHeader(Record):
@@ -105,7 +107,7 @@ class AvroFileHeader(Record):
 
     def get_schema(self) -> Schema:
         if _SCHEMA_KEY in self.meta:
-            return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
+            return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])[0]
         raise ValueError("No schema found in Avro file headers")
 
 
@@ -183,7 +185,10 @@ class AvroFile(Generic[D]):
         if not self.read_schema:
             self.read_schema = self.schema
 
-        self.reader = resolve_reader(self.schema, self.read_schema, self.read_types, self.read_enums)
+        null_field_ids = _avro_schema_string_to_iceberg(self.header.meta[_SCHEMA_KEY])[1]
+        self.reader = resolve_reader(
+            self.schema, self.read_schema, self.read_types, self.read_enums, null_field_ids=null_field_ids
+        )
 
         return self
 

@@ -17,20 +17,21 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from google.api_core.exceptions import NotFound
 from google.cloud.bigquery import Client, Dataset, DatasetReference, TableReference
 from google.cloud.bigquery import Table as BQTable
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
 from google.cloud.bigquery.schema import SerDeInfo, StorageDescriptor
-from google.cloud.exceptions import Conflict
+from google.cloud.exceptions import BadRequest, Conflict
 from google.oauth2 import service_account
 from typing_extensions import override
 
 from pyiceberg.catalog import WAREHOUSE_LOCATION, MetastoreCatalog, PropertiesUpdateSummary
 from pyiceberg.exceptions import (
     NamespaceAlreadyExistsError,
+    NamespaceNotEmptyError,
     NoSuchIcebergTableError,
     NoSuchNamespaceError,
     NoSuchTableError,
@@ -40,13 +41,13 @@ from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromInputFile
-from pyiceberg.table import CommitTableResponse, Table
+from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata, new_table_metadata
 from pyiceberg.table.snapshots import TOTAL_DATA_FILES, TOTAL_FILE_SIZE, TOTAL_RECORDS
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
 from pyiceberg.table.update import TableRequirement, TableUpdate
-from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 
@@ -137,7 +138,13 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(schema)  # type: ignore
+        schema = self._convert_schema_if_needed(
+            schema,
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
+        )
 
         dataset_name, table_name = self.identifier_to_database_and_table(identifier)
 
@@ -263,6 +270,11 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.delete_dataset(dataset)
         except NotFound as e:
             raise NoSuchNamespaceError(f"Namespace {namespace} does not exist.") from e
+        except BadRequest as e:
+            # BigQuery reports a dataset that still has tables as in use, which Java maps to the same error
+            if any(error.get("reason") == "resourceInUse" for error in e.errors):
+                raise NamespaceNotEmptyError(f"Namespace {database_name} is not empty") from e
+            raise
 
     @override
     def list_tables(self, namespace: str | Identifier) -> list[Identifier]:

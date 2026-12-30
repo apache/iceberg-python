@@ -469,6 +469,39 @@ def test_drop_table_from_self_identifier(
         test_catalog.load_table(table.name())
 
 
+@pytest.mark.parametrize(
+    ("glue_table_type", "parameters", "expected_exception"),
+    [
+        ("EXTERNAL_TABLE", {"table_type": "noniceberg"}, NoSuchIcebergTableError),
+        ("EXTERNAL_TABLE", {}, NoSuchPropertyException),
+        ("VIRTUAL_VIEW", {}, NoSuchPropertyException),
+    ],
+)
+@mock_aws
+def test_drop_non_iceberg_table(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    glue_table_type: str,
+    parameters: dict[str, str],
+    expected_exception: type[Exception],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": glue_table_type, "Parameters": parameters},
+    )
+
+    with pytest.raises(expected_exception):
+        test_catalog.drop_table(identifier)
+
+    assert _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Name"] == table_name
+
+
 @mock_aws
 def test_drop_non_exist_table(_bucket_initialize: None, moto_endpoint_url: str, database_name: str, table_name: str) -> None:
     identifier = (database_name, table_name)
@@ -512,7 +545,15 @@ def test_rename_table_from_self_identifier(
     table = test_catalog.create_table(identifier, table_schema_nested)
     assert table.name() == identifier
     assert TABLE_METADATA_LOCATION_REGEX.match(table.metadata_location)
-    test_catalog.rename_table(table.name(), new_identifier)
+    delete_table = test_catalog.glue.delete_table
+
+    def retry_delete(**kwargs: Any) -> None:
+        delete_table(**kwargs)
+        if kwargs["Name"] == table_name:
+            delete_table(**kwargs)
+
+    with mock.patch.object(test_catalog.glue, "delete_table", side_effect=retry_delete):
+        test_catalog.rename_table(table.name(), new_identifier)
     new_table = test_catalog.load_table(new_identifier)
     assert new_table.name() == new_identifier
     # the metadata_location should not change

@@ -2094,6 +2094,13 @@ table.scan(
 ).to_arrow_batch_reader()
 ```
 
+For Parquet tables, pass `dictionary_columns` to `to_arrow()` or `to_arrow_batch_reader()` to read selected columns as Arrow dictionary arrays.
+This can reduce memory usage for columns with many repeated values. For example, using the cities table from above:
+
+```python
+cities = tbl.scan(selected_fields=("city",)).to_arrow(dictionary_columns=("city",))
+```
+
 ### Pandas
 
 <!-- prettier-ignore-start -->

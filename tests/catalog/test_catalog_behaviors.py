@@ -24,7 +24,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Generator
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -63,6 +63,7 @@ from pyiceberg.transforms import BucketTransform, DayTransform, IdentityTransfor
 from pyiceberg.typedef import Identifier, Record
 from pyiceberg.types import (
     BooleanType,
+    DateType,
     DoubleType,
     FloatType,
     IntegerType,
@@ -475,6 +476,30 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     catalog.create_namespace(namespace)
     table = catalog.create_table(test_table_identifier, pyarrow_table.schema)
     table.append(pyarrow_table)
+
+
+def test_scan_mixed_dictionary_and_plain_string_batches(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b"])}))
+
+    scanned = table.scan().to_arrow()
+    assert scanned.schema.field("s").type == pa.string()
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b"]
+
+
+def test_scan_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a", "b"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b", "c"]).dictionary_encode()}))
+
+    scanned = table.scan().to_arrow()
+    assert pa.types.is_dictionary(scanned.schema.field("s").type)
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b", "b", "c"]
 
 
 @pytest.mark.parametrize(
@@ -1888,6 +1913,26 @@ def test_list_namespaces_fuzzy_match(catalog: Catalog) -> None:
     assert catalog.list_namespaces("db_.ns1") == [("db_", "ns1", "ns2")]
 
 
+def test_list_namespaces_normalizes_parent_whitespace(catalog: Catalog) -> None:
+    for namespace in ("sales", "sales.daily", "sales.daily.hourly", "sales_other", "sales_other.child"):
+        catalog.create_namespace(namespace)
+
+    for parent in (" sales ", (" sales ",)):
+        assert catalog.list_namespaces(parent) == [("sales", "daily")]
+
+    for nested_parent in ("sales. daily ", (" sales ", " daily ")):
+        assert catalog.list_namespaces(nested_parent) == [("sales", "daily", "hourly")]
+
+    root_namespaces = [("sales",), ("sales_other",)]
+    assert sorted(catalog.list_namespaces()) == root_namespaces
+    assert sorted(catalog.list_namespaces(())) == root_namespaces
+    assert catalog.list_namespaces("") == []
+
+    for invalid_parent in (" ", (" ",)):
+        with pytest.raises(NoSuchNamespaceError, match="only whitespace"):
+            catalog.list_namespaces(invalid_parent)
+
+
 def test_list_non_existing_namespaces(catalog: Catalog) -> None:
     with pytest.raises(NoSuchNamespaceError):
         catalog.list_namespaces("does_not_exist")
@@ -2131,6 +2176,36 @@ def test_delete_and_overwrite_filter_with_null(catalog: Catalog) -> None:
         tbl.overwrite(pa_table, overwrite_filter="x > 0")
         tbl.overwrite(pa_table.slice(0, 0), overwrite_filter=row_filter)
         assert sorted(tbl.scan().to_arrow()["x"].to_pylist()) == expected, row_filter
+
+
+def test_delete_and_overwrite_filter_with_nan(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    nan = float("nan")
+    pa_table = pa.table({"id": [1, 2, 3, 4], "x": [nan, 1.0, nan, 5.0], "y": [2.0, 9.0, 9.0, None]})
+    filters = {
+        # The filter is true for id=1 through y, although x is NaN
+        "x == 1.0 OR y == 2.0": [3, 4],
+        "x != 5.0": [4],
+        "x NOT IN (1.0, 5.0)": [2, 4],
+        # Comparisons that are false for NaN keep the row
+        "x == 1.0": [1, 3, 4],
+        "x > 1.0": [1, 2, 3],
+        "NOT (x > 1.0)": [1, 3, 4],  # rewritten to x <= 1.0
+        "NOT (x > 1.0) OR y == 2.0": [3, 4],
+        "x IS NAN AND y == 2.0": [2, 3, 4],
+    }
+    for i, (row_filter, expected) in enumerate(filters.items()):
+        tbl = catalog.create_table(identifier=f"default.delete_filter_with_nan_{i}_{catalog.name}", schema=pa_table.schema)
+        tbl.append(pa_table)
+        matched = set(tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist())
+        assert sorted({1, 2, 3, 4} - matched) == expected, row_filter
+
+        tbl.delete(row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected, row_filter
+
+        tbl.overwrite(pa_table, overwrite_filter="id > 0")
+        tbl.overwrite(pa_table.slice(0, 0), overwrite_filter=row_filter)
+        assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == expected, row_filter
 
 
 def test_delete_on_nested_struct_field(catalog: Catalog) -> None:
@@ -2408,6 +2483,28 @@ def test_append_nan_to_identity_partitioned_table(catalog: Catalog) -> None:
     assert sorted(tbl.scan(row_filter="value is nan").to_arrow()["id"].to_pylist()) == [2, 4]
 
 
+def test_add_files_after_removing_partition_field(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    data = pa.table({"category": ["a", "b"], "id": [5, 5]})
+    tbl = catalog.create_table(
+        f"default.add_files_removed_partition_field_{catalog.name}",
+        data.schema,
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with tbl.update_spec() as update:
+        update.add_identity("category").add_identity("id")
+    with tbl.update_spec() as update:
+        update.remove_field("category")
+
+    file_path = f"{tmp_path}/data.parquet"
+    pq.write_table(data, file_path)
+    tbl.add_files([file_path])
+
+    # A V1 table keeps the removed field as a void field
+    assert [task.file.partition for task in tbl.scan().plan_files()] == [Record(None, 5)]
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
+
+
 def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
     import pyarrow.parquet as pq
 
@@ -2436,6 +2533,32 @@ def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
         tbl.add_files([write_file(tbl, "a_and_null", [5, 6], ["a", None])])
 
     assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [1, 2, 3, 4]
+
+
+def test_add_files_infers_date_partition_from_path(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "country", StringType(), required=False),
+        NestedField(3, "dt", DateType(), required=False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="country"),
+        PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="dt"),
+    )
+    identifier = f"default.add_files_date_path_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=iceberg_schema, partition_spec=partition_spec)
+
+    # The file leaves out the partition columns, so their values can only come from the path
+    file_path = f"{tbl.location()}/data/country=US/dt=2024-03-07/data.parquet"
+    with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+        pq.write_table(pa.table({"id": pa.array([1, 2], type=pa.int32())}), fos)
+    tbl.add_files([file_path])
+
+    assert tbl.inspect.files()["partition"].to_pylist() == [{"country": "US", "dt": date(2024, 3, 7)}]
+    assert tbl.scan(row_filter="country = 'US' and dt = '2024-03-07'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:

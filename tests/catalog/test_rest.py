@@ -37,6 +37,7 @@ from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError, HTTPError
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from requests_mock import Mocker
 
 import pyiceberg
@@ -76,6 +77,7 @@ from pyiceberg.exceptions import (
     NoSuchTableError,
     NoSuchViewError,
     OAuthError,
+    RESTError,
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
@@ -2198,6 +2200,49 @@ def test_create_table_409(rest_mock: Mocker, table_schema_simple: Schema) -> Non
     assert "Table already exists" in str(e.value)
 
 
+def test_register_table_404(rest_mock: Mocker) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NoSuchNamespaceError) as e:
+        catalog.register_table(
+            identifier=("fokko", "registered_table"), metadata_location="s3://warehouse/database/table/metadata.json"
+        )
+    assert "Namespace does not exist" in str(e.value)
+
+
+def test_register_table_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/table/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_table(
+            identifier=("fokko", "registered_table"), metadata_location="s3://warehouse/database/table/metadata.json"
+        )
+
+
 def test_create_view_200(rest_mock: Mocker, table_schema_simple: Schema, example_view_metadata_rest_json: dict[str, Any]) -> None:
     rest_mock.post(
         f"{TEST_URI}v1/namespaces/fokko/views",
@@ -2308,6 +2353,92 @@ def test_create_view_409(
             properties={"owner": "fokko"},
         )
     assert "View already exists" in str(e.value)
+
+
+def test_register_view_404(rest_mock: Mocker) -> None:
+    rest_mock.head(
+        f"{TEST_URI}v1/namespaces/fokko/tables/registered_view",
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register-view",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(NoSuchNamespaceError) as e:
+        catalog.register_view(
+            identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
+        )
+    assert "Namespace does not exist" in str(e.value)
+
+
+def test_register_view_404_metadata_file_not_found(rest_mock: Mocker) -> None:
+    rest_mock.head(
+        f"{TEST_URI}v1/namespaces/fokko/tables/registered_view",
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/register-view",
+        json={
+            "error": {
+                "message": "Location does not exist: s3://warehouse/database/view/metadata.json",
+                "type": "NotFoundException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    with pytest.raises(RESTError, match="NotFoundException: Location does not exist"):
+        catalog.register_view(
+            identifier=("fokko", "registered_view"), metadata_location="s3://warehouse/database/view/metadata.json"
+        )
+
+
+def test_create_view_404(
+    rest_mock: Mocker,
+    table_schema_simple: Schema,
+) -> None:
+    rest_mock.post(
+        f"{TEST_URI}v1/namespaces/fokko/views",
+        json={
+            "error": {
+                "message": "Namespace does not exist: fokko in warehouse 8bcb0838-50fc-472d-9ddb-8feb89ef5f1e",
+                "type": "NoSuchNamespaceException",
+                "code": 404,
+            }
+        },
+        status_code=404,
+        request_headers=TEST_HEADERS,
+    )
+
+    with pytest.raises(NoSuchNamespaceError) as e:
+        RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN).create_view(
+            identifier=("fokko", "fokko2"),
+            schema=table_schema_simple,
+            view_version=ViewVersion(
+                schema_id=1,
+                summary={"engine-name": "spark", "engineVersion": "3.3"},
+                representations=[{"type": "sql", "sql": "SELECT 1", "dialect": "spark"}],
+                default_namespace=[],
+            ),
+            location=None,
+            properties={"owner": "fokko"},
+        )
+    assert "Namespace does not exist" in str(e.value)
 
 
 def test_load_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:
@@ -2860,11 +2991,32 @@ def test_request_session_with_ssl_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> 
         },
     }
     with pytest.raises(OSError) as e:
-        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
-        monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "path_to_environment_ca_bundle")
         # Missing namespace
         RestCatalog("rest", **catalog_properties)  # type: ignore
     assert "Could not find a suitable TLS CA certificate bundle, invalid path: path_to_ca_bundle" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "ssl_config, verify",
+    [
+        pytest.param({"cabundle": "/catalog.pem"}, "/catalog.pem", id="path"),
+        pytest.param({"cabundle": True}, DEFAULT_CA_BUNDLE_PATH, id="true"),
+        pytest.param({"cabundle": False}, False, id="false"),
+        # The environment applies when the CA bundle is empty or not set
+        pytest.param({"cabundle": ""}, "/environment.pem", id="empty"),
+        pytest.param({}, "/environment.pem", id="not-set"),
+    ],
+)
+def test_ssl_ca_bundle_takes_precedence_over_environment(
+    rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch, ssl_config: dict[str, str | bool], verify: str | bool
+) -> None:
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment.pem")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/environment.pem")
+
+    RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, ssl=ssl_config)  # type: ignore[arg-type]
+
+    assert rest_mock.last_request.verify == verify
 
 
 def test_request_session_with_ssl_client_cert() -> None:
