@@ -14,11 +14,12 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=protected-access
 import json
 from collections.abc import Callable
+from io import BytesIO
 
 import pytest
+from fastavro import schemaless_writer
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
@@ -42,7 +43,7 @@ from pyiceberg.avro.reader import (
     UnknownReader,
     UUIDReader,
 )
-from pyiceberg.avro.resolver import construct_reader
+from pyiceberg.avro.resolver import construct_reader, resolve_reader
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import MANIFEST_ENTRY_SCHEMAS, DataFile, ManifestEntry
 from pyiceberg.schema import Schema
@@ -57,6 +58,7 @@ from pyiceberg.types import (
     FloatType,
     IntegerType,
     LongType,
+    MapType,
     NestedField,
     StringType,
     StructType,
@@ -68,6 +70,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
+from pyiceberg.utils.schema_conversion import AvroSchemaConversion
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
 
@@ -376,7 +379,7 @@ def test_read_struct_lambda(decoder_class: Callable[[bytes], BinaryDecoder]) -> 
     result = StructReader(
         ((0, IntegerReader()),),
         Record,
-        struct,  # pylint: disable=unnecessary-lambda
+        struct,
     ).read(decoder)
     assert repr(result) == "Record[12]"
 
@@ -390,3 +393,56 @@ def test_read_not_struct_type(decoder_class: Callable[[bytes], BinaryDecoder]) -
         _ = StructReader(((0, IntegerReader()),), str, struct).read(decoder)  # type: ignore
 
     assert "Incompatible with StructProtocol: <class 'str'>" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_integer_key_maps(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    for key_type in (IntegerType(), LongType()):
+        for value_type, avro_value_type, value in (
+            (StringType(), "string", "one"),
+            (DoubleType(), "double", 1.5),
+            (BooleanType(), "boolean", True),
+            (IntegerType(), "int", 10),
+            (BinaryType(), "bytes", b"one"),
+        ):
+            for value_required in (True, False):
+                map_type = MapType(1, key_type, 2, value_type, value_required=value_required)
+                avro_schema = {
+                    "type": "array",
+                    "items": {
+                        "type": "record",
+                        "name": "entry",
+                        "fields": [
+                            {"name": "key", "type": str(key_type)},
+                            {"name": "value", "type": avro_value_type if value_required else ["null", avro_value_type]},
+                        ],
+                    },
+                }
+                values = {1: value, 2: value if value_required else None}
+                output = BytesIO()
+                schemaless_writer(output, avro_schema, [{"key": key, "value": val} for key, val in values.items()])
+
+                result = construct_reader(map_type).read(decoder_class(output.getvalue()))
+
+                assert dict(result) == values
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_plain_null_field_with_converted_schema(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    avro_schema = {
+        "type": "record",
+        "name": "plain_null_record",
+        "fields": [
+            {"name": "unknown", "type": "null", "default": None, "field-id": 1},
+            {"name": "opt_string", "type": ["null", "string"], "default": None, "field-id": 2},
+            {"name": "req_long", "type": "long", "field-id": 3},
+        ],
+    }
+    output = BytesIO()
+    schemaless_writer(output, avro_schema, {"unknown": None, "opt_string": "abc", "req_long": 42})
+
+    conversion = AvroSchemaConversion()
+    schema = conversion.avro_to_iceberg(avro_schema)
+    # The converted schema cannot tell a plain null from a null union, so the reader takes the conversion's ids
+    reader = resolve_reader(schema, schema, null_field_ids=conversion.null_field_ids)
+    assert reader.read(decoder_class(output.getvalue())) == Record(None, "abc", 42)

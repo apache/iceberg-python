@@ -16,14 +16,15 @@
 # under the License.
 from typing import TYPE_CHECKING
 
-import zstandard
 from pydantic import Field
 
 from pyiceberg.typedef import IcebergBaseModel
+from pyiceberg.utils import _zstd
 from pyiceberg.utils.deprecated import deprecated
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
 
 # Short for: Puffin Fratercula arctica, version 1
 MAGIC_BYTES = b"PFA1"
@@ -72,10 +73,9 @@ class PuffinFile:
         raw = self._file_bytes[blob.offset : blob.offset + blob.length]
         if blob.compression_codec is None:
             return raw
-        elif blob.compression_codec == "zstd":
-            return zstandard.ZstdDecompressor().decompress(raw)
-        else:
-            raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
+        if blob.compression_codec == "zstd":
+            return _zstd.decompress(raw)
+        raise ValueError(f"Unsupported puffin compression codec: {blob.compression_codec!r}")
 
     @deprecated(deprecated_in="0.12.0", removed_in="0.13.0", help_message="Use deletion_vectors_from_puffin_file(...) instead")
     def to_vector(self) -> dict[str, "pa.ChunkedArray"]:

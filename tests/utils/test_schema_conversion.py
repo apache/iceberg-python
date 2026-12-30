@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0212
 from typing import Any
 
 import pytest
@@ -237,6 +236,8 @@ def test_avro_list_required_record() -> None:
 
 
 def test_resolve_union() -> None:
+    assert AvroSchemaConversion()._resolve_union([{"type": "null"}, "long"]) == ("long", False)
+
     with pytest.raises(TypeError) as exc_info:
         AvroSchemaConversion()._resolve_union(["null", "string", "long"])
 
@@ -272,6 +273,27 @@ def test_unknown_primitive() -> None:
     actual = AvroSchemaConversion()._convert_schema(avro_type)
     expected = UnknownType()
     assert actual == expected
+
+
+def test_plain_null_field_is_optional() -> None:
+    conversion = AvroSchemaConversion()
+    avro_schema: dict[str, Any] = {
+        "type": "record",
+        "name": "r102",
+        "fields": [
+            {"name": "plain_null", "type": "null", "default": None, "field-id": 1000},
+            {"name": "null_union", "type": ["null", "null"], "default": None, "field-id": 1001},
+        ],
+    }
+    assert conversion.avro_to_iceberg(avro_schema) == Schema(
+        NestedField(field_id=1000, name="plain_null", field_type=UnknownType(), required=False),
+        NestedField(field_id=1001, name="null_union", field_type=UnknownType(), required=False),
+    )
+    # Only the plain null is written without a union branch
+    assert conversion.null_field_ids == {1000}
+
+    conversion.avro_to_iceberg({"type": "record", "name": "r102", "fields": [avro_schema["fields"][1]]})
+    assert conversion.null_field_ids == set()
 
 
 def test_unrecognized_complex_type() -> None:

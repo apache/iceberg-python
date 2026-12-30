@@ -44,12 +44,9 @@ try:
     import Cython.Compiler.Options
     from Cython.Build import cythonize
 
-    Cython.Compiler.Options.annotate = True
+    Cython.Compiler.Options.annotate = True  # ty: ignore[invalid-assignment]
 
-    if os.name == "nt":  # Windows
-        extra_compile_args = ["/O2"]
-    else:  # UNIX-based systems (Linux, macOS)
-        extra_compile_args = ["-O3"]
+    extra_compile_args = ["/O2"] if os.name == "nt" else ["-O3"]
 
     package_path = "pyiceberg"
 

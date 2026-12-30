@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 import warnings
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +27,7 @@ from pydantic import Field, PrivateAttr, model_serializer
 
 from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.io import FileIO
-from pyiceberg.manifest import DataFile, DataFileContent, ManifestFile, _manifests
+from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestFile, _manifests
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 
@@ -47,6 +47,8 @@ ADDED_RECORDS = "added-records"
 DELETED_DATA_FILES = "deleted-data-files"
 DELETED_RECORDS = "deleted-records"
 ADDED_EQUALITY_DELETE_FILES = "added-equality-delete-files"
+ADDED_DVS = "added-dvs"
+REMOVED_DVS = "removed-dvs"
 REMOVED_DELETE_FILES = "removed-delete-files"
 STAGED_WAP_ID = "wap.id"
 PUBLISHED_WAP_ID = "published-wap-id"
@@ -99,6 +101,15 @@ class IsolationLevel(StrEnum):
     SNAPSHOT = "snapshot"
 
 
+def _content_size_in_bytes(data_file: DataFile) -> int:
+    """Return the size of the DV blob for deletion vectors, otherwise the file size."""
+    if data_file.content == DataFileContent.POSITION_DELETES and data_file.file_format == FileFormat.PUFFIN:
+        if data_file.content_size_in_bytes is None:
+            raise ValueError(f"Deletion vector is missing content_size_in_bytes: {data_file.file_path}")
+        return data_file.content_size_in_bytes
+    return data_file.file_size_in_bytes
+
+
 class UpdateMetrics:
     added_file_size: int
     removed_file_size: int
@@ -108,6 +119,8 @@ class UpdateMetrics:
     removed_eq_delete_files: int
     added_pos_delete_files: int
     removed_pos_delete_files: int
+    added_dvs: int
+    removed_dvs: int
     added_delete_files: int
     removed_delete_files: int
     added_records: int
@@ -126,6 +139,8 @@ class UpdateMetrics:
         self.removed_eq_delete_files = 0
         self.added_pos_delete_files = 0
         self.removed_pos_delete_files = 0
+        self.added_dvs = 0
+        self.removed_dvs = 0
         self.added_delete_files = 0
         self.removed_delete_files = 0
         self.added_records = 0
@@ -136,14 +151,17 @@ class UpdateMetrics:
         self.removed_eq_deletes = 0
 
     def add_file(self, data_file: DataFile) -> None:
-        self.added_file_size += data_file.file_size_in_bytes
+        self.added_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.added_data_files += 1
             self.added_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.added_delete_files += 1
-            self.added_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.added_dvs += 1
+            else:
+                self.added_pos_delete_files += 1
             self.added_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.added_delete_files += 1
@@ -153,14 +171,17 @@ class UpdateMetrics:
             raise ValueError(f"Unknown data file content: {data_file.content}")
 
     def remove_file(self, data_file: DataFile) -> None:
-        self.removed_file_size += data_file.file_size_in_bytes
+        self.removed_file_size += _content_size_in_bytes(data_file)
 
         if data_file.content == DataFileContent.DATA:
             self.removed_data_files += 1
             self.deleted_records += data_file.record_count
         elif data_file.content == DataFileContent.POSITION_DELETES:
             self.removed_delete_files += 1
-            self.removed_pos_delete_files += 1
+            if data_file.file_format == FileFormat.PUFFIN:
+                self.removed_dvs += 1
+            else:
+                self.removed_pos_delete_files += 1
             self.removed_pos_deletes += data_file.record_count
         elif data_file.content == DataFileContent.EQUALITY_DELETES:
             self.removed_delete_files += 1
@@ -181,6 +202,8 @@ class UpdateMetrics:
         set_when_positive(properties, self.removed_pos_delete_files, REMOVED_POSITION_DELETE_FILES)
         set_when_positive(properties, self.added_delete_files, ADDED_DELETE_FILES)
         set_when_positive(properties, self.removed_delete_files, REMOVED_DELETE_FILES)
+        set_when_positive(properties, self.added_dvs, ADDED_DVS)
+        set_when_positive(properties, self.removed_dvs, REMOVED_DVS)
         set_when_positive(properties, self.added_records, ADDED_RECORDS)
         set_when_positive(properties, self.deleted_records, DELETED_RECORDS)
         set_when_positive(properties, self.added_pos_deletes, ADDED_POSITION_DELETES)
@@ -207,17 +230,21 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         super().__init__(operation=operation, **data)
         self._additional_properties = data
 
-    def __getitem__(self, __key: str) -> Any | None:  # type: ignore
+    def __getitem__(self, key: str, /) -> Any | None:  # ty: ignore[incompatible-method-override]
         """Return a key as it is a map."""
-        if __key.lower() == "operation":
+        if key.lower() == "operation":
             return self.operation
-        else:
-            return self._additional_properties.get(__key)
+        return self._additional_properties.get(key)
+
+    # Mapping.get only falls back to the default on a KeyError, which __getitem__ does not raise
+    def get(self, key: str, default: Any = None) -> Any:  # ty: ignore[incompatible-method-override]
+        """Return the value of the key, or the default if the key is not in the summary."""
+        return self[key] if key in self else default  # noqa: SIM401
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Set a key as it is a map."""
         if key.lower() == "operation":
-            self.operation = value
+            object.__setattr__(self, "operation", Operation(value))
         else:
             self._additional_properties[key] = value
 
@@ -225,6 +252,18 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
         """Return the number of keys in the summary."""
         # Operation is required
         return 1 + len(self._additional_properties)
+
+    # Iterates over the keys like a map, instead of over the Pydantic fields
+    def __iter__(self) -> Iterator[str]:  # ty: ignore[incompatible-method-override]
+        """Iterate over the keys of the summary, like a map."""
+        yield "operation"
+        yield from self._additional_properties
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether the key is in the summary."""
+        if isinstance(key, str) and key.lower() == "operation":
+            return True
+        return key in self._additional_properties
 
     @model_serializer
     def ser_model(self) -> dict[str, str]:
@@ -239,10 +278,10 @@ class Summary(IcebergBaseModel, Mapping[str, str]):
 
     def __repr__(self) -> str:
         """Return the string representation of the Summary class."""
-        repr_properties = f", **{repr(self._additional_properties)}" if self._additional_properties else ""
-        return f"Summary({repr(self.operation)}{repr_properties})"
+        repr_properties = f", **{self._additional_properties!r}" if self._additional_properties else ""
+        return f"Summary({self.operation!r}{repr_properties})"
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Compare if the summary is equal to another summary."""
         return (
             self.operation == other.operation and self.additional_properties == other.additional_properties
@@ -274,8 +313,7 @@ class Snapshot(IcebergBaseModel):
         operation = f"{self.summary.operation}: " if self.summary else ""
         parent_id = f", parent_id={self.parent_snapshot_id}" if self.parent_snapshot_id else ""
         schema_id = f", schema_id={self.schema_id}" if self.schema_id is not None else ""
-        result_str = f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
-        return result_str
+        return f"{operation}id={self.snapshot_id}{parent_id}{schema_id}"
 
     def __repr__(self) -> str:
         """Return the string representation of the Snapshot class."""
@@ -285,7 +323,7 @@ class Snapshot(IcebergBaseModel):
             f"sequence_number={self.sequence_number}",
             f"timestamp_ms={self.timestamp_ms}",
             f"manifest_list='{self.manifest_list}'",
-            f"summary={repr(self.summary)}" if self.summary else None,
+            f"summary={self.summary!r}" if self.summary else None,
             f"schema_id={self.schema_id}" if self.schema_id is not None else None,
             f"first_row_id={self.first_row_id}" if self.first_row_id is not None else None,
             f"added_rows={self.added_rows}" if self.added_rows is not None else None,
@@ -375,7 +413,9 @@ def update_snapshot_summaries(summary: Summary, previous_summary: Mapping[str, s
     if summary.operation not in {Operation.APPEND, Operation.OVERWRITE, Operation.DELETE}:
         raise ValueError(f"Operation not implemented: {summary.operation}")
 
-    if not previous_summary:
+    # No previous snapshot (None) starts the totals at zero. A previous snapshot without a summary
+    # (an empty mapping) carries no totals to build on, so none are written, like Java's SnapshotProducer.
+    if previous_summary is None:
         previous_summary = {
             TOTAL_DATA_FILES: "0",
             TOTAL_DELETE_FILES: "0",
@@ -385,16 +425,19 @@ def update_snapshot_summaries(summary: Summary, previous_summary: Mapping[str, s
             TOTAL_EQUALITY_DELETES: "0",
         }
 
+    def _parse_count(name: str, value: str) -> int:
+        try:
+            return int(value)
+        except ValueError as e:
+            raise ValueError(f"Could not parse summary property {name} to an int: {value}") from e
+
     def _update_totals(total_property: str, added_property: str, removed_property: str) -> None:
         if previous_total_str := previous_summary.get(total_property):
-            try:
-                new_total = int(previous_total_str)
-                if new_total >= 0 and (added := summary.get(added_property)):
-                    new_total += int(added)
-                if new_total >= 0 and (removed := summary.get(removed_property)):
-                    new_total -= int(removed)
-            except ValueError as e:
-                raise ValueError(f"Could not parse summary property {total_property} to an int: {previous_total_str}") from e
+            new_total = _parse_count(total_property, previous_total_str)
+            if new_total >= 0 and (added := summary.get(added_property)):
+                new_total += _parse_count(added_property, added)
+            if new_total >= 0 and (removed := summary.get(removed_property)):
+                new_total -= _parse_count(removed_property, removed)
 
             if new_total >= 0:
                 summary[total_property] = str(new_total)
@@ -524,11 +567,9 @@ def latest_ancestor_before_timestamp(table_metadata: TableMetadata, timestamp_ms
         The latest ancestor snapshot older than the timestamp, or None if not found.
     """
     result: Snapshot | None = None
-    result_timestamp: int = 0
 
     for ancestor in ancestors_of(table_metadata.current_snapshot(), table_metadata):
-        if timestamp_ms > ancestor.timestamp_ms > result_timestamp:
+        if ancestor.timestamp_ms < timestamp_ms and (result is None or ancestor.timestamp_ms > result.timestamp_ms):
             result = ancestor
-            result_timestamp = ancestor.timestamp_ms
 
     return result

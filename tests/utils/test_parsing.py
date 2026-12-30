@@ -34,6 +34,8 @@ def test_match_returns_the_bracketed_number() -> None:
         pytest.param("fixed", "fixed", id="missing-brackets"),
         pytest.param("truncate", "truncate[abc]", id="non-numeric"),
         pytest.param("truncate", "truncate[-1]", id="negative"),
+        pytest.param("fixed", "fixed[16]foo", id="trailing-text"),
+        pytest.param("bucket", "foobucket[16]", id="leading-text"),
     ],
 )
 def test_match_raises_with_expected_message(prefix: str, value: str) -> None:
