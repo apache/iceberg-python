@@ -8915,6 +8915,48 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    "region_path",
+    [pytest.param("", id="void-omitted"), pytest.param("region=null/", id="void-explicit")],
+)
+def test_add_files_infers_v1_date_and_string_partitions_with_void_field(
+    catalog: InMemoryCatalog, tmp_path: Path, region_path: str
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.v1_partition_inference",
+        pa.schema([("id", pa.int64()), ("day", pa.date32()), ("region", pa.string()), ("kind", pa.string())]),
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with table.update_spec() as update:
+        for name in ("day", "region", "kind"):
+            update.add_field(name, IdentityTransform())
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update:
+        update.delete_column("region")
+
+    first_day = date(2024, 1, 1)
+    second_day = date(2024, 1, 2)
+    partitions = [(first_day, "a"), (first_day, "b"), (second_day, "a")]
+    file_paths = []
+    for row_id, (day, kind) in enumerate(partitions, start=1):
+        file_path = tmp_path / f"day={day}/{region_path}kind={kind}" / "data.parquet"
+        file_path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [row_id]}), file_path)
+        file_paths.append(file_path.as_posix())
+
+    table.add_files(file_paths)
+
+    inferred = table.inspect.files()["partition"].to_pylist()
+    assert sorted(inferred, key=lambda partition: (partition["day"], partition["kind"])) == [
+        {"day": day, "region": None, "kind": kind} for day, kind in partitions
+    ]
+    scan = table.scan(row_filter=And(EqualTo("day", first_day.isoformat()), EqualTo("kind", "a")))
+    assert [task.file.file_path for task in scan.plan_files()] == [file_paths[0]]
+    assert scan.to_arrow().to_pylist() == [{"id": 1, "day": first_day, "kind": "a"}]
+
+
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
     """Test column projection on partitioned table after schema evolution (https://github.com/apache/iceberg-python/issues/2672)."""
     initial_schema = Schema(
