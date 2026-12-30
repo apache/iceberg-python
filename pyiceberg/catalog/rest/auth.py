@@ -115,7 +115,7 @@ class LegacyOAuth2AuthManager(AuthManager):
         response = self._session.post(
             url=self._auth_url,
             data=data,
-            headers={**self._session.headers, "Content-type": "application/x-www-form-urlencoded"},
+            headers={"Content-type": "application/x-www-form-urlencoded", "Authorization": None},
             auth=AuthManagerAdapter(NoopAuthManager()),
         )
         try:
