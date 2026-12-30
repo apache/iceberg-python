@@ -114,6 +114,15 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 - The Apache License header is required on every new source file (enforced by `./dev/check-license`).
 - Run `make lint` and `make test` before pushing; CI runs both plus the lockfile check.
 
+### Backporting
+
+See [`mkdocs/docs/how-to-release.md`](mkdocs/docs/how-to-release.md#patch-release) for the full release process.
+
+- Land every change on `main` first. Backports are cherry-picks of commits already on `main`, never changes made only on a release branch.
+- Backport only critical bug fixes and security patches, and only ones that stay backward compatible. New features and enhancements wait for the next major/minor release from `main`.
+- Patch releases (e.g. `0.8.1`) are cut from a `pyiceberg-X.Y.x` branch created from the latest `pyiceberg-X.Y.0` release tag.
+- Backport only for a planned patch release: the highest open `PyIceberg X.Y.Z` milestone with `Z > 0` whose `pyiceberg-X.Y.Z` tag does not exist yet. Older patch milestones don't count. Mark a backport for that release by setting its milestone on the issue, the fix PR, or the backport PR.
+
 ## GitHub Write Approval
 
 - **Never** modify GitHub state without explicit user approval for that specific action in the current session; treat GitHub as read-only by default.
