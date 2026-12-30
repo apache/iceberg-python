@@ -422,16 +422,19 @@ def update_snapshot_summaries(summary: Summary, previous_summary: Mapping[str, s
             TOTAL_EQUALITY_DELETES: "0",
         }
 
+    def _parse_count(name: str, value: str) -> int:
+        try:
+            return int(value)
+        except ValueError as e:
+            raise ValueError(f"Could not parse summary property {name} to an int: {value}") from e
+
     def _update_totals(total_property: str, added_property: str, removed_property: str) -> None:
         if previous_total_str := previous_summary.get(total_property):
-            try:
-                new_total = int(previous_total_str)
-                if new_total >= 0 and (added := summary.get(added_property)):
-                    new_total += int(added)
-                if new_total >= 0 and (removed := summary.get(removed_property)):
-                    new_total -= int(removed)
-            except ValueError as e:
-                raise ValueError(f"Could not parse summary property {total_property} to an int: {previous_total_str}") from e
+            new_total = _parse_count(total_property, previous_total_str)
+            if new_total >= 0 and (added := summary.get(added_property)):
+                new_total += _parse_count(added_property, added)
+            if new_total >= 0 and (removed := summary.get(removed_property)):
+                new_total -= _parse_count(removed_property, removed)
 
             if new_total >= 0:
                 summary[total_property] = str(new_total)

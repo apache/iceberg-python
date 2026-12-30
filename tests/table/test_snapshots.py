@@ -573,6 +573,13 @@ def test_invalid_operation() -> None:
     assert "Operation not implemented: Operation.REPLACE" in str(e.value)
 
 
+def test_invalid_summary_count() -> None:
+    for name in ("added-records", "deleted-records"):
+        summary = Summary(Operation.OVERWRITE, **{name: "oops"})
+        with pytest.raises(ValueError, match=f"Could not parse summary property {name} to an int: oops"):
+            update_snapshot_summaries(summary, {"total-records": "10"})
+
+
 def test_invalid_type() -> None:
     with pytest.raises(ValueError) as e:
         update_snapshot_summaries(
