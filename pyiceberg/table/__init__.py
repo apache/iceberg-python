@@ -2818,8 +2818,10 @@ class DataScan(TableScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's DataScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
@@ -3026,8 +3028,10 @@ class IncrementalAppendScan(BaseScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:

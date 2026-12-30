@@ -37,6 +37,7 @@ from pydantic import ValidationError
 from requests import Request
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError, HTTPError
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from requests_mock import Mocker
 
 import pyiceberg
@@ -2990,11 +2991,32 @@ def test_request_session_with_ssl_ca_bundle(monkeypatch: pytest.MonkeyPatch) -> 
         },
     }
     with pytest.raises(OSError) as e:
-        monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
-        monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "path_to_environment_ca_bundle")
         # Missing namespace
         RestCatalog("rest", **catalog_properties)  # type: ignore
     assert "Could not find a suitable TLS CA certificate bundle, invalid path: path_to_ca_bundle" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "ssl_config, verify",
+    [
+        pytest.param({"cabundle": "/catalog.pem"}, "/catalog.pem", id="path"),
+        pytest.param({"cabundle": True}, DEFAULT_CA_BUNDLE_PATH, id="true"),
+        pytest.param({"cabundle": False}, False, id="false"),
+        # The environment applies when the CA bundle is empty or not set
+        pytest.param({"cabundle": ""}, "/environment.pem", id="empty"),
+        pytest.param({}, "/environment.pem", id="not-set"),
+    ],
+)
+def test_ssl_ca_bundle_takes_precedence_over_environment(
+    rest_mock: Mocker, monkeypatch: pytest.MonkeyPatch, ssl_config: dict[str, str | bool], verify: str | bool
+) -> None:
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment.pem")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/environment.pem")
+
+    RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN, ssl=ssl_config)  # type: ignore[arg-type]
+
+    assert rest_mock.last_request.verify == verify
 
 
 def test_request_session_with_ssl_client_cert() -> None:
