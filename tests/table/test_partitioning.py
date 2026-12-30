@@ -122,6 +122,12 @@ def test_unpartitioned() -> None:
     assert str(UNPARTITIONED_PARTITION_SPEC) == "[]"
 
 
+def test_unpartitioned_with_void_fields() -> None:
+    void_field = PartitionField(1, 1000, VoidTransform(), "a")
+    assert PartitionSpec(void_field).is_unpartitioned()
+    assert not PartitionSpec(void_field, PartitionField(2, 1001, IdentityTransform(), "b")).is_unpartitioned()
+
+
 def test_serialize_unpartitioned_spec() -> None:
     assert UNPARTITIONED_PARTITION_SPEC.model_dump_json() == """{"spec-id":0,"fields":[]}"""
 
