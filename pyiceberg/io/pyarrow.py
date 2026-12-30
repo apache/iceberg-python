@@ -1141,11 +1141,10 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
     for field_id, field in index_by_id(file_schema).items():
         if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
             continue
-        name = file_schema.find_column_name(field_id)
-        if name is None:
+        if field_id not in file_schema._lazy_id_to_field:
             continue
         arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in name.split("."):
+        for part in _field_path(file_schema, field_id):
             if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
                 break
             arrow_type = arrow_type.field(part).type

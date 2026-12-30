@@ -6690,6 +6690,37 @@ def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) 
         assert actual == expected, row_filter
 
 
+def test_downcast_ns_types_and_filter_with_dotted_field_names() -> None:
+    """Dotted column and struct child names must be resolved via parent links, not split on '.'."""
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.io.pyarrow import _downcast_ns_types, pyarrow_to_schema
+
+    physical_schema = pa.schema(
+        [
+            pa.field("event.ts", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "outer",
+                pa.struct([pa.field("a.b", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]),
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        ]
+    )
+    file_schema = pyarrow_to_schema(physical_schema, downcast_ns_timestamp_to_us=True, format_version=2)
+    table = pa.table(
+        {
+            "event.ts": pa.array([500, -1], type=pa.timestamp("ns")),
+            "outer": pa.array([{"a.b": 500}, {"a.b": -1}], type=physical_schema.field("outer").type),
+        },
+        schema=physical_schema,
+    )
+
+    downcast = _downcast_ns_types(file_schema, physical_schema)
+    assert downcast == {1: pa.timestamp("us"), 3: pa.timestamp("us")}
+
+    expr = expression_to_pyarrow(bind(file_schema, EqualTo("event.ts", 0), case_sensitive=True), file_schema, downcast)
+    assert table.filter(expr)["event.ts"].cast(pa.int64()).to_pylist() == [500]
+
+
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:
     """Regression test for https://github.com/apache/iceberg-python/issues/3272.
 
