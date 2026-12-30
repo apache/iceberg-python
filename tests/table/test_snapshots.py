@@ -20,7 +20,7 @@ import re
 import uuid
 import weakref
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -629,6 +629,45 @@ def test_ancestors_of_recursive_error(table_v2_with_extensive_snapshots: Table) 
         )
         == 2000
     )
+
+
+def test_ancestors_of_scans_snapshots_once(table_v2_with_extensive_snapshots: Table) -> None:
+    class CountingList(list[Snapshot]):
+        scans = 0
+
+        def __iter__(self) -> Iterator[Snapshot]:
+            self.scans += 1
+            return super().__iter__()
+
+    snapshots = CountingList(table_v2_with_extensive_snapshots.snapshots())
+    metadata = table_v2_with_extensive_snapshots.metadata.model_copy(update={"snapshots": snapshots})
+
+    ancestors = iter(ancestors_of(snapshots[-1], metadata))
+    # The snapshots are not read before the first parent is needed.
+    assert next(ancestors) == snapshots[-1]
+    assert snapshots.scans == 0
+
+    assert list(ancestors) == table_v2_with_extensive_snapshots.snapshots()[-2::-1]
+    assert snapshots.scans == 1
+
+
+def test_ancestors_of_follows_parent_ids(table_v2: Table) -> None:
+    # 0 <- 1 <- 2, with 3 branching off 0
+    root, child, grandchild, sibling = [
+        Snapshot(snapshot_id=snapshot_id, parent_snapshot_id=parent_snapshot_id, manifest_list="s3://a/b/1.avro")
+        for snapshot_id, parent_snapshot_id in [(0, None), (1, 0), (2, 1), (3, 0)]
+    ]
+    # Parents do not have to be listed before their children.
+    metadata = table_v2.metadata.model_copy(update={"snapshots": [grandchild, sibling, child, root]})
+
+    assert list(ancestors_of(grandchild, metadata)) == [grandchild, child, root]
+    assert list(ancestors_of(sibling, metadata)) == [sibling, root]
+    assert list(ancestors_of(None, metadata)) == []
+
+    # The walk stops at an expired parent.
+    metadata = metadata.model_copy(update={"snapshots": [grandchild, sibling, child]})
+    assert list(ancestors_of(grandchild, metadata)) == [grandchild, child]
+    assert list(ancestors_of(sibling, metadata)) == [sibling]
 
 
 def test_ancestors_between(table_v2_with_extensive_snapshots: Table) -> None:

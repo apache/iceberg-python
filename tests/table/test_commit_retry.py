@@ -1200,14 +1200,11 @@ def test_commit_window_keeps_missing_starting_snapshot_id(catalog: Catalog) -> N
 
 def _hiding_snapshots(rebuild: Any, hidden_ids: Callable[[Any], set[int]]) -> Any:
     def patched_rebuild(self_tx: Any) -> None:
-        metadata_cls = type(self_tx._table.metadata)
-        original_snapshot_by_id = metadata_cls.snapshot_by_id
+        metadata = self_tx._table.metadata
         hidden = hidden_ids(self_tx)
+        snapshots = [snapshot for snapshot in metadata.snapshots if snapshot.snapshot_id not in hidden]
 
-        def snapshot_by_id(self_md: Any, snapshot_id: int) -> Any:
-            return None if snapshot_id in hidden else original_snapshot_by_id(self_md, snapshot_id)
-
-        with patch.object(metadata_cls, "snapshot_by_id", snapshot_by_id):
+        with patch.object(self_tx._table, "metadata", metadata.model_copy(update={"snapshots": snapshots})):
             rebuild(self_tx)
 
     return patched_rebuild
