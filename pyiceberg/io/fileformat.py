@@ -70,7 +70,7 @@ class DataFileStatistics:
             # The file is empty, or the column holds only NULL
             return None
 
-        source_field = schema.find_field(partition_field.source_id)
+        source_field = schema.find_field(source_id)
         iceberg_transform = partition_field.transform
 
         if not iceberg_transform.preserves_order:
@@ -81,7 +81,7 @@ class DataFileStatistics:
 
         transform_func = iceberg_transform.transform(source_field.field_type)
         # A file holding a value and NULL spans two partitions
-        has_nulls = self.null_value_counts.get(partition_field.source_id, 0) > 0
+        has_nulls = self.null_value_counts.get(source_id, 0) > 0
 
         if not has_bounds:
             # Parquet bounds leave out NaN, so a column holding only NaN has none. Bounds are also missing when the

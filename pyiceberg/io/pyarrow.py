@@ -3883,13 +3883,13 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         nan_value_counts=_partition_source_nan_value_counts(input_file, table_metadata, file_schema, stats_columns),
     )
     partition_spec = table_metadata.spec()
-    partition = statistics.partition(partition_spec, schema, file_schema.field_ids)
+    file_field_ids = set(parquet_column_mapping.values())
+    partition = statistics.partition(partition_spec, schema, file_field_ids)
     # Local paths on Windows separate directories with a backslash
     is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
     hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
     if (path_partition := partition_spec._partition_from_path(hive_path, schema)) is not None:
         # Identity values are constants in Java, so the path only supplies columns missing from the file
-        file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
             *[
                 path_partition[pos] if field.source_id not in file_field_ids else partition[pos]
