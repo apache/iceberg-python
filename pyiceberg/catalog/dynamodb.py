@@ -172,13 +172,14 @@ class DynamoDbCatalog(MetastoreCatalog):
             return
 
         try:
-            self.dynamodb.create_table(
-                TableName=self.dynamodb_table_name,
-                AttributeDefinitions=CREATE_CATALOG_ATTRIBUTE_DEFINITIONS,
-                KeySchema=CREATE_CATALOG_KEY_SCHEMA,
-                GlobalSecondaryIndexes=CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES,
-                BillingMode=DYNAMODB_PAY_PER_REQUEST,
-            )
+            with _wrap_throttling_errors():
+                self.dynamodb.create_table(
+                    TableName=self.dynamodb_table_name,
+                    AttributeDefinitions=CREATE_CATALOG_ATTRIBUTE_DEFINITIONS,
+                    KeySchema=CREATE_CATALOG_KEY_SCHEMA,
+                    GlobalSecondaryIndexes=CREATE_CATALOG_GLOBAL_SECONDARY_INDEXES,
+                    BillingMode=DYNAMODB_PAY_PER_REQUEST,
+                )
         except (
             self.dynamodb.exceptions.ResourceInUseException,
             self.dynamodb.exceptions.LimitExceededException,
@@ -188,7 +189,8 @@ class DynamoDbCatalog(MetastoreCatalog):
 
     def _dynamodb_table_exists(self) -> bool:
         try:
-            response = self.dynamodb.describe_table(TableName=self.dynamodb_table_name)
+            with _wrap_throttling_errors():
+                response = self.dynamodb.describe_table(TableName=self.dynamodb_table_name)
         except self.dynamodb.exceptions.ResourceNotFoundException:
             return False
         except self.dynamodb.exceptions.InternalServerError as e:
@@ -344,7 +346,6 @@ class DynamoDbCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exist: {database_name}.{table_name}") from e
 
     @override
-    @_wrap_throttling_errors()
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
         """Rename a fully classified table name.
 
@@ -397,28 +398,29 @@ class DynamoDbCatalog(MetastoreCatalog):
 
         # Like Java, move the item in one transaction, and only if it is unchanged since it was read
         try:
-            self.dynamodb.transact_write_items(
-                TransactItems=[
-                    {
-                        "Delete": {
-                            "TableName": self.dynamodb_table_name,
-                            "Key": {
-                                DYNAMODB_COL_IDENTIFIER: {"S": f"{from_database_name}.{from_table_name}"},
-                                DYNAMODB_COL_NAMESPACE: {"S": from_database_name},
-                            },
-                            "ConditionExpression": f"{DYNAMODB_COL_VERSION} = :v",
-                            "ExpressionAttributeValues": {":v": {"S": from_version}},
-                        }
-                    },
-                    {
-                        "Put": {
-                            "TableName": self.dynamodb_table_name,
-                            "Item": to_table_item,
-                            "ConditionExpression": f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
-                        }
-                    },
-                ]
-            )
+            with _wrap_throttling_errors():
+                self.dynamodb.transact_write_items(
+                    TransactItems=[
+                        {
+                            "Delete": {
+                                "TableName": self.dynamodb_table_name,
+                                "Key": {
+                                    DYNAMODB_COL_IDENTIFIER: {"S": f"{from_database_name}.{from_table_name}"},
+                                    DYNAMODB_COL_NAMESPACE: {"S": from_database_name},
+                                },
+                                "ConditionExpression": f"{DYNAMODB_COL_VERSION} = :v",
+                                "ExpressionAttributeValues": {":v": {"S": from_version}},
+                            }
+                        },
+                        {
+                            "Put": {
+                                "TableName": self.dynamodb_table_name,
+                                "Item": to_table_item,
+                                "ConditionExpression": f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+                            }
+                        },
+                    ]
+                )
         except self.dynamodb.exceptions.TransactionCanceledException as e:
             # The reasons are optional, and in the order of the transaction's items
             reasons = e.response.get("CancellationReasons")
