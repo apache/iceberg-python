@@ -50,8 +50,11 @@ from pyiceberg.types import (
     DateType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
 )
 
 
@@ -171,6 +174,22 @@ def test_bucket_projection(schema: Schema, bucket_spec: PartitionSpec) -> None:
     for index, predicate in enumerate(predicates):
         expr = project(predicate)
         assert expected[index] == expr
+
+
+@pytest.mark.parametrize(
+    ("field_type", "timestamp"),
+    [
+        pytest.param(TimestampNanoType(), "2017-11-16T22:31:08.000001001", id="timestamp_ns"),
+        pytest.param(TimestamptzNanoType(), "2017-11-16T22:31:08.000001001+00:00", id="timestamptz_ns"),
+    ],
+)
+def test_nanosecond_timestamp_bucket_projection(field_type: PrimitiveType, timestamp: str) -> None:
+    schema = Schema(NestedField(1, "ts", field_type, required=False))
+    spec = PartitionSpec(PartitionField(1, 1000, BucketTransform(16), "ts_bucket"))
+    project = inclusive_projection(schema, spec)
+
+    # The Iceberg bucket hash uses the timestamp truncated to microseconds.
+    assert project(EqualTo("ts", timestamp)) == EqualTo("ts_bucket", 6)
 
 
 def test_hour_projection(schema: Schema, hour_spec: PartitionSpec) -> None:
