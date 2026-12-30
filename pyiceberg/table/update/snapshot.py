@@ -1718,6 +1718,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
     _updates: tuple[TableUpdate, ...]
     _requirements: tuple[TableRequirement, ...]
     _snapshot_ids_to_expire: set[int]
+    _expire_older_than_ms: int | None
+    _min_snapshots_to_keep: int | None
 
     def __init__(self, transaction: Transaction) -> None:
         from pyiceberg.table import TableProperties
@@ -1730,6 +1732,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         self._updates = ()
         self._requirements = ()
         self._snapshot_ids_to_expire = set()
+        self._expire_older_than_ms = None
+        self._min_snapshots_to_keep = None
 
     def _commit(self) -> UpdatesAndRequirements:
         """
@@ -1741,6 +1745,13 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
             Tuple of updates and requirements to be committed,
             as required by the calling parent apply functions.
         """
+        if self._expire_older_than_ms is not None:
+            retained_ids = self._get_branch_retained_snapshot_ids(self._expire_older_than_ms)
+            self._snapshot_ids_to_expire |= {
+                snapshot.snapshot_id
+                for snapshot in self._transaction.table_metadata.snapshots
+                if snapshot.timestamp_ms < self._expire_older_than_ms and snapshot.snapshot_id not in retained_ids
+            }
         # Remove any protected snapshot IDs from the set to expire, just in case
         protected_ids = self._get_protected_snapshot_ids()
         self._snapshot_ids_to_expire -= protected_ids
@@ -1807,8 +1818,9 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
 
         The snapshots that a branch's retention policy keeps are not expired: the most recent
         ancestors of each branch, up to its min-snapshots-to-keep, and its ancestors newer than its
-        max-snapshot-age-ms. A branch without these settings keeps the number of snapshots in the table
-        property history.expire.min-snapshots-to-keep, and its ancestors newer than dt.
+        max-snapshot-age-ms. A branch without these settings keeps the number of snapshots set by
+        retain_last (or the table property history.expire.min-snapshots-to-keep if retain_last is
+        not called), and its ancestors newer than dt.
 
         Args:
             dt (datetime): Only snapshots with datetime < this value will be expired.
@@ -1817,18 +1829,33 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         Returns:
             This for method chaining.
         """
-        protected_ids = self._get_protected_snapshot_ids()
         if dt.tzinfo is None:
             dt = dt.astimezone()
-        expire_from = datetime_to_millis(dt)
-        retained_ids = self._get_branch_retained_snapshot_ids(expire_from)
-        for snapshot in self._transaction.table_metadata.snapshots:
-            if (
-                snapshot.timestamp_ms < expire_from
-                and snapshot.snapshot_id not in protected_ids
-                and snapshot.snapshot_id not in retained_ids
-            ):
-                self._snapshot_ids_to_expire.add(snapshot.snapshot_id)
+        self._expire_older_than_ms = datetime_to_millis(dt)
+        return self
+
+    def retain_last(self, num_snapshots: int) -> ExpireSnapshots:
+        """
+        Retain the most recent ancestors of each branch.
+
+        Overrides the table property history.expire.min-snapshots-to-keep as the default number of
+        ancestors to keep per branch when expiring with older_than. A branch's own
+        min-snapshots-to-keep takes precedence over retain_last. Snapshots expired by ID are still
+        expired.
+
+        Unlike Java, retain_last does not expire anything without older_than, since
+        history.expire.max-snapshot-age-ms is not applied as a default.
+
+        Args:
+            num_snapshots (int): The number of ancestors to retain per branch, must be at least 1.
+
+        Returns:
+            This for method chaining.
+        """
+        if num_snapshots < 1:
+            raise ValueError(f"Number of snapshots to retain must be at least 1, cannot be: {num_snapshots}")
+
+        self._min_snapshots_to_keep = num_snapshots
         return self
 
     def _get_branch_retained_snapshot_ids(self, expire_older_than_ms: int) -> set[int]:
@@ -1843,9 +1870,12 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         from pyiceberg.table import TableProperties
 
         metadata = self._transaction.table_metadata
-        default_min_snapshots_to_keep = property_as_int(
-            metadata.properties, TableProperties.MIN_SNAPSHOTS_TO_KEEP, TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT
-        )
+        if self._min_snapshots_to_keep is not None:
+            default_min_snapshots_to_keep = self._min_snapshots_to_keep
+        else:
+            default_min_snapshots_to_keep = property_as_int(
+                metadata.properties, TableProperties.MIN_SNAPSHOTS_TO_KEEP, TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT
+            )
         now_ms = datetime_to_millis(datetime.now(UTC))
         retained_ids: set[int] = set()
         for ref in metadata.refs.values():

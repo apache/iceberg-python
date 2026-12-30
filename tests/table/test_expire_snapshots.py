@@ -213,6 +213,7 @@ def test_expire_snapshots_older_than_reads_naive_datetime_as_local_time(table_v2
             (local_snapshot_time + timedelta(minutes=1), {expire_snapshot}),
         ):
             expire = table_v2.maintenance.expire_snapshots().older_than(cutoff)
+            expire._commit()
             assert expire._snapshot_ids_to_expire == expected
     finally:
         monkeypatch.undo()
@@ -287,6 +288,7 @@ def test_expire_snapshots_older_than_keeps_branch_retention(
     table = _table_with_history(example_table_metadata_v2, refs, properties)
 
     expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC))
+    expire._commit()
 
     assert expire._snapshot_ids_to_expire == expected
 
@@ -297,6 +299,7 @@ def test_expire_snapshots_older_than_keeps_snapshots_newer_than_cutoff(example_t
     table = _table_with_history(example_table_metadata_v2, refs, {})
 
     expire = table.maintenance.expire_snapshots().older_than(datetime.now(UTC) - timedelta(days=3))
+    expire._commit()
 
     assert expire._snapshot_ids_to_expire == {1, 2}
 
@@ -469,3 +472,74 @@ def test_update_remove_snapshots_with_partition_statistics(table_v2: Table) -> N
 
     assert [snapshot.snapshot_id for snapshot in new_metadata.snapshots] == [keep_snapshot]
     assert [stat.snapshot_id for stat in new_metadata.partition_statistics] == [keep_snapshot]
+
+
+@pytest.mark.parametrize(
+    "refs, properties, num_snapshots, expected_remaining",
+    [
+        # Retains the most recent num_snapshots ancestors on each branch
+        ({"b": {"snapshot-id": 5, "type": "branch"}}, {}, 1, {4, 5}),
+        ({"b": {"snapshot-id": 5, "type": "branch"}}, {}, 2, {2, 3, 4, 5}),
+        ({"b": {"snapshot-id": 5, "type": "branch"}}, {}, 10, {1, 2, 3, 4, 5}),
+        # retain_last overrides the table property history.expire.min-snapshots-to-keep
+        ({}, {"history.expire.min-snapshots-to-keep": "3"}, 1, {4}),
+        # A branch's own min-snapshots-to-keep takes precedence over retain_last
+        ({"main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 1}}, {}, 3, {4}),
+        # Branches without their own min-snapshots-to-keep still use retain_last
+        (
+            {
+                "main": {"snapshot-id": 4, "type": "branch", "min-snapshots-to-keep": 1},
+                "b": {"snapshot-id": 5, "type": "branch"},
+            },
+            {},
+            2,
+            {2, 4, 5},
+        ),
+    ],
+)
+def test_expire_snapshots_retain_last(
+    example_table_metadata_v2: dict[str, Any],
+    refs: dict[str, dict[str, Any]],
+    properties: dict[str, str],
+    num_snapshots: int,
+    expected_remaining: set[int],
+) -> None:
+    table = _table_with_history(example_table_metadata_v2, refs, properties)
+
+    txn = table.transaction()
+    ExpireSnapshots(txn).older_than(datetime.now(UTC)).retain_last(num_snapshots).commit()
+
+    assert {snapshot.snapshot_id for snapshot in txn.table_metadata.snapshots} == expected_remaining
+
+
+def test_expire_snapshots_retain_last_before_older_than(example_table_metadata_v2: dict[str, Any]) -> None:
+    table = _table_with_history(example_table_metadata_v2, {"b": {"snapshot-id": 5, "type": "branch"}}, {})
+
+    txn = table.transaction()
+    ExpireSnapshots(txn).retain_last(2).older_than(datetime.now(UTC)).commit()
+
+    assert {snapshot.snapshot_id for snapshot in txn.table_metadata.snapshots} == {2, 3, 4, 5}
+
+
+def test_expire_snapshots_retain_last_without_older_than(example_table_metadata_v2: dict[str, Any]) -> None:
+    table = _table_with_history(example_table_metadata_v2, {"b": {"snapshot-id": 5, "type": "branch"}}, {})
+
+    txn = table.transaction()
+    ExpireSnapshots(txn).retain_last(1).commit()
+
+    assert {snapshot.snapshot_id for snapshot in txn.table_metadata.snapshots} == {1, 2, 3, 4, 5}
+
+
+def test_expire_snapshots_retain_last_does_not_retain_by_id(example_table_metadata_v2: dict[str, Any]) -> None:
+    table = _table_with_history(example_table_metadata_v2, {"b": {"snapshot-id": 5, "type": "branch"}}, {})
+
+    txn = table.transaction()
+    ExpireSnapshots(txn).older_than(datetime.now(UTC)).retain_last(10).by_id(3).commit()
+
+    assert {snapshot.snapshot_id for snapshot in txn.table_metadata.snapshots} == {1, 2, 4, 5}
+
+
+def test_expire_snapshots_retain_last_invalid(table_v2: Table) -> None:
+    for num_snapshots in (0, -1):
+        with pytest.raises(ValueError, match=f"Number of snapshots to retain must be at least 1, cannot be: {num_snapshots}"):
+            table_v2.maintenance.expire_snapshots().retain_last(num_snapshots)
