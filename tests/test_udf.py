@@ -145,6 +145,10 @@ def test_invalid_udf_definition() -> None:
         ({"function-type": "udtf", "return-type": {"type": "struct", "fields": []}}, "udtf must return a non-empty struct"),
         ({"definition-id": "string"}, "Invalid definition 'string': does not match parameter types 'int'"),
         ({"definition-id": "int,int"}, "does not match parameter types 'int'"),
+        (
+            {"definition-id": "decimal(9,2)", "parameters": [{"name": "x", "type": "decimal(9,2)"}]},
+            "does not match parameter types 'decimal\\(9, 2\\)'",
+        ),
         ({"versions": []}, "no versions"),
         ({"versions": [{"version-id": 1, "representations": [sql], "timestamp-ms": 1}] * 2}, "duplicate version-id 1"),
         ({"current-version-id": 2}, "unknown current-version-id 2"),
@@ -166,13 +170,6 @@ def test_invalid_udf_definition() -> None:
 
     # A udf may return an empty struct
     UdfDefinition.model_validate(_scalar_definition(**{"return-type": {"type": "struct", "fields": []}}))
-
-    # A definition-id differing from the canonical form only in whitespace is accepted
-    definition = UdfDefinition.model_validate(
-        _scalar_definition(**{"definition-id": "decimal(9,2)", "parameters": [{"name": "x", "type": "decimal(9,2)"}]})
-    )
-    assert definition.definition_id == "decimal(9,2)"
-    assert canonical_definition_id(definition.parameters) == "decimal(9, 2)"
 
 
 def test_unknown_udf_representation() -> None:

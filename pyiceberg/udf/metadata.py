@@ -234,9 +234,8 @@ class UdfDefinition(IcebergBaseModel):
                 raise ValueError(f"Invalid definition {self.definition_id!r}: duplicate parameter name {parameter.name}")
             names.add(parameter.name)
 
-        # Whitespace in type strings must not affect type equality
         canonical_id = canonical_definition_id(self.parameters)
-        if "".join(self.definition_id.split()) != "".join(canonical_id.split()):
+        if self.definition_id != canonical_id:
             raise ValueError(f"Invalid definition {self.definition_id!r}: does not match parameter types {canonical_id!r}")
 
         if self.function_type == "udtf" and not (isinstance(self.return_type, UdfStructType) and self.return_type.fields):
