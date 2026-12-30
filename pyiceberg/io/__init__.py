@@ -393,7 +393,7 @@ class FileIO(_TransientStateMixin, ABC):
     """A base class for FileIO implementations."""
 
     properties: Properties
-    _transient_attrs: ClassVar[tuple[str, ...]] = ("_read_cached",)
+    _transient_attrs: ClassVar[tuple[str, ...]] = ("_read_cached", "_manifest_cache_scope")
 
     def __init__(self, properties: Properties = EMPTY_DICT):
         self.properties = properties
@@ -402,6 +402,8 @@ class FileIO(_TransientStateMixin, ABC):
     def _init_transient(self) -> None:
         # Unpickled FileIOs start with an empty cache
         self._read_cached = _cached_reader(self)
+        # Scope manifest entries without retaining this FileIO or its credentials.
+        self._manifest_cache_scope = object()
 
     @property
     def read_cached(self) -> Callable[[str], bytes] | None:
