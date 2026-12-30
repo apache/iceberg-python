@@ -1320,6 +1320,12 @@ def test_uuid_to_binary() -> None:
     assert isinstance(binary_literal, BinaryLiteral)
 
 
+def test_literal_rejects_aware_time() -> None:
+    for value in ("12:00:00+00:00", "12:00:00+02:00", "12:00:00.123456-05:00"):
+        with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+            literal(datetime.time.fromisoformat(value))
+
+
 def test_literal_from_datetime() -> None:
     assert isinstance(literal(datetime.datetime.now()), TimestampLiteral)
 
