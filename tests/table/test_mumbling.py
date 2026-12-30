@@ -14,11 +14,19 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import random
 from pathlib import Path
 
 import pytest
 
-from pyiceberg.table._mumbling import _MAX_CARDINALITY, _MAX_CONTAINER_COUNT, MumblingBitmap, _decode_descriptors
+from pyiceberg.table._mumbling import (
+    _MAX_CARDINALITY,
+    _MAX_CONTAINER_COUNT,
+    MumblingBitmap,
+    MutableMumblingBitmap,
+    _decode_descriptors,
+    _encode_descriptors,
+)
 
 FIXTURES = Path(__file__).parent / "mumbling"
 
@@ -48,6 +56,19 @@ def _parse_ints(csv: str) -> list[int]:
     return [int(value) for value in csv.split(",")]
 
 
+def _mutable(positions: list[int]) -> MutableMumblingBitmap:
+    bitmap = MutableMumblingBitmap()
+    for pos in positions:
+        bitmap.set(pos)
+    return bitmap
+
+
+def _assert_round_trip(bitmap: MutableMumblingBitmap, expected: list[int]) -> None:
+    serialized = MumblingBitmap(bitmap.serialize())
+    assert serialized.cardinality == len(expected)
+    assert list(serialized) == expected
+
+
 def test_pfor_spec_examples() -> None:
     examples = [
         (bytes([0x00, 0x00, 0x00]), [0] * 256),
@@ -58,6 +79,9 @@ def test_pfor_spec_examples() -> None:
     ]
     for encoded, expected in examples:
         assert _decode_descriptors(encoded, 0, len(expected)) == (expected, len(encoded))
+        # the encoder may choose other bit widths than the examples
+        encoded = _encode_descriptors(expected)
+        assert _decode_descriptors(encoded, 0, len(expected)) == (expected, len(encoded))
 
 
 def test_pfor_java_fixtures() -> None:
@@ -66,6 +90,7 @@ def test_pfor_java_fixtures() -> None:
     for values, encoded in rows:
         expected = _parse_ints(values)
         assert _decode_descriptors(bytes.fromhex(encoded), 0, len(expected)) == (expected, len(encoded) // 2), values
+        assert _encode_descriptors(expected).hex() == encoded, values
 
 
 def test_bitmap_java_fixtures() -> None:
@@ -76,6 +101,12 @@ def test_bitmap_java_fixtures() -> None:
         expected = _parse_ints(positions)
         assert MumblingBitmap(data).cardinality == len(expected)
         _assert_positions(data, expected)
+        assert _mutable(expected).serialize().hex() == encoded
+
+        for source in [MumblingBitmap(data), _mutable(expected)]:
+            merged = MutableMumblingBitmap()
+            merged.merge(source)
+            assert merged.serialize().hex() == encoded
 
 
 def test_sparse_container() -> None:
@@ -190,3 +221,94 @@ def test_truncated() -> None:
     for data, message in truncated:
         with pytest.raises(ValueError, match=f"Truncated Mumbling bitmap: {message}"):
             MumblingBitmap(data)
+
+
+def test_pfor_encode_round_trip() -> None:
+    rng = random.Random(42)
+    for count in [1, 7, 8, 255, 256, 257, 1000]:
+        for high in [0, 1, 31, 32, 255]:
+            values = [rng.randint(0, high) for _ in range(count)]
+            encoded = _encode_descriptors(values)
+            assert _decode_descriptors(encoded, 0, count) == (values, len(encoded)), (count, high)
+
+
+def test_mutable_bitmap_empty() -> None:
+    assert MutableMumblingBitmap().serialize() == _header(0, 0)
+
+
+def test_mutable_bitmap_set() -> None:
+    bitmap = MutableMumblingBitmap()
+    assert bitmap.set(5)
+    assert not bitmap.set(5)
+    assert bitmap.set(_MAX_CARDINALITY - 1)
+    _assert_round_trip(bitmap, [5, _MAX_CARDINALITY - 1])
+
+    for pos in [-1, _MAX_CARDINALITY]:
+        with pytest.raises(ValueError, match=f"Cannot set invalid bit position: {pos}"):
+            bitmap.set(pos)
+
+
+def test_mutable_bitmap_round_trip() -> None:
+    rng = random.Random(42)
+    cases = [
+        list(range(1000)),
+        # 31 positions stay sparse and 32 become dense
+        [*range(31), *range(256, 288)],
+        sorted(rng.sample(range(_MAX_CARDINALITY), 10_000)),
+        sorted({base + offset for base in range(0, _MAX_CARDINALITY, 65_536) for offset in rng.sample(range(512), 100)}),
+    ]
+    for positions in cases:
+        # set out of order
+        shuffled = positions.copy()
+        rng.shuffle(shuffled)
+        _assert_round_trip(_mutable(shuffled), positions)
+
+
+def test_mutable_bitmap_all_positions() -> None:
+    data = _bitmap(
+        _MAX_CARDINALITY, _MAX_CONTAINER_COUNT, bytes([0x00, 0x00, 0x20]) * 32, bytes([0xFF]) * (_MAX_CARDINALITY // 8)
+    )
+    bitmap = MutableMumblingBitmap()
+    bitmap.merge(MumblingBitmap(data))
+    assert bitmap.serialize() == data
+
+
+def test_mutable_bitmap_merge() -> None:
+    bitmap = _mutable([1, 300])
+    # sparse into sparse, sparse containers that become dense and positions beyond the last container
+    bitmap.merge(MumblingBitmap(_mutable([0, 1, *range(260, 291), 1000]).serialize()))
+    expected = [0, 1, *range(260, 291), 300, 1000]
+    _assert_round_trip(bitmap, expected)
+
+    # dense into sparse, a shorter bitmap and an empty bitmap
+    bitmap.merge(MumblingBitmap(_mutable(list(range(2, 40))).serialize()))
+    bitmap.merge(MumblingBitmap(_header(0, 0)))
+    expected = sorted({*expected, *range(2, 40)})
+    _assert_round_trip(bitmap, expected)
+
+    # mutable bitmaps, including itself and an empty bitmap
+    bitmap.merge(_mutable([3, 500, 5000]))
+    bitmap.merge(bitmap)
+    bitmap.merge(MutableMumblingBitmap())
+    _assert_round_trip(bitmap, sorted({*expected, 500, 5000}))
+
+
+def test_mutable_bitmap_merge_ignores_trailing_empty_containers() -> None:
+    bitmap = MutableMumblingBitmap()
+    # descriptors [1, 0, 0]
+    bitmap.merge(MumblingBitmap(_bitmap(1, 3, bytes([0x01, 0x00, 0x00, 0x80]), bytes([0x05]))))
+    assert bitmap.serialize() == _bitmap(1, 1, bytes([0x00, 0x00, 0x01]), bytes([0x05]))
+
+
+def test_mutable_bitmap_merge_dense_container_with_few_positions() -> None:
+    # a dense container with only position 31 set
+    data = _bitmap(1, 1, bytes([0x00, 0x00, 0x20]), bytes([0x00, 0x00, 0x00, 0x01]), bytes(28))
+
+    bitmap = _mutable([0])
+    with pytest.raises(ValueError, match="Cannot merge dense container 0 with fewer than 32 positions"):
+        bitmap.merge(MumblingBitmap(data))
+    _assert_round_trip(bitmap, [0])
+
+    bitmap = _mutable(list(range(31)))
+    bitmap.merge(MumblingBitmap(data))
+    _assert_round_trip(bitmap, list(range(32)))
