@@ -17,7 +17,7 @@
 from http import HTTPStatus
 from json import JSONDecodeError
 
-from pydantic import Field, ValidationError, ValidationInfo, field_validator
+from pydantic import Field, ValidationError
 from requests import HTTPError
 
 from pyiceberg.exceptions import (
@@ -41,15 +41,6 @@ class TokenResponse(IcebergBaseModel):
     issued_token_type: str | None = Field(default=None)
     refresh_token: str | None = Field(default=None)
     scope: str | None = Field(default=None)
-
-    @field_validator("token_type")
-    @classmethod
-    def validate_token_type(cls, value: str, info: ValidationInfo) -> str:
-        # Mirror Java's OAuthTokenResponse.validate() and RFC 6749 section 7.1 (case-insensitive token_type).
-        # Opt-in via validation context so LegacyOAuth2AuthManager keeps accepting non-bearer token_type values.
-        if info.context and info.context.get("validate_token_type") and value.lower() not in {"bearer", "n_a"}:
-            raise ValueError(f'Unsupported token type: {value} (must be "bearer" or "N_A")')
-        return value
 
 
 class ErrorResponseMessage(IcebergBaseModel):

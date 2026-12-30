@@ -222,7 +222,10 @@ class OAuth2TokenProvider(_TransientStateMixin):
         except HTTPError as exc:
             _handle_non_200_response(exc, {400: OAuthError, 401: OAuthError}, is_oauth=True)
 
-        token_response = TokenResponse.model_validate_json(response.text, context={"validate_token_type": True})
+        token_response = TokenResponse.model_validate_json(response.text)
+        # Matches Java's OAuthTokenResponse.validate(); token_type is case-insensitive per RFC 6749 section 7.1.
+        if token_response.token_type.lower() not in {"bearer", "n_a"}:
+            raise ValueError(f'Unsupported token type: {token_response.token_type} (must be "bearer" or "N_A")')
         expires_in = token_response.expires_in if token_response.expires_in is not None else self.expires_in
         if expires_in is None:
             raise ValueError(

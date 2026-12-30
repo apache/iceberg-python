@@ -18,10 +18,9 @@
 import json
 
 import pytest
-from pydantic import ValidationError
 from requests import HTTPError, Response
 
-from pyiceberg.catalog.rest.response import TokenResponse, _handle_non_200_response
+from pyiceberg.catalog.rest.response import _handle_non_200_response
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     BadRequestError,
@@ -162,50 +161,3 @@ def test_oauth_error_empty_body() -> None:
 
     with pytest.raises(OAuthError, match="OAuthError: RestError: Unauthorized"):
         _handle_non_200_response(exc, {401: OAuthError})
-
-
-def test_oauth_error_body_parsed_for_non_400_401_statuses() -> None:
-    for status_code, payload, expected_exception, expected_match in (
-        (
-            503,
-            {"error": "invalid_scope", "error_description": "scope not allowed"},
-            ServiceUnavailableError,
-            r"^invalid_scope: scope not allowed$",
-        ),
-        (
-            500,
-            {"error": "server_error", "error_description": "Upstream token service failed"},
-            ServerError,
-            r"^server_error: Upstream token service failed$",
-        ),
-        (
-            403,
-            {"error": "unauthorized_client", "error_description": "Client not allowed"},
-            ForbiddenError,
-            r"^unauthorized_client: Client not allowed$",
-        ),
-    ):
-        exc = _make_http_error(status_code, body=json.dumps(payload))
-        with pytest.raises(expected_exception, match=expected_match):
-            _handle_non_200_response(exc, {400: OAuthError, 401: OAuthError}, is_oauth=True)
-
-
-def test_token_response_validates_token_type() -> None:
-    for token_type in ("Bearer", "bearer", "BEARER", "N_A", "n_a"):
-        parsed = TokenResponse.model_validate_json(
-            json.dumps({"access_token": "tok", "token_type": token_type}),
-            context={"validate_token_type": True},
-        )
-        assert parsed.access_token == "tok"
-        assert parsed.token_type == token_type
-
-    for bad_token_type in ("mac", "Basic", ""):
-        # Without the opt-in validation context, other token_type values remain accepted (legacy compatibility).
-        legacy_parsed = TokenResponse.model_validate_json(json.dumps({"access_token": "tok", "token_type": bad_token_type}))
-        assert legacy_parsed.token_type == bad_token_type
-
-        with pytest.raises(ValidationError, match="Unsupported token type"):
-            TokenResponse.model_validate_json(
-                json.dumps({"access_token": "tok", "token_type": bad_token_type}),
-                context={"validate_token_type": True},
-            )

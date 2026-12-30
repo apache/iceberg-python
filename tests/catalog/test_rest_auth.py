@@ -480,7 +480,7 @@ def test_rest_catalog_oauth2_does_not_retry_non_retryable_post_statuses() -> Non
 def test_oauth2_token_provider_validates_token_response(requests_mock: Mocker) -> None:
     token_url = f"{TEST_URI}v1/oauth/tokens"
 
-    for token_type in ("Bearer", "bearer", "N_A"):
+    for token_type in ("Bearer", "bearer", "BEARER", "N_A", "n_a"):
         requests_mock.post(token_url, json={"access_token": "tok", "token_type": token_type, "expires_in": 3600})
         provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
         assert provider.get_token() == "tok"
@@ -507,10 +507,15 @@ def test_oauth2_token_provider_validates_token_response(requests_mock: Mocker) -
     assert provider.get_token() == "first"
     assert provider.get_token() == "second"
 
+    for bad_token_type in ("mac", "Basic", ""):
+        requests_mock.post(token_url, json={"access_token": "tok", "token_type": bad_token_type, "expires_in": 3600})
+        provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
+        with pytest.raises(ValueError, match="Unsupported token type"):
+            provider.get_token()
+
     for bad_body in (
         {"token_type": "Bearer", "expires_in": 3600},
         {"access_token": "tok", "expires_in": 3600},
-        {"access_token": "tok", "token_type": "mac", "expires_in": 3600},
     ):
         requests_mock.post(token_url, json=bad_body)
         provider = OAuth2TokenProvider(client_id="client", client_secret="secret", token_url=token_url)
