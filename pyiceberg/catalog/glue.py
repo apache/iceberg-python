@@ -239,18 +239,15 @@ def _to_columns(metadata: TableMetadata, glue_table: Optional["TableTypeDef"] = 
         if field.name in results:
             return
 
-        results[field.name] = cast(
-            "ColumnTypeDef",
-            {
-                "Name": field.name,
-                "Type": visit(field.field_type, _IcebergSchemaToGlueType()),
-                "Parameters": {
-                    ICEBERG_FIELD_ID: str(field.field_id),
-                    ICEBERG_FIELD_OPTIONAL: str(field.optional).lower(),
-                    ICEBERG_FIELD_CURRENT: str(is_current).lower(),
-                },
+        results[field.name] = {
+            "Name": field.name,
+            "Type": visit(field.field_type, _IcebergSchemaToGlueType()),
+            "Parameters": {
+                ICEBERG_FIELD_ID: str(field.field_id),
+                ICEBERG_FIELD_OPTIONAL: str(field.optional).lower(),
+                ICEBERG_FIELD_CURRENT: str(is_current).lower(),
             },
-        )
+        }
         # Like Java's IcebergToGlueConverter, an empty doc falls back to the comment set in Glue.
         if field.doc:
             results[field.name]["Comment"] = field.doc

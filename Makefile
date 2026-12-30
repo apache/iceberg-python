@@ -99,7 +99,7 @@ lint: ## Run code linters via prek (pre-commit hooks)
 	uv run $(PYTHON_ARG) prek run -a
 
 typecheck: ## Run the ty type checker
-	uv run $(PYTHON_ARG) ty check --exit-zero-on-warning
+	uv run $(PYTHON_ARG) ty check
 
 # ===============
 # Testing Section

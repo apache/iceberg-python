@@ -39,8 +39,8 @@ from pyiceberg.utils.properties import property_as_int
 from pyiceberg.view import View
 
 
-def catch_exception() -> Callable:  # type: ignore
-    def decorator(func: Callable) -> Callable:  # type: ignore
+def catch_exception() -> Callable:
+    def decorator(func: Callable) -> Callable:
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
@@ -320,7 +320,7 @@ def table(ctx: Context, identifier: str, purge: bool) -> None:
     output.text(f"Dropped table: {identifier}{purge_message}")
 
 
-@drop.command()  # type: ignore
+@drop.command()
 @click.argument("identifier")
 @click.pass_context
 @catch_exception()
@@ -418,7 +418,7 @@ def set() -> None:
     """Set a property on tables/namespaces."""
 
 
-@set.command()  # type: ignore
+@set.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.argument("property_value")
@@ -432,7 +432,7 @@ def namespace(ctx: Context, identifier: str, property_name: str, property_value:
     output.text(f"Updated {property_name} on {identifier}")
 
 
-@set.command()  # type: ignore
+@set.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.argument("property_value")
@@ -454,7 +454,7 @@ def remove() -> None:
     """Remove a property from tables/namespaces."""
 
 
-@remove.command()  # type: ignore
+@remove.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.pass_context
@@ -471,7 +471,7 @@ def namespace(ctx: Context, identifier: str, property_name: str) -> None:  # noq
         raise NoSuchPropertyException(f"Property {property_name} does not exist on {identifier}")
 
 
-@remove.command()  # type: ignore
+@remove.command()
 @click.argument("identifier")
 @click.argument("property_name")
 @click.pass_context
