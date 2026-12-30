@@ -9210,3 +9210,17 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
 
     assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
+
+
+@pytest.mark.parametrize(
+    "codec, expected_level",
+    [("snappy", None), ("uncompressed", None), ("lz4", None), ("zstd", 3), ("ZSTD", 3), ("gzip", 3), ("brotli", 3)],
+)
+def test_parquet_compression_level(tmp_path: Path, codec: str, expected_level: int | None) -> None:
+    """Like Java, write.parquet.compression-level is only used for gzip, brotli and zstd."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec, "write.parquet.compression-level": "3"})
+    assert kwargs["compression_level"] == expected_level
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+    assert pq.read_table(path).column("id").to_pylist() == [1, 2]
