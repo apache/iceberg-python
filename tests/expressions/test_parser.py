@@ -305,6 +305,20 @@ def test_valid_between_with_numerics() -> None:
     assert parser.parse("foo between 1 and 3") == parser.parse("1 <= foo and foo <= 3")
 
 
+@pytest.mark.parametrize("operator", ["not between", "NOT BETWEEN"])
+def test_not_between(operator: str) -> None:
+    assert Or(
+        left=LessThan(Reference(name="foo"), LongLiteral(1)),
+        right=GreaterThan(Reference(name="foo"), LongLiteral(3)),
+    ) == parser.parse(f"foo {operator} 1 and 3")
+
+
+def test_not_between_combined_with_other_predicates() -> None:
+    not_between = parser.parse("foo not between 1 and 3")
+    assert And(not_between, EqualTo("bar", 5)) == parser.parse("foo not between 1 and 3 and bar = 5")
+    assert Or(EqualTo("bar", 5), not_between) == parser.parse("bar = 5 or foo not between 1 and 3")
+
+
 @pytest.mark.parametrize(
     "expression, expected",
     [
