@@ -69,6 +69,7 @@ from pyiceberg.types import (
     TimestamptzNanoType,
     TimestamptzType,
     TimeType,
+    UnknownType,
     UUIDType,
 )
 from pyiceberg.utils import _zstd
@@ -940,3 +941,30 @@ def test_write_optional_list_elements_and_map_values() -> None:
                 assert list(reader(fo=fo)) == [
                     {"numbers": [1, None, 3], "scores": [{"key": "a", "value": 7}, {"key": "b", "value": None}]}
                 ]
+
+
+def test_write_optional_unknown_list_elements_and_map_values() -> None:
+    list_field = NestedField(1, "unknowns", ListType(2, UnknownType(), element_required=False), required=True)
+    map_field = NestedField(3, "scores", MapType(4, StringType(), 5, UnknownType(), value_required=False), required=True)
+    count_field = NestedField(6, "count", LongType(), required=True)
+    note_field = NestedField(7, "note", StringType(), required=False)
+    file_schema = Schema(list_field, map_field, count_field, schema_id=1)
+
+    record_schemas: list[tuple[Schema | None, Record]] = [
+        (None, Record([None, None], {"a": None}, 7)),
+        (Schema(list_field, map_field, count_field, note_field), Record([None, None], {"a": None}, 7, "dropped")),
+    ]
+    for record_schema, record in record_schemas:
+        with TemporaryDirectory() as tmpdir:
+            path = f"{tmpdir}/unknown.avro"
+            with avro.AvroOutputFile[Record](
+                PyArrowFileIO().new_output(path), file_schema, "unknown", record_schema=record_schema
+            ) as out:
+                out.write_block([record])
+
+            with avro.AvroFile[Record](PyArrowFileIO().new_input(path), file_schema, {-1: Record}) as avro_reader:
+                assert avro_reader.header.get_schema() == file_schema
+                assert list(avro_reader) == [Record([None, None], {"a": None}, 7)]
+
+            with open(path, "rb") as fo:
+                assert list(reader(fo=fo)) == [{"unknowns": [None, None], "scores": [{"key": "a", "value": None}], "count": 7}]

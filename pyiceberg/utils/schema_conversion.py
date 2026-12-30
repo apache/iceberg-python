@@ -295,15 +295,31 @@ class AvroSchemaConversion:
 
         return StructType(*[self._convert_field(field) for field in record_type["fields"]])
 
+    def _convert_element_type(self, avro_type: str | list[str | dict[str, Any]] | dict[str, Any]) -> tuple[IcebergType, bool]:
+        """
+        Convert the type of a list element or a map value, and resolve if it is required.
+
+        An unknown type is always optional, also when it is written as a plain null.
+
+        Args:
+            avro_type: The Avro type of the element or value.
+
+        Returns:
+            A tuple containing the Iceberg type and if required.
+        """
+        plain_type, required = self._resolve_union(avro_type)
+        iceberg_type = self._convert_schema(plain_type)
+        return iceberg_type, required and not isinstance(iceberg_type, UnknownType)
+
     def _convert_array_type(self, array_type: dict[str, Any]) -> ListType:
         if "element-id" not in array_type:
             raise ValueError(f"Cannot convert array-type, missing element-id: {array_type}")
 
-        plain_type, element_required = self._resolve_union(array_type["items"])
+        element_type, element_required = self._convert_element_type(array_type["items"])
 
         return ListType(
             element_id=array_type["element-id"],
-            element_type=self._convert_schema(plain_type),
+            element_type=element_type,
             element_required=element_required,
         )
 
@@ -334,13 +350,13 @@ class AvroSchemaConversion:
 
         Returns: A MapType.
         """
-        value_type, value_required = self._resolve_union(map_type["values"])
+        value_type, value_required = self._convert_element_type(map_type["values"])
         return MapType(
             key_id=map_type["key-id"],
             # Avro only supports string keys
             key_type=StringType(),
             value_id=map_type["value-id"],
-            value_type=self._convert_schema(value_type),
+            value_type=value_type,
             value_required=value_required,
         )
 
@@ -457,13 +473,16 @@ class AvroSchemaConversion:
         if len(fields) != 2:
             raise ValueError(f"Invalid key-value pair schema: {avro_type['items']}")
         key = self._convert_field(next(filter(lambda f: f["name"] == "key", fields)))
-        value = self._convert_field(next(filter(lambda f: f["name"] == "value", fields)))
+        value = next(filter(lambda f: f["name"] == "value", fields))
+        if FIELD_ID_PROP not in value:
+            raise ValueError(f"Cannot convert field, missing {FIELD_ID_PROP}: {value}")
+        value_type, value_required = self._convert_element_type(value["type"])
         return MapType(
             key_id=key.field_id,
             key_type=key.field_type,
-            value_id=value.field_id,
-            value_type=value.field_type,
-            value_required=value.required,
+            value_id=value[FIELD_ID_PROP],
+            value_type=value_type,
+            value_required=value_required,
         )
 
     def _convert_fixed_type(self, avro_type: dict[str, Any]) -> FixedType:
@@ -551,16 +570,20 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
 
         return result
 
+    @staticmethod
+    def _to_optional(avro_type: AvroType) -> AvroType:
+        return avro_type if avro_type == "null" else ["null", avro_type]
+
     def list(self, list_type: ListType, element_result: AvroType) -> AvroType:
         # Sets the schema name in case of a record
         if isinstance(element_result, dict) and element_result.get("type") == "record":
             element_result["name"] = f"r{self.last_list_field_id}"
-        items = element_result if list_type.element_required else ["null", element_result]
+        items = element_result if list_type.element_required else self._to_optional(element_result)
         return {"type": "array", "element-id": self.last_list_field_id, "items": items}
 
     def map(self, map_type: MapType, key_result: AvroType, value_result: AvroType) -> AvroType:
         if not map_type.value_required:
-            value_result = ["null", value_result]
+            value_result = self._to_optional(value_result)
 
         if isinstance(key_result, StringType):
             # Avro Maps does not support other keys than a String,

@@ -138,6 +138,10 @@ def construct_writer(file_schema: Schema | IcebergType) -> Writer:
     return visit(file_schema, CONSTRUCT_WRITER_VISITOR)
 
 
+def _optional_writer(writer: Writer) -> Writer:
+    return writer if isinstance(writer, UnknownWriter) else OptionWriter(writer)
+
+
 class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
     """Construct a writer tree from an Iceberg schema."""
 
@@ -151,10 +155,10 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
         return field_result if field.required else OptionWriter(field_result)
 
     def list(self, list_type: ListType, element_result: Writer) -> Writer:
-        return ListWriter(element_result if list_type.element_required else OptionWriter(element_result))
+        return ListWriter(element_result if list_type.element_required else _optional_writer(element_result))
 
     def map(self, map_type: MapType, key_result: Writer, value_result: Writer) -> Writer:
-        return MapWriter(key_result, value_result if map_type.value_required else OptionWriter(value_result))
+        return MapWriter(key_result, value_result if map_type.value_required else _optional_writer(value_result))
 
     def visit_fixed(self, fixed_type: FixedType) -> Writer:
         return FixedWriter(len(fixed_type))
@@ -257,6 +261,10 @@ def resolve_reader(
     return visit_with_partner(file_schema, read_schema, ReadSchemaResolver(read_types, read_enums), SchemaPartnerAccessor())  # type: ignore
 
 
+def _optional_reader(reader: Reader) -> Reader:
+    return reader if isinstance(reader, UnknownReader) else OptionReader(reader)
+
+
 class EnumReader(Reader):
     """An Enum reader to wrap primitive values into an Enum."""
 
@@ -306,10 +314,10 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         return field_writer if file_field.required else OptionWriter(field_writer)
 
     def list(self, file_list_type: ListType, file_list: IcebergType | None, element_writer: Writer) -> Writer:
-        return ListWriter(element_writer if file_list_type.element_required else OptionWriter(element_writer))
+        return ListWriter(element_writer if file_list_type.element_required else _optional_writer(element_writer))
 
     def map(self, file_map_type: MapType, file_primitive: IcebergType | None, key_writer: Writer, value_writer: Writer) -> Writer:
-        return MapWriter(key_writer, value_writer if file_map_type.value_required else OptionWriter(value_writer))
+        return MapWriter(key_writer, value_writer if file_map_type.value_required else _optional_writer(value_writer))
 
     def primitive(self, file_primitive: PrimitiveType, record_primitive: IcebergType | None) -> Writer:
         # ensure that the type can be projected to the expected
@@ -446,13 +454,13 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         if expected_list and not isinstance(expected_list, ListType):
             raise ResolveError(f"File/read schema are not aligned for list, got {expected_list}")
 
-        return ListReader(element_reader if list_type.element_required else OptionReader(element_reader))
+        return ListReader(element_reader if list_type.element_required else _optional_reader(element_reader))
 
     def map(self, map_type: MapType, expected_map: IcebergType | None, key_reader: Reader, value_reader: Reader) -> Reader:
         if expected_map and not isinstance(expected_map, MapType):
             raise ResolveError(f"File/read schema are not aligned for map, got {expected_map}")
 
-        return MapReader(key_reader, value_reader if map_type.value_required else OptionReader(value_reader))
+        return MapReader(key_reader, value_reader if map_type.value_required else _optional_reader(value_reader))
 
     def primitive(self, primitive: PrimitiveType, expected_primitive: IcebergType | None) -> Reader:
         if expected_primitive is not None:
