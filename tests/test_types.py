@@ -215,6 +215,13 @@ def test_struct_field_by_name_case_insensitive_duplicates() -> None:
         profile_type.field_by_name("Id", case_sensitive=False)
 
 
+def test_list_empty_struct() -> None:
+    element = StructType()
+    result = ListType(1, element, element_required=False)
+    assert result == ListType(element_id=1, element_type=element, element_required=False)
+    assert result.element_type == element
+
+
 def test_list_type() -> None:
     type_var = ListType(
         1,
