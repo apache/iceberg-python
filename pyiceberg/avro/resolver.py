@@ -413,7 +413,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 
-        if not expected_struct:
+        # Empty nested structs can stand in for unknown partition fields.
+        if expected_struct is None or (self.context and not expected_struct):
             return StructReader(tuple(enumerate(field_readers)), struct_callable, struct)
 
         if not isinstance(expected_struct, StructType):
