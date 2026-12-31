@@ -412,10 +412,6 @@ class ListReader(Reader):
         return self._hash
 
 
-# Represent an empty dict as a singleton
-EMPTY_DICT: dict[Any, Any] = {}
-
-
 @dataclass(frozen=False, init=False, slots=True)
 class MapReader(Reader):
     key: Reader
@@ -454,7 +450,7 @@ class MapReader(Reader):
         # Often times the map is empty, so we can just return an empty dict without
         # instancing the LazyDict
         if block_count == 0:
-            return EMPTY_DICT
+            return {}
 
         contents_array: list[tuple[int, ...]] = []
 
@@ -472,12 +468,12 @@ class MapReader(Reader):
         return LazyDict(contents_array)
 
     def read(self, decoder: BinaryDecoder) -> Mapping[Any, Any]:
+        if self._is_int_int:
+            return self._read_int_int(decoder)
+
         read_items: dict[Any, Any] = {}
 
-        if self._is_int_int or self._is_int_bytes:
-            if self._is_int_int:
-                return self._read_int_int(decoder)
-
+        if self._is_int_bytes:
             block_count = decoder.read_int()
             while block_count != 0:
                 if block_count < 0:
