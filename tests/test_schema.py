@@ -108,6 +108,11 @@ def test_schema_str(table_schema_simple: Schema) -> None:
     )
 
 
+def test_empty_schema_repr() -> None:
+    for obj in (Schema(schema_id=3), StructType(), Schema(NestedField(1, "details", StructType()))):
+        assert eval(repr(obj)) == obj
+
+
 def test_schema_repr_single_field() -> None:
     """Test schema representation"""
     actual = repr(Schema(NestedField(field_id=1, name="foo", field_type=StringType()), schema_id=1))

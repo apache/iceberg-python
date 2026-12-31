@@ -613,6 +613,8 @@ class StructType(IcebergType):
 
     def __repr__(self) -> str:
         """Return the string representation of the StructType class."""
+        if not self.fields:
+            return "StructType()"
         return f"StructType(fields=({', '.join(map(repr, self.fields))},))"
 
     def __len__(self) -> int:

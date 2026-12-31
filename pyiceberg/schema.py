@@ -101,8 +101,8 @@ class Schema(IcebergBaseModel):
 
     def __repr__(self) -> str:
         """Return the string representation of the Schema class."""
-        columns_repr = ", ".join(repr(column) for column in self.columns)
-        return f"Schema({columns_repr}, schema_id={self.schema_id}, identifier_field_ids={self.identifier_field_ids})"
+        columns_repr = "".join(f"{column!r}, " for column in self.columns)
+        return f"Schema({columns_repr}schema_id={self.schema_id}, identifier_field_ids={self.identifier_field_ids})"
 
     def __len__(self) -> int:
         """Return the length of an instance of the Literal class."""
