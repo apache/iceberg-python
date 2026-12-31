@@ -284,6 +284,9 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         return result
 
     def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: builtins.list[Writer]) -> Writer:
+        if record_struct is None:
+            # The parent decides whether an omitted field can be written as null.
+            return StructWriter(tuple(enumerate(file_writers)))
         if not isinstance(record_struct, StructType):
             raise ResolveError(f"File/write schema are not aligned for struct, got {record_struct}")
 
