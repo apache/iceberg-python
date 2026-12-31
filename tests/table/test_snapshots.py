@@ -197,6 +197,11 @@ def test_deserialize_snapshot_with_properties(snapshot_with_properties: Snapshot
     assert snapshot == snapshot_with_properties
 
 
+def test_snapshot_repr_escapes() -> None:
+    snapshot = Snapshot(snapshot_id=1, manifest_list="s3://bucket/team's/list.avro", key_id=r"team\new")
+    assert eval(repr(snapshot)) == snapshot
+
+
 def test_snapshot_repr(snapshot: Snapshot) -> None:
     assert repr(snapshot) == (
         "Snapshot(snapshot_id=25, parent_snapshot_id=19, sequence_number=200, timestamp_ms=1602638573590, "
