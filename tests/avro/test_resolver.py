@@ -16,7 +16,7 @@
 # under the License.
 
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from io import BytesIO
 from tempfile import TemporaryDirectory
 
@@ -69,6 +69,10 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
+    TimestampType,
+    TimestamptzNanoType,
+    TimestamptzType,
 )
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
@@ -424,6 +428,24 @@ def test_optional_date_write_default() -> None:
     output = BytesIO()
     resolve_writer(Schema(), schema).write(BinaryEncoder(output), Record())
     assert resolve_reader(schema, schema).read(StreamingBinaryDecoder(output.getvalue()))[0] == 1
+
+
+def test_optional_timestamp_write_defaults() -> None:
+    local = datetime(1970, 1, 1, 0, 0, 1)
+    utc = local.replace(tzinfo=UTC)
+    schema = Schema(
+        NestedField(1, "ts", TimestampType(), write_default=local),
+        NestedField(2, "tz", TimestamptzType(), write_default=utc),
+        NestedField(3, "ts_ns", TimestampNanoType(), write_default=local),
+        NestedField(4, "tz_ns", TimestamptzNanoType(), write_default=utc),
+        NestedField(5, "precise_ns", TimestampNanoType(), write_default=1_000_000_123),
+    )
+    output = BytesIO()
+    resolve_writer(Schema(), schema).write(BinaryEncoder(output), Record())
+    reader = resolve_reader(schema, schema)
+    for decoder in AVAILABLE_DECODERS:
+        row = reader.read(decoder(output.getvalue()))
+        assert row == Record(1_000_000, 1_000_000, 1_000_000_000, 1_000_000_000, 1_000_000_123)
 
 
 def test_writer_missing_optional_in_read_schema() -> None:
