@@ -43,6 +43,7 @@ from pyiceberg.io import InputFile, OutputFile, OutputStream
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import EMPTY_DICT, Record, StructProtocol
 from pyiceberg.types import (
+    BinaryType,
     FixedType,
     MapType,
     NestedField,
@@ -63,7 +64,7 @@ META_SCHEMA = StructType(
     NestedField(
         field_id=200,
         name="meta",
-        field_type=MapType(key_id=201, key_type=StringType(), value_id=202, value_type=StringType(), value_required=True),
+        field_type=MapType(key_id=201, key_type=StringType(), value_id=202, value_type=BinaryType(), value_required=True),
         required=True,
     ),
     NestedField(field_id=300, name="sync", field_type=FixedType(length=SYNC_SIZE), required=True),
@@ -229,7 +230,13 @@ class AvroFile(Generic[D]):
         raise StopIteration
 
     def _read_header(self) -> AvroFileHeader:
-        return construct_reader(META_SCHEMA, {-1: AvroFileHeader}).read(self.decoder)
+        header = construct_reader(META_SCHEMA).read(self.decoder)
+        # Keep the string metadata API while preserving arbitrary application bytes.
+        meta = {
+            key: value.decode("utf-8", errors="strict" if key in (_SCHEMA_KEY, AVRO_CODEC_KEY) else "surrogateescape")
+            for key, value in header[1].items()
+        }
+        return AvroFileHeader(header[0], meta, header[2])
 
 
 class AvroOutputFile(Generic[D]):
@@ -294,7 +301,9 @@ class AvroOutputFile(Generic[D]):
         json_schema = json.dumps(AvroSchemaConversion().iceberg_to_avro(self.file_schema, schema_name=self.schema_name))
 
         meta = {**self.metadata, _SCHEMA_KEY: json_schema, AVRO_CODEC_KEY: codec_name}
-        header = AvroFileHeader(MAGIC, meta, self.sync_bytes)
+        header = Record(
+            MAGIC, {key: value.encode("utf-8", errors="surrogateescape") for key, value in meta.items()}, self.sync_bytes
+        )
         construct_writer(META_SCHEMA).write(self.encoder, header)
 
     def compression_codec(self) -> type[Codec] | None:
