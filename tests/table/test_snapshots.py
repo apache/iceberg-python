@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name,eval-used
 import gc
 import re
 import uuid
@@ -153,6 +152,20 @@ def test_summary_as_mapping() -> None:
     assert "added-records" in summary
     assert "operation" in summary
     assert "deleted-records" not in summary
+
+
+def test_summary_get() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3"})
+    assert summary.get("added-records", "0") == "3"
+    assert summary.get("operation", "unknown") == Operation.APPEND
+    assert summary.get("OPERATION", "unknown") == Operation.APPEND
+    assert summary.get("deleted-records", "0") == "0"
+    assert summary.get("deleted-records", default="0") == "0"
+    assert summary.get("deleted-records") is None
+
+    # A key that is present with a None value does not fall back to the default
+    summary["added-records"] = None
+    assert summary.get("added-records", "0") is None
 
 
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
@@ -559,6 +572,13 @@ def test_invalid_operation() -> None:
     assert "Operation not implemented: Operation.REPLACE" in str(e.value)
 
 
+def test_invalid_summary_count() -> None:
+    for name in ("added-records", "deleted-records"):
+        summary = Summary(Operation.OVERWRITE, **{name: "oops"})
+        with pytest.raises(ValueError, match=f"Could not parse summary property {name} to an int: oops"):
+            update_snapshot_summaries(summary, {"total-records": "10"})
+
+
 def test_invalid_type() -> None:
     with pytest.raises(ValueError) as e:
         update_snapshot_summaries(
@@ -685,6 +705,18 @@ def test_ancestors_between_ids_missing_from_snapshot(table_v2: Table) -> None:
             from_snapshot_id_exclusive=None, to_snapshot_id_inclusive=snapshot_id, table_metadata=table_v2.metadata
         )
     ] == [snapshot_id, ancestor_snapshot_id]
+
+
+def test_latest_ancestor_at_epoch() -> None:
+    from pyiceberg.table.metadata import TableMetadataV2
+
+    before = Snapshot(snapshot_id=1, timestamp_ms=-1, manifest_list="before.avro")
+    epoch = Snapshot(snapshot_id=2, parent_snapshot_id=1, timestamp_ms=0, manifest_list="epoch.avro")
+    metadata = TableMetadataV2.model_construct(current_snapshot_id=2, snapshots=[before, epoch])
+
+    assert latest_ancestor_before_timestamp(metadata, 1) == epoch
+    assert latest_ancestor_before_timestamp(metadata, 0) == before
+    assert latest_ancestor_before_timestamp(metadata, -1) is None
 
 
 def test_latest_ancestor_before_timestamp() -> None:

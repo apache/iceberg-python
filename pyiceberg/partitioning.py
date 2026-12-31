@@ -65,6 +65,8 @@ from pyiceberg.utils.datetime import date_to_days, datetime_to_micros, datetime_
 INITIAL_PARTITION_SPEC_ID = 0
 PARTITION_FIELD_ID_START: int = 1000
 
+_DATE_TIME_TYPES = (DateType, TimeType, TimestampType, TimestamptzType, TimestampNanoType, TimestamptzNanoType)
+
 
 def _url_encode(value: str) -> str:
     # Unlike quote_plus, java.net.URLEncoder leaves "*" as is and escapes "~"
@@ -238,15 +240,20 @@ class PartitionSpec(IcebergBaseModel):
         """Infer a partition Record from a Hive-style path (trailing key=value dirs).
 
         Supports identity transforms on non-binary columns only, like Java's findCompatibleSpec.
+        Void fields, which a V1 table keeps for removed partition fields, are always null. Their segments
+        are optional, since partition_to_path writes them but other writers may leave them out.
+        Java skips specs with void fields and uses an older matching spec, while add_files always uses the current spec.
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
         to another inference strategy.
         """
-        from pyiceberg.conversions import partition_to_py
+        from pyiceberg.conversions import HIVE_NULL, partition_to_py
+        from pyiceberg.expressions.literals import literal
 
-        if self.is_unpartitioned():
+        active_fields = [field for field in self.fields if not isinstance(field.transform, VoidTransform)]
+        if not active_fields:
             return None
 
-        for field in self.fields:
+        for field in active_fields:
             if not isinstance(field.transform, IdentityTransform):
                 return None
             source_field = schema.find_field(field.source_id)
@@ -254,42 +261,37 @@ class PartitionSpec(IcebergBaseModel):
                 # base64-encoded in the path, not decodable back to bytes
                 return None
 
-        segments = [segment for segment in location.split("/") if segment]
-
-        partition_size = len(self.fields)
-        partition_end_index_exclusive = len(segments) - 1  # exclude the file name
-        partition_start_index = partition_end_index_exclusive - partition_size
-        if partition_start_index < 0:
-            return None
-
-        partition_segments = segments[partition_start_index:partition_end_index_exclusive]
-        if not all("=" in segment for segment in partition_segments):
-            return None
-
+        segments = [segment for segment in location.split("/") if segment][:-1]  # exclude the file name
         partition_type = self.partition_type(schema)
-        field_types = partition_type.fields
 
-        values = []
-        for partition_field, segment, field_type in zip(self.fields, partition_segments, field_types, strict=True):
-            key, _, raw_value = segment.partition("=")
-            key = unquote(key)
-            if key.lower() != partition_field.name.lower():
+        # Match from the last field, as the path can have other directories before the partition
+        values: list[Any] = []
+        for partition_field, field_type in zip(reversed(self.fields), reversed(partition_type.fields), strict=True):
+            key, separator, raw_value = segments[-1].partition("=") if segments else ("", "", "")
+            if matches := bool(separator) and unquote(key).lower() == partition_field.name.lower():
+                segments.pop()
+            if isinstance(partition_field.transform, VoidTransform):
+                values.append(None)
+                continue
+            if not matches:
                 return None
 
             value_str = unquote(raw_value)
+            value: Any
             try:
-                # An empty string is a real value for a string field, distinct from null
-                value = (
-                    partition_to_py(field_type.field_type, value_str)
-                    if value_str or isinstance(field_type.field_type, StringType)
-                    else None
-                )
+                if value_str == HIVE_NULL or (not value_str and not isinstance(field_type.field_type, StringType)):
+                    # An empty string is a real value for a string field, distinct from null
+                    value = None
+                elif isinstance(field_type.field_type, _DATE_TIME_TYPES):
+                    # Paths hold ISO-8601 strings, as written by partition_to_path
+                    value = literal(value_str).to(field_type.field_type).value
+                else:
+                    value = partition_to_py(field_type.field_type, value_str)
             except (ValueError, ArithmeticError):
-                # e.g. calendar strings for date/time types are not supported yet
                 return None
             values.append(value)
 
-        return Record(*values)
+        return Record(*reversed(values))
 
     def check_compatible(self, schema: Schema, allow_missing_fields: bool = False) -> None:
         # if the underlying field is dropped, we cannot check they are compatible -- continue

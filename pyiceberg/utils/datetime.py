@@ -100,7 +100,11 @@ def timestamp_to_micros(timestamp_str: str) -> int:
 
 def time_str_to_nanos(time_str: str) -> int:
     """Convert an ISO-8601 formatted time to nanoseconds from midnight."""
-    return time_to_nanos(time.fromisoformat(time_str))
+    nanos = time_to_nanos(time.fromisoformat(time_str))
+    # time.fromisoformat truncates the fractional seconds to microseconds.
+    if match := re.match(r"T?[\d:]+[.,]\d{6}(\d{1,3})", time_str):
+        nanos += int(match.group(1).ljust(3, "0"))
+    return nanos
 
 
 def time_to_nanos(t: time) -> int:
@@ -138,7 +142,16 @@ def timestamp_to_nanos(timestamp_str: str) -> int:
 
 def _utc_offset(offset: str) -> str:
     # datetime.fromisoformat does not accept a lowercase "z" designator
-    return "+00:00" if offset in ("Z", "z") else offset
+    if offset in ("Z", "z"):
+        return "+00:00"
+
+    # Python normalizes overflowing minutes and seconds. Match Java's ZoneOffset limits.
+    hours = int(offset[1:3])
+    minutes = int(offset[4:6])
+    seconds = int(offset[7:9] or "0")
+    if minutes >= 60 or seconds >= 60 or (hours, minutes, seconds) > (18, 0, 0):
+        raise ValueError(f"Invalid zone offset: {offset}")
+    return offset
 
 
 def is_utc_timestamptz(timestamptz_str: str) -> bool:

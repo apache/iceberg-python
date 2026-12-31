@@ -145,7 +145,7 @@ def _manifest_compression(properties: Properties) -> AvroCompressionCodec:
             help_message=f"Using {TableProperties.WRITE_AVRO_COMPRESSION} for manifests is deprecated. "
             f"Set {TableProperties.MANIFEST_COMPRESSION} instead.",
         )
-    return properties.get(  # type: ignore
+    return properties.get(
         TableProperties.MANIFEST_COMPRESSION,
         properties.get(TableProperties.WRITE_AVRO_COMPRESSION, TableProperties.MANIFEST_COMPRESSION_DEFAULT),
     )

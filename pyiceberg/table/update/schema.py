@@ -24,7 +24,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from pyiceberg.exceptions import ResolveError, ValidationError
-from pyiceberg.expressions import literal  # type: ignore
+from pyiceberg.expressions import literal
 from pyiceberg.expressions.literals import AboveMax, BelowMin
 from pyiceberg.schema import (
     PartnerAccessor,
@@ -211,7 +211,6 @@ class UpdateSchema(UpdateTableMetadata["UpdateSchema"]):
             Catalog._convert_schema_if_needed(new_schema, format_version=format_version),
             -1,
             _UnionByNameVisitor(update_schema=self, existing_schema=self._schema, case_sensitive=self._case_sensitive),
-            # type: ignore
             PartnerIdByNameAccessor(partner_schema=self._schema, case_sensitive=self._case_sensitive),
         )
         return self
