@@ -566,6 +566,15 @@ def test_deserialization_fixed_failure() -> None:
     assert "Could not match fixed[abc], expected format fixed[22]" in str(exc_info.value)
 
 
+def test_fixed_length_must_not_be_negative() -> None:
+    for length in [-1, -22]:
+        with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+            FixedType(length)
+
+    with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+        FixedType.model_validate({"length": -1})
+
+
 def test_str_fixed() -> None:
     assert str(FixedType(22)) == "fixed[22]"
 
