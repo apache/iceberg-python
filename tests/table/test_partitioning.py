@@ -334,20 +334,44 @@ def test_partition_from_path_unparsable_value() -> None:
         assert spec._partition_from_path(f"s3://bucket/table/data/dt={value}/00000-0.parquet", schema) is None
 
 
-def test_partition_from_path_decimal_has_scale_of_column() -> None:
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        # Hive, Trino and Presto write decimal partition values without trailing zeros, such as 1.5 and 12345
+        ("1.5", "1.50"),
+        ("12345", "12345.00"),
+        ("1.500", "1.50"),
+    ],
+)
+def test_partition_from_path_decimal_has_scale_of_column(value: str, expected: str) -> None:
     schema = Schema(NestedField(field_id=1, name="price", field_type=DecimalType(10, 2), required=False))
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="price"), spec_id=0)
 
-    # Hive, Trino and Presto write decimal partition values without trailing zeros, such as 1.5 and 12345
-    for value, expected in (("1.5", "1.50"), ("12345", "12345.00"), ("1.500", "1.50")):
-        partition = spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
-        assert partition is not None
-        assert partition[0].as_tuple() == Decimal(expected).as_tuple()
+    partition = spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
+    assert partition is not None
+    assert partition[0].as_tuple() == Decimal(expected).as_tuple()
 
-    # Null or a rounded value would both change the value of the path
-    for value, message in (("1.555", "without losing digits"), ("100000000", "without losing digits"), ("NaN", "not finite")):
-        with pytest.raises(ValueError, match=message):
-            spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        # Null or a rounded value would both change the value of the path
+        ("1.555", "without losing digits"),
+        ("100000000", "without losing digits"),
+        ("NaN", "not finite"),
+    ],
+)
+def test_partition_from_path_decimal_raises_when_value_does_not_fit(value: str, message: str) -> None:
+    schema = Schema(NestedField(field_id=1, name="price", field_type=DecimalType(10, 2), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="price"), spec_id=0)
+
+    with pytest.raises(ValueError, match=message):
+        spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
+
+
+def test_partition_from_path_decimal_falls_back_when_unparsable() -> None:
+    schema = Schema(NestedField(field_id=1, name="price", field_type=DecimalType(10, 2), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="price"), spec_id=0)
 
     # A value that does not parse falls back to the statistics, like for the other types
     assert spec._partition_from_path("s3://bucket/table/data/price=not-a-number/00000-0.parquet", schema) is None
