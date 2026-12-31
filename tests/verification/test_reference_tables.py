@@ -76,7 +76,7 @@ class _DecodeJson(SchemaVisitor[Decoder]):
 
     def map(self, map_type: MapType, key_result: Decoder, value_result: Decoder) -> Decoder:
         return _nullable(
-            lambda value: [(key_result(k), value_result(v)) for k, v in zip(value["keys"], value["values"], strict=True)]
+            lambda value: {key_result(k): value_result(v) for k, v in zip(value["keys"], value["values"], strict=True)}
         )
 
     def primitive(self, primitive: PrimitiveType) -> Decoder:
@@ -98,12 +98,18 @@ def _table_error(root: Path, entry: dict[str, Any]) -> str | None:
     for snapshot in snapshots:
         snapshot_id = int(snapshot["snapshot-id"])
         expected_rows = [decode_row(row) for row in snapshot["rows"]]
-        selected_fields = ("*", *(column for column in METADATA_COLUMNS if column in expected_rows[0]))
-        actual_rows = table.scan(snapshot_id=snapshot_id, selected_fields=selected_fields).to_arrow().to_pylist()
-        expected_rows.sort(key=lambda row: row["id"])
-        actual_rows.sort(key=lambda row: row["id"])
-        if actual_rows != expected_rows:
-            return f"snapshot {snapshot_id} returned {actual_rows}, expected {expected_rows}"
+        selected_fields = ("*", *(column for column in METADATA_COLUMNS if any(column in row for row in expected_rows)))
+        scan = table.scan(snapshot_id=snapshot_id, selected_fields=selected_fields)
+        # Rows are compared as multisets, and map entries as sets
+        missing_rows = expected_rows
+        unexpected_rows = []
+        for row in scan.to_arrow().to_pylist(maps_as_pydicts="strict"):
+            if row in missing_rows:
+                missing_rows.remove(row)
+            else:
+                unexpected_rows.append(row)
+        if missing_rows or unexpected_rows:
+            return f"snapshot {snapshot_id} is missing {missing_rows} and returned unexpected {unexpected_rows}"
     return None
 
 
