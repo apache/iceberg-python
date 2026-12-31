@@ -94,6 +94,29 @@ def test_missing_codec_is_null() -> None:
     assert header.compression_codec() is None
 
 
+def test_reopen_schema(tmp_path: Path) -> None:
+    path = tmp_path / "rows.avro"
+    schema = {"name": "t", "type": "record", "fields": [{"name": "id", "type": "int", "field-id": 1}]}
+    with path.open("wb") as f:
+        writer(f, schema, [{"id": 7}])
+    source = PyArrowFileIO().new_input(str(path))
+    inferred = avro.AvroFile[Record](source)
+    projected = avro.AvroFile[Record](source, read_schema=Schema(NestedField(1, "id", IntegerType(), required=True)))
+    for rows in (inferred, projected):
+        with rows:
+            assert list(rows) == [Record(7)]
+    with path.open("wb") as f:
+        writer(
+            f,
+            {**schema, "fields": [{"name": "id", "type": "int", "field-id": 1}, {"name": "x", "type": "int", "field-id": 2}]},
+            [{"id": 8, "x": 9}],
+        )
+    with inferred:
+        assert list(inferred) == [Record(8, 9)]
+    with projected:
+        assert list(projected) == [Record(8)]
+
+
 def test_unknown_codec() -> None:
     header = AvroFileHeader(bytes(0), {"avro.codec": "unknown"}, bytes(16))
 
