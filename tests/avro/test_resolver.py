@@ -17,6 +17,7 @@
 
 from collections.abc import Callable
 from datetime import date
+from io import BytesIO
 from tempfile import TemporaryDirectory
 
 import pytest
@@ -24,6 +25,7 @@ from pydantic import Field
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
+from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.file import AvroFile
 from pyiceberg.avro.reader import (
     DecimalReader,
@@ -70,6 +72,17 @@ from pyiceberg.types import (
 )
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
+
+
+def test_omitted_struct() -> None:
+    details = StructType(NestedField(2, "id", IntegerType(), required=True))
+    schema = Schema(NestedField(1, "details", details))
+    writer = resolve_writer(Schema(), schema)
+    stream = BytesIO()
+    writer.write(BinaryEncoder(stream), Record())
+    assert stream.getvalue() == b"\x00"
+    with pytest.raises(ValueError, match="Field is required"):
+        resolve_writer(Schema(), Schema(NestedField(1, "details", details, required=True)))
 
 
 def test_resolver() -> None:
