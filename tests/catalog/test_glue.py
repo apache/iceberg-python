@@ -1712,15 +1712,14 @@ def test_table_exists(
     incomplete_identifier = (database_name, incomplete_name)
     with pytest.raises(NoSuchPropertyException, match="Table property metadata_location is missing"):
         test_catalog.load_table(incomplete_identifier)
-    with pytest.raises(NoSuchPropertyException, match="Table property metadata_location is missing"):
-        test_catalog.table_exists(incomplete_identifier)
+    assert test_catalog.table_exists(incomplete_identifier) is False
 
 
 @pytest.mark.parametrize(
     ("parameters", "expected_exception"),
     [
         pytest.param({"table_type": "ICEBERG"}, NoSuchPropertyException, id="missing-metadata-location"),
-        pytest.param({}, NoSuchPropertyException, id="missing-table-type"),
+        pytest.param({}, NoSuchIcebergTableError, id="missing-table-type"),
         pytest.param({"table_type": "noniceberg", "metadata_location": "test"}, NoSuchIcebergTableError, id="non-iceberg"),
     ],
 )
