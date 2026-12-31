@@ -65,7 +65,7 @@ make test # Run tests against Python 3.12
 
 ### IDE Setup
 
-After running `make install`, configure your IDE to use the Python interpreter at `.venv/bin/python`.
+After running `make install`, configure your IDE to use the Python interpreter at `.venv/bin/python` on macOS or Linux, or `.venv/Scripts/python.exe` on Windows.
 
 **To set up IDEA with uv:**
 
@@ -74,12 +74,12 @@ After running `make install`, configure your IDE to use the Python interpreter a
 - Go to File -> Project Structure (⌘;)
 - Go to Platform Settings -> SDKs
 - Add Python SDK -> Virtualenv Environment -> Existing environment
-- Point to `.venv/bin/python`
+- Select the interpreter for your platform.
 
 **VS Code:**
 
 - Press Cmd/Ctrl+Shift+P -> "Python: Select Interpreter"
-- Choose `.venv/bin/python`
+- Select the interpreter for your platform.
 
 ### Advanced uv Usage
 
