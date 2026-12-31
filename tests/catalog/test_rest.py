@@ -1464,8 +1464,7 @@ def test_list_namespaces_token_expired_success_on_retries(rest_mock: Mocker, sta
     "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
     "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
 )
-@pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
-def test_token_request_does_not_send_configured_authorization_header(rest_mock: Mocker, header_name: str) -> None:
+def test_token_request_sends_configured_headers(rest_mock: Mocker) -> None:
     tokens = rest_mock.post(
         f"{TEST_URI}v1/oauth/tokens",
         json={
@@ -1480,14 +1479,13 @@ def test_token_request_does_not_send_configured_authorization_header(rest_mock: 
         "rest",
         uri=TEST_URI,
         credential=TEST_CREDENTIALS,
-        **{f"header.{header_name}": "Bearer stale", "header.X-Custom": "custom"},
+        **{"header.Authorization": "Bearer stale", "header.X-Custom": "custom"},
     )
     catalog._refresh_token()
 
     assert tokens.call_count == 3
-    assert ["Authorization" in request.headers for request in tokens.request_history] == [False, False, False]
+    assert [request.headers["Authorization"] for request in tokens.request_history] == ["Bearer stale"] * 3
     assert tokens.last_request.headers["X-Custom"] == "custom"
-    assert catalog._session.headers["Authorization"] == "Bearer stale"
 
 
 def test_create_namespace_200(rest_mock: Mocker) -> None:

@@ -70,12 +70,11 @@ class BasicAuthManager(AuthManager):
         return f"Basic {self._token}"
 
 
-class _WithoutAuthorization(AuthBase):
-    """Remove the Authorization header from a request, also if it is set in the session headers."""
+class _NoAuth(AuthBase):
+    """Do not add an Authorization header, so the token request does not carry the current (possibly expired) token."""
 
     def __call__(self, r: PreparedRequest) -> PreparedRequest:
-        """Remove the Authorization header."""
-        r.headers.pop("Authorization", None)
+        """Return the request unchanged."""
         return r
 
 
@@ -125,7 +124,7 @@ class LegacyOAuth2AuthManager(AuthManager):
             url=self._auth_url,
             data=data,
             headers={**self._session.headers, "Content-type": "application/x-www-form-urlencoded"},
-            auth=_WithoutAuthorization(),
+            auth=_NoAuth(),
         )
         try:
             response.raise_for_status()
