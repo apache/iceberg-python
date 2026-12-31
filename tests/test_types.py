@@ -35,6 +35,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FileType,
     FixedType,
     FloatType,
     GeographyType,
@@ -1211,10 +1212,11 @@ def test_nested_field_geography_with_params_as_string() -> None:
         (GeometryType("EPSG:4326"), b"\x01\x01"),
         (GeographyType(), "POINT (30 10)"),
         (GeographyType("EPSG:4326", "karney"), b"\x01\x01"),
+        (FileType(1), b"\x01\x01"),
     ],
     ids=str,
 )
-def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, default: str | bytes, key: str) -> None:
+def test_nested_field_rejects_non_null_default(field_type: IcebergType, default: str | bytes, key: str) -> None:
     error = re.escape(f"Invalid default value for {field_type}: {default!r} (must be null)")
     # Both as constructed in Python and as loaded from JSON, where the type is a string
     for type_value in (field_type, str(field_type)):
@@ -1223,6 +1225,64 @@ def test_nested_field_rejects_non_null_default(field_type: PrimitiveType, defaul
             NestedField.model_validate({**field, key: default})
 
         assert NestedField.model_validate({**field, key: None}) == NestedField(1, "field", field_type)
+
+
+def test_file_type() -> None:
+    type_var = FileType(5)
+    assert type_var.base_id == 5
+    assert str(type_var) == "file"
+    assert repr(type_var) == "FileType(base_id=5)"
+    assert type_var.minimum_format_version() == 4
+    assert not type_var.is_primitive
+    assert not type_var.is_struct
+    assert type_var.fields == (
+        NestedField(6, "uri", StringType(), required=False),
+        NestedField(7, "offset", LongType(), required=False),
+        NestedField(8, "size", LongType(), required=False),
+        NestedField(9, "content_type", StringType(), required=False),
+        NestedField(10, "checksum", StringType(), required=False),
+        NestedField(11, "inline", BinaryType(), required=False),
+    )
+
+
+def test_file_type_equality() -> None:
+    assert FileType(5) == FileType(5)
+    assert hash(FileType(5)) == hash(FileType(5))
+    assert FileType(5) != FileType(6)
+    assert FileType(5) != StructType(*FileType(5).fields)
+
+
+def test_file_type_pickle() -> None:
+    assert FileType(5) == pickle.loads(pickle.dumps(FileType(5)))
+
+
+def test_file_type_serialization() -> None:
+    assert NestedField(5, "photo", FileType(5)).model_dump_json() == '{"id":5,"name":"photo","type":"file","required":false}'
+
+    for type_var in (
+        NestedField(5, "photo", FileType(5)),
+        ListType(5, FileType(5), element_required=False),
+        MapType(5, FileType(5), 12, FileType(12), value_required=False),
+    ):
+        assert type(type_var).model_validate_json(type_var.model_dump_json()) == type_var
+
+
+def test_file_type_deserialization() -> None:
+    for value in ("file", "FILE", "File"):
+        field = NestedField.model_validate({"id": 5, "name": "photo", "type": value, "required": False})
+        assert field.field_type == FileType(5)
+
+    list_type = ListType.model_validate({"type": "list", "element-id": 5, "element": "file", "element-required": False})
+    assert list_type.element_type == FileType(5)
+
+    map_type = MapType.model_validate(
+        {"type": "map", "key-id": 5, "key": "file", "value-id": 12, "value": "file", "value-required": False}
+    )
+    assert map_type.key_type == FileType(5)
+    assert map_type.value_type == FileType(12)
+
+    with pytest.raises(ValidationError, match="Cannot parse file type without an enclosing field ID"):
+        IcebergType.model_validate("file")
 
 
 def test_decimal_precision_validation() -> None:

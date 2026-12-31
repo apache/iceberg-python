@@ -65,6 +65,7 @@ from pyiceberg.types import (
     BooleanType,
     DateType,
     DoubleType,
+    FileType,
     FloatType,
     IntegerType,
     ListType,
@@ -2429,6 +2430,21 @@ def test_update_schema_rejects_v3_only_types(catalog: Catalog, format_version: i
         tbl.update_schema().union_by_name(pa.schema([pa.field("u", pa.null())])).commit()
 
     assert catalog.load_table(identifier).schema() == Schema(NestedField(1, "id", LongType(), required=False))
+
+
+def test_create_table_rejects_file_type(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    for format_version in (1, 2, 3):
+        identifier = f"default.reject_file_v{format_version}"
+        with pytest.raises(
+            ValueError, match=f"file is only supported in 4 or higher. Current format version is: {format_version}"
+        ):
+            catalog.create_table(
+                identifier=identifier,
+                schema=Schema(NestedField(1, "photo", FileType(1), required=False)),
+                properties={"format-version": str(format_version)},
+            )
+        assert not catalog.table_exists(identifier)
 
 
 @pytest.mark.parametrize("format_version", [1, 2])

@@ -225,6 +225,15 @@ def _parse_primitive_type(v: str) -> PrimitiveType:
     raise ValueError(f"Type not recognized: {v}")
 
 
+def _parse_file_type(v: Any, field_id: int | None) -> Any:
+    # A file derives its sub-field IDs from the ID of the field that holds it
+    if isinstance(v, str) and v.lower() == "file":
+        if field_id is None:
+            raise ValueError("Cannot parse file type without an enclosing field ID")
+        return FileType(field_id)
+    return v
+
+
 class IcebergType(IcebergBaseModel):
     """Base type for all Iceberg Types.
 
@@ -251,6 +260,8 @@ class IcebergType(IcebergBaseModel):
                 return handler(v)
             if cls.__name__ == "GeographyType" and not v.lstrip().lower().startswith("geography"):
                 return handler(v)
+            if v.lower() == "file":
+                raise ValidationError("Cannot parse file type without an enclosing field ID")
 
             return _parse_primitive_type(v)
         if isinstance(v, dict) and cls == IcebergType:
@@ -401,7 +412,7 @@ def _deserialize_default_value(v: Any, context: ValidationInfo) -> Any:
 
         field_type = context.data.get("field_type")
         # The spec does not allow non-null defaults for these types
-        if isinstance(field_type, (UnknownType, GeometryType, GeographyType)):
+        if isinstance(field_type, (UnknownType, GeometryType, GeographyType, FileType)):
             raise ValueError(f"Invalid default value for {field_type}: {v!r} (must be null)")
         return from_json(field_type, v)
     return None
@@ -452,8 +463,9 @@ class NestedField(IcebergType):
     _initial_default_value: Any = PrivateAttr()
 
     @field_validator("field_type", mode="before")
-    def convert_field_type(cls, v: Any) -> IcebergType:
+    def convert_field_type(cls, v: Any, info: ValidationInfo) -> IcebergType:
         """Convert string values into IcebergType instances."""
+        v = _parse_file_type(v, info.data.get("field_id"))
         if isinstance(v, str):
             try:
                 return _parse_primitive_type(v)
@@ -657,6 +669,11 @@ class ListType(IcebergType):
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 
+    @field_validator("element_type", mode="before")
+    @classmethod
+    def convert_element_type(cls, v: Any, info: ValidationInfo) -> Any:
+        return _parse_file_type(v, info.data.get("element_id"))
+
     @cached_property
     def element_field(self) -> NestedField:
         return NestedField(
@@ -716,6 +733,16 @@ class MapType(IcebergType):
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
 
+    @field_validator("key_type", mode="before")
+    @classmethod
+    def convert_key_type(cls, v: Any, info: ValidationInfo) -> Any:
+        return _parse_file_type(v, info.data.get("key_id"))
+
+    @field_validator("value_type", mode="before")
+    @classmethod
+    def convert_value_type(cls, v: Any, info: ValidationInfo) -> Any:
+        return _parse_file_type(v, info.data.get("value_id"))
+
     @cached_property
     def key_field(self) -> NestedField:
         return NestedField(
@@ -751,6 +778,67 @@ class MapType(IcebergType):
         return (
             self.key_field == other.key_field and self.value_field == other.value_field if isinstance(other, MapType) else False
         )
+
+
+class FileType(IcebergType):
+    """A file type in Iceberg (v4+), storing a binary value inline or as a reference to an external file.
+
+    The sub-fields are implicit and use the IDs that follow `base_id`, the ID of the field that holds this type.
+
+    Example:
+        >>> FileType(5)
+        FileType(base_id=5)
+        >>> str(FileType(5))
+        'file'
+        >>> tuple(field.field_id for field in FileType(5).fields)
+        (6, 7, 8, 9, 10, 11)
+    """
+
+    base_id: int = Field()
+
+    def __init__(self, base_id: int) -> None:
+        super().__init__(base_id=base_id)
+
+    @model_serializer
+    def ser_model(self) -> str:
+        """Serialize the model to a string."""
+        return "file"
+
+    @cached_property
+    def fields(self) -> tuple[NestedField, ...]:
+        """Return the sub-fields."""
+        return (
+            NestedField(self.base_id + 1, "uri", StringType(), required=False),
+            NestedField(self.base_id + 2, "offset", LongType(), required=False),
+            NestedField(self.base_id + 3, "size", LongType(), required=False),
+            NestedField(self.base_id + 4, "content_type", StringType(), required=False),
+            NestedField(self.base_id + 5, "checksum", StringType(), required=False),
+            NestedField(self.base_id + 6, "inline", BinaryType(), required=False),
+        )
+
+    def __str__(self) -> str:
+        """Return the string representation."""
+        return "file"
+
+    def __repr__(self) -> str:
+        """Return the string representation of the FileType class."""
+        return f"FileType(base_id={self.base_id})"
+
+    def __getnewargs__(self) -> tuple[int]:
+        """Pickle the FileType class."""
+        return (self.base_id,)
+
+    def __hash__(self) -> int:
+        """Return the hash of the base ID."""
+        return hash((FileType, self.base_id))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare to another object."""
+        return self.base_id == other.base_id if isinstance(other, FileType) else False
+
+    def minimum_format_version(self) -> TableVersion:
+        """File type requires Iceberg format version 4."""
+        return 4
 
 
 class BooleanType(PrimitiveType):

@@ -46,6 +46,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FileType,
     FixedType,
     FloatType,
     IcebergType,
@@ -1208,6 +1209,9 @@ def test_identifier_fields_fails(table_schema_nested_with_struct_key_map: Schema
     with pytest.raises(ValueError) as exc_info:
         Schema(*table_schema_nested_with_struct_key_map.fields, schema_id=1, identifier_field_ids=[3])
     assert "Identifier field 3 invalid: not a required field" in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="Identifier field 1 invalid: not a primitive type field"):
+        Schema(NestedField(1, "photo", FileType(1), required=True), identifier_field_ids=[1])
 
     with pytest.raises(ValueError) as exc_info:
         Schema(*table_schema_nested_with_struct_key_map.fields, schema_id=1, identifier_field_ids=[28])
@@ -2416,3 +2420,32 @@ def test_check_schema_compatible_optional_map_field_present() -> None:
     )
     # Should not raise - schemas match
     _check_schema_compatible(requested_schema, provided_schema)
+
+
+def test_schema_with_file_type() -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "photo", FileType(2), required=False),
+        NestedField(9, "photos", ListType(10, FileType(10), element_required=False), required=False),
+        identifier_field_ids=[1],
+    )
+
+    assert schema.highest_field_id == 16
+    assert schema.find_column_name(3) == "photo.uri"
+    assert schema.find_field("photo.inline") == NestedField(8, "inline", BinaryType(), required=False)
+    assert schema.find_column_name(14) == "photos.element.content_type"
+    assert schema.accessor_for_field(3) == Accessor(position=1, inner=Accessor(position=0))
+    assert schema._lazy_id_to_parent[3] == 2
+    assert schema._lazy_id_to_parent[11] == 10
+
+    for format_version in (1, 2, 3):
+        with pytest.raises(
+            ValueError, match=f"file is only supported in 4 or higher. Current format version is: {format_version}"
+        ):
+            schema.check_format_version_compatibility(format_version)
+    schema.check_format_version_compatibility(4)
+
+
+def test_schema_rejects_file_base_id_mismatch() -> None:
+    with pytest.raises(ValueError, match="Invalid file column photo: file base ID 5 does not match field ID 2"):
+        Schema(NestedField(2, "photo", FileType(5), required=False))
