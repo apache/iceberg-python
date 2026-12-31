@@ -30,6 +30,8 @@ from functools import cached_property
 from itertools import chain
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -1174,6 +1176,8 @@ class Transaction:
                 with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
+        # Use native paths for escaped local imports. Existing manifest paths can contain literal percent escapes.
+        file_paths = [_decode_local_file_uri(path) for path in file_paths]
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("File paths must be unique")
 
@@ -1229,13 +1233,26 @@ class Transaction:
         if branch is not None and branch not in self.table_metadata.refs:
             raise ValueError(f"Branch does not exist: {branch}")
 
-        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
-
-        missing = set(file_paths) - data_files.keys()
+        decoded_paths = {path: _decode_local_file_uri(path) for path in file_paths}
+        candidates = list(set(decoded_paths) | set(decoded_paths.values()))
+        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(candidates, branch)}
+        resolved_files: set[DataFile] = set()
+        missing: list[str] = []
+        for path, decoded_path in decoded_paths.items():
+            exact_file = data_files.get(path)
+            decoded_file = data_files.get(decoded_path)
+            if path != decoded_path and exact_file is not None and decoded_file is not None:
+                raise ValidationException(f"Ambiguous file path to delete: {path} also matches the stored path {decoded_path}")
+            if (data_file := exact_file or decoded_file) is None:
+                missing.append(path)
+            else:
+                resolved_files.add(data_file)
         if missing:
             raise ValidationException(f"Missing required files to delete: {', '.join(sorted(missing))}")
+        if len(resolved_files) != len(file_paths):
+            raise ValueError("File paths must be unique")
 
-        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(set(data_files.values())):
+        with self.update_snapshot(snapshot_properties=snapshot_properties, branch=branch).delete_files(resolved_files):
             pass
 
     def update_spec(self) -> UpdateSpec:
@@ -3361,6 +3378,15 @@ class WriteTask:
         # Mimics the behavior in the Java API:
         # https://github.com/apache/iceberg/blob/a582968975dd30ff4917fbbe999f1be903efac02/core/src/main/java/org/apache/iceberg/io/OutputFileFactory.java#L92-L101
         return f"00000-{self.task_id}-{self.write_uuid}.{extension}"
+
+
+def _decode_local_file_uri(location: str) -> str:
+    """Decode an escaped local file URI supplied by the caller."""
+    if "%" in location and location.lower().startswith("file:"):
+        uri = urlsplit(location)
+        if uri.netloc.lower() in ("", "localhost") and uri.path.startswith("/") and not (uri.query or uri.fragment):
+            return url2pathname(uri.path)
+    return location
 
 
 def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list[str], io: FileIO) -> Iterable[DataFile]:
