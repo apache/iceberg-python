@@ -225,7 +225,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 
 | Key                  | Example             | Description                                      |
 | -------------------- | ------------------- | ------------------------------------------------ |
-| hdfs.host            | <https://10.0.19.25/> | Configure the HDFS host to connect to            |
+| hdfs.host            | namenode.example.com | HDFS hostname. Set the port with `hdfs.port`.     |
 | hdfs.port            | 9000                | Configure the HDFS port to connect to.           |
 | hdfs.user            | user                | Configure the HDFS username used for connection. |
 | hdfs.kerberos_ticket | kerberos_ticket     | Configure the path to the Kerberos ticket cache. |
