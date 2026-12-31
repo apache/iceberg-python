@@ -291,6 +291,17 @@ def test_column_assignment() -> None:
     assert repr(records) == "[Ints[3, None]]"
 
 
+def test_initial_default_types() -> None:
+    schema = Schema(
+        NestedField(1, "id", IntegerType(), initial_default=1),
+        NestedField(2, "flag", BooleanType(), initial_default=True),
+    )
+    row = resolve_reader(Schema(), schema).read(StreamingBinaryDecoder(b""))
+    assert type(row[0]) is int
+    assert row[0] == 1
+    assert row[1] is True
+
+
 def test_resolver_initial_value() -> None:
     write_schema = Schema(
         NestedField(1, "name", StringType()),
