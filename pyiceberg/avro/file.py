@@ -178,6 +178,7 @@ class AvroFile(Generic[D]):
         Return:
             A generator returning the AvroStructs.
         """
+        self.block = None
         with self.input_file.open() as f:
             self.decoder = new_decoder(f.read())
         self.header = self._read_header()

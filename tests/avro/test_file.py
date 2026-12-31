@@ -103,6 +103,22 @@ def test_unknown_codec() -> None:
     assert "Unsupported codec: unknown" in str(exc_info.value)
 
 
+def test_reopen_avro_file(tmp_path: Path) -> None:
+    path = str(tmp_path / "reopen.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    io = PyArrowFileIO()
+    records = [Record(1), Record(2)]
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        out.write_block(records)
+    rows = avro.AvroFile[Record](io.new_input(path))
+    with rows:
+        assert next(rows) == records[0]
+    with rows:
+        assert list(rows) == records
+    with rows:
+        assert list(rows) == records
+
+
 def test_missing_schema() -> None:
     header = AvroFileHeader(bytes(0), {}, bytes(16))
 
