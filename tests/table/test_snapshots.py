@@ -30,7 +30,7 @@ import pytest
 from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
-from pyiceberg.expressions import AlwaysFalse
+from pyiceberg.expressions import AlwaysFalse, EqualTo
 from pyiceberg.io import FileIO
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestFile
@@ -1095,6 +1095,26 @@ def test_overwrite_drops_previous_deleted_only_manifests(overwrite_table: Table,
         assert len(deleted_only_manifests) == 1
         assert deleted_only_manifests[0].added_snapshot_id == snapshot.snapshot_id
         assert _total_data_file_count(overwrite_table) == 1
+
+
+def test_delete_drops_previous_deleted_only_manifests(catalog: Catalog) -> None:
+    catalog.create_namespace_if_not_exists("default")
+    table = catalog.create_table("default.delete_deleted_only_manifests", pa.schema([("id", pa.int64())]))
+    for i in range(4):
+        table.append(pa.table({"id": [i]}))
+
+    for i in range(3):
+        table.delete(EqualTo("id", i))
+
+        snapshot = table.current_snapshot()
+        assert snapshot is not None
+        manifests = snapshot.manifests(table.io)
+        deleted_only_manifests = [m for m in manifests if not (m.has_added_files() or m.has_existing_files())]
+
+        assert [m.added_snapshot_id for m in deleted_only_manifests] == [snapshot.snapshot_id]
+        assert len(manifests) - len(deleted_only_manifests) == 3 - i
+
+    assert table.scan().to_arrow()["id"].to_pylist() == [3]
 
 
 def test_overwrite_drops_deleted_only_manifests_across_partitions(catalog: Catalog) -> None:

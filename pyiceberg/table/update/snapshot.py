@@ -702,6 +702,12 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
             snapshot = table_metadata.snapshot_by_id(parent_snapshot_id_for_delete_source)
             if snapshot:  # Ensure snapshot is found
                 for manifest_file in snapshot.manifests(io=self._io):
+                    if not (
+                        manifest_file.has_added_files()
+                        or manifest_file.has_existing_files()
+                        or manifest_file.added_snapshot_id == self._snapshot_id
+                    ):
+                        continue
                     if manifest_file.content == ManifestContent.DATA:
                         if explicit_files is None and not manifest_evaluators[manifest_file.partition_spec_id](manifest_file):
                             # If the manifest isn't relevant, we can just keep it in the manifest-list
