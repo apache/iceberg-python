@@ -2566,6 +2566,100 @@ def test_add_files_after_removing_partition_field(catalog: Catalog, tmp_path: Pa
     assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
+def test_add_files_keeps_empty_parquet_file_and_infers_partition_from_path(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "dt", DateType(), required=True),
+        NestedField(2, "id", IntegerType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"))
+    tbl = catalog.create_table(
+        f"default.add_files_empty_{catalog.name}",
+        schema=iceberg_schema,
+        partition_spec=partition_spec,
+    )
+
+    empty_path = f"{tbl.location()}/data/dt=2024-03-07/empty.parquet"
+    with tbl.io.new_output(empty_path).create(overwrite=True) as fos:
+        pq.write_table(schema_to_pyarrow(iceberg_schema).empty_table(), fos)
+    valid_path = f"{tbl.location()}/data/dt=2024-03-08/valid.parquet"
+    with tbl.io.new_output(valid_path).create(overwrite=True) as fos:
+        pq.write_table(
+            pa.table(
+                {
+                    "dt": pa.array([date(2024, 3, 8)], type=pa.date32()),
+                    "id": pa.array([1], type=pa.int32()),
+                },
+                schema=schema_to_pyarrow(iceberg_schema),
+            ),
+            fos,
+        )
+
+    tbl.add_files([empty_path, valid_path])
+
+    files = sorted(
+        tbl.inspect.files().select(["record_count", "partition"]).to_pylist(),
+        key=lambda file: file["record_count"],
+    )
+    assert files == [
+        {"record_count": 0, "partition": {"dt": date(2024, 3, 7)}},
+        {"record_count": 1, "partition": {"dt": date(2024, 3, 8)}},
+    ]
+    assert tbl.scan().to_arrow()["id"].to_pylist() == [1]
+
+
+def test_add_files_rejects_empty_parquet_file_without_required_partition_value(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "dt", DateType(), required=True),
+        NestedField(2, "id", IntegerType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"))
+    tbl = catalog.create_table(
+        f"default.add_files_empty_flat_{catalog.name}",
+        schema=iceberg_schema,
+        partition_spec=partition_spec,
+    )
+
+    empty_path = f"{tbl.location()}/data/empty.parquet"
+    with tbl.io.new_output(empty_path).create(overwrite=True) as fos:
+        pq.write_table(schema_to_pyarrow(iceberg_schema).empty_table(), fos)
+
+    with pytest.raises(ValueError, match="Cannot infer partition value for empty file .*required partition field dt"):
+        tbl.add_files([empty_path])
+    assert tbl.inspect.files().to_pylist() == []
+
+
+def test_add_files_keeps_empty_parquet_file_under_null_partition_when_optional(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "dt", DateType(), required=False),
+        NestedField(2, "id", IntegerType(), required=False),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="dt"))
+    tbl = catalog.create_table(
+        f"default.add_files_empty_optional_{catalog.name}",
+        schema=iceberg_schema,
+        partition_spec=partition_spec,
+    )
+
+    empty_path = f"{tbl.location()}/data/empty.parquet"
+    with tbl.io.new_output(empty_path).create(overwrite=True) as fos:
+        pq.write_table(schema_to_pyarrow(iceberg_schema).empty_table(), fos)
+
+    tbl.add_files([empty_path])
+
+    assert tbl.inspect.files().select(["record_count", "partition"]).to_pylist() == [
+        {"record_count": 0, "partition": {"dt": None}}
+    ]
+
+
 def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
     import pyarrow.parquet as pq
 
