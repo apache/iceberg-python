@@ -17,6 +17,7 @@
 
 from collections.abc import Callable
 from datetime import date
+from io import BytesIO
 from tempfile import TemporaryDirectory
 
 import pytest
@@ -24,6 +25,7 @@ from pydantic import Field
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
+from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.file import AvroFile
 from pyiceberg.avro.reader import (
     DecimalReader,
@@ -402,6 +404,26 @@ def test_writer_one_more_field() -> None:
     expected = StructWriter(((2, DoubleWriter()), (1, StringWriter())))
 
     assert actual == expected
+
+
+def test_optional_write_default() -> None:
+    schema = Schema(NestedField(1, "count", IntegerType(), required=False, write_default=0))
+    output = BytesIO()
+    encoder = BinaryEncoder(output)
+    resolve_writer(Schema(), schema).write(encoder, Record())
+    resolve_writer(schema, schema).write(encoder, Record(None))
+
+    decoder = StreamingBinaryDecoder(output.getvalue())
+    reader = resolve_reader(schema, schema)
+    assert reader.read(decoder)[0] == 0
+    assert reader.read(decoder)[0] is None
+
+
+def test_optional_date_write_default() -> None:
+    schema = Schema(NestedField(1, "day", DateType(), required=False, write_default=date(1970, 1, 2)))
+    output = BytesIO()
+    resolve_writer(Schema(), schema).write(BinaryEncoder(output), Record())
+    assert resolve_reader(schema, schema).read(StreamingBinaryDecoder(output.getvalue()))[0] == 1
 
 
 def test_writer_missing_optional_in_read_schema() -> None:
