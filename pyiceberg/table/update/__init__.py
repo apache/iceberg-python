@@ -514,7 +514,8 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
         and update.snapshot.parent_snapshot_id is not None
     ):
-        raise ValueError(
+        # Like Java's RetryableValidationException: a commit to another branch can take the sequence number
+        raise CommitFailedException(
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
@@ -538,7 +539,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         and update.snapshot.first_row_id is not None
         and update.snapshot.first_row_id < base_metadata.next_row_id
     ):
-        raise ValueError(
+        raise CommitFailedException(
             f"Cannot add a snapshot with first row id smaller than the table's next-row-id "
             f"{update.snapshot.first_row_id} < {base_metadata.next_row_id}"
         )
