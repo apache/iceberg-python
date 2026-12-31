@@ -236,9 +236,8 @@ catalog:
 ```
 
 ```sh
-export PYICEBERG_CATALOG__TEST_CATALOG__URI=thrift://localhost:9083
-export PYICEBERG_CATALOG__TEST_CATALOG__ACCESS_KEY_ID=username
-export PYICEBERG_CATALOG__TEST_CATALOG__SECRET_ACCESS_KEY=password
+export PYICEBERG_CATALOG__TEST_CATALOG__URI=http://rest-catalog/ws/
+export PYICEBERG_CATALOG__TEST_CATALOG__CREDENTIAL=t-1234:secret
 ```
 
 ## Notebooks for Experimentation
