@@ -2090,9 +2090,18 @@ def test_set_properties_rejects_non_integer_format_version(table_v1: Table, form
         table_v1.transaction().set_properties({"format-version": format_version})
 
 
-@pytest.mark.parametrize("format_version", ["", None])
-def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None) -> None:
-    with pytest.raises(ValueError, match="Invalid table property format-version"):
+@pytest.mark.parametrize(
+    ("format_version", "match"),
+    [
+        # An empty string is a value now, not "unset": property_as_int raises a parse error
+        # for it (as Java's NumberFormatException does), so it never reaches the
+        # "Invalid table property" branch that a missing value still hits.
+        ("", "Could not parse table property format-version to an integer"),
+        (None, "Invalid table property format-version"),
+    ],
+)
+def test_set_properties_rejects_empty_format_version(table_v1: Table, format_version: str | None, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
         table_v1.transaction().set_properties({"format-version": format_version})
 
 

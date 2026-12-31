@@ -37,7 +37,7 @@ def property_as_int(properties: Mapping[str, Any], property_name: str, default: 
 
 
 def property_as_int(
-    properties: Properties,
+    properties: Mapping[str, Any],
     property_name: str,
     default: int | None = None,
 ) -> int | None:
@@ -59,7 +59,7 @@ def property_as_float(properties: Mapping[str, Any], property_name: str, default
 
 
 def property_as_float(
-    properties: Properties,
+    properties: Mapping[str, Any],
     property_name: str,
     default: float | None = None,
 ) -> float | None:
