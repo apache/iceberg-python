@@ -272,6 +272,8 @@ class TableProperties:
     GC_ENABLED = "gc.enabled"
     GC_ENABLED_DEFAULT = True
 
+    MAX_REF_AGE_MS = "history.expire.max-ref-age-ms"
+
     MAX_SNAPSHOT_AGE_MS = "history.expire.max-snapshot-age-ms"
     MAX_SNAPSHOT_AGE_MS_DEFAULT = 5 * 24 * 60 * 60 * 1000  # 5 days
 
