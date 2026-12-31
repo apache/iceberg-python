@@ -27,6 +27,7 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclassfield
+from decimal import Decimal
 from typing import (
     Any,
 )
@@ -162,8 +163,11 @@ class DecimalWriter(Writer):
     precision: int = dataclassfield()
     scale: int = dataclassfield()
 
-    def write(self, encoder: BinaryEncoder, val: Any) -> None:
-        return encoder.write(decimal_to_bytes(val, byte_length=decimal_required_bytes(self.precision)))
+    def write(self, encoder: BinaryEncoder, val: Decimal) -> None:
+        _, digits, exponent = val.as_tuple()
+        if exponent != -self.scale or len(digits) > self.precision:
+            raise ValueError(f"Cannot write {val} as decimal({self.precision}, {self.scale})")
+        encoder.write(decimal_to_bytes(val, byte_length=decimal_required_bytes(self.precision)))
 
     def __repr__(self) -> str:
         """Return string representation of this object."""
