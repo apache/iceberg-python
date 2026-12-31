@@ -20,6 +20,8 @@ import io
 import struct
 from _decimal import Decimal
 
+import pytest
+
 from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.resolver import construct_writer
 from pyiceberg.avro.writer import (
@@ -252,6 +254,19 @@ def test_write_struct_with_list() -> None:
             b"\x00",
         ]
     )
+
+
+def test_decimal_writer_validation() -> None:
+    output = io.BytesIO()
+    encoder = BinaryEncoder(output)
+    writer = DecimalWriter(5, 2)
+    for value in ("1.2", "1.234", "1000.00", "1E+2", "NaN", "Infinity"):
+        with pytest.raises(ValueError):
+            writer.write(encoder, Decimal(value))
+    assert output.getvalue() == b""
+
+    writer.write(encoder, Decimal("-1.20"))
+    assert output.getvalue() == (-120).to_bytes(3, "big", signed=True)
 
 
 def test_write_decimal() -> None:
