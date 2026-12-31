@@ -404,6 +404,13 @@ def test_unknown_logical_type() -> None:
     assert "Unknown logical/physical type combination:" in str(exc_info.value)
 
 
+def test_map_pair_order() -> None:
+    fields = [{"name": "value", "type": "int", "field-id": 3}, {"name": "key", "type": "int", "field-id": 2}]
+    pairs = {"type": "array", "logicalType": "map", "items": {"name": "pair", "type": "record", "fields": fields}}
+    with pytest.raises(ValueError, match="Invalid key-value pair schema"):
+        AvroSchemaConversion()._convert_logical_map_type(pairs)
+
+
 def test_logical_map_with_invalid_fields() -> None:
     avro_type = {
         "type": "array",
