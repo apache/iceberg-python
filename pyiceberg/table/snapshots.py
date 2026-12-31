@@ -485,12 +485,15 @@ def set_when_positive(properties: dict[str, str], num: int, property_name: str) 
 
 def ancestors_of(current_snapshot: Snapshot | None, table_metadata: TableMetadata) -> Iterable[Snapshot]:
     """Get the ancestors of and including the given snapshot."""
+    snapshots_by_id: dict[int, Snapshot] | None = None
     snapshot = current_snapshot
     while snapshot is not None:
         yield snapshot
         if snapshot.parent_snapshot_id is None:
             break
-        snapshot = table_metadata.snapshot_by_id(snapshot.parent_snapshot_id)
+        if snapshots_by_id is None:
+            snapshots_by_id = {s.snapshot_id: s for s in table_metadata.snapshots}
+        snapshot = snapshots_by_id.get(snapshot.parent_snapshot_id)
 
 
 def ancestors_between(from_snapshot: Snapshot | None, to_snapshot: Snapshot, table_metadata: TableMetadata) -> Iterable[Snapshot]:
