@@ -428,23 +428,23 @@ class FloatLiteral(Literal[float]):
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the FloatLiteral class."""
-        return self.value == other
+        return self.value == (other.value if isinstance(other, Literal) else other)
 
     def __lt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than another instance."""
-        return self.value < other
+        return self.value < (other.value if isinstance(other, Literal) else other)
 
     def __gt__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than another instance."""
-        return self.value > other
+        return self.value > (other.value if isinstance(other, Literal) else other)
 
     def __le__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is less than or equal to another instance."""
-        return self.value <= other
+        return self.value <= (other.value if isinstance(other, Literal) else other)
 
     def __ge__(self, other: Any) -> bool:
         """Return if one instance of the FloatLiteral class is greater than or equal to another instance."""
-        return self.value >= other
+        return self.value >= (other.value if isinstance(other, Literal) else other)
 
     def __hash__(self) -> int:
         """Return a hashed representation of the FloatLiteral class."""
