@@ -17,6 +17,7 @@
 
 import io
 import struct
+import uuid
 from _decimal import Decimal
 
 import pytest
@@ -144,6 +145,21 @@ def test_unknown_type() -> None:
 
 def test_uuid_writer() -> None:
     assert construct_writer(UUIDType()) == UUIDWriter()
+
+
+def test_uuid_writer_byte_length() -> None:
+    output = io.BytesIO()
+    encoder = BinaryEncoder(output)
+    writer = UUIDWriter()
+    for size in (0, 15, 17):
+        with pytest.raises(ValueError, match="Expected 16 bytes"):
+            writer.write(encoder, bytes(size))
+    assert output.getvalue() == b""
+
+    value = uuid.UUID(int=42)
+    writer.write(encoder, value)
+    writer.write(encoder, value.bytes)
+    assert output.getvalue() == value.bytes * 2
 
 
 def test_write_simple_struct() -> None:

@@ -120,10 +120,10 @@ class StringWriter(Writer):
 @dataclass(frozen=True)
 class UUIDWriter(Writer):
     def write(self, encoder: BinaryEncoder, val: UUID | bytes) -> None:
-        if isinstance(val, UUID):
-            encoder.write(val.bytes)
-        else:
-            encoder.write(val)
+        data = val.bytes if isinstance(val, UUID) else val
+        if len(data) != 16:
+            raise ValueError(f"Expected 16 bytes for UUID, got {len(data)}")
+        encoder.write(data)
 
 
 @dataclass(frozen=True)
