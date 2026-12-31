@@ -1945,6 +1945,13 @@ def _task_to_record_batches(
     ):
         # Dataset scans disable logical-type extension decoding by default.
         format_kwargs["arrow_extensions_enabled"] = True
+    if task.file.file_format == FileFormat.PARQUET and not any(
+        isinstance(table_schema.find_type(field_id), (TimestampNanoType, TimestamptzNanoType))
+        for field_id in projected_field_ids & table_schema.field_ids
+    ):
+        # Read INT96 timestamps as microseconds, like Java. PyArrow reads them as nanoseconds by default, which
+        # overflows before 1677 and after 2262, so that 9999-12-31 comes back as another date.
+        format_kwargs["coerce_int96_timestamp_unit"] = "us"
     arrow_format = _create_arrow_read_format(task.file.file_format, task.file.key_metadata, **format_kwargs)
     with io.new_input(task.file.file_path).open() as fin:
         fragment = arrow_format.make_fragment(cast(IO[Any], fin))

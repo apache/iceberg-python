@@ -6606,7 +6606,7 @@ def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str, in
         schema=arrow_schema,
     )
     filepath = f"{tmpdir}/ns.parquet"
-    # INT96 carries no time zone, so PyArrow reads these columns back as naive timestamp[ns]; INT64 keeps the UTC zone
+    # INT96 carries no time zone and is read as naive timestamp[us]; INT64 keeps the nanoseconds and the UTC zone
     pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=int96)
     data_file = DataFile.from_args(
         content=DataFileContent.DATA,
@@ -6655,6 +6655,49 @@ def test_task_to_record_batches_filters_int96_on_downcast_values(tmpdir: str, in
             )
             actual = [v for batch in batches for v in batch.column("ts").cast(pa.int64()).to_pylist()]
             assert actual == expected, f"{row_filter} with positional_deletes={positional_deletes is not None}"
+
+
+def test_task_to_record_batches_int96_outside_nanosecond_range(tmpdir: str) -> None:
+    """INT96 timestamps are read as microseconds, as 0001-01-01 and 9999-12-31 overflow when read as nanoseconds."""
+    from pyiceberg.expressions.visitors import bind
+
+    timestamps = [datetime(1, 1, 1), datetime(2024, 1, 1, 10, 30), datetime(9999, 12, 31), None]
+    arrow_table = pa.table(
+        [pa.array(timestamps, pa.timestamp("us"))],
+        schema=pa.schema([pa.field("ts", pa.timestamp("us"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"})]),
+    )
+    filepath = f"{tmpdir}/int96.parquet"
+    pq.write_table(arrow_table, filepath, use_deprecated_int96_timestamps=True)
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=filepath,
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=len(arrow_table),
+        file_size_in_bytes=os.path.getsize(filepath),
+    )
+
+    def read(iceberg_type: PrimitiveType, row_filter: BooleanExpression, format_version: TableVersion) -> list[datetime | None]:
+        table_schema = Schema(NestedField(1, "ts", iceberg_type, required=False))
+        batches = _task_to_record_batches(
+            PyArrowFileIO(),
+            FileScanTask(data_file),
+            bound_row_filter=bind(table_schema, row_filter, case_sensitive=True),
+            projected_schema=table_schema,
+            table_schema=table_schema,
+            projected_field_ids={1},
+            positional_deletes=None,
+            case_sensitive=True,
+            format_version=format_version,
+        )
+        return [value for batch in batches for value in batch.column("ts").cast(pa.timestamp("us")).to_pylist()]
+
+    versions: list[TableVersion] = [2, 3]
+    for format_version in versions:
+        for iceberg_type, zone in ((TimestampType(), ""), (TimestamptzType(), "+00:00")):
+            assert read(iceberg_type, AlwaysTrue(), format_version) == timestamps
+            assert read(iceberg_type, GreaterThan("ts", f"9999-01-01T00:00:00{zone}"), format_version) == [timestamps[2]]
+            assert read(iceberg_type, LessThan("ts", f"2000-01-01T00:00:00{zone}"), format_version) == [timestamps[0]]
 
 
 def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) -> None:
