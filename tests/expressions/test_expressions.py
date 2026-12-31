@@ -1467,6 +1467,17 @@ def test_bind_ambiguous_name() -> None:
     assert "Invalid schema, multiple fields for name foo.bar: 2 and 3" in str(exc_info)
 
 
+def test_deepcopy_bound_predicates() -> None:
+    schema = Schema(NestedField(1, "x", FloatType()))
+    for predicate in (In("x", [1, 2]), NotIn("x", [1, 2]), IsNull("x"), NotNull("x"), IsNaN("x"), NotNaN("x")):
+        assert isinstance(predicate, UnboundPredicate)
+        bound = predicate.bind(schema)
+        cloned = copy.deepcopy(bound)
+        assert cloned == bound
+        assert cloned is not bound
+        assert bound.model_copy(deep=True) == bound
+
+
 def test_deepcopy_and() -> None:
     expr = And(EqualTo("x", 1), EqualTo("y", 2))
     copied = copy.deepcopy(expr)
