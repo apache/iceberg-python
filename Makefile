@@ -158,7 +158,7 @@ test-verification: ## Run the apache/iceberg-verification fixtures at ICEBERG_VE
 		git -C $(ICEBERG_VERIFICATION_DIR) fetch -q --depth 1 https://github.com/apache/iceberg-verification.git $(ICEBERG_VERIFICATION_REF) && \
 		git -C $(ICEBERG_VERIFICATION_DIR) checkout -q --detach FETCH_HEAD; \
 	fi
-	ICEBERG_VERIFICATION_DIR=$(abspath $(ICEBERG_VERIFICATION_DIR)) $(TEST_RUNNER) pytest tests/test_verification_types.py tests/test_verification_v1_partitioned.py $(PYTEST_ARGS)
+	ICEBERG_VERIFICATION_DIR=$(abspath $(ICEBERG_VERIFICATION_DIR)) $(TEST_RUNNER) pytest tests/verification $(PYTEST_ARGS)
 
 test-coverage: ## Run all tests with coverage and report
 	$(MAKE) COVERAGE=1 test test-integration test-s3 test-adls test-gcs
