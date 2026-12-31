@@ -424,7 +424,7 @@ def test_optional_unknown_element_and_value_have_a_single_null_type() -> None:
     assert isinstance(avro_schema, dict)
     unknowns, scores = (field["type"] for field in avro_schema["fields"])
     assert unknowns["items"] == "null"
-    assert scores["items"]["fields"][1] == {"name": "value", "type": "null", "field-id": 5, "default": None}
+    assert scores["items"]["fields"][1] == {"name": "value", "type": "null", "field-id": 5}
     assert AvroSchemaConversion().avro_to_iceberg(avro_schema) == schema
 
 

@@ -585,7 +585,7 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
                 "value-id": self.last_map_value_field_id,
             }
         value_field = {"name": "value", "type": value_result, FIELD_ID_PROP: self.last_map_value_field_id}
-        if not map_type.value_required:
+        if isinstance(value_result, list):
             value_field["default"] = None
 
         # Creates a logical map that's a list of schema's
