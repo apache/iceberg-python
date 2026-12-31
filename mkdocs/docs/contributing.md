@@ -161,7 +161,7 @@ For Python, `pytest` is used a testing framework in combination with `coverage` 
 make test
 ```
 
-By default, S3 and ADLS tests are ignored because that require RustFS and azurite to be running.
+The default unit test command skips the S3, ADLS, and GCS service tests.
 To run the S3 suite:
 
 ```bash
@@ -172,6 +172,12 @@ To run the ADLS suite:
 
 ```bash
 make test-adls
+```
+
+To run the GCS suite with the fake GCS server in Docker:
+
+```bash
+make test-gcs
 ```
 
 <!-- markdown-link-check-disable-next-line -->
