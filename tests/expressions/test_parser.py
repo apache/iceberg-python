@@ -235,6 +235,11 @@ def test_with_function() -> None:
     assert "Expected end of text, found 'and'" in str(exc_info)
 
 
+def test_quoted_column_whitespace_escapes() -> None:
+    assert parser.parse(r'"C:\temp\new" = 1') == EqualTo(r"C:\temp\new", 1)
+    assert parser.parse(r'parent."a\nb" = 2') == EqualTo(r"parent.a\nb", 2)
+
+
 def test_quoted_column_escapes() -> None:
     assert parser.parse('"a""b" = 1') == EqualTo(Reference('a"b'), literal(1))
     assert parser.parse('"""a" = 1') == EqualTo(Reference('"a'), literal(1))
