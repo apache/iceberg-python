@@ -2238,8 +2238,8 @@ Bodo accelerates and scales Python code from single laptops to large clusters wi
 !!! note "Requirements"
     This requires [`bodo` to be installed](index.md).
 
-```python
-pip install pyiceberg['bodo']
+```sh
+pip install "pyiceberg[bodo]"
 ```
 <!-- prettier-ignore-end -->
 
