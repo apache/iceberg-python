@@ -1570,7 +1570,12 @@ class Table:
         self.labels = labels if labels is not None else Labels()
         self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
-        self._metrics_reporter = metrics_reporter if metrics_reporter is not None else LoggingMetricsReporter()
+        if metrics_reporter is not None:
+            self._metrics_reporter = metrics_reporter
+        else:
+            from pyiceberg.catalog import Catalog as BaseCatalog
+
+            self._metrics_reporter = catalog.metrics_reporter() if isinstance(catalog, BaseCatalog) else LoggingMetricsReporter()
 
     @property
     def encryption_manager(self) -> EncryptionManager | None:
