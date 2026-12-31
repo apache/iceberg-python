@@ -162,6 +162,18 @@ def test_get_schema_reuses_conversion_for_identical_schema_strings() -> None:
     assert other_schema_header.get_schema() is not header.get_schema()
 
 
+def test_empty_read_schema(tmp_path: Path) -> None:
+    path = str(tmp_path / "projection.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    io = PyArrowFileIO()
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        out.write_block([Record(1), Record(2)])
+    with avro.AvroFile[Record](io.new_input(path), read_schema=Schema()) as rows:
+        assert list(rows) == [Record(), Record()]
+    with avro.AvroFile[Record](io.new_input(path)) as rows:
+        assert list(rows) == [Record(1), Record(2)]
+
+
 def test_read_avro_file_with_object_form_null_union() -> None:
     avro_schema = {
         "type": "record",

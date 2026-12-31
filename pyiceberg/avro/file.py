@@ -182,7 +182,7 @@ class AvroFile(Generic[D]):
             self.decoder = new_decoder(f.read())
         self.header = self._read_header()
         self.schema = self.header.get_schema()
-        if not self.read_schema:
+        if self.read_schema is None:
             self.read_schema = self.schema
 
         null_field_ids = _avro_schema_string_to_iceberg(self.header.meta[_SCHEMA_KEY])[1]
