@@ -422,7 +422,7 @@ class AvroSchemaConversion:
         Returns:
             A Iceberg DecimalType.
         """
-        return DecimalType(precision=avro_type["precision"], scale=avro_type["scale"])
+        return DecimalType(precision=avro_type["precision"], scale=avro_type.get("scale", 0))
 
     def _convert_logical_map_type(self, avro_type: dict[str, Any]) -> MapType:
         """Convert an avro map type to an Iceberg MapType.

@@ -22,7 +22,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property
-from typing import Any
+from typing import Any, Self
 from typing import Literal as TypingLiteral
 
 from pydantic import ConfigDict, Field, PrivateAttr, model_validator
@@ -735,6 +735,10 @@ class SetPredicate(UnboundPredicate, ABC):
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the SetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Return a deep copy of the SetPredicate expression."""
+        return type(self)(copy.deepcopy(self.term, memo), copy.deepcopy(self.literals, memo))
 
     def __getnewargs__(self) -> tuple[UnboundTerm, set[Any]]:
         """Pickle the SetPredicate class."""
