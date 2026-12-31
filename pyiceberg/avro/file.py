@@ -275,16 +275,21 @@ class AvroOutputFile(Generic[D]):
             The file object to write records to
         """
         self.output_stream = self.output_file.create(overwrite=True)
-        self.encoder = BinaryEncoder(self.output_stream)
-
-        self._write_header()
+        try:
+            self.encoder = BinaryEncoder(self.output_stream)
+            self._write_header()
+        except BaseException:
+            self.output_stream.close()
+            raise
 
         return self
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
-        self._flush_block()
-        self.output_stream.close()
+        try:
+            self._flush_block()
+        finally:
+            self.output_stream.close()
 
     def _write_header(self) -> None:
         from pyiceberg.table import TableProperties

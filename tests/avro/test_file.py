@@ -19,6 +19,7 @@ import inspect
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -850,6 +851,26 @@ def test_avro_output_file_rejects_non_positive_sync_interval(sync_interval: int)
             schema_name="manifest_entry",
             sync_interval=sync_interval,
         )
+
+
+def test_output_stream_closes(tmp_path: Path) -> None:
+    output = PyArrowFileIO().new_output(str(tmp_path / "invalid.avro"))
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    out = avro.AvroOutputFile[Record](output, schema, "t", metadata={"avro.codec": "invalid"})
+    stream = BytesIO()
+    with patch.object(output, "create", return_value=stream), pytest.raises(ValueError, match="Unsupported codec"), out:
+        out.write_block([Record(1)])
+    assert stream.closed
+
+    stream = BytesIO()
+    with (
+        patch.object(output, "create", return_value=stream),
+        patch.object(out, "_write_header", side_effect=OSError("header failed")),
+        pytest.raises(OSError, match="header failed"),
+        out,
+    ):
+        pass
+    assert stream.closed
 
 
 def test_avro_output_file_writes_no_block_without_records() -> None:
