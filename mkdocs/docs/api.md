@@ -125,7 +125,7 @@ schema = Schema(
         name="details",
         field_type=StructType(
             NestedField(
-                field_id=4, name="created_by", field_type=StringType(), required=False
+                field_id=6, name="created_by", field_type=StringType(), required=False
             ),
         ),
         required=False,
