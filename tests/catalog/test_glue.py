@@ -26,6 +26,7 @@ from moto import mock_aws
 
 if TYPE_CHECKING:
     from mypy_boto3_glue.client import GlueClient
+    from mypy_boto3_glue.type_defs import TableInputTypeDef
 
 from pyiceberg.catalog import _get_aws_session_with_assumed_role, load_catalog
 from pyiceberg.catalog.glue import GLUE_CONNECTION_S3_TABLES, GlueCatalog
@@ -382,9 +383,12 @@ def test_create_duplicated_table(
     identifier = (database_name, table_name)
     test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
     test_catalog.create_namespace(namespace=database_name)
-    test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         test_catalog.create_table(identifier, table_schema_nested)
+
+    metadata_files = boto3.client("s3").list_objects_v2(Bucket=BUCKET_NAME)["Contents"]
+    assert [f"s3://{BUCKET_NAME}/{file['Key']}" for file in metadata_files] == [table.metadata_location]
 
 
 @mock_aws
@@ -467,6 +471,39 @@ def test_drop_table_from_self_identifier(
         test_catalog.load_table(identifier)
     with pytest.raises(NoSuchTableError):
         test_catalog.load_table(table.name())
+
+
+@pytest.mark.parametrize(
+    ("glue_table_type", "parameters", "expected_exception"),
+    [
+        ("EXTERNAL_TABLE", {"table_type": "noniceberg"}, NoSuchIcebergTableError),
+        ("EXTERNAL_TABLE", {}, NoSuchIcebergTableError),
+        ("VIRTUAL_VIEW", {}, NoSuchIcebergTableError),
+    ],
+)
+@mock_aws
+def test_drop_non_iceberg_table(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    glue_table_type: str,
+    parameters: dict[str, str],
+    expected_exception: type[Exception],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}/"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": glue_table_type, "Parameters": parameters},
+    )
+
+    with pytest.raises(expected_exception):
+        test_catalog.drop_table(identifier)
+
+    assert _glue.get_table(DatabaseName=database_name, Name=table_name)["Table"]["Name"] == table_name
 
 
 @mock_aws
@@ -572,6 +609,16 @@ def test_rename_non_iceberg_table(
     )
     with pytest.raises(NoSuchIcebergTableError):
         test_catalog.rename_table(identifier, new_identifier)
+
+
+@mock_aws
+def test_rename_plain_glue_table_without_parameters(_glue: "GlueClient", database_name: str, table_name: str) -> None:
+    catalog = GlueCatalog("glue", client=_glue)
+    catalog.create_namespace(database_name)
+    _glue.create_table(DatabaseName=database_name, TableInput={"Name": table_name, "TableType": "EXTERNAL_TABLE"})
+
+    with pytest.raises(NoSuchIcebergTableError, match="is not a valid iceberg table"):
+        catalog.rename_table((database_name, table_name), (database_name, f"{table_name}_new"))
 
 
 @mock_aws
@@ -1644,6 +1691,29 @@ def test_table_exists(
     assert test_catalog.table_exists(identifier) is True
     # Act and Assert for a non-existing table
     assert test_catalog.table_exists(("non", "exist")) is False
+
+    for suffix, parameters in (("omitted", None), ("empty", {}), ("external", {"table_type": "EXTERNAL_TABLE"})):
+        plain_name = f"{table_name}_{suffix}"
+        table_input: TableInputTypeDef = {"Name": plain_name, "TableType": "EXTERNAL_TABLE"}
+        if parameters is not None:
+            table_input["Parameters"] = parameters
+        test_catalog.glue.create_table(DatabaseName=database_name, TableInput=table_input)
+
+        plain_identifier = (database_name, plain_name)
+        assert test_catalog.table_exists(plain_identifier) is False
+        with pytest.raises(NoSuchIcebergTableError, match=f"{database_name}.{plain_name}"):
+            test_catalog.load_table(plain_identifier)
+
+    incomplete_name = f"{table_name}_incomplete"
+    test_catalog.glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": incomplete_name, "TableType": "EXTERNAL_TABLE", "Parameters": {"table_type": "ICEBERG"}},
+    )
+    incomplete_identifier = (database_name, incomplete_name)
+    with pytest.raises(NoSuchPropertyException, match="Table property metadata_location is missing"):
+        test_catalog.load_table(incomplete_identifier)
+    with pytest.raises(NoSuchPropertyException, match="Table property metadata_location is missing"):
+        test_catalog.table_exists(incomplete_identifier)
 
 
 @mock_aws

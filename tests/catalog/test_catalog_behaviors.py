@@ -128,9 +128,13 @@ def test_create_table_raises_error_when_table_already_exists(
 ) -> None:
     namespace = Catalog.namespace_from(test_table_identifier)
     catalog.create_namespace(namespace)
-    catalog.create_table(test_table_identifier, table_schema_nested)
+    table = catalog.create_table(test_table_identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         catalog.create_table(test_table_identifier, table_schema_nested)
+    catalog.create_table_if_not_exists(test_table_identifier, table_schema_nested)
+
+    metadata_file = Path(table.metadata_location[len("file://") :])
+    assert list(metadata_file.parent.iterdir()) == [metadata_file]
 
 
 def test_create_table_transaction_raises_error_when_table_already_exists(
@@ -478,6 +482,30 @@ def test_write_pyarrow_schema(catalog: Catalog, test_table_identifier: Identifie
     table.append(pyarrow_table)
 
 
+def test_scan_mixed_dictionary_and_plain_string_batches(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b"])}))
+
+    scanned = table.scan().to_arrow()
+    assert scanned.schema.field("s").type == pa.string()
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b"]
+
+
+def test_scan_dictionary_encoded_batches_keep_dictionary_type(catalog: Catalog, test_table_identifier: Identifier) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, schema=pa.schema([pa.field("s", pa.string())]))
+
+    table.append(pa.table({"s": pa.array(["a", "b"]).dictionary_encode()}))
+    table.append(pa.table({"s": pa.array(["b", "c"]).dictionary_encode()}))
+
+    scanned = table.scan().to_arrow()
+    assert pa.types.is_dictionary(scanned.schema.field("s").type)
+    assert sorted(scanned["s"].to_pylist()) == ["a", "b", "b", "c"]
+
+
 @pytest.mark.parametrize(
     "schema,expected",
     [
@@ -692,6 +720,63 @@ def test_purge_table_respects_gc_enabled(
     # Data files can be shared with another table when gc.enabled is false, so they are kept. Metadata is always removed.
     assert [table.io.new_input(path).exists() for path in data_file_paths] == [data_files_kept] * len(data_file_paths)
     assert not table.io.new_input(metadata_location).exists()
+
+
+def test_purge_table_warns_about_data_files_outside_table_location(
+    catalog: Catalog, table_schema_simple: Schema, test_table_identifier: Identifier, caplog: pytest.LogCaptureFixture
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    table = catalog.create_table(test_table_identifier, table_schema_simple)
+    # A sibling directory shares the table location as a name prefix, but is outside it
+    outside_path = f"{table.location().rstrip('/')}-backup/outside.parquet"
+    pa_schema = schema_to_pyarrow(table_schema_simple)
+    with table.io.new_output(outside_path).create() as output_stream:
+        pq.write_table(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=pa_schema), output_stream)
+    table.add_files([outside_path])
+    table.append(pa.Table.from_pydict({"foo": ["b"], "bar": [2], "baz": [False]}, schema=pa_schema))
+    inside_paths = [task.file.file_path for task in table.scan().plan_files() if task.file.file_path != outside_path]
+    assert inside_paths
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        catalog.purge_table(test_table_identifier)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pyiceberg.catalog" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert outside_path in warnings[0]
+    assert not any(path in warnings[0] for path in inside_paths)
+    # Purge deletes the file, as Java does; this change only logs it
+    assert not table.io.new_input(outside_path).exists()
+
+
+def test_purge_table_does_not_warn_about_write_data_path(
+    catalog: Catalog,
+    table_schema_simple: Schema,
+    test_table_identifier: Identifier,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    catalog.create_namespace(Catalog.namespace_from(test_table_identifier))
+    data_path = f"file://{tmp_path.absolute().as_posix()}/data-elsewhere"
+    table = catalog.create_table(
+        test_table_identifier, table_schema_simple, properties={TableProperties.WRITE_DATA_PATH: data_path}
+    )
+    table.append(pa.Table.from_pydict({"foo": ["a"], "bar": [1], "baz": [True]}, schema=schema_to_pyarrow(table_schema_simple)))
+    data_file_paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert all(path.startswith(f"{data_path}/") for path in data_file_paths)
+
+    with caplog.at_level(logging.WARNING, logger="pyiceberg.catalog"):
+        catalog.purge_table(test_table_identifier)
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "pyiceberg.catalog" and record.levelno == logging.WARNING
+    ] == []
+    assert not any(table.io.new_input(path).exists() for path in data_file_paths)
 
 
 def test_purge_table_deletes_statistics_files(
@@ -1887,6 +1972,26 @@ def test_list_namespaces_fuzzy_match(catalog: Catalog) -> None:
     assert catalog.list_namespaces("db.ns1") == [("db", "ns1", "ns2")]
 
     assert catalog.list_namespaces("db_.ns1") == [("db_", "ns1", "ns2")]
+
+
+def test_list_namespaces_normalizes_parent_whitespace(catalog: Catalog) -> None:
+    for namespace in ("sales", "sales.daily", "sales.daily.hourly", "sales_other", "sales_other.child"):
+        catalog.create_namespace(namespace)
+
+    for parent in (" sales ", (" sales ",)):
+        assert catalog.list_namespaces(parent) == [("sales", "daily")]
+
+    for nested_parent in ("sales. daily ", (" sales ", " daily ")):
+        assert catalog.list_namespaces(nested_parent) == [("sales", "daily", "hourly")]
+
+    root_namespaces = [("sales",), ("sales_other",)]
+    assert sorted(catalog.list_namespaces()) == root_namespaces
+    assert sorted(catalog.list_namespaces(())) == root_namespaces
+    assert catalog.list_namespaces("") == []
+
+    for invalid_parent in (" ", (" ",)):
+        with pytest.raises(NoSuchNamespaceError, match="only whitespace"):
+            catalog.list_namespaces(invalid_parent)
 
 
 def test_list_non_existing_namespaces(catalog: Catalog) -> None:

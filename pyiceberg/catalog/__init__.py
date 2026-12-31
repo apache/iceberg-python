@@ -32,6 +32,7 @@ from typing import (
     Self,
     cast,
 )
+from urllib.parse import urlparse
 
 from typing_extensions import override
 
@@ -357,7 +358,53 @@ def delete_files(io: FileIO, files_to_delete: set[str], file_type: str) -> None:
             logger.warning("Failed to delete %s file %s", file_type, file, exc_info=logger.isEnabledFor(logging.DEBUG))
 
 
-def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -> None:
+def _split_location(uri: str) -> tuple[str, str]:
+    """Split a location into its authority and everything after the authority, as written.
+
+    The scheme is ignored so aliases such as s3/s3a/s3n, abfs/abfss, gs/gcs, cos/cosn, and hdfs/viewfs
+    compare equal without maintaining an alias map. A path without a scheme or starting with a Windows
+    drive letter compares as a local path.
+    """
+    parsed = urlparse(uri)
+    if not parsed.scheme or (len(parsed.scheme) == 1 and not uri[2:].startswith("//")):
+        return "", uri
+    rest = uri[len(parsed.scheme) + 1 :]
+    if rest.startswith("//"):
+        rest = rest[2 + len(parsed.netloc) :]
+    if parsed.scheme.lower() == "file" and len(rest) >= 3 and rest[0] == "/" and rest[1].isalpha() and rest[2] == ":":
+        # On Windows, file:///C:/path parses with a leading slash before the drive letter
+        rest = rest[1:]
+    return parsed.netloc, rest
+
+
+def _split_location_contains(location: tuple[str, str], path: tuple[str, str]) -> bool:
+    """Check whether a split path lies under a split location, on a path separator boundary."""
+    location_netloc, location_path = location
+    path_netloc, path_path = path
+    if location_netloc != path_netloc:
+        return False
+    if any(segment in (".", "..") for segment in path_path.split("/")):
+        return False
+    return path_path.startswith(location_path.rstrip("/") + "/")
+
+
+def _location_contains(location: str, path: str) -> bool:
+    """Check whether a path lies under a location, on a path separator boundary.
+
+    The scheme is ignored so aliases such as s3/s3a/s3n, abfs/abfss, gs/gcs, cos/cosn, and hdfs/viewfs
+    compare equal. A path without a scheme or starting with a Windows drive letter is treated as a local file.
+    The bucket or host must match exactly. Everything after the authority is compared as written, including
+    any "?" or "#", because FileIO implementations do not agree on dropping them. A path with a "." or ".."
+    segment is never contained: local file systems resolve those segments and object stores keep them as written.
+    """
+    if not location:
+        return False
+    return _split_location_contains(_split_location(location), _split_location(path))
+
+
+def delete_data_files(
+    io: FileIO, manifests_to_delete: Iterable[ManifestFile], *, table_locations: Iterable[str] | None = None
+) -> None:
     """Delete data files linked to given manifests.
 
     Log warnings if failing to delete any file.
@@ -365,7 +412,13 @@ def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -
     Args:
         io: The FileIO used to delete the object.
         manifests_to_delete: The manifests that contain the paths of data files to be deleted.
+        table_locations: Locations the table writes data under. When given, one warning reports the data files
+            that are outside all of them. Those files are still deleted.
     """
+    locations = list(table_locations) if table_locations is not None else []
+    # Split each location once: a purge can read millions of manifest entries
+    split_locations = [_split_location(location) for location in locations if location]
+    outside_files: list[str] = []
     deleted_files: dict[str, bool] = {}
     for manifest_file in manifests_to_delete:
         try:
@@ -376,11 +429,22 @@ def delete_data_files(io: FileIO, manifests_to_delete: Iterable[ManifestFile]) -
         for entry in entries:
             path = entry.data_file.file_path
             if not deleted_files.get(path, False):
+                if locations:
+                    split_path = _split_location(path)
+                    if not any(_split_location_contains(location, split_path) for location in split_locations):
+                        outside_files.append(path)
                 try:
                     io.delete(path)
                 except OSError:
                     logger.warning("Failed to delete data file %s", path, exc_info=logger.isEnabledFor(logging.DEBUG))
                 deleted_files[path] = True
+    if outside_files:
+        logger.warning(
+            "Purge deleted or tried to delete %d data file(s) outside the table location(s) %s: %s",
+            len(outside_files),
+            ", ".join(locations),
+            ", ".join(outside_files),
+        )
 
 
 def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Catalog | None:
@@ -391,6 +455,8 @@ def _import_catalog(name: str, catalog_impl: str, properties: Properties) -> Cat
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, Catalog)):
+            raise ValueError(f"py-catalog-impl should be a subclass of Catalog, got: {catalog_impl}")
         return class_(name, **properties)
     except ModuleNotFoundError:
         logger.warning("Could not initialize Catalog: %s", catalog_impl, exc_info=logger.isEnabledFor(logging.DEBUG))
@@ -956,7 +1022,7 @@ class Catalog(ABC):
 
             downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
             if isinstance(schema, pa.Schema):
-                schema: Schema = visit_pyarrow(  # type: ignore
+                schema: Schema = visit_pyarrow(
                     schema,
                     _ConvertToIcebergWithoutIDs(
                         downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
@@ -1032,19 +1098,23 @@ class MetastoreCatalog(Catalog, ABC):
         sort_order: SortOrder = UNSORTED_SORT_ORDER,
         properties: Properties = EMPTY_DICT,
     ) -> CreateTableTransaction:
+        self._check_table_does_not_exist(identifier)
+        return CreateTableTransaction(
+            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
+        )
+
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
+        """Raise TableAlreadyExistsError if the name is taken, before any data or metadata file is written."""
         try:
             self.load_table(identifier)
         except NoSuchIcebergTableError:
             # load_table raises NoSuchIcebergTableError for a non-Iceberg table of this name, which table_exists()
-            # reports as absent; refuse it here rather than at commit, after the data files are written.
+            # reports as absent; refuse it here rather than at commit, after the files are written.
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists") from None
         except NoSuchTableError:
             pass
         else:
             raise TableAlreadyExistsError(f"Table {'.'.join(self.identifier_to_tuple(identifier))} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def table_exists(self, identifier: str | Identifier) -> bool:
@@ -1092,7 +1162,12 @@ class MetastoreCatalog(Catalog, ABC):
 
         # Delete data files only when gc.enabled is true: with it set to false they may belong to another table
         if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
-            delete_data_files(io, manifests_to_delete)
+            # Files outside the table location are still deleted, as in Java, but logged: they can belong to
+            # another table, for example after add_files on files that live elsewhere
+            table_locations = {metadata.location}
+            if data_path := metadata.properties.get(TableProperties.WRITE_DATA_PATH):
+                table_locations.add(data_path)
+            delete_data_files(io, manifests_to_delete, table_locations=sorted(table_locations))
         delete_files(io, manifest_paths_to_delete, MANIFEST)
         delete_files(io, manifest_lists_to_delete, MANIFEST_LIST)
         delete_files(io, prev_metadata_files, PREVIOUS_METADATA)

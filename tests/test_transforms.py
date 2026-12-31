@@ -15,7 +15,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=eval-used,protected-access,redefined-outer-name
 from collections.abc import Callable
 from datetime import date, datetime, time
 from decimal import Decimal, getcontext
@@ -610,7 +609,7 @@ class FauxModel(RootModel):
     root: Annotated[  # type: ignore
         Transform,
         BeforeValidator(parse_transform),
-        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
+        PlainSerializer(lambda c: str(c), return_type=str),
         WithJsonSchema({"type": "string"}, mode="serialization"),
     ]
 

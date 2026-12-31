@@ -131,11 +131,17 @@ pip install "git+https://github.com/apache/iceberg-python.git#egg=pyiceberg[pyar
 make lint
 ```
 
-`prek` will automatically fix the violations such as import orders, formatting etc. Pylint errors you need to fix yourself.
+`prek` will automatically fix the violations such as import orders, formatting etc. Errors that cannot be fixed automatically need to be fixed manually.
 
 In addition to manually running `make lint`, you can install the pre-commit hooks in your local repo with `prek install`. By doing this, linting is run automatically every time you make a commit.
 
-You can bump the integrations to the latest version using `prek auto-update`. This will check if there is a newer version of `{ruff,mypy,...}` and update the yaml.
+You can bump the integrations to the latest version using `prek auto-update`. This will check if there is a newer version of `{ruff,codespell,...}` and update the yaml.
+
+Type checking is run with `ty`:
+
+```bash
+make typecheck
+```
 
 ## Cleaning
 
@@ -166,6 +172,13 @@ To run the ADLS suite:
 
 ```bash
 make test-adls
+```
+
+<!-- markdown-link-check-disable-next-line -->
+To run the [iceberg-verification](https://github.com/apache/iceberg-verification) fixtures, which are fetched at the commit pinned in the `Makefile`:
+
+```bash
+make test-verification
 ```
 
 To pass additional arguments to pytest, you can use `PYTEST_ARGS`.

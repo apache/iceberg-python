@@ -103,7 +103,7 @@ _MICROS_PER_DAY = 86_400 * 1_000_000
 _NANOS_PER_DAY = 86_400 * 1_000_000_000
 
 
-def handle_none(func: Callable) -> Callable:  # type: ignore
+def handle_none(func: Callable) -> Callable:
     """Handle cases where partition values are `None` or "__HIVE_DEFAULT_PARTITION__".
 
     Args:
@@ -339,8 +339,8 @@ def _(_: UnknownType, value: Any) -> None:
     return
 
 
-@singledispatch  # type: ignore
-def from_bytes(primitive_type: PrimitiveType, b: bytes) -> L:  # type: ignore
+@singledispatch
+def from_bytes(primitive_type: PrimitiveType, b: bytes) -> L:
     """Convert bytes to a built-in python value.
 
     Args:
@@ -434,8 +434,8 @@ def _(type_: UnknownType, buf: bytes) -> None:
     return None
 
 
-@singledispatch  # type: ignore
-def to_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
+@singledispatch
+def to_json(primitive_type: PrimitiveType, val: Any) -> L:
     """Convert built-in python values into JSON value types.
 
     https://iceberg.apache.org/spec/#json-single-value-serialization
@@ -593,8 +593,8 @@ def _(_: GeographyType, val: bytes) -> str:
     )
 
 
-@singledispatch  # type: ignore
-def from_json(primitive_type: PrimitiveType, val: Any) -> L:  # type: ignore
+@singledispatch
+def from_json(primitive_type: PrimitiveType, val: Any) -> L:
     """Convert JSON value types into built-in python values.
 
     https://iceberg.apache.org/spec/#json-single-value-serialization

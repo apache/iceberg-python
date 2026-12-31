@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0123,W0613
 import json
 import pickle
 import re
@@ -555,6 +554,9 @@ def test_deserialization_fixed() -> None:
     fixed = FixedType.model_validate_json('"fixed[22]"')
     assert fixed == FixedType(22)
     assert len(fixed) == 22
+
+    for type_str in ["fixed[ 22 ]", "fixed[22 ]", "fixed[ 22]", "fixed[\t22\n]"]:
+        assert FixedType.model_validate(type_str) == FixedType(22)
 
 
 def test_deserialization_fixed_failure() -> None:

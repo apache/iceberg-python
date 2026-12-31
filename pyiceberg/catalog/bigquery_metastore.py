@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from google.api_core.exceptions import NotFound
 from google.cloud.bigquery import Client, Dataset, DatasetReference, TableReference
@@ -41,13 +41,13 @@ from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromInputFile
-from pyiceberg.table import CommitTableResponse, Table
+from pyiceberg.table import CommitTableResponse, Table, TableProperties
 from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata, new_table_metadata
 from pyiceberg.table.snapshots import TOTAL_DATA_FILES, TOTAL_FILE_SIZE, TOTAL_RECORDS
 from pyiceberg.table.sorting import UNSORTED_SORT_ORDER, SortOrder
 from pyiceberg.table.update import TableRequirement, TableUpdate
-from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties
+from pyiceberg.typedef import EMPTY_DICT, Identifier, Properties, TableVersion
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 
@@ -138,9 +138,16 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
-        schema: Schema = self._convert_schema_if_needed(schema)  # type: ignore
+        schema = self._convert_schema_if_needed(
+            schema,
+            cast(
+                TableVersion,
+                int(properties.get(TableProperties.FORMAT_VERSION, TableProperties.DEFAULT_FORMAT_VERSION)),
+            ),
+        )
 
         dataset_name, table_name = self.identifier_to_database_and_table(identifier)
+        self._check_table_does_not_exist(identifier)
 
         location = self._resolve_table_location(location, dataset_name, table_name)
         provider = load_location_provider(table_location=location, table_properties=properties)
@@ -164,6 +171,18 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
 
         return self.load_table(identifier=identifier)
+
+    @override
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
+        # Ask BigQuery directly: load_table() would also read the metadata file of the existing table.
+        dataset_name, table_name = self.identifier_to_database_and_table(identifier)
+        dataset_ref = DatasetReference(project=self.project_id, dataset_id=dataset_name)
+        try:
+            self.client.get_table(TableReference(dataset_ref=dataset_ref, table_id=table_name))
+        except NotFound:
+            pass
+        else:
+            raise TableAlreadyExistsError(f"Table {dataset_name}.{table_name} already exists")
 
     @override
     def create_namespace(self, namespace: str | Identifier, properties: Properties = EMPTY_DICT) -> None:

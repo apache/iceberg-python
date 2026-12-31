@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=redefined-outer-name,arguments-renamed,fixme
 """FileIO implementation for reading and writing table files that uses pyarrow.fs.
 
 This file contains a FileIO implementation that relies on the filesystem interface provided
@@ -54,7 +53,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -67,6 +66,7 @@ from pyarrow.fs import (
     FileInfo,
     FileSystem,
     FileType,
+    LocalFileSystem,
 )
 from typing_extensions import override
 
@@ -256,6 +256,8 @@ def _import_retry_strategy(impl: str) -> S3RetryStrategy | None:
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, S3RetryStrategy)):
+            raise ValueError(f"retry-strategy-impl should be a subclass of S3RetryStrategy, got: {impl}")
         return class_()
     except (ModuleNotFoundError, AttributeError):
         warnings.warn(f"Could not initialize S3 retry strategy: {impl}", stacklevel=2)
@@ -270,7 +272,7 @@ class UnsupportedPyArrowTypeException(Exception):
         super().__init__(*args)
 
 
-class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
+class PyArrowLocalFileSystem(LocalFileSystem):
     def open_output_stream(self, path: str, *args: Any, **kwargs: Any) -> pyarrow.NativeFile:
         # In LocalFileSystem, parent directories must be first created before opening an output stream
         self.create_dir(os.path.dirname(path), recursive=True)
@@ -670,17 +672,18 @@ class PyArrowFileIO(FileIO):
         from pyarrow.fs import HadoopFileSystem
 
         hdfs_kwargs: dict[str, Any] = {}
+        if user := self.properties.get(HDFS_USER):
+            hdfs_kwargs["user"] = user
+        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
+            hdfs_kwargs["kerb_ticket"] = kerb_ticket
         if netloc:
-            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}")
+            query = f"/?{urlencode(hdfs_kwargs, safe='/', quote_via=quote)}" if hdfs_kwargs else ""
+            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}{query}")
         if host := self.properties.get(HDFS_HOST):
             hdfs_kwargs["host"] = host
         if port := self.properties.get(HDFS_PORT):
             # port should be an integer type
             hdfs_kwargs["port"] = int(port)
-        if user := self.properties.get(HDFS_USER):
-            hdfs_kwargs["user"] = user
-        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
-            hdfs_kwargs["kerb_ticket"] = kerb_ticket
 
         return HadoopFileSystem(**hdfs_kwargs)
 
@@ -1138,11 +1141,10 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
     for field_id, field in index_by_id(file_schema).items():
         if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
             continue
-        name = file_schema.find_column_name(field_id)
-        if name is None:
+        if field_id not in file_schema._lazy_id_to_field:
             continue
         arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in name.split("."):
+        for part in _field_path(file_schema, field_id):
             if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
                 break
             arrow_type = arrow_type.field(part).type
@@ -2131,6 +2133,39 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
     return deletes_per_file
 
 
+def _decode_mixed_dictionary_columns(tables: list[pa.Table], dictionary_columns: tuple[str, ...]) -> list[pa.Table]:
+    """Decode dictionary-encoded columns only in tables whose encoding differs from other tables.
+
+    Files with dictionary-encoded columns and files with plain columns produce different batch
+    schemas, which cannot be concatenated. Decoding only the columns where the tables disagree
+    gives the batches one logical schema, while columns that are dictionary-encoded in every
+    table, and columns requested as dictionaries, stay as they are.
+    """
+    mixed_columns = {
+        field.name
+        for field in tables[0].schema
+        if field.name not in dictionary_columns
+        and len({pa.types.is_dictionary(table.schema.field(field.name).type) for table in tables}) > 1
+    }
+    if not mixed_columns:
+        return tables
+
+    return [
+        table.cast(
+            pa.schema(
+                (
+                    field.with_type(field.type.value_type)
+                    if field.name in mixed_columns and pa.types.is_dictionary(field.type)
+                    else field
+                    for field in table.schema
+                ),
+                metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
+            )
+        )
+        for table in tables
+    ]
+
+
 class ArrowScan:
     _table_metadata: TableMetadata
     _io: FileIO
@@ -2220,9 +2255,9 @@ class ArrowScan:
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
-        return pa.concat_tables(
-            (pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)), promote_options="permissive"
-        )
+        tables = [pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)]
+        tables = _decode_mixed_dictionary_columns(tables, self._dictionary_columns)
+        return pa.concat_tables(tables, promote_options="permissive")
 
     def to_record_batches(self, tasks: Iterable[FileScanTask]) -> Iterator[pa.RecordBatch]:
         """Scan the Iceberg table and return an Iterator[pa.RecordBatch].
@@ -2242,6 +2277,8 @@ class ArrowScan:
             ResolveError: When a required field cannot be found in the file
             ValueError: When a field type in the file cannot be projected to the schema type
         """
+        # Delete-file discovery and data reads both need to iterate over the tasks.
+        tasks = list(tasks)
         deletes_per_file = _read_all_delete_files(self._io, tasks)
 
         total_row_count = 0
@@ -2546,7 +2583,11 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         return pa.StructArray.from_arrays(
             arrays=field_arrays,
             fields=fields,
-            mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) else None,
+            # Casting a map aborts if its struct keys have a validity bitmap: https://github.com/apache/arrow/issues/51029
+            # A struct without projected fields takes its length from the mask
+            mask=struct_array.is_null()
+            if isinstance(struct_array, pa.StructArray) and (struct_array.null_count or not field_arrays)
+            else None,
         )
 
     def field(self, field: NestedField, _: pa.Array | None, field_array: pa.Array | None) -> pa.Array | None:
@@ -2555,25 +2596,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     def list(self, list_type: ListType, list_array: pa.Array | None, value_array: pa.Array | None) -> pa.Array | None:
         if isinstance(list_array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) and value_array is not None:
             list_initializer = pa.large_list if isinstance(list_array, pa.LargeListArray) else pa.list_
-            if isinstance(value_array, pa.StructArray):
-                # This can be removed once this has been fixed:
-                # https://github.com/apache/arrow/issues/38809
-                # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
-                if isinstance(list_array, pa.FixedSizeListArray):
-                    array_type = pa.list_(value_array.type, list_array.type.list_size)
-                    buffers = list_array.buffers()[:1]
-                else:
-                    array_type = list_initializer(value_array.type)
-                    buffers = list_array.buffers()[:2]
-                list_array = pa.Array.from_buffers(
-                    array_type,
-                    len(list_array),
-                    buffers,
-                    list_array.null_count,
-                    list_array.offset,
-                    [value_array],
-                )
             value_array = self._cast_if_needed(list_type.element_field, value_array)
+            # Casting the original list would match nested struct fields by name, so rebuild it around the projected values
+            # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
+            if isinstance(list_array, pa.FixedSizeListArray):
+                array_type = pa.list_(value_array.type, list_array.type.list_size)
+                buffers = list_array.buffers()[:1]
+            else:
+                array_type = list_initializer(value_array.type)
+                buffers = list_array.buffers()[:2]
+            list_array = pa.Array.from_buffers(
+                array_type,
+                len(list_array),
+                buffers,
+                list_array.null_count,
+                list_array.offset,
+                [value_array],
+            )
             arrow_field = list_initializer(self._construct_field(list_type.element_field, value_array.type))
             return list_array.cast(arrow_field)
         return None
@@ -2588,21 +2627,25 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 cast(pa.DataType, self._construct_field(map_type.key_field, key_result.type)),
                 cast(pa.DataType, self._construct_field(map_type.value_field, value_result.type)),
             )
-            if isinstance(value_result, pa.StructArray):
-                # Arrow does not allow reordering of fields, therefore we have to copy the array :(
-                entries = pa.StructArray.from_arrays(
-                    [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            if not pa.types.is_nested(key_result.type) and not pa.types.is_dictionary(key_result.type):
+                # A row filter leaves a validity bitmap on the keys, which aborts a later cast of the map in PyArrow < 26.
+                # This can be removed once we require PyArrow >= 26: https://github.com/apache/arrow/issues/51029
+                key_result = pa.Array.from_buffers(
+                    key_result.type, len(key_result), [None, *key_result.buffers()[1:]], 0, key_result.offset
                 )
-                # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
-                return pa.Array.from_buffers(
-                    arrow_field,
-                    len(map_array),
-                    map_array.buffers()[:2],
-                    map_array.null_count,
-                    map_array.offset,
-                    [entries],
-                )
-            return map_array.cast(arrow_field)
+            # Arrow does not allow reordering of fields, therefore we have to copy the array :(
+            entries = pa.StructArray.from_arrays(
+                [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            )
+            # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
+            return pa.Array.from_buffers(
+                arrow_field,
+                len(map_array),
+                map_array.buffers()[:2],
+                map_array.null_count,
+                map_array.offset,
+                [entries],
+            )
         return None
 
     def primitive(self, _: PrimitiveType, array: pa.Array | None) -> pa.Array | None:
@@ -3633,6 +3676,11 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
     """
     from pyiceberg.utils.bin_packing import PackingIterator
 
+    if tbl.num_rows == 0:
+        return iter(())
+    if tbl.nbytes == 0:
+        return iter([tbl.to_batches()])
+
     avg_row_size_bytes = tbl.nbytes / tbl.num_rows
     target_rows_per_file = max(1, int(target_file_size / avg_row_size_bytes))
     batches = tbl.to_batches(max_chunksize=target_rows_per_file)
@@ -3803,7 +3851,10 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     )
     partition_spec = table_metadata.spec()
     partition = statistics.partition(partition_spec, schema)
-    if (path_partition := partition_spec._partition_from_path(file_path, schema)) is not None:
+    # Local paths on Windows separate directories with a backslash
+    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
+    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
+    if (path_partition := partition_spec._partition_from_path(hive_path, schema)) is not None:
         # Identity values are constants in Java, so the path only supplies columns missing from the file
         file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
@@ -3828,6 +3879,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+PYARROW_CODECS_WITH_LEVEL = {"gzip", "brotli", "zstd"}
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
@@ -3850,6 +3902,9 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
     if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
+    # Like Java, only these codecs use the level. PyArrow raises an error if a codec does not support one.
+    if compression_codec.lower() not in PYARROW_CODECS_WITH_LEVEL:
+        compression_level = None
 
     kwargs: dict[str, Any] = {
         "compression": compression_codec,

@@ -142,7 +142,16 @@ def timestamp_to_nanos(timestamp_str: str) -> int:
 
 def _utc_offset(offset: str) -> str:
     # datetime.fromisoformat does not accept a lowercase "z" designator
-    return "+00:00" if offset in ("Z", "z") else offset
+    if offset in ("Z", "z"):
+        return "+00:00"
+
+    # Python normalizes overflowing minutes and seconds. Match Java's ZoneOffset limits.
+    hours = int(offset[1:3])
+    minutes = int(offset[4:6])
+    seconds = int(offset[7:9] or "0")
+    if minutes >= 60 or seconds >= 60 or (hours, minutes, seconds) > (18, 0, 0):
+        raise ValueError(f"Invalid zone offset: {offset}")
+    return offset
 
 
 def is_utc_timestamptz(timestamptz_str: str) -> bool:

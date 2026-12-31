@@ -62,12 +62,10 @@ from pyiceberg.typedef import (
 from pyiceberg.typedef import (
     transform_dict_value_to_str as transform_dict_value_to_str,
 )
-from pyiceberg.utils.parsing import ParseNumberFromBrackets
 from pyiceberg.utils.singleton import Singleton
 
 DECIMAL_REGEX = re.compile(r"decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)")
-FIXED = "fixed"
-FIXED_PARSER = ParseNumberFromBrackets(FIXED)
+FIXED_REGEX = re.compile(r"fixed\[\s*(\d+)\s*\]")
 
 # Default CRS for geometry and geography types per Iceberg v3 spec
 DEFAULT_GEOMETRY_CRS = "OGC:CRS84"
@@ -110,7 +108,10 @@ def _check_fields_required_present(fields: Any) -> Any:
 
 def _parse_fixed_type(fixed: Any) -> int:
     if isinstance(fixed, str):
-        return FIXED_PARSER.match(fixed)
+        matches = FIXED_REGEX.fullmatch(fixed)
+        if matches:
+            return int(matches.group(1))
+        raise ValidationError(f"Could not match {fixed}, expected format fixed[22]")
     if isinstance(fixed, dict):
         return fixed["length"]
     return fixed
@@ -445,8 +446,8 @@ class NestedField(IcebergType):
     field_type: IcebergType = Field(alias="type")
     required: bool = Field(default=False)
     doc: str | None = Field(default=None, repr=False)
-    initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)  # type: ignore
-    write_default: DefaultValue | None = Field(alias="write-default", default=None, repr=True)  # type: ignore
+    initial_default: DefaultValue | None = Field(alias="initial-default", default=None, repr=True)
+    write_default: DefaultValue | None = Field(alias="write-default", default=None, repr=True)
     # The initial-default as bound literals hold it: days or microseconds for temporal types
     _initial_default_value: Any = PrivateAttr()
 

@@ -14,17 +14,18 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name,eval-used
 
 import copy
 import pickle
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
 
 import pytest
 
+import pyiceberg.expressions.parser as parser
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -303,6 +304,19 @@ def test_in_not_in_with_iterator() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
     assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
+
+
+def test_in_not_in_with_single_pass_iterable() -> None:
+    # Like SQLAlchemy's ScalarResult, the iterable shares a cursor but is not its own iterator.
+    class Ids:
+        def __init__(self) -> None:
+            self.cursor = iter([1, 3])
+
+        def __iter__(self) -> Iterator[int]:
+            yield from self.cursor
+
+    assert In("id", Ids()) == In("id", [1, 3])
+    assert NotIn("id", values=Ids()) == NotIn("id", [1, 3])
 
 
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
@@ -1493,6 +1507,44 @@ def test_deepcopy_equal_to() -> None:
     copied = copy.deepcopy(expr)
     assert copied == expr
     assert copied is not expr
+
+
+def test_deepcopy_in() -> None:
+    expr = In("x", [1, 2, 3])
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
+
+
+def test_deepcopy_not_in() -> None:
+    expr = NotIn("x", ["a", "b"])
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
+
+
+def test_deepcopy_nested_in_and_not_in() -> None:
+    for expr in (
+        And(In("a", [1, 2]), EqualTo("b", 3)),
+        Or(EqualTo("a", 1), NotIn("b", [2, 3])),
+        Not(In("a", [1, 2])),
+        parser.parse("a in (1, 2) and b not in ('x', 'y')"),
+    ):
+        copied = copy.deepcopy(expr)
+        assert copied == expr
+        assert copied is not expr
+
+
+def test_deepcopy_config_holding_in() -> None:
+    # Ray deep-copies a config that holds PyIceberg filters (#3297)
+    config = {"datasets": [{"row_filter": In("x", [1, 2])}]}
+    copied = copy.deepcopy(config)
+    assert copied == config
+    assert copied["datasets"][0]["row_filter"] is not config["datasets"][0]["row_filter"]
 
 
 def test_deepcopy_always_true() -> None:
