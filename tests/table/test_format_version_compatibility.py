@@ -17,7 +17,7 @@
 """Tests for pre-v3 tables that already contain features that are only valid in v3."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +39,11 @@ InvalidTableFactory = Callable[..., Table]
 
 
 @pytest.fixture
-def catalog(tmp_path: Path) -> Catalog:
+def catalog(tmp_path: Path) -> Generator[Catalog, None, None]:
     catalog = InMemoryCatalog("test", warehouse=f"file://{tmp_path}")
     catalog.create_namespace("default")
-    return catalog
+    yield catalog
+    catalog.close()
 
 
 @pytest.fixture
@@ -110,7 +111,7 @@ def _create_tag(table: Table) -> None:
     table.manage_snapshots().create_tag(snapshot.snapshot_id, "tag").commit()
 
 
-@pytest.mark.parametrize("feature, name", [("initial-default", "column bad"), ("encryption", "property encryption.key-id")])
+@pytest.mark.parametrize("feature, name", [("initial-default", "initial-default for bad"), ("encryption", "encryption.key-id")])
 @pytest.mark.parametrize(
     "write",
     [
@@ -154,7 +155,7 @@ def test_reject_changes_to_invalid_table(
 def test_reject_upgrade_of_invalid_table(invalid_table: InvalidTableFactory, catalog: Catalog, feature: str) -> None:
     table = invalid_table(feature, format_version=1)
 
-    match = "Cannot change v1 table with features that require a higher format version"
+    match = "Cannot change v1 table with unsupported features"
     with pytest.raises(ValidationException, match=match), table.transaction() as transaction:
         transaction.upgrade_table_version(2)
 
@@ -185,25 +186,21 @@ def test_repair_property(invalid_table: InvalidTableFactory) -> None:
     assert table.scan().to_arrow().num_rows == 4
 
 
-@pytest.mark.parametrize("property_first", [True, False])
-def test_repair_one_feature_at_a_time(invalid_table: InvalidTableFactory, property_first: bool) -> None:
+def test_reject_partial_repair(invalid_table: InvalidTableFactory, catalog: Catalog) -> None:
     table = invalid_table("initial-default", "encryption")
 
-    def repair_property() -> None:
-        with table.transaction() as transaction:
-            transaction.remove_properties("encryption.key-id")
+    with pytest.raises(ValidationException, match="initial-default for bad"), table.transaction() as transaction:
+        transaction.remove_properties("encryption.key-id")
+    with pytest.raises(ValidationException, match=r"encryption\.key-id"), table.update_schema() as update:
+        update.delete_column("bad")
+    assert catalog.load_table("default.invalid").metadata == table.metadata
 
-    def repair_schema() -> None:
-        with table.update_schema() as update:
+    # Everything that is unsupported has to be removed at once
+    with table.transaction() as transaction:
+        transaction.remove_properties("encryption.key-id")
+        with transaction.update_schema() as update:
             update.delete_column("bad")
 
-    first, second = (repair_property, repair_schema) if property_first else (repair_schema, repair_property)
-
-    first()
-    with pytest.raises(ValidationException, match="remove them first"):
-        table.delete("id = 1")
-
-    second()
     table.append(DATA.select(["id"]))
     assert table.scan().to_arrow().num_rows == 4
 
@@ -239,7 +236,7 @@ def test_repair_and_write_in_one_transaction(invalid_table: InvalidTableFactory)
 def test_reject_write_before_repair_in_one_transaction(invalid_table: InvalidTableFactory) -> None:
     table = invalid_table("encryption")
 
-    with pytest.raises(ValidationException, match=r"property encryption\.key-id"), table.transaction() as transaction:
+    with pytest.raises(ValidationException, match=r"encryption\.key-id"), table.transaction() as transaction:
         transaction.append(DATA)
         transaction.remove_properties("encryption.key-id")
 
@@ -270,7 +267,7 @@ def test_reject_write_when_table_becomes_invalid_before_commit(catalog: Catalog,
     catalog.register_table(identifier, f"file://{metadata_location}")
     manifests_before = set(tmp_path.rglob("*.avro")) - written_manifests
 
-    with pytest.raises(ValidationException, match=r"property encryption\.key-id"):
+    with pytest.raises(ValidationException, match=r"encryption\.key-id"):
         transaction.commit_transaction()
 
     assert set(tmp_path.rglob("*.avro")) == manifests_before, "The manifests of the rejected commit must be cleaned up"

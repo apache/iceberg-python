@@ -1281,7 +1281,7 @@ class Transaction:
         if self._failed:
             raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
         if len(self._updates) > 0:
-            _check_format_version_compatibility(self.table_metadata, base_metadata=self._table.metadata)
+            _check_format_version_compatibility(self.table_metadata)
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,
