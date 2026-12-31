@@ -901,6 +901,18 @@ def test_avro_output_file_round_trips_across_blocks(sync_interval: int) -> None:
     assert [entry.data_file.file_path for entry in read_entries] == [entry.data_file.file_path for entry in entries]
 
 
+def test_failed_record_write(tmp_path: Path) -> None:
+    path = str(tmp_path / "records.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True), NestedField(2, "v", FixedType(1), required=True))
+    io = PyArrowFileIO()
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        with pytest.raises(ValueError, match="Expected 1 bytes"):
+            out.write_block([Record(1, b"a"), Record(2, b"bad")])
+        out.write_block([Record(3, b"c")])
+    with avro.AvroFile[Record](io.new_input(path)) as rows:
+        assert list(rows) == [Record(1, b"a"), Record(3, b"c")]
+
+
 def test_avro_output_file_tell_includes_buffered_records() -> None:
     with (
         TemporaryDirectory() as tmpdir,

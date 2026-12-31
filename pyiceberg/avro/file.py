@@ -314,7 +314,13 @@ class AvroOutputFile(Generic[D]):
 
     def write_block(self, objects: list[D]) -> None:
         for obj in objects:
-            self.writer.write(self._block_encoder, obj)
+            start = self._block.tell()
+            try:
+                self.writer.write(self._block_encoder, obj)
+            except Exception:
+                self._block.seek(start)
+                self._block.truncate()
+                raise
             self._block_records += 1
             if self._block.tell() >= self.sync_interval:
                 self._flush_block()
