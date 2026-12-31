@@ -14,9 +14,16 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import importlib
 from os import path
+from unittest.mock import patch
 
+import pytest
+
+from pyiceberg.avro.codecs import zstandard_codec
+from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
 from pyiceberg.table.puffin import PuffinFile
+from pyiceberg.utils import _zstd
 
 
 def _open_file(file: str) -> bytes:
@@ -79,3 +86,30 @@ def test_read_two_blobs_uncompressed() -> None:
     assert pf.get_blob_payload(blob2) == (
         b"some blob \x00 binary data \xf0\x9f\xa4\xaf that is not very very very very very very long, is it?"
     )
+
+
+def test_zstd_without_backend_raises_on_use() -> None:
+    try:
+        with patch.dict("sys.modules", {"compression": None, "compression.zstd": None, "zstandard": None}):
+            importlib.reload(_zstd)
+            importlib.reload(zstandard_codec)
+
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                _zstd.compress(b"hello iceberg")
+
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                _zstd.decompress(b"hello iceberg")
+
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                ZStandardCodec.compress(b"hello iceberg")
+
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                ZStandardCodec.decompress(b"hello iceberg")
+
+            puffin_bytes = _open_file("v1/sample-metric-data-compressed-zstd.bin")
+            pf = PuffinFile(puffin_bytes)
+            with pytest.raises(ImportError, match="Zstandard support not installed"):
+                pf.get_blob_payload(pf.footer.blobs[0])
+    finally:
+        importlib.reload(_zstd)
+        importlib.reload(zstandard_codec)

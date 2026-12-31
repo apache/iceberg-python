@@ -31,8 +31,8 @@ def test_get_unregistered_format_raises() -> None:
 
 def test_backward_compat_import() -> None:
     """DataFileStatistics can still be imported from pyiceberg.io.pyarrow."""
-    from pyiceberg.io.fileformat import DataFileStatistics as dFS  # noqa: F401
-    from pyiceberg.io.pyarrow import DataFileStatistics  # noqa: F401
+    from pyiceberg.io.fileformat import DataFileStatistics as dFS
+    from pyiceberg.io.pyarrow import DataFileStatistics
 
     assert DataFileStatistics is dFS
 
@@ -48,7 +48,15 @@ def test_duplicate_registration_raises() -> None:
         def file_extension(self) -> str:
             return "orc"
 
-        def create_writer(self, output_file: Any, file_schema: Any, properties: Any, key_metadata: Any = None) -> Any:
+        def create_writer(
+            self,
+            output_file: Any,
+            file_schema: Any,
+            properties: Any,
+            key_metadata: Any = None,
+            sort_order: Any = None,
+            partition_spec: Any = None,
+        ) -> Any:
             raise NotImplementedError
 
         def add_field_metadata(self, field: Any, metadata: Any, include_field_ids: bool) -> None:
@@ -89,7 +97,15 @@ class _StructuralModel:
     def file_extension(self) -> str:
         return "orc"
 
-    def create_writer(self, output_file: Any, file_schema: Any, properties: Any, key_metadata: Any = None) -> Any:
+    def create_writer(
+        self,
+        output_file: Any,
+        file_schema: Any,
+        properties: Any,
+        key_metadata: Any = None,
+        sort_order: Any = None,
+        partition_spec: Any = None,
+    ) -> Any:
         raise NotImplementedError
 
     def add_field_metadata(self, field: Any, metadata: Any, include_field_ids: bool) -> None:

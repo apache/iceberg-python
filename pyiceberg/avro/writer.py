@@ -24,6 +24,7 @@ to decouple the writing implementation from the schema.
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclassfield
 from typing import (
@@ -190,7 +191,7 @@ class StructWriter(Writer):
             # When pos is None, then it is a default value
             writer.write(encoder, val[pos] if pos is not None else None)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Implement the equality operator for this object."""
         return self.field_writers == other.field_writers if isinstance(other, StructWriter) else False
 
@@ -219,8 +220,22 @@ class ListWriter(Writer):
 class MapWriter(Writer):
     key_writer: Writer
     value_writer: Writer
+    _is_int_int: bool = dataclassfield(init=False, repr=False, compare=False)
+    _is_int_bytes: bool = dataclassfield(init=False, repr=False, compare=False)
 
-    def write(self, encoder: BinaryEncoder, val: dict[Any, Any]) -> None:
+    def __post_init__(self) -> None:
+        """Cache specialized fast-path flags for common int-keyed map schemas."""
+        is_int_key = type(self.key_writer) is IntegerWriter
+        object.__setattr__(self, "_is_int_int", is_int_key and type(self.value_writer) is IntegerWriter)
+        object.__setattr__(self, "_is_int_bytes", is_int_key and type(self.value_writer) is BinaryWriter)
+
+    def write(self, encoder: BinaryEncoder, val: Mapping[Any, Any]) -> None:
+        if self._is_int_int:
+            encoder.write_int_int_map(val)
+            return
+        if self._is_int_bytes:
+            encoder.write_int_bytes_map(val)
+            return
         encoder.write_int(len(val))
         for k, v in val.items():
             self.key_writer.write(encoder, k)
@@ -234,5 +249,5 @@ class DefaultWriter(Writer):
     writer: Writer
     value: Any
 
-    def write(self, encoder: BinaryEncoder, _: Any) -> None:
+    def write(self, encoder: BinaryEncoder, val: Any) -> None:
         self.writer.write(encoder, self.value)

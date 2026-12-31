@@ -18,6 +18,7 @@ import importlib
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from urllib.parse import urlparse
 
 import mmh3
 
@@ -128,6 +129,7 @@ class ObjectStoreLocationProvider(LocationProvider):
     ENTROPY_DIR_DEPTH = 3
 
     _include_partition_paths: bool
+    _path_context: str | None
 
     def __init__(self, table_location: str, table_properties: Properties):
         super().__init__(table_location, table_properties)
@@ -138,6 +140,14 @@ class ObjectStoreLocationProvider(LocationProvider):
             TableProperties.WRITE_OBJECT_STORE_PARTITIONED_PATHS,
             TableProperties.WRITE_OBJECT_STORE_PARTITIONED_PATHS_DEFAULT,
         )
+        # Like Java, files of a data path outside the table location, which other tables may share,
+        # go under the table's parent and table directory names after the hash.
+        base_location = table_location.rstrip("/")
+        self._path_context = (
+            None
+            if self.data_path == base_location or self.data_path.startswith(f"{base_location}/")
+            else self._compute_path_context(table_location)
+        )
 
     def new_data_location(self, data_file_name: str, partition_key: PartitionKey | None = None) -> str:
         if self._include_partition_paths and partition_key:
@@ -145,11 +155,26 @@ class ObjectStoreLocationProvider(LocationProvider):
 
         hashed_path = self._compute_hash(data_file_name)
 
+        if self._path_context:
+            return f"{self.data_path}/{hashed_path}/{self._path_context}/{data_file_name}"
+
         return (
             f"{self.data_path}/{hashed_path}/{data_file_name}"
             if self._include_partition_paths
             else f"{self.data_path}/{hashed_path}-{data_file_name}"
         )
+
+    @staticmethod
+    def _compute_path_context(table_location: str) -> str:
+        """Return the names of the table location's parent directory and of the table location, such as `db/table`."""
+        path = table_location.rstrip("/")
+        # With a scheme, only the path counts, so neither the scheme nor a bucket or host gets into the context.
+        # The path from urlparse would end at the first "#" or "?", which are valid in a location.
+        if scheme := urlparse(path).scheme:
+            path = path[len(scheme) + 1 :]
+            if path.startswith("//"):
+                path = path[2:].partition("/")[2]
+        return "/".join([segment for segment in path.split("/") if segment][-2:])
 
     @staticmethod
     def _compute_hash(data_file_name: str) -> str:
@@ -163,9 +188,10 @@ class ObjectStoreLocationProvider(LocationProvider):
         """Divides hash into directories for optimized orphan removal operation using ENTROPY_DIR_DEPTH and ENTROPY_DIR_LENGTH."""
         total_entropy_length = ObjectStoreLocationProvider.ENTROPY_DIR_DEPTH * ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH
 
-        hash_with_dirs = []
-        for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH):
-            hash_with_dirs.append(file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH])
+        hash_with_dirs = [
+            file_hash[i : i + ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH]
+            for i in range(0, total_entropy_length, ObjectStoreLocationProvider.ENTROPY_DIR_LENGTH)
+        ]
 
         if len(file_hash) > total_entropy_length:
             hash_with_dirs.append(file_hash[total_entropy_length:])
@@ -176,11 +202,11 @@ class ObjectStoreLocationProvider(LocationProvider):
 def _import_location_provider(
     location_provider_impl: str, table_location: str, table_properties: Properties
 ) -> LocationProvider | None:
+    from pyiceberg.table import TableProperties
+
     try:
         path_parts = location_provider_impl.split(".")
         if len(path_parts) < 2:
-            from pyiceberg.table import TableProperties
-
             raise ValueError(
                 f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be full path "
                 f"(module.CustomLocationProvider), got: {location_provider_impl}"
@@ -188,10 +214,16 @@ def _import_location_provider(
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, LocationProvider)):
+            raise ValueError(
+                f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be a subclass of LocationProvider, "
+                f"got: {location_provider_impl}"
+            )
         return class_(table_location, table_properties)
     except ModuleNotFoundError:
         logger.warning(
-            f"Could not initialize LocationProvider: {location_provider_impl}",
+            "Could not initialize LocationProvider: %s",
+            location_provider_impl,
             exc_info=logger.isEnabledFor(logging.DEBUG),
         )
         return None
@@ -206,10 +238,8 @@ def load_location_provider(table_location: str, table_properties: Properties) ->
         if location_provider := _import_location_provider(location_provider_impl, table_location, table_properties):
             logger.info("Loaded LocationProvider: %s", location_provider_impl)
             return location_provider
-        else:
-            raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
+        raise ValueError(f"Could not initialize LocationProvider: {location_provider_impl}")
 
     if property_as_bool(table_properties, TableProperties.OBJECT_STORE_ENABLED, TableProperties.OBJECT_STORE_ENABLED_DEFAULT):
         return ObjectStoreLocationProvider(table_location, table_properties)
-    else:
-        return SimpleLocationProvider(table_location, table_properties)
+    return SimpleLocationProvider(table_location, table_properties)

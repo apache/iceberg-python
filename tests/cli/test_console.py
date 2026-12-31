@@ -14,14 +14,16 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-import datetime
+import json
 import os
 import uuid
+from collections.abc import Generator
 from pathlib import PosixPath
 from typing import Any
 from unittest import mock
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 from click.testing import CliRunner
 from pytest_mock import MockFixture
@@ -35,7 +37,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Properties
-from pyiceberg.types import LongType, NestedField
+from pyiceberg.types import LongType, NestedField, TimestampNanoType, TimestamptzNanoType
 from pyiceberg.utils.config import Config
 from pyiceberg.view import View
 from pyiceberg.view.metadata import ViewMetadata
@@ -44,7 +46,7 @@ from pyiceberg.view.metadata import ViewMetadata
 def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
     # mock to prevent parsing ~/.pyiceberg.yaml or {PYICEBERG_HOME}/.pyiceberg.yaml
     mocker.patch.dict(os.environ, values={"HOME": empty_home_dir_path, "PYICEBERG_HOME": empty_home_dir_path})
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", Config())
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=Config())
 
     runner = CliRunner()
     result = runner.invoke(run, ["list"])
@@ -56,7 +58,7 @@ def test_missing_uri(mocker: MockFixture, empty_home_dir_path: str) -> None:
 def test_hive_catalog_missing_uri_shows_helpful_error(mocker: MockFixture) -> None:
     mock_env_config = mocker.MagicMock()
     mock_env_config.get_catalog_config.return_value = {"type": "hive"}
-    mocker.patch("pyiceberg.catalog._ENV_CONFIG", mock_env_config)
+    mocker.patch("pyiceberg.catalog.get_env_config", return_value=mock_env_config)
 
     runner = CliRunner()
     result = runner.invoke(run, ["--catalog", "my_hive_catalog", "list"])
@@ -74,6 +76,26 @@ def test_version_does_not_load_catalog(mocker: MockFixture) -> None:
 
     assert result.exit_code == 0
     assert result.stdout == f"{__version__}\n"
+    mock_load_catalog.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["list", "--help"],
+        ["files", "--help"],
+        ["properties", "--help"],
+        ["properties", "get", "table", "--help"],
+    ],
+)
+def test_help_does_not_load_catalog(mocker: MockFixture, args: list[str]) -> None:
+    mock_load_catalog = mocker.patch("pyiceberg.cli.console.load_catalog", side_effect=Exception("should not be called"))
+
+    runner = CliRunner()
+    result = runner.invoke(run, args)
+
+    assert result.exit_code == 0
+    assert result.output.startswith("Usage: ")
     mock_load_catalog.assert_not_called()
 
 
@@ -101,24 +123,18 @@ def env_vars(mocker: MockFixture) -> None:
 
 
 @pytest.fixture(name="catalog")
-def fixture_catalog(mocker: MockFixture, tmp_path: PosixPath) -> InMemoryCatalog:
+def fixture_catalog(mocker: MockFixture, tmp_path: PosixPath) -> Generator[InMemoryCatalog, None, None]:
     in_memory_catalog = InMemoryCatalog(
         "test.in_memory.catalog", **{WAREHOUSE: tmp_path.absolute().as_posix(), "test.key": "test.value"}
     )
     mocker.patch("pyiceberg.cli.console.load_catalog", return_value=in_memory_catalog)
-    return in_memory_catalog
+    yield in_memory_catalog
+    in_memory_catalog.close()
 
 
 @pytest.fixture(name="namespace_properties")
 def fixture_namespace_properties() -> Properties:
     return TEST_NAMESPACE_PROPERTIES.copy()
-
-
-@pytest.fixture()
-def mock_datetime_now(monkeypatch: pytest.MonkeyPatch) -> None:
-    datetime_mock = MagicMock(wraps=datetime.datetime)
-    datetime_mock.now.return_value = datetime.datetime.fromtimestamp(TEST_TIMESTAMP / 1000.0).astimezone()
-    monkeypatch.setattr(datetime, "datetime", datetime_mock)
 
 
 TEST_TABLE_IDENTIFIER = ("default", "my_table")
@@ -133,7 +149,6 @@ TEST_TABLE_SCHEMA = Schema(
 TEST_TABLE_PARTITION_SPEC = PartitionSpec(PartitionField(name="x", transform=IdentityTransform(), source_id=1, field_id=1000))
 TEST_TABLE_PROPERTIES = {"read.split.target.size": "134217728", "write.parquet.bloom-filter-enabled.column.x": True}
 TEST_TABLE_UUID = uuid.UUID("d20125c8-7284-442c-9aea-15fee620737c")
-TEST_TIMESTAMP = 1602638573874
 MOCK_ENVIRONMENT = {"PYICEBERG_CATALOG__PRODUCTION__URI": "test://doesnotexist"}
 
 
@@ -175,8 +190,6 @@ def test_describe_namespace(catalog: InMemoryCatalog, namespace_properties: Prop
 
 
 def test_describe_namespace_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["describe", "doesnotexist"])
 
@@ -184,24 +197,48 @@ def test_describe_namespace_does_not_exists(catalog: InMemoryCatalog) -> None:
     assert result.output == "Namespace doesnotexist does not exists\n"
 
 
-@pytest.fixture()
-def test_describe_table(catalog: InMemoryCatalog, mock_datetime_now: None) -> None:
-    catalog.create_table(
+def test_describe_namespace_property_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"malicious": markup})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["describe", "--entity", "namespace", "default"])
+
+    assert result.exit_code == 0
+    assert markup in result.output
+
+
+def test_describe_namespace_property_with_rich_emoji_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    emoji = ":smile:"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"malicious": emoji})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["describe", "--entity", "namespace", "default"])
+
+    assert result.exit_code == 0
+    assert emoji in result.output
+
+
+@mock.patch("uuid.uuid4", return_value=TEST_TABLE_UUID)
+def test_describe_table(uuid_mock: None, catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    table = catalog.create_table(
         identifier=TEST_TABLE_IDENTIFIER,
         schema=TEST_TABLE_SCHEMA,
         partition_spec=TEST_TABLE_PARTITION_SPEC,
     )
 
     runner = CliRunner()
-    result = runner.invoke(run, ["describe", "default.my_table"])
+    # Wide enough that the metadata location is not truncated
+    result = runner.invoke(run, ["describe", "default.my_table"], env={"COLUMNS": "500"})
     assert result.exit_code == 0
     assert (
         # Strip the whitespace on the end
         "\n".join([line.rstrip() for line in result.output.split("\n")])
-        == """Table format version  2
-Metadata location     s3://warehouse/default/my_table/metadata/metadata.json
+        == f"""Table format version  2
+Metadata location     {table.metadata_location}
 Table UUID            d20125c8-7284-442c-9aea-15fee620737c
-Last Updated          1602638573874
+Last Updated          {table.metadata.last_updated_ms}
 Partition spec        [
                         1000: x: identity(1)
                       ]
@@ -212,23 +249,37 @@ Current schema        Schema, id=0
                       └── 3: z: required long
 Current snapshot      None
 Snapshots             Snapshots
-                      └── Snapshot 1925, schema None
 Properties
 """
     )
 
 
 def test_describe_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["describe", "default.doesnotexist"])
     assert result.exit_code == 1
     assert result.output == "Table, view, or namespace does not exist: default.doesnotexist\n"
 
 
+def test_describe_table_property_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    catalog.create_table(
+        identifier=TEST_TABLE_IDENTIFIER,
+        schema=TEST_TABLE_SCHEMA,
+        partition_spec=TEST_TABLE_PARTITION_SPEC,
+        properties={"malicious": markup},
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["describe", "default.my_table"])
+
+    assert result.exit_code == 0
+    assert markup in result.output
+
+
 @pytest.mark.parametrize("entity_args", [[], ["--entity", "table"]], ids=["any", "table"])
-def test_describe_table_entity_detection(catalog: InMemoryCatalog, mock_datetime_now: None, entity_args: list[str]) -> None:
+def test_describe_table_entity_detection(catalog: InMemoryCatalog, entity_args: list[str]) -> None:
     catalog.create_namespace(TEST_TABLE_NAMESPACE)
     catalog.create_table(
         identifier=TEST_TABLE_IDENTIFIER,
@@ -277,13 +328,86 @@ z  long
     )
 
 
-def test_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
+@pytest.mark.parametrize(
+    ("field_type", "type_name", "default"),
+    [
+        (TimestampNanoType(), "timestamp_ns", "2024-01-01T00:00:00.123456789"),
+        (TimestamptzNanoType(), "timestamptz_ns", "2024-01-01T00:00:00.123456789+00:00"),
+    ],
+)
+def test_schema_json_nanosecond_defaults(
+    catalog: InMemoryCatalog, field_type: TimestampNanoType | TimestamptzNanoType, type_name: str, default: str
+) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    catalog.create_table(
+        identifier=TEST_TABLE_IDENTIFIER,
+        schema=Schema(NestedField(1, "ts", field_type, initial_default=default, write_default=default)),
+        properties={"format-version": "3"},
+    )
 
+    result = CliRunner().invoke(run, ["--output", "json", "schema", ".".join(TEST_TABLE_IDENTIFIER)])
+
+    assert result.exit_code == 0, result.output
+    (field,) = json.loads(result.output)["fields"]
+    assert field["type"] == type_name
+    assert field["initial-default"] == default
+    assert field["write-default"] == default
+
+
+def test_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
     runner = CliRunner()
     result = runner.invoke(run, ["schema", "default.doesnotexist"])
     assert result.exit_code == 1
     assert result.output == "Table does not exist: default.doesnotexist\n"
+
+
+def test_schema_field_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    catalog.create_table(
+        identifier=TEST_TABLE_IDENTIFIER,
+        schema=Schema(NestedField(1, markup, LongType(), required=False, doc=markup)),
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["schema", "default.my_table"])
+
+    assert result.exit_code == 0
+    assert result.output.count(markup) == 2
+
+
+def test_long_values_are_not_truncated(catalog: InMemoryCatalog) -> None:
+    long_name = "a" * 100 + "_end"
+    identifier = f"default.{long_name}"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": long_name})
+    table = catalog.create_table(
+        identifier=identifier,
+        schema=Schema(NestedField(1, long_name, LongType(), required=False, doc=long_name)),
+        properties={"key": long_name},
+    )
+
+    runner = CliRunner()
+    env = {"COLUMNS": "80"}
+
+    result = runner.invoke(run, ["list", "default"], env=env)
+    assert result.exit_code == 0
+    assert result.output == f"{identifier}\n"
+
+    for args in (
+        ["schema", identifier],
+        ["describe", identifier],
+        ["properties", "get", "table", identifier],
+        ["properties", "get", "namespace", "default"],
+    ):
+        result = runner.invoke(run, args, env=env)
+        assert result.exit_code == 0
+        assert "…" not in result.output, args
+
+    # A folded value is still complete
+    result = runner.invoke(run, ["properties", "get", "table", identifier], env=env)
+    assert "".join(result.output.split()) == f"key{long_name}"
+    result = runner.invoke(run, ["describe", identifier], env=env)
+    assert table.metadata_location in "".join(result.output.split())
 
 
 def test_spec(catalog: InMemoryCatalog) -> None:
@@ -307,8 +431,6 @@ def test_spec(catalog: InMemoryCatalog) -> None:
 
 
 def test_spec_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["spec", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -331,8 +453,6 @@ def test_uuid(uuid_mock: None, catalog: InMemoryCatalog) -> None:
 
 
 def test_uuid_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["uuid", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -353,8 +473,6 @@ def test_location(catalog: InMemoryCatalog) -> None:
 
 
 def test_location_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["location", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -392,8 +510,6 @@ def test_drop_table_with_purge(catalog: InMemoryCatalog, mocker: MockFixture) ->
 
 
 def test_drop_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["drop", "table", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -410,8 +526,6 @@ def test_drop_namespace(catalog: InMemoryCatalog) -> None:
 
 
 def test_drop_namespace_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["drop", "namespace", "doesnotexist"])
     assert result.exit_code == 1
@@ -449,13 +563,11 @@ def test_rename_table(catalog: InMemoryCatalog) -> None:
 
 
 def test_rename_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     catalog.create_namespace("default")
     runner = CliRunner()
     result = runner.invoke(run, ["rename", "default.doesnotexist", "default.bar"])
     assert result.exit_code == 1
-    assert result.output == "Table does not exist: doesnotexist\n"
+    assert result.output == "Table does not exist: default.doesnotexist\n"
 
 
 def test_properties_get_table(catalog: InMemoryCatalog) -> None:
@@ -522,8 +634,6 @@ def test_properties_get_table_specific_property_that_doesnt_exist(catalog: InMem
 
 
 def test_properties_get_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["properties", "get", "table", "doesnotexist"])
     assert result.exit_code == 1
@@ -546,6 +656,28 @@ def test_properties_get_namespace_specific_property(catalog: InMemoryCatalog, na
     result = runner.invoke(run, ["properties", "get", "namespace", "default", "location"])
     assert result.exit_code == 0
     assert result.output == "s3://warehouse/database/location\n"
+
+
+def test_properties_get_namespace_specific_property_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": markup})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["properties", "get", "namespace", "default", "key"])
+
+    assert result.exit_code == 0
+    assert result.output == f"{markup}\n"
+
+
+def test_properties_get_namespace_specific_property_with_rich_emoji_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    emoji = "user:id:42"
+    catalog.create_namespace(TEST_TABLE_NAMESPACE, {"key": emoji})
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["properties", "get", "namespace", "default", "key"])
+
+    assert result.exit_code == 0
+    assert result.output == "user:id:42\n"
 
 
 def test_properties_get_namespace_specific_empty_property(catalog: InMemoryCatalog) -> None:
@@ -587,8 +719,6 @@ def test_properties_set_namespace(catalog: InMemoryCatalog, namespace_properties
 
 
 def test_properties_set_namespace_that_doesnt_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["properties", "set", "namespace", "doesnotexist", "location", "s3://new_location"])
     assert result.exit_code == 1
@@ -610,8 +740,6 @@ def test_properties_set_table(catalog: InMemoryCatalog) -> None:
 
 
 def test_properties_set_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["properties", "set", "table", "default.doesnotexist", "location", "s3://new_location"])
     assert result.exit_code == 1
@@ -628,8 +756,6 @@ def test_properties_remove_namespace(catalog: InMemoryCatalog, namespace_propert
 
 
 def test_properties_remove_namespace_that_doesnt_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["properties", "remove", "namespace", "doesnotexist", "location"])
     assert result.exit_code == 1
@@ -666,8 +792,6 @@ def test_properties_remove_table_property_does_not_exists(catalog: InMemoryCatal
 
 
 def test_properties_remove_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["properties", "remove", "table", "default.doesnotexist", "location"])
     assert result.exit_code == 1
@@ -707,18 +831,16 @@ def test_json_describe_namespace(catalog: InMemoryCatalog, namespace_properties:
 
 
 def test_json_describe_namespace_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "describe", "doesnotexist"])
     assert result.exit_code == 1
     assert result.output == """{"type": "NoSuchNamespaceError", "message": "Namespace doesnotexist does not exists"}\n"""
 
 
-@pytest.fixture()
-def test_json_describe_table(catalog: InMemoryCatalog, mock_datetime_now: None) -> None:
+@mock.patch("uuid.uuid4", return_value=TEST_TABLE_UUID)
+def test_json_describe_table(uuid_mock: None, catalog: InMemoryCatalog) -> None:
     catalog.create_namespace(TEST_TABLE_NAMESPACE)
-    catalog.create_table(
+    table = catalog.create_table(
         identifier=TEST_TABLE_IDENTIFIER,
         schema=TEST_TABLE_SCHEMA,
         partition_spec=TEST_TABLE_PARTITION_SPEC,
@@ -727,15 +849,48 @@ def test_json_describe_table(catalog: InMemoryCatalog, mock_datetime_now: None) 
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "describe", "default.my_table"])
     assert result.exit_code == 0
-    assert (
-        result.output
-        == """{"identifier":["default","my_table"],"metadata_location":"s3://warehouse/default/my_table/metadata/metadata.json","metadata":{"location":"s3://bucket/test/location","table-uuid":"d20125c8-7284-442c-9aea-15fee620737c","last-updated-ms":1602638573874,"last-column-id":3,"schemas":[{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]}],"current-schema-id":0,"partition-specs":[{"spec-id":0,"fields":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}],"default-spec-id":0,"last-partition-id":1000,"properties":{},"snapshots":[{"snapshot-id":1925,"timestamp-ms":1602638573822}],"snapshot-log":[],"metadata-log":[],"sort-orders":[{"order-id":0,"fields":[]}],"default-sort-order-id":0,"refs":{},"format-version":2,"schema":{"type":"struct","fields":[{"id":1,"name":"x","type":"long","required":true},{"id":2,"name":"y","type":"long","required":true,"doc":"comment"},{"id":3,"name":"z","type":"long","required":true}],"schema-id":0,"identifier-field-ids":[]},"partition-spec":[{"source-id":1,"field-id":1000,"transform":"identity","name":"x"}]}}\n"""
-    )
+    assert json.loads(result.output) == {
+        "identifier": ["default", "my_table"],
+        "metadata_location": table.metadata_location,
+        "metadata": {
+            "location": table.location(),
+            "table-uuid": "d20125c8-7284-442c-9aea-15fee620737c",
+            "last-updated-ms": table.metadata.last_updated_ms,
+            "last-column-id": 3,
+            "schemas": [
+                {
+                    "type": "struct",
+                    "fields": [
+                        {"id": 1, "name": "x", "type": "long", "required": True},
+                        {"id": 2, "name": "y", "type": "long", "required": True, "doc": "comment"},
+                        {"id": 3, "name": "z", "type": "long", "required": True},
+                    ],
+                    "schema-id": 0,
+                    "identifier-field-ids": [],
+                }
+            ],
+            "current-schema-id": 0,
+            "partition-specs": [
+                {"spec-id": 0, "fields": [{"source-id": 1, "field-id": 1000, "transform": "identity", "name": "x"}]}
+            ],
+            "default-spec-id": 0,
+            "last-partition-id": 1000,
+            "properties": {},
+            "snapshots": [],
+            "snapshot-log": [],
+            "metadata-log": [],
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "default-sort-order-id": 0,
+            "refs": {},
+            "statistics": [],
+            "partition-statistics": [],
+            "format-version": 2,
+            "last-sequence-number": 0,
+        },
+    }
 
 
 def test_json_describe_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "describe", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -764,10 +919,49 @@ def test_json_schema(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_schema_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "schema", "default.doesnotexist"])
+    assert result.exit_code == 1
+    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
+
+
+def test_json_files(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace(TEST_TABLE_NAMESPACE)
+    table = catalog.create_table(identifier=TEST_TABLE_IDENTIFIER, schema=TEST_TABLE_SCHEMA)
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["--output=json", "files", "default.my_table"])
+    assert result.exit_code == 0
+    assert json.loads(result.output) == []
+
+    arrow_table = pa.Table.from_pylist([{"x": 1, "y": 2, "z": 3}], schema=table.schema().as_arrow())
+    table.append(arrow_table)
+    first_snapshot = table.current_snapshot()
+    table.append(arrow_table)
+    current_snapshot = table.current_snapshot()
+    assert first_snapshot is not None and current_snapshot is not None
+    data_files = {task.file.file_path for task in table.scan().plan_files()}
+    assert len(data_files) == 2
+
+    result = runner.invoke(run, ["--output=json", "files", "default.my_table"])
+    assert result.exit_code == 0
+    snapshots = json.loads(result.output)
+    assert [(s["snapshot_id"], s["schema_id"], s["manifest_list"]) for s in snapshots] == [
+        (current_snapshot.snapshot_id, current_snapshot.schema_id, current_snapshot.manifest_list)
+    ]
+    assert len(snapshots[0]["manifests"]) == 2
+    assert {path for manifest in snapshots[0]["manifests"] for path in manifest["data_files"]} == data_files
+
+    result = runner.invoke(run, ["--output=json", "files", "--history", "default.my_table"])
+    assert result.exit_code == 0
+    snapshots = json.loads(result.output)
+    assert [s["snapshot_id"] for s in snapshots] == [first_snapshot.snapshot_id, current_snapshot.snapshot_id]
+    assert [len(manifest["data_files"]) for manifest in snapshots[0]["manifests"]] == [1]
+
+
+def test_json_files_does_not_exists(catalog: InMemoryCatalog) -> None:
+    runner = CliRunner()
+    result = runner.invoke(run, ["--output=json", "files", "default.doesnotexist"])
     assert result.exit_code == 1
     assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
 
@@ -787,8 +981,6 @@ def test_json_spec(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_spec_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "spec", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -811,8 +1003,6 @@ def test_json_uuid(uuid_mock: None, catalog: InMemoryCatalog) -> None:
 
 
 def test_json_uuid_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "uuid", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -834,8 +1024,6 @@ def test_json_location(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_location_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "location", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -857,8 +1045,6 @@ def test_json_drop_table(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_drop_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "drop", "table", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -875,8 +1061,6 @@ def test_json_drop_namespace(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_drop_namespace_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "drop", "namespace", "doesnotexist"])
     assert result.exit_code == 1
@@ -898,13 +1082,11 @@ def test_json_rename_table(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_rename_table_does_not_exists(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     catalog.create_namespace("default")
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "rename", "default.doesnotexist", "default.bar"])
     assert result.exit_code == 1
-    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: doesnotexist"}\n"""
+    assert result.output == """{"type": "NoSuchTableError", "message": "Table does not exist: default.doesnotexist"}\n"""
 
 
 def test_json_properties_get_table(catalog: InMemoryCatalog) -> None:
@@ -955,8 +1137,6 @@ def test_json_properties_get_table_specific_property_that_doesnt_exist(catalog: 
 
 
 def test_json_properties_get_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "properties", "get", "table", "default.doesnotexist"])
     assert result.exit_code == 1
@@ -982,8 +1162,6 @@ def test_json_properties_get_namespace_specific_property(catalog: InMemoryCatalo
 
 
 def test_json_properties_get_namespace_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "properties", "get", "namespace", "doesnotexist"])
     assert result.exit_code == 1
@@ -1000,8 +1178,6 @@ def test_json_properties_set_namespace(catalog: InMemoryCatalog, namespace_prope
 
 
 def test_json_properties_set_namespace_that_doesnt_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(
         run, ["--output=json", "properties", "set", "namespace", "doesnotexist", "location", "s3://new_location"]
@@ -1028,8 +1204,6 @@ def test_json_properties_set_table(catalog: InMemoryCatalog) -> None:
 
 
 def test_json_properties_set_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(
         run, ["--output=json", "properties", "set", "table", "default.doesnotexist", "location", "s3://new_location"]
@@ -1048,8 +1222,6 @@ def test_json_properties_remove_namespace(catalog: InMemoryCatalog, namespace_pr
 
 
 def test_json_properties_remove_namespace_that_doesnt_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "properties", "remove", "namespace", "doesnotexist", "location"])
     assert result.exit_code == 1
@@ -1090,8 +1262,6 @@ def test_json_properties_remove_table_property_does_not_exists(catalog: InMemory
 
 
 def test_json_properties_remove_table_does_not_exist(catalog: InMemoryCatalog) -> None:
-    # pylint: disable=unused-argument
-
     runner = CliRunner()
     result = runner.invoke(run, ["--output=json", "properties", "remove", "table", "default.doesnotexist", "location"])
     assert result.exit_code == 1
@@ -1099,7 +1269,7 @@ def test_json_properties_remove_table_does_not_exist(catalog: InMemoryCatalog) -
 
 
 def test_log_level_cli_option(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
 
     runner = CliRunner()
     runner.invoke(run, ["--log-level", "DEBUG", "list"])
@@ -1107,13 +1277,13 @@ def test_log_level_cli_option(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with DEBUG level
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.DEBUG
 
 
 def test_log_level_env_variable(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mocker.patch.dict(os.environ, {"PYICEBERG_LOG_LEVEL": "INFO"})
 
     runner = CliRunner()
@@ -1122,13 +1292,13 @@ def test_log_level_env_variable(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with INFO level
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.INFO
 
 
 def test_log_level_default_warning(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     # Ensure PYICEBERG_LOG_LEVEL is not set
     mocker.patch.dict(os.environ, {}, clear=False)
     if "PYICEBERG_LOG_LEVEL" in os.environ:
@@ -1140,13 +1310,13 @@ def test_log_level_default_warning(mocker: MockFixture) -> None:
     # Verify logging.basicConfig was called with WARNING level (default)
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.WARNING
 
 
 def test_log_level_cli_overrides_env(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mocker.patch.dict(os.environ, {"PYICEBERG_LOG_LEVEL": "INFO"})
 
     runner = CliRunner()
@@ -1155,13 +1325,13 @@ def test_log_level_cli_overrides_env(mocker: MockFixture) -> None:
     # Verify CLI option overrides environment variable
     import logging
 
-    mock_basicConfig.assert_called_once()
-    call_kwargs = mock_basicConfig.call_args[1]
+    mock_basic_config.assert_called_once()
+    call_kwargs = mock_basic_config.call_args[1]
     assert call_kwargs["level"] == logging.ERROR
 
 
 def test_warehouse_cli_option_forwarded_to_catalog(mocker: MockFixture) -> None:
-    mock_basicConfig = mocker.patch("logging.basicConfig")
+    mock_basic_config = mocker.patch("logging.basicConfig")
     mock_catalog = MagicMock(spec=InMemoryCatalog)
     mock_catalog.list_tables.return_value = []
     mock_catalog.list_namespaces.return_value = []
@@ -1173,7 +1343,7 @@ def test_warehouse_cli_option_forwarded_to_catalog(mocker: MockFixture) -> None:
     )
 
     assert result.exit_code == 0
-    mock_basicConfig.assert_called_once()
+    mock_basic_config.assert_called_once()
     mock_load_catalog.assert_called_once_with("rest", uri="https://catalog.service", warehouse="example-warehouse")
 
 
@@ -1221,8 +1391,6 @@ def fixture_catalog_with_view(mocker: MockFixture, catalog: InMemoryCatalog) -> 
 
 
 def test_list_views(catalog_with_view: tuple[InMemoryCatalog, View]) -> None:
-    catalog, _ = catalog_with_view
-
     runner = CliRunner()
     result = runner.invoke(run, ["list-views", "default"])
     assert result.exit_code == 0
@@ -1265,6 +1433,21 @@ def test_describe_view_does_not_exist(catalog: InMemoryCatalog) -> None:
     result = runner.invoke(run, ["describe", "--entity=view", "default.doesnotexist"])
     assert result.exit_code == 1
     assert "View does not exist: default.doesnotexist" in result.output
+
+
+def test_describe_view_property_with_rich_markup_is_rendered_literally(catalog: InMemoryCatalog) -> None:
+    markup = "[bold red]injected[/]"
+    view = View(
+        TEST_VIEW_IDENTIFIER,
+        ViewMetadata.model_validate({**TEST_VIEW_METADATA, "properties": {"malicious": markup}}),
+    )
+    catalog.load_view = MagicMock(return_value=view)  # type: ignore
+
+    runner = CliRunner()
+    result = runner.invoke(run, ["describe", "--entity=view", "default.my_view"])
+
+    assert result.exit_code == 0
+    assert markup in result.output
 
 
 def test_describe_any_falls_through_to_view(catalog_with_view: tuple[InMemoryCatalog, View]) -> None:
