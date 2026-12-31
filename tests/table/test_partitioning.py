@@ -334,6 +334,42 @@ def test_partition_from_path_unparsable_value() -> None:
         assert spec._partition_from_path(f"s3://bucket/table/data/dt={value}/00000-0.parquet", schema) is None
 
 
+def test_partition_from_path_decimal_has_scale_of_column() -> None:
+    schema = Schema(NestedField(field_id=1, name="price", field_type=DecimalType(10, 2), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="price"), spec_id=0)
+
+    # Hive, Trino and Presto write decimal partition values without trailing zeros, such as 1.5 and 12345
+    for value, expected in (("1.5", "1.50"), ("12345", "12345.00"), ("1.500", "1.50")):
+        partition = spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
+        assert partition is not None
+        assert partition[0].as_tuple() == Decimal(expected).as_tuple()
+
+    # Null or a rounded value would both change the value of the path
+    for value, message in (("1.555", "without losing digits"), ("100000000", "without losing digits"), ("NaN", "not finite")):
+        with pytest.raises(ValueError, match=message):
+            spec._partition_from_path(f"s3://bucket/table/data/price={value}/00000-0.parquet", schema)
+
+    # A value that does not parse falls back to the statistics, like for the other types
+    assert spec._partition_from_path("s3://bucket/table/data/price=not-a-number/00000-0.parquet", schema) is None
+
+
+def test_partition_from_path_decimal_of_another_layout() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="country", field_type=StringType(), required=False),
+        NestedField(field_id=2, name="price", field_type=DecimalType(10, 2), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="country"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="price"),
+    )
+
+    # Without a country directory the path does not match, so it falls back to the statistics, as before
+    for path in ("data/price=1.555", "wrong=US/price=1.555"):
+        assert spec._partition_from_path(f"s3://bucket/table/{path}/00000-0.parquet", schema) is None
+    with pytest.raises(ValueError, match="without losing digits"):
+        spec._partition_from_path("s3://bucket/table/data/country=US/price=1.555/00000-0.parquet", schema)
+
+
 def test_partition_from_path_date_and_time_types() -> None:
     cases: list[tuple[PrimitiveType, str, int]] = [
         (DateType(), "2024-03-07", 19789),
