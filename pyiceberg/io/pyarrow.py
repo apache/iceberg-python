@@ -3859,10 +3859,21 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
             *[
-                path_partition[pos] if field.source_id not in file_field_ids else partition[pos]
+                path_partition[pos]
+                if field.source_id not in file_field_ids or statistics.record_count == 0
+                else partition[pos]
                 for pos, field in enumerate(partition_spec.fields)
             ]
         )
+    if statistics.record_count == 0:
+        for pos, field in enumerate(partition_spec.fields):
+            if partition[pos] is not None or field.source_id not in schema._lazy_id_to_field:
+                continue
+            if schema.find_field(field.source_id).required:
+                raise ValueError(
+                    f"Cannot infer partition value for empty file {file_path}: "
+                    f"required partition field {field.name} has no value in the path"
+                )
     return DataFile.from_args(
         content=DataFileContent.DATA,
         file_path=file_path,
