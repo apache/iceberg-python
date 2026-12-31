@@ -112,6 +112,18 @@ def test_missing_schema() -> None:
     assert "No schema found in Avro file headers" in str(exc_info.value)
 
 
+def test_truncated_block(tmp_path: Path) -> None:
+    path = tmp_path / "rows.avro"
+    schema = {"name": "t", "type": "record", "fields": [{"name": "id", "type": "int", "field-id": 1}]}
+    with path.open("wb") as f:
+        writer(f, schema, [{"id": 7}])
+    data = path.read_bytes()
+    for missing in (1, 16, 17, 18):
+        path.write_bytes(data[:-missing])
+        with avro.AvroFile[Record](PyArrowFileIO().new_input(str(path))) as rows, pytest.raises(EOFError):
+            list(rows)
+
+
 def test_get_schema_reuses_conversion_for_identical_schema_strings() -> None:
     schema_string = (
         '{"type": "record", "name": "manifest_entry", "fields": ['
