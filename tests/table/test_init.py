@@ -3804,7 +3804,7 @@ def test_add_snapshot_update_fails_with_smaller_first_row_id(table_v3: Table) ->
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match="Cannot add a snapshot with first row id smaller than the table's next-row-id",
     ):
         update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
@@ -3825,7 +3825,7 @@ def test_add_snapshot_update_fails_with_stale_sequence_number(table: Table) -> N
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match=(
             f"Cannot add snapshot with sequence number {last_sequence_number} "
             f"older than last sequence number {last_sequence_number}"
