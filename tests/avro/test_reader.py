@@ -351,6 +351,15 @@ def test_string_reader() -> None:
     assert construct_reader(StringType()) == StringReader()
 
 
+def test_empty_integer_map() -> None:
+    reader = construct_reader(MapType(1, IntegerType(), 2, IntegerType(), value_required=True))
+    decoder = StreamingBinaryDecoder(b"\x00\x00")
+    first = reader.read(decoder)
+    second = reader.read(decoder)
+    assert first == second == {}
+    assert first is not second
+
+
 def test_binary_reader() -> None:
     assert construct_reader(BinaryType()) == BinaryReader()
 
