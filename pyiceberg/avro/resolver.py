@@ -532,6 +532,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         return UUIDReader()
 
     def visit_fixed(self, fixed_type: FixedType, partner: IcebergType | None) -> Reader:
+        if isinstance(partner, UUIDType):
+            return UUIDReader()
         return FixedReader(len(fixed_type))
 
     def visit_binary(self, binary_type: BinaryType, partner: IcebergType | None) -> Reader:

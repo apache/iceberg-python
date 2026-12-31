@@ -18,6 +18,7 @@
 from collections.abc import Callable
 from datetime import date
 from tempfile import TemporaryDirectory
+from uuid import UUID
 
 import pytest
 from pydantic import Field
@@ -59,6 +60,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
@@ -67,6 +69,7 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    UUIDType,
 )
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
@@ -179,6 +182,15 @@ def test_resolver_change_type() -> None:
 
 def test_resolve_int_to_long() -> None:
     assert resolve_reader(IntegerType(), LongType()) == IntegerReader()
+
+
+def test_fixed_as_uuid() -> None:
+    value = UUID("12345678-1234-5678-9abc-def012345678")
+    for decoder in AVAILABLE_DECODERS:
+        assert resolve_reader(FixedType(16), UUIDType()).read(decoder(value.bytes)) == value
+        assert resolve_reader(FixedType(16), FixedType(16)).read(decoder(value.bytes)) == value.bytes
+    with pytest.raises(ResolveError):
+        resolve_reader(FixedType(15), UUIDType())
 
 
 def test_resolve_float_to_double() -> None:
