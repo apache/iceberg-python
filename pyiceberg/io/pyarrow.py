@@ -1000,10 +1000,17 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
     _schema: Schema | None
     _downcast_ns_types: dict[int, pa.DataType]
+    _dictionary_field_ids: frozenset[int]
 
-    def __init__(self, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT):
+    def __init__(
+        self,
+        schema: Schema | None = None,
+        downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT,
+        dictionary_field_ids: frozenset[int] = frozenset(),
+    ):
         self._schema = schema
         self._downcast_ns_types = downcast_ns_types
+        self._dictionary_field_ids = dictionary_field_ids
 
     def _get_field_name(self, term: BoundTerm) -> str | tuple[str, ...]:
         """Get the field name or nested field path for a bound term.
@@ -1067,7 +1074,12 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return cast(pc.Expression, pc.invert(pc.is_nan(ref)))
 
     def visit_is_null(self, term: BoundTerm) -> pc.Expression:
-        return pc.field(self._get_field_name(term)).is_null(nan_is_null=False)
+        field_ref = pc.field(self._get_field_name(term))
+        if term.ref().field.field_id in self._dictionary_field_ids:
+            # PyArrow < 26 skips the row groups where a dictionary-encoded column is all null, so read the field as the Arrow
+            # type of its Iceberg type. Other columns are not cast, since Arrow cannot prune row groups on a cast field.
+            field_ref = field_ref.cast(visit(term.ref().field.field_type, _ConvertToArrowSchema()))
+        return field_ref.is_null(nan_is_null=False)
 
     def visit_not_null(self, term: BoundTerm) -> pc.Expression:
         return cast(pc.Expression, pc.field(self._get_field_name(term)).is_valid())
@@ -1118,7 +1130,10 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
 
 
 def expression_to_pyarrow(
-    expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
+    expr: BooleanExpression,
+    schema: Schema | None = None,
+    downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT,
+    dictionary_field_ids: frozenset[int] = frozenset(),
 ) -> pc.Expression:
     """Convert an Iceberg boolean expression to a PyArrow expression.
 
@@ -1128,11 +1143,22 @@ def expression_to_pyarrow(
                 If provided, nested struct fields will use dotted paths (e.g., "parent.child").
         downcast_ns_types: Optional microsecond Arrow types by field ID for nanosecond timestamp and time file columns
                 that the scan downcasts. Comparisons on these fields use the downcast values.
+        dictionary_field_ids: Optional field IDs of the file columns that are read as Arrow dictionaries.
 
     Returns:
         A PyArrow compute expression.
     """
-    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema, downcast_ns_types))
+    return boolean_expression_visit(expr, _ConvertToArrowExpression(schema, downcast_ns_types, dictionary_field_ids))
+
+
+def _physical_type(file_schema: Schema, physical_schema: pa.Schema, field_id: int) -> pa.DataType | None:
+    """Return the Arrow type of a file column, or None if the physical schema does not hold it at its field path."""
+    arrow_type: pa.DataType = pa.struct(list(physical_schema))
+    for part in _field_path(file_schema, field_id):
+        if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
+            return None
+        arrow_type = arrow_type.field(part).type
+    return arrow_type
 
 
 def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[int, pa.DataType]:
@@ -1143,16 +1169,13 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
             continue
         if field_id not in file_schema._lazy_id_to_field:
             continue
-        arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in _field_path(file_schema, field_id):
-            if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
-                break
-            arrow_type = arrow_type.field(part).type
-        else:
-            if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
-                downcast[field_id] = pa.timestamp("us", tz=arrow_type.tz)
-            elif pa.types.is_time64(arrow_type) and arrow_type.unit == "ns":
-                downcast[field_id] = pa.time64("us")
+        arrow_type = _physical_type(file_schema, physical_schema, field_id)
+        if arrow_type is None:
+            continue
+        if pa.types.is_timestamp(arrow_type) and arrow_type.unit == "ns":
+            downcast[field_id] = pa.timestamp("us", tz=arrow_type.tz)
+        elif pa.types.is_time64(arrow_type) and arrow_type.unit == "ns":
+            downcast[field_id] = pa.time64("us")
     return downcast
 
 
@@ -1979,6 +2002,12 @@ def _task_to_record_batches(
                 rewrite_not(file_row_filter),
                 file_schema,
                 _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
+                frozenset(
+                    field_id
+                    for field_id in extract_field_ids(file_row_filter)
+                    if (physical_type := _physical_type(file_schema, physical_schema, field_id)) is not None
+                    and pa.types.is_dictionary(physical_type)
+                ),
             )
             # Arrow cannot compare the Parquet statistics of an arrow.uuid or geoarrow.wkb column, so a filter on it cannot
             # be pushed down. Columns with the GEOMETRY or GEOGRAPHY logical type have no such statistics.
