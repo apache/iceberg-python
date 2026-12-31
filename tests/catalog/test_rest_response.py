@@ -154,3 +154,10 @@ def test_none_response_raises_value_error() -> None:
 
     with pytest.raises(ValueError, match="Did not receive a response"):
         _handle_non_200_response(exc, {})
+
+
+def test_oauth_error_empty_body() -> None:
+    exc = _make_http_error(401, body="", reason="Unauthorized")
+
+    with pytest.raises(OAuthError, match="OAuthError: RestError: Unauthorized"):
+        _handle_non_200_response(exc, {401: OAuthError})

@@ -16,7 +16,6 @@
 #  under the License.
 from http import HTTPStatus
 from json import JSONDecodeError
-from typing import Literal
 
 from pydantic import Field, ValidationError
 from requests import HTTPError
@@ -55,9 +54,7 @@ class ErrorResponse(IcebergBaseModel):
 
 
 class OAuthErrorResponse(IcebergBaseModel):
-    error: Literal[
-        "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope"
-    ]
+    error: str
     error_description: str | None = None
     error_uri: str | None = None
 
@@ -72,7 +69,12 @@ def _error_type(exc: HTTPError) -> str | None:
         return None
 
 
-def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Exception]]) -> None:
+def _handle_non_200_response(
+    exc: HTTPError,
+    error_handler: dict[int, type[Exception]],
+    *,
+    is_oauth: bool = False,
+) -> None:
     exception: type[Exception]
 
     if exc.response is None:
@@ -103,7 +105,13 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
         exception = RESTError
 
     try:
-        if exception == OAuthError:
+        if not exc.response.text:
+            try:
+                phrase = HTTPStatus(code).phrase
+            except ValueError:
+                phrase = exc.response.reason or f"HTTP {code}"
+            response = f"{exception.__name__}: RestError: {phrase}"
+        elif is_oauth or exception == OAuthError:
             # The OAuthErrorResponse has a different format
             error = OAuthErrorResponse.model_validate_json(exc.response.text)
             response = str(error.error)
@@ -111,12 +119,6 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
                 response += f": {description}"
             if uri := error.error_uri:
                 response += f" ({uri})"
-        elif not exc.response.text:
-            try:
-                phrase = HTTPStatus(code).phrase
-            except ValueError:
-                phrase = exc.response.reason or f"HTTP {code}"
-            response = f"{exception.__name__}: RestError: {phrase}"
         else:
             error = ErrorResponse.model_validate_json(exc.response.text).error
             response = f"{error.type}: {error.message}"
