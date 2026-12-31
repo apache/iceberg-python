@@ -1235,8 +1235,9 @@ def test_month_projection_strict_epoch(bound_reference_date: BoundReference) -> 
     transform = MonthTransform()
     _assert_projection_strict(BoundLessThan(term=bound_reference_date, literal=date), transform, LessThan, "1970-01")
     _assert_projection_strict(BoundLessThanOrEqual(term=bound_reference_date, literal=date), transform, LessThan, "1970-01")
-    _assert_projection_strict(BoundGreaterThan(term=bound_reference_date, literal=date), transform, GreaterThan, "1970-01")
-    _assert_projection_strict(BoundGreaterThanOrEqual(term=bound_reference_date, literal=date), transform, GreaterThan, "1969-12")
+    # Months 0 and 1 are 1970-01 and 1970-02
+    assert transform.strict_project("name", BoundGreaterThan(bound_reference_date, date)) == GreaterThan("name", 1)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(bound_reference_date, date)) == GreaterThan("name", 0)
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, NotEqualTo, "1970-01")
     _assert_projection_strict(BoundEqualTo(term=bound_reference_date, literal=date), transform, AlwaysFalse)
     another_date = literal("1969-12-31").to(DateType())
@@ -1283,17 +1284,15 @@ def test_negative_month_projection_strict_lower_bound(bound_reference_date: Boun
 
     _assert_projection_strict(BoundLessThan(term=bound_reference_date, literal=date), transform, LessThan, "1969-01")
     _assert_projection_strict(BoundLessThanOrEqual(term=bound_reference_date, literal=date), transform, LessThan, "1969-01")
-    _assert_projection_strict(BoundGreaterThan(term=bound_reference_date, literal=date), transform, GreaterThan, "1969-01")
-    _assert_projection_strict(BoundGreaterThanOrEqual(term=bound_reference_date, literal=date), transform, GreaterThan, "1968-12")
-    _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, NotEqualTo, "1969-01")
+    # Months -12, -11, -1 and 0 are 1969-01, 1969-02, 1969-12 and 1970-01
+    assert transform.strict_project("name", BoundGreaterThan(bound_reference_date, date)) == GreaterThan("name", -11)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(bound_reference_date, date)) == GreaterThan("name", -12)
+    assert transform.strict_project("name", BoundNotEqualTo(bound_reference_date, date)) == NotIn("name", {-12, -11})
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, AlwaysFalse)
 
     another_date = literal("1969-12-31").to(DateType())
-    _assert_projection_strict(
-        BoundNotIn(term=bound_reference_date, literals={date, another_date}),
-        transform,
-        NotIn,
-        "[1969-01, 1969-12]",
+    assert transform.strict_project("name", BoundNotIn(bound_reference_date, {date, another_date})) == NotIn(
+        "name", {-12, -11, -1, 0}
     )
     _assert_projection_strict(
         BoundIn(term=bound_reference_date, literals={date, another_date}),
@@ -1332,17 +1331,13 @@ def test_negative_month_projection_strict_upper_bound(bound_reference_date: Boun
 
     _assert_projection_strict(BoundLessThan(term=bound_reference_date, literal=date), transform, LessThan, "1969-12")
     _assert_projection_strict(BoundLessThanOrEqual(term=bound_reference_date, literal=date), transform, LessThan, "1970-01")
-    _assert_projection_strict(BoundGreaterThan(term=bound_reference_date, literal=date), transform, GreaterThan, "1969-12")
-    _assert_projection_strict(BoundGreaterThanOrEqual(term=bound_reference_date, literal=date), transform, GreaterThan, "1969-12")
-    _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, NotEqualTo, "1969-12")
+    # Months -2, -1 and 0 are 1969-11, 1969-12 and 1970-01
+    assert transform.strict_project("name", BoundGreaterThan(bound_reference_date, date)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(bound_reference_date, date)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundNotEqualTo(bound_reference_date, date)) == NotIn("name", {-1, 0})
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, AlwaysFalse)
     another_date = literal("1969-11-01").to(DateType())
-    _assert_projection_strict(
-        BoundNotIn(term=bound_reference_date, literals={date, another_date}),
-        transform,
-        NotIn,
-        "[1969-11, 1969-12]",
-    )
+    assert transform.strict_project("name", BoundNotIn(bound_reference_date, {date, another_date})) == NotIn("name", {-2, -1, 0})
     _assert_projection_strict(
         BoundIn(term=bound_reference_date, literals={date, another_date}),
         transform,
@@ -1406,6 +1401,41 @@ def test_day_negative_strict(bound_reference_date: BoundReference) -> None:
     )
 
 
+def test_negative_day_projection_strict_lower_bound(bound_reference_timestamp: BoundReference) -> None:
+    value = literal("1969-01-01T00:00:00").to(TimestampType())
+    transform = DayTransform()
+    term = bound_reference_timestamp
+
+    # Days -365, -364 and -363 are 1969-01-01, 1969-01-02 and 1969-01-03
+    assert transform.strict_project("name", BoundLessThan(term=term, literal=value)) == LessThan("name", -365)
+    assert transform.strict_project("name", BoundLessThanOrEqual(term=term, literal=value)) == LessThan("name", -365)
+    assert transform.strict_project("name", BoundGreaterThan(term=term, literal=value)) == GreaterThan("name", -364)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(term=term, literal=value)) == GreaterThan("name", -365)
+    assert transform.strict_project("name", BoundNotEqualTo(term=term, literal=value)) == NotIn("name", {-365, -364})
+    assert transform.strict_project("name", BoundEqualTo(term=term, literal=value)) is None
+    another_value = literal("1969-01-02T00:00:00").to(TimestampType())
+    projected = transform.strict_project("name", BoundNotIn(term=term, literals={value, another_value}))
+    assert projected == NotIn("name", {-365, -364, -363})
+    assert transform.strict_project("name", BoundIn(term=term, literals={value, another_value})) is None
+
+
+def test_negative_day_projection_strict_upper_bound(bound_reference_timestamp: BoundReference) -> None:
+    value = literal("1969-12-31T23:59:59.999999").to(TimestampType())
+    transform = DayTransform()
+    term = bound_reference_timestamp
+
+    # Days -1 and 0 are 1969-12-31 and 1970-01-01
+    assert transform.strict_project("name", BoundLessThan(term=term, literal=value)) == LessThan("name", -1)
+    assert transform.strict_project("name", BoundLessThanOrEqual(term=term, literal=value)) == LessThan("name", 0)
+    assert transform.strict_project("name", BoundGreaterThan(term=term, literal=value)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(term=term, literal=value)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundNotEqualTo(term=term, literal=value)) == NotIn("name", {-1, 0})
+    assert transform.strict_project("name", BoundEqualTo(term=term, literal=value)) is None
+    another_value = literal("1970-01-01T00:00:00").to(TimestampType())
+    assert transform.strict_project("name", BoundNotIn(term=term, literals={value, another_value})) == NotIn("name", {-1, 0})
+    assert transform.strict_project("name", BoundIn(term=term, literals={value, another_value})) is None
+
+
 def test_year_strict_lower_bound(bound_reference_date: BoundReference) -> None:
     date = literal("2017-01-01").to(DateType())
     transform = YearTransform()
@@ -1433,8 +1463,9 @@ def test_negative_year_strict_lower_bound(bound_reference_date: BoundReference) 
 
     _assert_projection_strict(BoundLessThan(term=bound_reference_date, literal=date), transform, LessThan, "1970")
     _assert_projection_strict(BoundLessThanOrEqual(term=bound_reference_date, literal=date), transform, LessThan, "1970")
-    _assert_projection_strict(BoundGreaterThan(term=bound_reference_date, literal=date), transform, GreaterThan, "1970")
-    _assert_projection_strict(BoundGreaterThanOrEqual(term=bound_reference_date, literal=date), transform, GreaterThan, "1969")
+    # Years 0 and 1 are 1970 and 1971
+    assert transform.strict_project("name", BoundGreaterThan(bound_reference_date, date)) == GreaterThan("name", 1)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(bound_reference_date, date)) == GreaterThan("name", 0)
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, NotIn, "1970")
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, AlwaysFalse)
     another_date = literal("1969-12-31").to(DateType())
@@ -1476,20 +1507,153 @@ def test_year_strict_upper_bound(bound_reference_date: BoundReference) -> None:
 
 
 def test_negative_year_strict_upper_bound(bound_reference_date: BoundReference) -> None:
-    date = literal("2017-12-31").to(DateType())
+    date = literal("1969-12-31").to(DateType())
     transform = YearTransform()
 
-    _assert_projection_strict(BoundLessThan(term=bound_reference_date, literal=date), transform, LessThan, "2017")
-    _assert_projection_strict(BoundLessThanOrEqual(term=bound_reference_date, literal=date), transform, LessThan, "2018")
-    _assert_projection_strict(BoundGreaterThan(term=bound_reference_date, literal=date), transform, GreaterThan, "2017")
-    _assert_projection_strict(BoundGreaterThanOrEqual(term=bound_reference_date, literal=date), transform, GreaterThan, "2017")
-    _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, NotEqualTo, "2017")
+    # Years -1 and 0 are 1969 and 1970
+    assert transform.strict_project("name", BoundLessThan(bound_reference_date, date)) == LessThan("name", -1)
+    assert transform.strict_project("name", BoundLessThanOrEqual(bound_reference_date, date)) == LessThan("name", 0)
+    assert transform.strict_project("name", BoundGreaterThan(bound_reference_date, date)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundGreaterThanOrEqual(bound_reference_date, date)) == GreaterThan("name", 0)
+    assert transform.strict_project("name", BoundNotEqualTo(bound_reference_date, date)) == NotIn("name", {-1, 0})
     _assert_projection_strict(BoundNotEqualTo(term=bound_reference_date, literal=date), transform, AlwaysFalse)
-    another_date = literal("2016-01-01").to(DateType())
-    _assert_projection_strict(
-        BoundNotIn(term=bound_reference_date, literals={date, another_date}), transform, NotIn, "[2016, 2017]"
-    )
+    another_date = literal("1970-01-01").to(DateType())
+    assert transform.strict_project("name", BoundNotIn(bound_reference_date, {date, another_date})) == NotIn("name", {-1, 0})
     _assert_projection_strict(BoundIn(term=bound_reference_date, literals={date, another_date}), transform, NotIn)
+
+
+def _assert_projection_inclusive(
+    pred: BooleanExpression, transform: Transform[S, T], expected_type: type[UnboundPredicate], expected_human_str: str
+) -> None:
+    result = transform.project(name="name", pred=pred)
+    assert type(result) is expected_type
+
+    source_type = pred.term.ref().field.field_type
+    if isinstance(result, SetPredicate):
+        results = sorted(transform.to_human_string(source_type, lit.value) for lit in result.literals)
+        actual_human_str = "[" + ", ".join(results) + "]"
+    elif isinstance(result, LiteralPredicate):
+        actual_human_str = transform.to_human_string(source_type, result.literal.value)
+    else:
+        raise ValueError(f"Unknown predicate: {result}")
+    assert actual_human_str == expected_human_str
+
+
+def test_month_projection_inclusive_epoch(bound_reference_date: BoundReference) -> None:
+    date = literal("1970-01-01").to(DateType())
+    transform = MonthTransform()
+    term = bound_reference_date
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=date), transform, LessThanOrEqual, "1970-01")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=date), transform, LessThanOrEqual, "1970-01")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=date), transform, GreaterThanOrEqual, "1970-01")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=date), transform, GreaterThanOrEqual, "1970-01")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=date), transform, EqualTo, "1970-01")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=date)) is None
+    another_date = literal("1969-12-31").to(DateType())
+    _assert_projection_inclusive(BoundIn(term=term, literals={date, another_date}), transform, In, "[1969-12, 1970-01]")
+    assert transform.project("name", BoundNotIn(term=term, literals={date, another_date})) is None
+
+
+def test_negative_month_projection_inclusive_lower_bound(bound_reference_date: BoundReference) -> None:
+    date = literal("1969-01-01").to(DateType())
+    transform = MonthTransform()
+    term = bound_reference_date
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=date), transform, LessThanOrEqual, "1969-01")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=date), transform, LessThanOrEqual, "1969-02")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=date), transform, GreaterThanOrEqual, "1969-01")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=date), transform, GreaterThanOrEqual, "1969-01")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=date), transform, In, "[1969-01, 1969-02]")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=date)) is None
+    another_date = literal("1969-12-31").to(DateType())
+    _assert_projection_inclusive(
+        BoundIn(term=term, literals={date, another_date}), transform, In, "[1969-01, 1969-02, 1969-12, 1970-01]"
+    )
+    assert transform.project("name", BoundNotIn(term=term, literals={date, another_date})) is None
+
+
+def test_negative_year_projection_inclusive_upper_bound(bound_reference_date: BoundReference) -> None:
+    date = literal("1969-12-31").to(DateType())
+    transform = YearTransform()
+    term = bound_reference_date
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=date), transform, LessThanOrEqual, "1970")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=date), transform, LessThanOrEqual, "1970")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=date), transform, GreaterThanOrEqual, "1970")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=date), transform, GreaterThanOrEqual, "1969")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=date), transform, In, "[1969, 1970]")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=date)) is None
+    another_date = literal("1969-01-01").to(DateType())
+    _assert_projection_inclusive(BoundIn(term=term, literals={date, another_date}), transform, In, "[1969, 1970]")
+    assert transform.project("name", BoundNotIn(term=term, literals={date, another_date})) is None
+
+
+def test_day_negative_inclusive(bound_reference_date: BoundReference) -> None:
+    date = literal("1969-12-30").to(DateType())
+    transform = DayTransform()
+    term = bound_reference_date
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=date), transform, LessThanOrEqual, "1969-12-29")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=date), transform, LessThanOrEqual, "1969-12-30")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=date), transform, GreaterThanOrEqual, "1969-12-31")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=date), transform, GreaterThanOrEqual, "1969-12-30")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=date), transform, EqualTo, "1969-12-30")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=date)) is None
+    another_date = literal("1969-12-28").to(DateType())
+    _assert_projection_inclusive(BoundIn(term=term, literals={date, another_date}), transform, In, "[1969-12-28, 1969-12-30]")
+    assert transform.project("name", BoundNotIn(term=term, literals={date, another_date})) is None
+
+
+def test_negative_day_projection_inclusive_lower_bound(bound_reference_timestamp: BoundReference) -> None:
+    value = literal("1969-01-01T00:00:00").to(TimestampType())
+    transform = DayTransform()
+    term = bound_reference_timestamp
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=value), transform, LessThanOrEqual, "1969-01-01")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=value), transform, LessThanOrEqual, "1969-01-02")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=value), transform, GreaterThanOrEqual, "1969-01-01")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=value), transform, GreaterThanOrEqual, "1969-01-01")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=value), transform, In, "[1969-01-01, 1969-01-02]")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=value)) is None
+    another_value = literal("1969-01-02T00:00:00").to(TimestampType())
+    _assert_projection_inclusive(
+        BoundIn(term=term, literals={value, another_value}), transform, In, "[1969-01-01, 1969-01-02, 1969-01-03]"
+    )
+    assert transform.project("name", BoundNotIn(term=term, literals={value, another_value})) is None
+
+
+def test_negative_day_projection_inclusive_upper_bound(bound_reference_timestamp: BoundReference) -> None:
+    value = literal("1969-12-31T23:59:59.999999").to(TimestampType())
+    transform = DayTransform()
+    term = bound_reference_timestamp
+
+    _assert_projection_inclusive(BoundLessThan(term=term, literal=value), transform, LessThanOrEqual, "1970-01-01")
+    _assert_projection_inclusive(BoundLessThanOrEqual(term=term, literal=value), transform, LessThanOrEqual, "1970-01-01")
+    _assert_projection_inclusive(BoundGreaterThan(term=term, literal=value), transform, GreaterThanOrEqual, "1970-01-01")
+    _assert_projection_inclusive(BoundGreaterThanOrEqual(term=term, literal=value), transform, GreaterThanOrEqual, "1969-12-31")
+    _assert_projection_inclusive(BoundEqualTo(term=term, literal=value), transform, In, "[1969-12-31, 1970-01-01]")
+    assert transform.project("name", BoundNotEqualTo(term=term, literal=value)) is None
+    another_value = literal("1970-01-01T00:00:00").to(TimestampType())
+    _assert_projection_inclusive(BoundIn(term=term, literals={value, another_value}), transform, In, "[1969-12-31, 1970-01-01]")
+    assert transform.project("name", BoundNotIn(term=term, literals={value, another_value})) is None
+
+
+def test_negative_projection_timestamp_types() -> None:
+    # 1969-12-30T23:59:59.5 is day -2 and hour -25. Iceberg Java 0.10.0 and earlier wrote it to day -1 and hour -24,
+    # and pyiceberg-core wrote it to day -1 (apache/iceberg-rust#3315).
+    for source_type, value in [
+        (TimestampType(), TimestampLiteral(-86_400_500_000)),
+        (TimestamptzType(), TimestampLiteral(-86_400_500_000)),
+        (TimestampNanoType(), TimestampNanoLiteral(-86_400_500_000_000)),
+        (TimestamptzNanoType(), TimestampNanoLiteral(-86_400_500_000_000)),
+    ]:
+        term = BoundReference(field=NestedField(1, "field", source_type, required=False), accessor=Accessor(position=0))
+        for transform, ordinal in [(DayTransform(), -2), (HourTransform(), -25)]:
+            assert transform.project("name", BoundEqualTo(term, value)) == In("name", {ordinal, ordinal + 1})
+            assert transform.project("name", BoundLessThanOrEqual(term, value)) == LessThanOrEqual("name", ordinal + 1)
+            assert transform.strict_project("name", BoundGreaterThan(term, value)) == GreaterThan("name", ordinal + 1)
+            assert transform.strict_project("name", BoundNotEqualTo(term, value)) == NotIn("name", {ordinal, ordinal + 1})
 
 
 def test_strict_bucket_integer(bound_reference_int: BoundReference) -> None:
