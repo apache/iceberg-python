@@ -1716,6 +1716,37 @@ def test_table_exists(
         test_catalog.table_exists(incomplete_identifier)
 
 
+@pytest.mark.parametrize(
+    ("parameters", "expected_exception"),
+    [
+        pytest.param({"table_type": "ICEBERG"}, NoSuchPropertyException, id="missing-metadata-location"),
+        pytest.param({}, NoSuchPropertyException, id="missing-table-type"),
+        pytest.param({"table_type": "noniceberg", "metadata_location": "test"}, NoSuchIcebergTableError, id="non-iceberg"),
+    ],
+)
+@mock_aws
+def test_table_exists_returns_false_for_tables_that_cannot_be_loaded_as_iceberg(
+    _glue: boto3.client,
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    database_name: str,
+    table_name: str,
+    parameters: dict[str, str],
+    expected_exception: type[Exception],
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = GlueCatalog("glue", client=None, **{"s3.endpoint": moto_endpoint_url, "warehouse": f"s3://{BUCKET_NAME}"})
+    test_catalog.create_namespace(namespace=database_name)
+    _glue.create_table(
+        DatabaseName=database_name,
+        TableInput={"Name": table_name, "TableType": "EXTERNAL_TABLE", "Parameters": parameters},
+    )
+
+    assert test_catalog.table_exists(identifier) is False
+    with pytest.raises(expected_exception):
+        test_catalog.load_table(identifier)
+
+
 @mock_aws
 def test_register_table_with_given_location(
     _bucket_initialize: None, moto_endpoint_url: str, metadata_location: str, database_name: str, table_name: str
