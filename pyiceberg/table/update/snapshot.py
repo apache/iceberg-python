@@ -61,7 +61,7 @@ from pyiceberg.manifest import (
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table.locations import LocationProvider, load_location_provider
-from pyiceberg.table.metadata import INITIAL_ROW_ID, TableMetadataV3
+from pyiceberg.table.metadata import INITIAL_ROW_ID, TableMetadataV3, _check_format_version_compatibility
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
     Operation,
@@ -182,6 +182,8 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         branch: str | None = MAIN_BRANCH,
     ) -> None:
         super().__init__(transaction)
+        # Fail before any data files or manifests are written
+        _check_format_version_compatibility(self._transaction.table_metadata)
         self.commit_uuid = commit_uuid or uuid.uuid4()
         self._io = io
         self._operation = operation

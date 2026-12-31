@@ -36,6 +36,7 @@ from pyiceberg.table.metadata import (
     TableMetadataUtil,
     TableMetadataV2,
     TableMetadataV3,
+    _check_format_version_compatibility,
     _check_properties_format_version_compatibility,
 )
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
@@ -345,6 +346,9 @@ def _(
     if update.format_version == base_metadata.format_version:
         return base_metadata
 
+    # Upgrading must not turn an invalid table into a valid one
+    _check_format_version_compatibility(base_metadata)
+
     updated_metadata = base_metadata.model_copy(update={"format_version": update.format_version})
 
     context.add_update(update)
@@ -507,6 +511,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         raise ValueError("Attempting to add a snapshot before a sort order is added")
     if base_metadata.snapshot_by_id(update.snapshot.snapshot_id) is not None:
         raise ValueError(f"Snapshot with id {update.snapshot.snapshot_id} already exists")
+    _check_format_version_compatibility(base_metadata)
     if (
         base_metadata.format_version >= 2
         and isinstance(base_metadata, (TableMetadataV2, TableMetadataV3))

@@ -75,6 +75,7 @@ from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataV2,
     TableMetadataV3,
+    _check_format_version_compatibility,
 )
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
@@ -717,6 +718,9 @@ class Transaction:
         if not isinstance(df, pa.Table):
             raise ValueError(f"Expected PyArrow table, got: {df}")
 
+        # The data files are written before the first snapshot producer is created
+        _check_format_version_compatibility(self.table_metadata)
+
         non_void_fields = [
             (pos, field)
             for pos, field in enumerate(self.table_metadata.spec().fields)
@@ -1277,6 +1281,7 @@ class Transaction:
         if self._failed:
             raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
         if len(self._updates) > 0:
+            _check_format_version_compatibility(self.table_metadata, base_metadata=self._table.metadata)
             properties = self._table.metadata.properties
             num_retries: int = max(
                 0,

@@ -35,7 +35,7 @@ from pydantic import (
 )
 from pydantic import ValidationError as PydanticValidationError
 
-from pyiceberg.exceptions import ValidationError
+from pyiceberg.exceptions import ValidationError, ValidationException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionField, PartitionSpec, assign_fresh_partition_spec_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table.name_mapping import NameMapping, parse_mapping_from_json
@@ -626,16 +626,57 @@ def _check_properties_format_version_compatibility(properties: Properties, forma
     Raises:
       ValueError: If the properties are not compatible for the format version.
     """
+    if incompatible_properties := _format_version_incompatible_properties(properties, format_version):
+        raise ValueError(f"Invalid properties for v{format_version}: {incompatible_properties}")
+
+
+def _format_version_incompatible_properties(properties: Properties, format_version: int) -> list[str]:
     from pyiceberg.table import TableProperties
 
     if format_version >= 3:
+        return []
+
+    return sorted({TableProperties.ENCRYPTION_KEY_ID, TableProperties.ENCRYPTION_DATA_KEY_LENGTH} & properties.keys())
+
+
+def _format_version_incompatibilities(table_metadata: TableMetadata) -> set[str]:
+    """Return the features in the current schema and the properties that the table's format version does not support."""
+    format_version = table_metadata.format_version
+    if format_version >= 3:
+        return set()
+
+    columns: set[str] = set()
+    # A table that is being created does not have a schema yet
+    if schema := table_metadata.schema_by_id(table_metadata.current_schema_id):
+        columns = {
+            f"column {schema.find_column_name(field.field_id)}"
+            for field, _ in schema._format_version_incompatibilities(format_version)
+        }
+    properties = _format_version_incompatible_properties(table_metadata.properties, format_version)
+    return columns | {f"property {name}" for name in properties}
+
+
+def _check_format_version_compatibility(table_metadata: TableMetadata, base_metadata: TableMetadata | None = None) -> None:
+    """Check that the table only contains features that its format version supports.
+
+    Args:
+      table_metadata: The table metadata to check.
+      base_metadata: The metadata before a change. When set, a change that removes some of the unsupported
+        features and adds none is allowed, so that a table can be repaired step by step.
+
+    Raises:
+      ValidationException: If the table contains unsupported features.
+    """
+    incompatibilities = _format_version_incompatibilities(table_metadata)
+    if not incompatibilities:
+        return
+    if base_metadata is not None and incompatibilities < _format_version_incompatibilities(base_metadata):
         return
 
-    encryption_properties = sorted(
-        {TableProperties.ENCRYPTION_KEY_ID, TableProperties.ENCRYPTION_DATA_KEY_LENGTH} & properties.keys()
+    raise ValidationException(
+        f"Cannot change v{table_metadata.format_version} table with features that require a higher format version, "
+        f"remove them first: {', '.join(sorted(incompatibilities))}"
     )
-    if encryption_properties:
-        raise ValueError(f"Invalid properties for v{format_version}: {encryption_properties}")
 
 
 def new_table_metadata(

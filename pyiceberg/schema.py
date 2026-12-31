@@ -19,7 +19,7 @@ from __future__ import annotations
 import builtins
 import itertools
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cached_property, partial, singledispatch
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast, overload
@@ -402,16 +402,23 @@ class Schema(IcebergBaseModel):
         Raises:
           ValueError: If the schema is not compatible for the format version.
         """
+        for _, problem in self._format_version_incompatibilities(format_version):
+            raise ValueError(problem)
+
+    def _format_version_incompatibilities(self, format_version: int) -> Iterator[tuple[NestedField, str]]:
+        """Yield each field that is not compatible for the given table format version, with the reason."""
         for field in self._lazy_id_to_field.values():
             if format_version < field.field_type.minimum_format_version():
-                raise ValueError(
+                yield (
+                    field,
                     f"{field.field_type} is only supported in {field.field_type.minimum_format_version()} or higher. "
-                    f"Current format version is: {format_version}"
+                    f"Current format version is: {format_version}",
                 )
             if format_version < 3 and field.initial_default is not None:
-                raise ValueError(
+                yield (
+                    field,
                     f"Non-null initial-default for {field.name} is only supported in 3 or higher. "
-                    f"Current format version is: {format_version}"
+                    f"Current format version is: {format_version}",
                 )
 
 
