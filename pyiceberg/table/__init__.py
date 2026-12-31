@@ -3373,5 +3373,8 @@ def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list
 
     executor = ExecutorFactory.get_or_create()
     futures = [executor.submit(parquet_file_to_data_file, io, table_metadata, file_path) for file_path in file_paths]
-
-    return [f.result() for f in futures if f.result()]
+    data_files = [f.result() for f in futures if f.result()]
+    empty_files = [data_file.file_path for data_file in data_files if data_file.record_count == 0]
+    if empty_files:
+        logger.warning("Skipping files with no rows: %s", ", ".join(empty_files))
+    return [data_file for data_file in data_files if data_file.record_count > 0]
