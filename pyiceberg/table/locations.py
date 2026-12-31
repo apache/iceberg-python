@@ -142,7 +142,12 @@ class ObjectStoreLocationProvider(LocationProvider):
         )
         # Like Java, files of a data path outside the table location, which other tables may share,
         # go under the table's parent and table directory names after the hash.
-        self._path_context = None if self.data_path.startswith(table_location) else self._compute_path_context(table_location)
+        base_location = table_location.rstrip("/")
+        self._path_context = (
+            None
+            if self.data_path == base_location or self.data_path.startswith(f"{base_location}/")
+            else self._compute_path_context(table_location)
+        )
 
     def new_data_location(self, data_file_name: str, partition_key: PartitionKey | None = None) -> str:
         if self._include_partition_paths and partition_key:

@@ -340,6 +340,14 @@ def test_avro_list_missing_element_id() -> None:
     assert "Cannot convert array-type, missing element-id:" in str(exc_info.value)
 
 
+def test_avro_decimal_without_scale() -> None:
+    for physical_type in ({"type": "bytes"}, {"type": "fixed", "name": "amount_fixed", "size": 4}):
+        decimal = {**physical_type, "logicalType": "decimal", "precision": 9}
+        field = {"name": "amount", "field-id": 1, "type": decimal}
+        schema = AvroSchemaConversion().avro_to_iceberg({"type": "record", "name": "t", "fields": [field]})
+        assert schema.find_field(1).field_type == DecimalType(9, 0)
+
+
 def test_convert_decimal_type() -> None:
     avro_decimal_type = {"type": "bytes", "logicalType": "decimal", "precision": 25, "scale": 19}
     actual = AvroSchemaConversion()._convert_logical_type(avro_decimal_type)

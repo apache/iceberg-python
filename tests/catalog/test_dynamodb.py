@@ -506,6 +506,43 @@ def test_rename_table_detects_concurrent_update(
 
 
 @mock_aws
+def test_drop_table_detects_concurrent_update(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+    delete_dynamo_item = test_catalog._delete_dynamo_item
+
+    def commit_from_another_writer(**kwargs: Any) -> None:
+        # Another writer commits after the drop has read the table item
+        test_catalog.dynamodb.update_item(
+            TableName=test_catalog.dynamodb_table_name,
+            Key={DYNAMODB_COL_IDENTIFIER: {"S": ".".join(identifier)}, DYNAMODB_COL_NAMESPACE: {"S": database_name}},
+            UpdateExpression="SET #location = :location, #version = :version",
+            ExpressionAttributeNames={
+                "#location": _add_property_prefix(METADATA_LOCATION),
+                "#version": DYNAMODB_COL_VERSION,
+            },
+            ExpressionAttributeValues={":location": {"S": "new-location"}, ":version": {"S": "new-version"}},
+        )
+        delete_dynamo_item(**kwargs)
+
+    with (
+        mock.patch.object(test_catalog, "_delete_dynamo_item", side_effect=commit_from_another_writer),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        test_catalog.drop_table(identifier)
+
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix(METADATA_LOCATION)] == {"S": "new-location"}
+    assert item[DYNAMODB_COL_VERSION] == {"S": "new-version"}
+
+
+@mock_aws
 def test_rename_table_to_existing_table(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
 ) -> None:

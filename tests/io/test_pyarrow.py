@@ -6690,6 +6690,37 @@ def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) 
         assert actual == expected, row_filter
 
 
+def test_downcast_ns_types_and_filter_with_dotted_field_names() -> None:
+    """Dotted column and struct child names must be resolved via parent links, not split on '.'."""
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.io.pyarrow import _downcast_ns_types, pyarrow_to_schema
+
+    physical_schema = pa.schema(
+        [
+            pa.field("event.ts", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "outer",
+                pa.struct([pa.field("a.b", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]),
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        ]
+    )
+    file_schema = pyarrow_to_schema(physical_schema, downcast_ns_timestamp_to_us=True, format_version=2)
+    table = pa.table(
+        {
+            "event.ts": pa.array([500, -1], type=pa.timestamp("ns")),
+            "outer": pa.array([{"a.b": 500}, {"a.b": -1}], type=physical_schema.field("outer").type),
+        },
+        schema=physical_schema,
+    )
+
+    downcast = _downcast_ns_types(file_schema, physical_schema)
+    assert downcast == {1: pa.timestamp("us"), 3: pa.timestamp("us")}
+
+    expr = expression_to_pyarrow(bind(file_schema, EqualTo("event.ts", 0), case_sensitive=True), file_schema, downcast)
+    assert table.filter(expr)["event.ts"].cast(pa.int64()).to_pylist() == [500]
+
+
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:
     """Regression test for https://github.com/apache/iceberg-python/issues/3272.
 
@@ -8884,6 +8915,48 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    "region_path",
+    [pytest.param("", id="void-omitted"), pytest.param("region=null/", id="void-explicit")],
+)
+def test_add_files_infers_v1_date_and_string_partitions_with_void_field(
+    catalog: InMemoryCatalog, tmp_path: Path, region_path: str
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.v1_partition_inference",
+        pa.schema([("id", pa.int64()), ("day", pa.date32()), ("region", pa.string()), ("kind", pa.string())]),
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with table.update_spec() as update:
+        for name in ("day", "region", "kind"):
+            update.add_field(name, IdentityTransform())
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update:
+        update.delete_column("region")
+
+    first_day = date(2024, 1, 1)
+    second_day = date(2024, 1, 2)
+    partitions = [(first_day, "a"), (first_day, "b"), (second_day, "a")]
+    file_paths = []
+    for row_id, (day, kind) in enumerate(partitions, start=1):
+        file_path = tmp_path / f"day={day}/{region_path}kind={kind}" / "data.parquet"
+        file_path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [row_id]}), file_path)
+        file_paths.append(file_path.as_posix())
+
+    table.add_files(file_paths)
+
+    inferred = table.inspect.files()["partition"].to_pylist()
+    assert sorted(inferred, key=lambda partition: (partition["day"], partition["kind"])) == [
+        {"day": day, "region": None, "kind": kind} for day, kind in partitions
+    ]
+    scan = table.scan(row_filter=And(EqualTo("day", first_day.isoformat()), EqualTo("kind", "a")))
+    assert [task.file.file_path for task in scan.plan_files()] == [file_paths[0]]
+    assert scan.to_arrow().to_pylist() == [{"id": 1, "day": first_day, "kind": "a"}]
+
+
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
     """Test column projection on partitioned table after schema evolution (https://github.com/apache/iceberg-python/issues/2672)."""
     initial_schema = Schema(
@@ -9137,3 +9210,17 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
 
     assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
+
+
+@pytest.mark.parametrize(
+    "codec, expected_level",
+    [("snappy", None), ("uncompressed", None), ("lz4", None), ("zstd", 3), ("ZSTD", 3), ("gzip", 3), ("brotli", 3)],
+)
+def test_parquet_compression_level(tmp_path: Path, codec: str, expected_level: int | None) -> None:
+    """Like Java, write.parquet.compression-level is only used for gzip, brotli and zstd."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec, "write.parquet.compression-level": "3"})
+    assert kwargs["compression_level"] == expected_level
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+    assert pq.read_table(path).column("id").to_pylist() == [1, 2]
