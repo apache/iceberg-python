@@ -312,6 +312,13 @@ class FixedType(PrimitiveType):
     def __init__(self, length: int) -> None:
         super().__init__(root=length)
 
+    @field_validator("root")
+    @classmethod
+    def check_length(cls, root: int) -> int:
+        if root < 0:
+            raise ValidationError(f"Fixed length must not be negative, got: {root}")
+        return root
+
     @model_serializer
     def ser_model(self) -> str:
         return f"fixed[{self.root}]"
