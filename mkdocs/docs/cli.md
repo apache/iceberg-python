@@ -63,7 +63,7 @@ Commands:
   version           Print the installed pyiceberg package version.
 ```
 
-This example assumes that you have a default catalog set. If you want to load another catalog, for example, the rest example above. Then you need to set `--catalog rest`.
+The examples below use the default catalog. To use the named REST catalog from the [Python API configuration example](api.md#python-api), pass `--catalog rest` before the command.
 
 ```sh
 ➜  pyiceberg list
