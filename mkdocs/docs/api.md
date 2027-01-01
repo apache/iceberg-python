@@ -436,7 +436,7 @@ To avoid any type inconsistencies during writing, you can convert the Iceberg ta
 
 ```python
 df = pa.Table.from_pylist(
-    [{"city": "Groningen", "lat": 53.21917, "long": 6.56667}], schema=table.schema().as_arrow()
+    [{"city": "Groningen", "lat": 53.21917, "long": 6.56667}], schema=tbl.schema().as_arrow()
 )
 
 tbl.append(df)
