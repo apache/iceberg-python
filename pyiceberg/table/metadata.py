@@ -403,7 +403,7 @@ class TableMetadataCommonFields(IcebergBaseModel):
         return None
 
     def next_sequence_number(self) -> int:
-        if isinstance(self, (TableMetadataV2, TableMetadataV3)):
+        if isinstance(self, (TableMetadataV2, TableMetadataV3, TableMetadataV4)):
             return self.last_sequence_number + 1
         return INITIAL_SEQUENCE_NUMBER
 
@@ -613,7 +613,46 @@ class TableMetadataV3(TableMetadataV2Base):
     """An optional list of encryption keys used for table encryption."""
 
 
-TableMetadata = Annotated[TableMetadataV1 | TableMetadataV2 | TableMetadataV3, Field(discriminator="format_version")]
+class TableMetadataV4(TableMetadataV2Base):
+    """Represents version 4 of the Table Metadata.
+
+    Read-only: tables with snapshots can't be read, and writes aren't supported yet.
+    """
+
+    format_version: Literal[4] = Field(alias="format-version", default=4)
+    """An integer version number for the format. Implementations must throw
+    an exception if a table’s version is higher than the supported version."""
+
+    last_sequence_number: LastSequenceNumber = Field(alias="last-sequence-number")
+    """The table’s highest assigned sequence number, a monotonically
+    increasing long that tracks the order of snapshots in a table."""
+
+    next_row_id: int = Field(alias="next-row-id")
+    """A long higher than all assigned row IDs; the next snapshot's `first-row-id`."""
+
+    encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list, exclude_if=lambda v: len(v) == 0)
+    """An optional list of encryption keys used for table encryption."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_missing_location(cls, data: Any) -> Any:
+        # v4 location is optional and must then be provided by the catalog
+        if isinstance(data, dict) and data.get("location") is None:
+            raise NotImplementedError("Reading format version 4 tables without a location is not supported")
+        return data
+
+    @field_validator("snapshots", mode="before")
+    @classmethod
+    def reject_snapshots(cls, snapshots: Any) -> Any:
+        # v4 snapshots point to a root manifest instead of a manifest list
+        if snapshots:
+            raise NotImplementedError("Reading snapshots of format version 4 tables is not supported")
+        return snapshots
+
+
+TableMetadata = Annotated[
+    TableMetadataV1 | TableMetadataV2 | TableMetadataV3 | TableMetadataV4, Field(discriminator="format_version")
+]
 
 
 def _check_properties_format_version_compatibility(properties: Properties, format_version: int) -> None:
@@ -736,6 +775,8 @@ class TableMetadataUtil:
             return TableMetadataV2(**data)
         if format_version == 3:
             return TableMetadataV3(**data)
+        if format_version == 4:
+            return TableMetadataV4(**data)
         raise ValidationError(f"Unknown format version: {format_version}")
 
     @staticmethod
@@ -754,4 +795,6 @@ class TableMetadataUtil:
             return TableMetadataV2.model_construct(**dict(table_metadata))
         if table_metadata.format_version == 3:
             return TableMetadataV3.model_construct(**dict(table_metadata))
+        if table_metadata.format_version == 4:
+            return TableMetadataV4.model_construct(**dict(table_metadata))
         raise ValidationError(f"Unknown format version: {table_metadata.format_version}")

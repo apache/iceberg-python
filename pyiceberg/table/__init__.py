@@ -75,6 +75,7 @@ from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataV2,
     TableMetadataV3,
+    TableMetadataV4,
 )
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
@@ -1814,7 +1815,7 @@ class Table:
 
     @property
     def last_sequence_number(self) -> int:
-        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3, TableMetadataV4)):
             return self.metadata.last_sequence_number
         return INITIAL_SEQUENCE_NUMBER
 

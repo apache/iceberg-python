@@ -292,5 +292,5 @@ class Record(StructProtocol):
         return hash(str(self))
 
 
-TableVersion: TypeAlias = Literal[1, 2, 3]
+TableVersion: TypeAlias = Literal[1, 2, 3, 4]
 ViewVersion: TypeAlias = Literal[1]
