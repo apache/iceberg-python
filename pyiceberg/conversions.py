@@ -320,9 +320,12 @@ def _(primitive_type: DecimalType, value: Decimal) -> bytes:
         bytes: The byte representation of `value`.
     """
     _, digits, exponent = value.as_tuple()
+    # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
+    if not isinstance(exponent, int):
+        raise ValueError(f"Cannot serialize value, value is not a valid {primitive_type}: {value!r}")
     # A Decimal carries the negated scale as its exponent, so a value with a negative
     # scale (1E+2) must not be read as if it had the matching positive one
-    value_scale = -int(exponent)
+    value_scale = -exponent
     if value_scale != primitive_type.scale:
         raise ValueError(f"Cannot serialize value, scale of value does not match type {primitive_type}: {value_scale}")
     if len(digits) > primitive_type.precision:
