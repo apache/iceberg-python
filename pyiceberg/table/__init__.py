@@ -1426,8 +1426,15 @@ class Transaction:
         """Rebuild snapshot updates for retry by re-executing registered producers."""
         from pyiceberg.table.update import AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate
 
-        self._updates = tuple(u for u in self._updates if not isinstance(u, (AddSnapshotUpdate, SetSnapshotRefUpdate)))
-        self._requirements = tuple(r for r in self._requirements if not isinstance(r, AssertRefSnapshotId))
+        branches = {producer._target_branch for producer in self._snapshot_producers}
+        self._updates = tuple(
+            u
+            for u in self._updates
+            if not isinstance(u, AddSnapshotUpdate) and not (isinstance(u, SetSnapshotRefUpdate) and u.ref_name in branches)
+        )
+        self._requirements = tuple(
+            r for r in self._requirements if not (isinstance(r, AssertRefSnapshotId) and r.ref in branches)
+        )
 
         self._resolve_commit_windows()
         for producer in self._snapshot_producers:
