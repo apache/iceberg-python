@@ -38,6 +38,7 @@ from pydantic import ValidationError as PydanticValidationError
 from pyiceberg.exceptions import ValidationError
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionField, PartitionSpec, assign_fresh_partition_spec_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
+from pyiceberg.table.locations import has_scheme
 from pyiceberg.table.name_mapping import NameMapping, parse_mapping_from_json
 from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import IsolationLevel, MetadataLogEntry, Operation, Snapshot, SnapshotLogEntry
@@ -285,6 +286,12 @@ class TableMetadataCommonFields(IcebergBaseModel):
     with at most one partition statistics file. A writer can optionally
     write the partition statistics file during each write operation,
     or it can also be computed on demand."""
+
+    def _require_location(self) -> str:
+        """Return the table location, which v4 metadata may omit."""
+        if self.location is None:
+            raise NotImplementedError("Format version 4 tables without a location are not supported")
+        return self.location
 
     def snapshot_by_id(self, snapshot_id: int) -> Snapshot | None:
         """Get the snapshot by snapshot_id."""
@@ -619,6 +626,10 @@ class TableMetadataV4(TableMetadataV2Base):
     Read-only: tables with snapshots can't be read, and writes aren't supported yet.
     """
 
+    location: str | None = Field(default=None, exclude_if=lambda v: v is None)  # ty: ignore[incompatible-attribute-override]
+    """The table’s base location. Must be absolute when present. When it is not present,
+    the catalog must provide the table location."""
+
     format_version: Literal[4] = Field(alias="format-version", default=4)
     """An integer version number for the format. Implementations must throw
     an exception if a table’s version is higher than the supported version."""
@@ -633,13 +644,12 @@ class TableMetadataV4(TableMetadataV2Base):
     encryption_keys: list[EncryptedKey] = Field(alias="encryption-keys", default_factory=list, exclude_if=lambda v: len(v) == 0)
     """An optional list of encryption keys used for table encryption."""
 
-    @model_validator(mode="before")
+    @field_validator("location")
     @classmethod
-    def reject_missing_location(cls, data: Any) -> Any:
-        # v4 location is optional and must then be provided by the catalog
-        if isinstance(data, dict) and data.get("location") is None:
-            raise NotImplementedError("Reading format version 4 tables without a location is not supported")
-        return data
+    def check_absolute_location(cls, location: str | None) -> str | None:
+        if location is not None and not has_scheme(location):
+            raise ValueError(f"Invalid table location in format v4, must be absolute: {location}")
+        return location
 
     @field_validator("snapshots", mode="before")
     @classmethod

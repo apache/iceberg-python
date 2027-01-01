@@ -401,7 +401,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
         # BigQueryMetastoreUtils.create_external_catalog_table_options is mapped to
         # constructing the external_data_configuration for the Table object.
         external_config_options = self._create_external_catalog_table_options(
-            metadata.location,
+            metadata._require_location(),
             self._create_table_parameters(metadata_file_location=metadata_file_location, table_metadata=metadata),
         )
 

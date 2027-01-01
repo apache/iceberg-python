@@ -3596,7 +3596,9 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
     )
     format_model = FileFormatFactory.get(file_format)
-    location_provider = load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+    location_provider = load_location_provider(
+        table_location=table_metadata._require_location(), table_properties=table_metadata.properties
+    )
 
     def write_data_file(task: WriteTask) -> DataFile:
         table_schema = table_metadata.schema()
