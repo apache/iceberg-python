@@ -31,14 +31,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    uses: ./.github/workflows/docs-only.yml
+
   lint-and-unit-test:
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       max-parallel: 15
       fail-fast: true
       matrix:
-        python: ['3.11', '3.12', '3.13', '3.14']
+        python: ${{ fromJSON(needs.changes.outputs.docs_only == 'true' && '["3.11"]' || '["3.11", "3.12", "3.13", "3.14"]') }}
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,14 +69,18 @@ jobs:
       if: matrix.python == '3.11'
       run: make typecheck
     - name: Run unit tests with coverage
+      if: needs.changes.outputs.docs_only != 'true'
       run: COVERAGE=1 make test PYTEST_ARGS="-v -x -n auto --dist loadfile"
     - name: Run iceberg-verification tests
-      if: matrix.python == '3.11'
+      if: matrix.python == '3.11' && needs.changes.outputs.docs_only != 'true'
       run: make test-verification
     - name: Generate coverage report (85%) # Coverage threshold should only increase over time — never decrease it!
+      if: needs.changes.outputs.docs_only != 'true'
       run: COVERAGE_FAIL_UNDER=85 make coverage-report
 
   windows-unit-test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
@@ -97,6 +105,8 @@ jobs:
       run: uv run python -m pytest tests/ -m unit --ignore=tests/integration -v -x
 
   cibw-dev-env-smoke-test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,7 +133,7 @@ jobs:
 
   python-ci-required:
     if: ${{ always() }}
-    needs: [lint-and-unit-test, windows-unit-test, cibw-dev-env-smoke-test]
+    needs: [changes, lint-and-unit-test, windows-unit-test, cibw-dev-env-smoke-test]
     runs-on: ubuntu-slim
     steps:
     - name: Verify Python CI jobs succeeded
@@ -137,15 +147,16 @@ jobs:
         import sys
 
         needs = json.loads(os.environ["NEEDS"])
-        if not needs:
-            print("::error::No required jobs found")
-            sys.exit(1)
+        docs_only = needs["changes"]["outputs"].get("docs_only")
+        if docs_only not in ("true", "false"):
+            sys.exit("::error::Missing docs-only classification")
 
+        skipped = {"windows-unit-test", "cibw-dev-env-smoke-test"} if docs_only == "true" else set()
         failed = []
         for job, info in needs.items():
             result = info["result"]
             print(f"{job}: {result}")
-            if result != "success":
+            if result != ("skipped" if job in skipped else "success"):
                 failed.append(f"{job} ({result})")
 
         if failed:
