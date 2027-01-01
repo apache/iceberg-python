@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from functools import cached_property, singledispatch
 from typing import Any, Generic, TypeVar
-from urllib.parse import quote_plus, unquote
+from urllib.parse import quote_plus, unquote, unquote_plus
 
 from pydantic import Field
 
@@ -268,7 +268,7 @@ class PartitionSpec(IcebergBaseModel):
         values: list[Any] = []
         for partition_field, field_type in zip(reversed(self.fields), reversed(partition_type.fields), strict=True):
             key, separator, raw_value = segments[-1].partition("=") if segments else ("", "", "")
-            if matches := bool(separator) and unquote(key).lower() == partition_field.name.lower():
+            if matches := bool(separator) and unquote_plus(key).lower() == partition_field.name.lower():
                 segments.pop()
             if isinstance(partition_field.transform, VoidTransform):
                 values.append(None)
@@ -276,7 +276,7 @@ class PartitionSpec(IcebergBaseModel):
             if not matches:
                 return None
 
-            value_str = unquote(raw_value)
+            value_str = unquote_plus(raw_value) if isinstance(field_type.field_type, StringType) else unquote(raw_value)
             value: Any
             try:
                 if value_str == HIVE_NULL or (not value_str and not isinstance(field_type.field_type, StringType)):

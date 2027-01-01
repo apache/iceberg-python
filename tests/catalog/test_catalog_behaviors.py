@@ -2622,6 +2622,36 @@ def test_add_files_infers_date_partition_from_path(catalog: Catalog) -> None:
     assert tbl.scan(row_filter="country = 'US' and dt = '2024-03-07'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
+def test_add_files_infers_partition_with_spaces_and_plus_signs_from_path(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "city", StringType(), required=False),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="city"),
+    )
+    tbl = catalog.create_table(
+        f"default.add_files_plus_path_{catalog.name}",
+        schema=iceberg_schema,
+        partition_spec=partition_spec,
+    )
+
+    for row_id, city in enumerate(("New York", "New+York")):
+        partition_path = tbl.spec().partition_to_path(Record(city), tbl.schema())
+        file_path = f"{tbl.location()}/data/{partition_path}/data.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(pa.table({"id": pa.array([row_id], type=pa.int32())}), fos)
+        tbl.add_files([file_path])
+
+    assert tbl.scan().to_arrow().sort_by("id").to_pylist() == [
+        {"id": 0, "city": "New York"},
+        {"id": 1, "city": "New+York"},
+    ]
+    assert tbl.scan(row_filter="city = 'New York'").to_arrow()["id"].to_pylist() == [0]
+    assert tbl.scan(row_filter="city = 'New+York'").to_arrow()["id"].to_pylist() == [1]
+
+
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_signed_zero_identity_partition_{catalog.name}"
