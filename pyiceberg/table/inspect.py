@@ -453,6 +453,8 @@ class InspectTable:
             case_sensitive=case_sensitive,
             snapshot_id=snapshot.snapshot_id,
             encryption_manager=self.tbl.encryption_manager,
+            # Match Java PartitionsTable and inspect.files()/entries(), which include empty files
+            options={"include_empty_files": "true"},
         )
 
         partitions_map: dict[tuple[int, Any], Any] = {}
