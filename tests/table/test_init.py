@@ -4218,10 +4218,8 @@ def test_delete_uses_the_residual_of_a_truncate_partition(catalog: Catalog) -> N
     assert delete(EqualTo("tenant_id", tenants[0])) == (Operation.OVERWRITE, tenants[1:2])
 
 
-def _table_with_pre_epoch_row_one_day_high(catalog: Catalog, identifier: str) -> Table:
-    """Write 1969-11-30 23:59:59.5 to the 1969-12-01 partition, the layout of apache/iceberg-rust#3315."""
-    from datetime import datetime
-
+def _table_with_pre_epoch_rows(catalog: Catalog, identifier: str, rows: list[dict[str, Any]], partition_day: int) -> Table:
+    """Write rows into a caller-chosen day partition to reproduce Java/Rust pre-epoch layouts."""
     import pyarrow as pa
 
     from pyiceberg.io.pyarrow import write_file
@@ -4232,19 +4230,35 @@ def _table_with_pre_epoch_row_one_day_high(catalog: Catalog, identifier: str) ->
     spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day"))
     table = catalog.create_table(identifier, schema=schema, partition_spec=spec)
 
-    rows = [{"id": 1, "ts": datetime(1969, 11, 30, 23, 59, 59, 500000)}, {"id": 2, "ts": datetime(1969, 12, 1, 8)}]
     task = WriteTask(
         write_uuid=uuid.uuid4(),
         task_id=0,
         schema=schema,
         record_batches=pa.Table.from_pylist(rows, schema=schema.as_arrow()).to_batches(),
-        # Day -31 is 1969-12-01
-        partition_key=PartitionKey(field_values=[PartitionFieldValue(spec.fields[0], -31)], partition_spec=spec, schema=schema),
+        partition_key=PartitionKey(
+            field_values=[PartitionFieldValue(spec.fields[0], partition_day)], partition_spec=spec, schema=schema
+        ),
     )
     with table.transaction() as tx, tx.update_snapshot().fast_append() as fast_append:
         for data_file in write_file(table.io, table.metadata, iter([task])):
             fast_append.append_data_file(data_file)
     return table
+
+
+def _table_with_pre_epoch_row_one_day_high(catalog: Catalog, identifier: str) -> Table:
+    """Write 1969-11-30 23:59:59.5 to the 1969-12-01 partition (-31), the layout of apache/iceberg-rust#3315."""
+    from datetime import datetime
+
+    rows = [{"id": 1, "ts": datetime(1969, 11, 30, 23, 59, 59, 500000)}, {"id": 2, "ts": datetime(1969, 12, 1, 8)}]
+    return _table_with_pre_epoch_rows(catalog, identifier, rows, partition_day=-31)
+
+
+def _table_with_pre_epoch_row_one_day_low(catalog: Catalog, identifier: str) -> Table:
+    """Write 1969-01-01 00:00:00.999999 to the 1968-12-31 partition (-366), the layout of Iceberg Java 1.12 (#5233)."""
+    from datetime import datetime
+
+    rows = [{"id": 1, "ts": datetime(1969, 1, 1, 0, 0, 0, 999999)}, {"id": 2, "ts": datetime(1968, 12, 31, 8)}]
+    return _table_with_pre_epoch_rows(catalog, identifier, rows, partition_day=-366)
 
 
 def test_scan_reads_pre_epoch_row_written_one_day_high(catalog: Catalog) -> None:
@@ -4273,6 +4287,39 @@ def test_delete_keeps_pre_epoch_row_written_one_day_high(catalog: Catalog) -> No
         ("not_lt", "NOT (ts < '1969-12-01T00:00:00')"),
     ]:
         table = _table_with_pre_epoch_row_one_day_high(catalog, f"default.delete_pre_epoch_day_{name}")
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        assert (snapshot.summary.operation, table.scan().to_arrow()["id"].to_pylist()) == (Operation.OVERWRITE, [1])
+
+
+def test_scan_reads_pre_epoch_row_written_one_day_low(catalog: Catalog) -> None:
+    """Scan and count a row before 1970 that Java 1.12 wrote to the previous day's partition (#5233)."""
+    catalog.create_namespace("default")
+    table = _table_with_pre_epoch_row_one_day_low(catalog, "default.scan_pre_epoch_day_low")
+
+    for row_filter in [
+        "ts >= '1969-01-01T00:00:00'",
+        "ts > '1969-01-01T00:00:00'",
+        "ts = '1969-01-01T00:00:00.999999'",
+        "ts IN ('1969-01-01T00:00:00.999999', '1970-01-02T00:00:00')",
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == [1]
+    assert table.scan(row_filter="ts < '1969-01-01T00:00:00'").count() == 1
+
+
+def test_delete_keeps_pre_epoch_row_written_one_day_low(catalog: Catalog) -> None:
+    """Rewrite instead of drop a file whose partition is one day low for a row before 1970 (#5233)."""
+    catalog.create_namespace("default")
+    # Row 1 matches none of the filters, yet sits in the 1968-12-31 partition (-366)
+    for name, delete_filter in [
+        ("lt", "ts < '1969-01-01T00:00:00'"),
+        ("lt_eq", "ts <= '1968-12-31T23:59:59.999999'"),
+        ("not_eq", "ts != '1969-01-01T00:00:00.999999'"),
+        ("not_in", "ts NOT IN ('1969-01-01T00:00:00.999999', '1970-01-02T00:00:00')"),
+        ("not_gt_eq", "NOT (ts >= '1969-01-01T00:00:00')"),
+    ]:
+        table = _table_with_pre_epoch_row_one_day_low(catalog, f"default.delete_pre_epoch_day_low_{name}")
         table.delete(delete_filter)
         snapshot = table.current_snapshot()
         assert snapshot is not None and snapshot.summary is not None
