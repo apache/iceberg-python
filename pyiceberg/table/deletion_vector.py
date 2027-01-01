@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 EMPTY_BITMAP = FrozenBitMap()
 MAX_JAVA_SIGNED = int(math.pow(2, 31)) - 1
+BLOB_TYPE_DELETION_VECTOR_V1 = "deletion-vector-v1"
 PROPERTY_REFERENCED_DATA_FILE = "referenced-data-file"
 _DV_BLOB_LENGTH = struct.Struct(">I")
 _DV_BLOB_MAGIC = struct.Struct("<I")
@@ -207,4 +208,5 @@ def deletion_vectors_from_puffin_file(puffin_file: PuffinFile) -> list[DeletionV
             bitmaps=_deserialize_dv_blob(puffin_file.get_blob_payload(blob)),
         )
         for blob in puffin_file.footer.blobs
+        if blob.type == BLOB_TYPE_DELETION_VECTOR_V1
     ]

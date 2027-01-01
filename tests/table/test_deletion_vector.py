@@ -27,11 +27,14 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.table.deletion_vector import (
     _DV_BLOB_MAGIC_NUMBER,
+    BLOB_TYPE_DELETION_VECTOR_V1,
     DeletionVector,
     _deserialize_dv_blob,
     _has_deletion_vector_content_reference,
+    deletion_vectors_from_puffin_file,
     read_deletion_vectors,
 )
+from pyiceberg.table.puffin import MAGIC_BYTES, Footer, PuffinBlobMetadata, PuffinFile
 
 
 def _open_file(file: str) -> bytes:
@@ -253,3 +256,34 @@ def test_map_high_vals() -> None:
 
     with pytest.raises(ValueError, match="Key 4022190063 is too large, max 2147483647 to maintain compatibility with Java impl"):
         _ = DeletionVector._deserialize_bitmap(puffin)
+
+
+def test_deletion_vectors_from_puffin_file_skips_other_blob_types() -> None:
+    other_payload = b"not a deletion vector"
+    dv_payload = _dv_blob(_bitmap_payload())
+    other_blob = PuffinBlobMetadata(
+        type="apache-datasketches-theta-v1",
+        fields=[1],
+        **{"snapshot-id": 1, "sequence-number": 1, "offset": len(MAGIC_BYTES), "length": len(other_payload)},
+    )
+    dv_blob = PuffinBlobMetadata(
+        type=BLOB_TYPE_DELETION_VECTOR_V1,
+        fields=[2147483546],
+        properties={"referenced-data-file": "data.parquet"},
+        **{
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "offset": len(MAGIC_BYTES) + len(other_payload),
+            "length": len(dv_payload),
+        },
+    )
+    footer_bytes = Footer(blobs=[other_blob, dv_blob]).model_dump_json().encode()
+    puffin_bytes = (
+        MAGIC_BYTES + other_payload + dv_payload + footer_bytes + struct.pack("<i", len(footer_bytes)) + b"\x00" * 4 + MAGIC_BYTES
+    )
+
+    dvs = deletion_vectors_from_puffin_file(PuffinFile(puffin_bytes))
+
+    assert len(dvs) == 1
+    assert dvs[0].referenced_data_file == "data.parquet"
+    assert dvs[0].to_vector().to_pylist() == [1, 3, 5]
