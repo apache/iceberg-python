@@ -1507,6 +1507,109 @@ def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
     assert filtered["id"].to_pylist() == [value.bytes]
 
 
+def test_row_filter_widens_temporal_file_columns_without_narrowing_literals() -> None:
+    """date -> timestamp[_ns] keeps predicates bound to the table type so time-of-day and nanoseconds are not truncated."""
+    from datetime import date
+
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+    from pyiceberg.types import TimestampNanoType
+
+    cases = [
+        (
+            DateType(),
+            TimestampType(),
+            pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32()),
+            "2020-01-01T12:00:00",
+            [date(2020, 1, 1)],
+        ),
+        (
+            DateType(),
+            TimestampNanoType(),
+            pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32()),
+            "2020-01-01T12:00:00.000000500",
+            [date(2020, 1, 1)],
+        ),
+    ]
+    for file_type, table_type, values, lit, expected_lt in cases:
+        table_schema = Schema(NestedField(1, "c", table_type, required=False))
+        file_schema = Schema(NestedField(1, "c", file_type, required=False))
+        arrow_table = pa.table({"c": values})
+
+        for predicate, expected in (
+            (EqualTo("c", lit), []),
+            (LessThan("c", lit), expected_lt),
+        ):
+            resolved = resolve_missing_columns(bind(table_schema, predicate, case_sensitive=True), file_schema)
+            filtered = arrow_table.filter(expression_to_pyarrow(resolved, file_schema))
+            assert filtered["c"].to_pylist() == expected, (file_type, table_type, predicate)
+
+
+def test_scan_to_arrow_after_date_to_timestamp_promotion(catalog: InMemoryCatalog) -> None:
+    """End-to-end scan.to_arrow() filters and projects a date file after evolving the column to timestamp."""
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.date_to_ts", Schema(NestedField(1, "d", DateType(), required=False)))
+    table.append(pa.table({"d": pa.array([date(1969, 12, 31), date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32())}))
+
+    with table.update_schema(allow_incompatible_changes=True) as update:
+        update.update_column("d", field_type=TimestampType())
+
+    assert table.scan(row_filter=EqualTo("d", "2020-01-01T12:00:00")).to_arrow()["d"].to_pylist() == []
+    assert table.scan(row_filter=LessThan("d", "2020-01-01T12:00:00")).to_arrow()["d"].to_pylist() == [
+        datetime(1969, 12, 31, 0, 0),
+        datetime(2020, 1, 1, 0, 0),
+    ]
+    assert table.scan(row_filter=GreaterThan("d", "2020-01-01T12:00:00")).to_arrow()["d"].to_pylist() == [
+        datetime(2020, 1, 2, 0, 0)
+    ]
+
+
+def test__to_requested_schema_date_to_timestamp_promotion() -> None:
+    """Projection widens date32 (including dictionary-encoded) to timestamp[us/ns] and rejects out-of-range ns dates."""
+    from pyiceberg.types import TimestampNanoType
+
+    file_schema = Schema(NestedField(1, "d", DateType(), required=False))
+    in_range_batch = pa.record_batch(
+        [pa.array([date(1677, 9, 22), date(1969, 12, 31), date(2262, 4, 11), None], type=pa.date32())],
+        names=["d"],
+    )
+    dict_batch = pa.record_batch(
+        [pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32()).dictionary_encode()],
+        names=["d"],
+    )
+
+    us_schema = Schema(NestedField(1, "d", TimestampType(), required=False))
+    us_result = _to_requested_schema(us_schema, file_schema, in_range_batch)
+    assert us_result.schema.field("d").type == pa.timestamp("us")
+    assert us_result.column("d").to_pylist() == [
+        datetime(1677, 9, 22, 0, 0),
+        datetime(1969, 12, 31, 0, 0),
+        datetime(2262, 4, 11, 0, 0),
+        None,
+    ]
+    assert _to_requested_schema(us_schema, file_schema, dict_batch).column("d").type == pa.timestamp("us")
+
+    ns_schema = Schema(NestedField(1, "d", TimestampNanoType(), required=False))
+    ns_result = _to_requested_schema(ns_schema, file_schema, in_range_batch)
+    assert ns_result.schema.field("d").type == pa.timestamp("ns")
+    assert ns_result.column("d").to_pylist() == [
+        datetime(1677, 9, 22, 0, 0),
+        datetime(1969, 12, 31, 0, 0),
+        datetime(2262, 4, 11, 0, 0),
+        None,
+    ]
+    assert _to_requested_schema(ns_schema, file_schema, dict_batch).column("d").type == pa.timestamp("ns")
+
+    for oob_date in (date(1677, 9, 21), date(2262, 4, 12)):
+        oob_batch = pa.record_batch([pa.array([oob_date], type=pa.date32())], names=["d"])
+        with pytest.raises(pa.ArrowInvalid, match="out of bounds timestamp"):
+            _to_requested_schema(ns_schema, file_schema, oob_batch)
+
+    # date -> timestamptz is disallowed by the Iceberg spec.
+    tstz_schema = Schema(NestedField(1, "d", TimestamptzType(), required=False))
+    with pytest.raises(ValueError, match="Unsupported schema projection"):
+        _to_requested_schema(tstz_schema, file_schema, in_range_batch)
+
+
 def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
     """Row filters on uuid columns compare the values in the data files, also in nested fields and with nulls."""
     first, second, third = (uuid.UUID(int=value) for value in (1, 2**127 - 1, 2**127))

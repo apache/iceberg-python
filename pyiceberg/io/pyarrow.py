@@ -1975,7 +1975,8 @@ def _task_to_record_batches(
         filters_extension_statistics = False
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
-            # so integer to long, float to double, and decimal precision promotions compare in the table's type.
+            # so integer to long, float to double, decimal precision, and date to timestamp[_ns] promotions compare in the
+            # table's type.
             file_row_filter = resolve_missing_columns(
                 bound_row_filter, file_schema, case_sensitive=case_sensitive, projected_field_values=projected_missing_fields
             )
@@ -2451,8 +2452,11 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         if field.field_type.is_primitive:
             if (target_type := schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)) != values.type:
                 if field.field_type == TimestampType():
-                    source_tz_compatible = values.type.tz is None or (
-                        self._allow_timestamp_tz_mismatch and values.type.tz in UTC_ALIASES
+                    source_type = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+                    if isinstance(file_field.field_type, DateType) and pa.types.is_date(source_type):
+                        return values.cast(target_type)
+                    source_tz_compatible = pa.types.is_timestamp(values.type) and (
+                        values.type.tz is None or (self._allow_timestamp_tz_mismatch and values.type.tz in UTC_ALIASES)
                     )
                     if (
                         pa.types.is_timestamp(target_type)
@@ -2466,6 +2470,11 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                         if target_type.unit == "us" and values.type.unit in {"s", "ms", "us"}:
                             return values.cast(target_type)
                     raise ValueError(f"Unsupported schema projection from {values.type} to {target_type}")
+                if field.field_type == TimestampNanoType():
+                    source_type = values.type.value_type if pa.types.is_dictionary(values.type) else values.type
+                    if isinstance(file_field.field_type, DateType) and pa.types.is_date(source_type):
+                        # Safe cast raises ArrowInvalid for dates outside the timestamp[ns] range per the v3 spec.
+                        return values.cast(target_type)
                 if field.field_type == TimestamptzType():
                     if (
                         pa.types.is_timestamp(target_type)
