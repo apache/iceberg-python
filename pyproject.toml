@@ -106,7 +106,7 @@ dev = [
     "setuptools>=83.0.0",
     "prek>=0.2.1",
     "pytest-lazy-fixtures==1.4.1",
-    "fastavro==1.13.1",
+    "fastavro==1.14.0",
     {include-group = "coverage"},
     "requests-mock==1.12.1",
     "moto[server]>=5.0.2",
