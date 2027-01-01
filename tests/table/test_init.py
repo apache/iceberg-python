@@ -20,6 +20,7 @@ import re
 import sys
 import uuid
 import warnings
+from collections.abc import Iterable, Iterator
 from copy import copy
 from pathlib import Path
 from typing import Any
@@ -617,8 +618,10 @@ def test_data_scan_plan_files_no_current_snapshot(example_table_metadata_no_snap
     assert len(scan.to_arrow()) == 0
 
 
-def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
+def test_data_scan_count_respects_limit(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
     import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import ArrowScan
 
     catalog.create_namespace("default")
     schema = Schema(NestedField(1, "id", LongType(), required=False))
@@ -630,10 +633,26 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
     for limit, expected in [(1, 1), (5, 5), (7, 7), (15, 15), (20, 15)]:
         assert table.scan(limit=limit).count() == expected
 
+    task_counts: list[int] = []
+    to_record_batches = ArrowScan.to_record_batches
+
+    def record_batches(scan: ArrowScan, tasks: Iterable[FileScanTask]) -> Iterator[pa.RecordBatch]:
+        task_list = list(tasks)
+        task_counts.append(len(task_list))
+        return to_record_batches(scan, task_list)
+
+    monkeypatch.setattr(ArrowScan, "to_record_batches", record_batches)
+
     # Counted by reading the files, as the residual filter has to be evaluated
     assert table.scan(row_filter="id >= 3").count() == 12
+    assert task_counts == [3]
+
     for limit, expected in [(1, 1), (4, 4), (12, 12), (20, 12)]:
+        task_counts.clear()
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
+        assert all(count == 1 for count in task_counts)
+        if limit == 1:
+            assert task_counts == [1]
 
 
 def _corrupt_column(table: Table, name: str) -> None:
@@ -703,13 +722,15 @@ def test_data_scan_count_with_positional_deletes_only_reads_filter_columns(catal
     schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "text", StringType(), required=False))
     table = catalog.create_table("default.count_columns_deletes", schema=schema, properties={"format-version": "2"})
     table.append(pa.Table.from_pylist([{"id": i, "text": f"text-{i}"} for i in range(5)], schema=schema.as_arrow()))
-    _corrupt_column(table, "text")
 
     data_file = next(iter(table.scan().plan_files())).file
     for pos in (0, 4):
         commit_partition_position_delete(table, Record(), data_file.file_path, pos=pos)
+    # The later file is scanned alongside the first, but has no applicable deletes.
+    table.append(pa.Table.from_pylist([{"id": i, "text": f"text-{i}"} for i in range(5, 10)], schema=schema.as_arrow()))
+    _corrupt_column(table, "text")
 
-    for row_filter, expected in [(AlwaysTrue(), 3), (EqualTo("id", 3), 1), (EqualTo("id", 4), 0)]:
+    for row_filter, expected in [(AlwaysTrue(), 8), (EqualTo("id", 3), 1), (EqualTo("id", 4), 0), ("id >= 3", 6)]:
         scan = table.scan(row_filter=row_filter)
         with pytest.raises(OSError):
             scan.to_arrow()

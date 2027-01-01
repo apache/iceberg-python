@@ -2887,37 +2887,41 @@ class DataScan(TableScan):
         return reader.__arrow_c_stream__(requested_schema)
 
     def count(self) -> int:
-        # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
-        res = 0
+        """Count matching rows after applying deletes and the scan limit."""
         # Reject invalid selected fields, even though they are not read
         self.projection()
-        # every task is a FileScanTask
-        tasks = self.plan_files()
 
-        for task in tasks:
-            if self.limit is not None and res >= self.limit:
+        row_count = 0
+        batch_tasks: list[FileScanTask] = []
+        for task in self.plan_files():
+            if self.limit is not None and row_count >= self.limit:
                 break
 
-            # task.residual is a Boolean Expression if the filter condition is fully satisfied by the
-            # partition value and task.delete_files represents that positional delete haven't been merged yet
-            # hence those files have to read as a pyarrow table applying the filter and deletes
-            if task.residual == AlwaysTrue() and len(task.delete_files) == 0:
-                # Every File has a metadata stat that stores the file record count
-                res += task.file.record_count
+            if task.residual == AlwaysTrue() and not task.delete_files:
+                row_count += task.file.record_count
+            elif self.limit is None and not task.delete_files:
+                batch_tasks.append(task)
             else:
-                from pyiceberg.io.pyarrow import ArrowScan
+                # Keep limited reads incremental and keep each delete set scoped to its task.
+                remaining = None if self.limit is None else self.limit - row_count
+                row_count += self._count_rows([task], remaining)
 
-                arrow_scan = ArrowScan(
-                    table_metadata=self.table_metadata,
-                    io=self.io,
-                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
-                    row_filter=self.row_filter,
-                    case_sensitive=self.case_sensitive,
-                    limit=None if self.limit is None else self.limit - res,
-                )
-                tbl = arrow_scan.to_table([task])
-                res += len(tbl)
-        return res if self.limit is None else min(res, self.limit)
+        if batch_tasks:
+            row_count += self._count_rows(batch_tasks)
+        return row_count if self.limit is None else min(row_count, self.limit)
+
+    def _count_rows(self, tasks: list[FileScanTask], limit: int | None = None) -> int:
+        from pyiceberg.io.pyarrow import ArrowScan
+
+        arrow_scan = ArrowScan(
+            table_metadata=self.table_metadata,
+            io=self.io,
+            projected_schema=Schema(),  # ArrowScan reads only the columns needed by the row filter
+            row_filter=self.row_filter,
+            case_sensitive=self.case_sensitive,
+            limit=limit,
+        )
+        return sum(batch.num_rows for batch in arrow_scan.to_record_batches(tasks))
 
 
 class IncrementalAppendScan(BaseScan):
