@@ -293,10 +293,24 @@ class Record(StructProtocol):
 
     def __copy__(self) -> Self:
         """Return a shallow copy with an independent backing `_data` list."""
-        copied = self.__class__.__new__(self.__class__)
+        reduced = self.__reduce_ex__(4)
+        if isinstance(reduced, str):
+            return self
+        reconstructor, args, *rest = reduced
+        copied = reconstructor(*args)
+        state = rest[0] if rest else None
+        if state is not None:
+            setstate = getattr(copied, "__setstate__", None)
+            if setstate is not None:
+                setstate(state)
+            else:
+                dict_state, slot_state = state if isinstance(state, tuple) else (state, None)
+                if dict_state:
+                    copied.__dict__.update(dict_state)
+                if slot_state:
+                    for key, value in slot_state.items():
+                        setattr(copied, key, value)
         copied._data = self._data.copy()
-        if hasattr(self, "__dict__"):
-            copied.__dict__.update(self.__dict__)
         return copied
 
 

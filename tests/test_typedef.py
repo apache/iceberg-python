@@ -138,6 +138,62 @@ def test_record_shallow_copy_isolates_data_and_preserves_subclass_attrs() -> Non
     assert tagged[0] == 1
     assert tagged.tag == "orig"
 
+    class SlottedRecord(Record):
+        __slots__ = ("tag", "unset")
+
+        def __init__(self, *data: object, tag: str) -> None:
+            super().__init__(*data)
+            self.tag = tag
+
+    slotted = SlottedRecord(1, 2, tag="orig")
+    slotted_copy = copy(slotted)
+    assert isinstance(slotted_copy, SlottedRecord)
+    assert slotted_copy._data is not slotted._data
+    assert slotted_copy.tag == "orig"
+    assert not hasattr(slotted_copy, "unset")
+    slotted_copy[0] = 77
+    slotted_copy.tag = "updated"
+    assert slotted[0] == 1
+    assert slotted.tag == "orig"
+
+    class PrivateSlotBase(Record):
+        __slots__ = ("__secret",)
+
+        def __init__(self, *data: object, secret: str) -> None:
+            super().__init__(*data)
+            self.__secret = secret
+
+        def get_secret(self) -> str:
+            return self.__secret
+
+    class MixedChild(PrivateSlotBase):
+        def __init__(self, *data: object, secret: str, extra: str) -> None:
+            super().__init__(*data, secret=secret)
+            self.extra = extra
+
+    mixed = MixedChild(3, 4, secret="s", extra="e")
+    mixed_copy = copy(mixed)
+    assert isinstance(mixed_copy, MixedChild)
+    assert mixed_copy._data is not mixed._data
+    assert mixed_copy.__dict__ is not mixed.__dict__
+    assert mixed_copy.get_secret() == "s"
+    assert mixed_copy.extra == "e"
+    mixed_copy[0] = 88
+    assert mixed[0] == 3
+
+    class SingleSlotRecord(Record):
+        __slots__ = "label"
+
+        def __init__(self, *data: object, label: str) -> None:
+            super().__init__(*data)
+            self.label = label
+
+    single = SingleSlotRecord(5, label="lbl")
+    single_copy = copy(single)
+    assert isinstance(single_copy, SingleSlotRecord)
+    assert single_copy._data is not single._data
+    assert single_copy.label == "lbl"
+
 
 def test_model_dump_nested_exclude() -> None:
     class Inner(IcebergBaseModel):
