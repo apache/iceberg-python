@@ -475,7 +475,7 @@ class _ExpressionEvaluator:
 
 
 class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
-    """Evaluate a bound expression against one struct."""
+    """Evaluate a bound expression against one struct, where floats compare by value like the row filters: -0.0 == 0.0."""
 
     struct: StructProtocol
 
@@ -574,13 +574,6 @@ def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
     if not isinstance(field_type, PrimitiveType):
         raise ValueError(f"Expected a PrimitiveType, got: {type(field_type)}")
     return from_bytes(field_type, val)
-
-
-def _in_literal_set(value: Any, literals: set[Any]) -> bool:
-    """Check set membership, treating -0.0 and 0.0 as different values like PyArrow's is_in does."""
-    if isinstance(value, float) and value == 0.0:
-        return any(lit == 0.0 and math.copysign(1.0, lit) == math.copysign(1.0, value) for lit in literals)
-    return value in literals
 
 
 class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
@@ -1761,10 +1754,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         return ROWS_MIGHT_NOT_MATCH
 
     def visit_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
-        # Rows must match when Min == X == Max.
-        # Parquet may widen a file of plain zeros to bounds [-0.0, 0.0], so compare
-        # by value (0.0 == -0.0). Signed-zero handling for EqualTo / single-literal In
-        # is tracked in https://github.com/apache/iceberg-python/issues/4763.
+        # Rows must match when Min == X == Max. -0.0 == 0.0, so the zero bounds [-0.0, 0.0] match X = 0.0
         field_id = term.ref().field.field_id
 
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
@@ -1821,11 +1811,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         upper = self._upper_bound(field)
         if lower is not None and upper is not None:
             # similar to the implementation in eq, first check if the lower bound is in the set
-            if not _in_literal_set(lower, literals):
+            if lower not in literals:
                 return ROWS_MIGHT_NOT_MATCH
 
             # check if the upper bound is in the set
-            if not _in_literal_set(upper, literals):
+            if upper not in literals:
                 return ROWS_MIGHT_NOT_MATCH
 
             # finally check if the lower bound and the upper bound are equal
@@ -1904,6 +1894,8 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
     2. If d == day(a) and d != day(b), the residual is utc_timestamp > a
     3. If d == day(b) and d != day(a), the residual is utc_timestamp < b
     4. If d == day(a) == day(b), the residual is utc_timestamp > a and utc_timestamp < b
+
+    Floats compare by value like the row filters, so -0.0 == 0.0.
     """
 
     schema: Schema

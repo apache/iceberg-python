@@ -243,12 +243,14 @@ class IcebergRootModel(RootModel[T], Generic[T]):
     model_config = ConfigDict(serialize_by_alias=True, frozen=True)
 
 
-def _is_nan(value: Any) -> bool:
-    return isinstance(value, float) and math.isnan(value)
+def _partition_value_key(value: Any) -> Any:
+    """Return a key that compares partition values like Java: NaN equals NaN, and -0.0 differs from 0.0.
 
-
-def _same_value(a: Any, b: Any) -> bool:
-    return a is b or a == b or (_is_nan(a) and _is_nan(b))
+    Partition values are equal when their bits are equal, with NaN normalized: https://iceberg.apache.org/spec/#scan-planning
+    """
+    if isinstance(value, float):
+        return (float, "NaN" if math.isnan(value) else value.hex())
+    return value
 
 
 class Record(StructProtocol):
@@ -274,10 +276,12 @@ class Record(StructProtocol):
         return self._data[pos]
 
     def __eq__(self, other: object) -> bool:
-        """Compare records, treating NaN floats at the same position as equal."""
+        """Compare records like partition values, so NaN equals NaN and -0.0 differs from 0.0, consistent with the hash."""
         if not isinstance(other, Record) or len(self._data) != len(other._data):
             return False
-        return all(_same_value(a, b) for a, b in zip(self._data, other._data, strict=True))
+        return all(
+            a is b or _partition_value_key(a) == _partition_value_key(b) for a, b in zip(self._data, other._data, strict=True)
+        )
 
     def __repr__(self) -> str:
         """Return the string representation of the Record class."""

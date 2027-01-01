@@ -1438,7 +1438,7 @@ def test_write_manifest_min_sequence_number_zero(format_version: TableVersion) -
     assert manifest_file.min_sequence_number == 0
 
 
-def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None:
+def test_construct_partition_summaries_widens_zero_bounds() -> None:
     spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
     for field_type in (FloatType(), DoubleType()):
         schema = Schema(NestedField(1, "x", field_type, required=False))
@@ -1448,7 +1448,7 @@ def test_construct_partition_summaries_orders_negative_zero_below_zero() -> None
             lower_bound=to_bytes(field_type, -0.0),
             upper_bound=to_bytes(field_type, 0.0),
         )
-        for values in ([0.0, -0.0], [-0.0, 0.0]):
+        for values in ([0.0], [-0.0], [0.0, -0.0], [-0.0, 0.0]):
             summaries = construct_partition_summaries(spec, schema, [Record(value) for value in values])
             assert summaries == [expected], (field_type, values)
 

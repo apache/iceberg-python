@@ -319,6 +319,18 @@ def test_from_bytes_date_bound_promoted_to_timestamp_beyond_int64() -> None:
         assert conversions.from_bytes(primitive_type, struct.pack("<i", days)) == expected
 
 
+def test_to_bound_widens_zero() -> None:
+    for zero in (0.0, -0.0):
+        assert struct.pack("<d", conversions._to_bound(zero, upper=False)) == struct.pack("<d", -0.0)
+        assert struct.pack("<d", conversions._to_bound(zero, upper=True)) == struct.pack("<d", 0.0)
+    # Every other value is the bound itself, and the generic serialization keeps the sign of a zero
+    for value in (1.5, -1.5, 0, "a", None):
+        assert conversions._to_bound(value, upper=False) is value
+        assert conversions._to_bound(value, upper=True) is value
+    assert conversions.to_bytes(DoubleType(), -0.0) == struct.pack("<d", -0.0)
+    assert conversions.from_bytes(DoubleType(), struct.pack("<d", -0.0)) == -0.0
+
+
 @pytest.mark.parametrize(
     "primitive_type, b, result",
     [

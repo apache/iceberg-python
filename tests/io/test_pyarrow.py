@@ -1150,6 +1150,29 @@ def test_expression_to_pyarrow_timestamp_ns() -> None:
             assert arrow_table.filter(expression_to_pyarrow(bound_expr))["id"].to_pylist() == expected
 
 
+def test_expression_to_pyarrow_in_matches_either_zero(tmp_path: Path) -> None:
+    # Arrow's is_in tells -0.0 and 0.0 apart, but -0.0 == 0.0 in row predicates. A Parquet file of only one zero
+    # has the statistics [-0.0, 0.0], which must not prune it when the filter is pushed down.
+    for field_type, arrow_type in [(FloatType(), pa.float32()), (DoubleType(), pa.float64())]:
+        schema = Schema(NestedField(1, "x", field_type, required=False))
+        file_values: list[list[float | None]] = [[0.0], [-0.0], [None, math.nan, -0.0, 0.0, 1.0, 5.0]]
+        for i, values in enumerate(file_values):
+            file_path = str(tmp_path / f"{arrow_type}_{i}.parquet")
+            pq.write_table(pa.table({"x": pa.array(values, arrow_type)}), file_path)
+            for zero in (0.0, -0.0):
+                literals = {zero, 5.0}
+                cases: list[tuple[BooleanExpression, list[float | None]]] = [
+                    (In("x", [zero, 5.0]), [v for v in values if v is not None and v in literals]),
+                    (NotIn("x", [zero, 5.0]), [v for v in values if v is None or v not in literals]),
+                    # Both zeros are one literal, so these bind to EqualTo and NotEqualTo
+                    (In("x", [zero, -zero]), [v for v in values if v == 0.0]),
+                    (NotIn("x", [zero, -zero]), [v for v in values if v is not None and v != 0.0]),
+                ]
+                for predicate, expected in cases:
+                    scanned = ds.dataset(file_path).to_table(filter=expression_to_pyarrow(predicate.bind(schema)))
+                    assert [str(v) for v in scanned["x"].to_pylist()] == [str(v) for v in expected], (arrow_type, predicate)
+
+
 def test_expression_to_pyarrow_field_names_with_dots() -> None:
     schema = Schema(
         NestedField(1, "user.id", StringType(), required=False),
@@ -4040,27 +4063,17 @@ def test_stats_aggregator_update_max(vals: list[Any], primitive_type: PrimitiveT
     assert stats.current_max == expected_result
 
 
-@pytest.mark.parametrize(
-    "vals, primitive_type",
-    [
-        ([0.0, -0.0], DoubleType()),
-        ([-0.0, 0.0], DoubleType()),
-        ([0.0, -0.0], FloatType()),
-        ([-0.0, 0.0], FloatType()),
-    ],
-)
-def test_stats_aggregator_orders_negative_zero_below_zero(vals: list[float], primitive_type: PrimitiveType) -> None:
-    # min/max keep whichever zero came first, but the serialized bounds must
-    # order -0.0 below 0.0, whichever order the values arrive in
-    stats_min = StatsAggregator(primitive_type, _primitive_to_physical(primitive_type))
-    stats_max = StatsAggregator(primitive_type, _primitive_to_physical(primitive_type))
+def test_stats_aggregator_widens_zero_bounds() -> None:
+    # A zero lower bound is written as -0.0 and a zero upper bound as 0.0, so the bounds cover both zeros
+    for primitive_type in (FloatType(), DoubleType()):
+        for vals in ([0.0], [-0.0], [0.0, -0.0], [-0.0, 0.0]):
+            stats = StatsAggregator(primitive_type, _primitive_to_physical(primitive_type))
+            for val in vals:
+                stats.update_min(val)
+                stats.update_max(val)
 
-    for val in vals:
-        stats_min.update_min(val)
-        stats_max.update_max(val)
-
-    assert stats_min.min_as_bytes() == to_bytes(primitive_type, -0.0)
-    assert stats_max.max_as_bytes() == to_bytes(primitive_type, 0.0)
+            assert stats.min_as_bytes() == to_bytes(primitive_type, -0.0), (primitive_type, vals)
+            assert stats.max_as_bytes() == to_bytes(primitive_type, 0.0), (primitive_type, vals)
 
 
 @pytest.mark.parametrize(
