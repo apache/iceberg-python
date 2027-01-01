@@ -302,7 +302,7 @@ class BucketTransform(Transform[S, int]):
         raise NotImplementedError
 
     def apply(self, value: S | None) -> int | None:
-        return (self.hash(value) & IntegerType.max) % self._num_buckets if value else None
+        return (self.hash(value) & IntegerType.max) % self._num_buckets if value is not None else None
 
     def result_type(self, source: IcebergType) -> IcebergType:
         return IntegerType()
@@ -668,7 +668,7 @@ class DayTransform(TimeTransform[S]):
         elif isinstance(source, (TimestampNanoType, TimestamptzNanoType)):
 
             def day_func(v: Any) -> int:
-                # python datetime has no nanoseconds support.
+                # python datetime has no nanoseconds suppot.
                 # nanosecond datetimes will be expressed as int as a workaround
                 return datetime.nanos_to_days(v)
 
