@@ -349,6 +349,15 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
             previous_summary=(previous_snapshot.summary or {}) if previous_snapshot is not None else None,
         )
 
+    def _snapshot_timestamp_ms(self) -> int:
+        """Return the current time, or 1 ms after the parent snapshot so timestamps strictly increase along a branch."""
+        now_ms = datetime_to_millis(datetime.now(UTC))
+        if self._parent_snapshot_id is not None and (
+            parent := self._transaction.table_metadata.snapshot_by_id(self._parent_snapshot_id)
+        ):
+            return max(now_ms, parent.timestamp_ms + 1)
+        return now_ms
+
     def _commit(self) -> UpdatesAndRequirements:
         new_manifests = self._manifests()
         next_sequence_number = self._transaction.table_metadata.next_sequence_number()
@@ -381,6 +390,7 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
         snapshot = Snapshot(
             snapshot_id=self._snapshot_id,
             parent_snapshot_id=self._parent_snapshot_id,
+            timestamp_ms=self._snapshot_timestamp_ms(),
             manifest_list=manifest_list_file_path,
             sequence_number=next_sequence_number,
             summary=summary,
