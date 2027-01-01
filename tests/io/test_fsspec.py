@@ -1002,13 +1002,14 @@ def test_adls_anon_parsed_as_bool() -> None:
             assert mock_adlfs.call_args.kwargs["anon"] is expected_anon, anon_properties
 
 
-def test_adls_anon_rejects_invalid_value() -> None:
-    """Test that a non-boolean adls.anon raises instead of being passed to adlfs as a truthy string."""
-    with mock.patch("adlfs.AzureBlobFileSystem"):
+def test_adls_anon_parses_non_boolean_like_java() -> None:
+    """A non-boolean adls.anon is False, as Java's Boolean.parseBoolean, and is never passed to adlfs as a truthy string."""
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
         adls_fileio = FsspecFileIO(properties={"adls.account-name": "testaccount", "adls.anon": "sometimes"})
 
-        with pytest.raises(ValueError, match=r"adls.anon"):
-            adls_fileio.new_input(location="abfss://tests/foo.parquet")
+        adls_fileio.new_input(location="abfss://tests/foo.parquet")
+
+        assert mock_adlfs.call_args.kwargs["anon"] is False
 
 
 def test_fsspec_gcs_token_with_expiry() -> None:

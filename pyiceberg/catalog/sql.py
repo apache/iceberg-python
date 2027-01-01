@@ -161,8 +161,8 @@ class SqlCatalog(MetastoreCatalog):
                 raise NoSuchPropertyException("SQL connection URI is required")
 
             echo_str = str(self.properties.get("echo", DEFAULT_ECHO_VALUE)).lower()
-            echo = strtobool(echo_str) if echo_str != "debug" else "debug"
-            pool_pre_ping = strtobool(self.properties.get("pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE))
+            echo = property_as_bool(self.properties, "echo", DEFAULT_ECHO_VALUE == "true") if echo_str != "debug" else "debug"
+            pool_pre_ping = property_as_bool(self.properties, "pool_pre_ping", DEFAULT_POOL_PRE_PING_VALUE == "true")
 
             self.engine = create_engine(uri_prop, echo=echo, pool_pre_ping=pool_pre_ping)
 
@@ -185,8 +185,10 @@ class SqlCatalog(MetastoreCatalog):
 
         # Determine if catalog tables should be created if absent
         init_catalog_tables_prop = get_first_property_value(self.properties, INIT_CATALOG_TABLES, INIT_CATALOG_TABLES_JAVA)
-        init_catalog_tables = strtobool(
-            DEFAULT_INIT_CATALOG_TABLES if init_catalog_tables_prop is None else str(init_catalog_tables_prop)
+        init_catalog_tables = property_as_bool(
+            {INIT_CATALOG_TABLES: init_catalog_tables_prop},
+            INIT_CATALOG_TABLES,
+            DEFAULT_INIT_CATALOG_TABLES == "true",
         )
 
         with Session(self.engine) as session:
