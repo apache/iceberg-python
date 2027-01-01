@@ -1808,6 +1808,30 @@ with table.maintenance.expire_snapshots() as expire:
 
 `by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
 
+#### Deleting files of expired snapshots
+
+By default, expiring snapshots only updates the table metadata and leaves every file in place. Call `clean_expired_files()` to also delete the files that only the expired snapshots referenced:
+
+```python
+table.maintenance.expire_snapshots().clean_expired_files().older_than(
+    datetime.now() - timedelta(days=3)
+).commit()
+```
+
+The files are deleted after the expiration has been committed to the catalog:
+
+- data files and delete files that no snapshot left in the table references as a live file
+- manifests and manifest lists that no snapshot left in the table uses
+- statistics files and partition statistics files of the expired snapshots that the table metadata after the commit no longer references
+
+Previous metadata files and orphan files that no snapshot referenced are not deleted.
+
+To decide which data and delete files to remove, PyIceberg reads the manifest lists of the expired snapshots and of every snapshot left in the table, and the manifests that go away with the expired snapshots. Only if those manifests list any files does it also read the manifests of every snapshot left in the table. When the table has only been written with fast appends, no manifest goes away with the expired snapshots, so only the manifest lists are read.
+
+`clean_expired_files()` cannot be used inside `table.transaction()`, because the files can only be deleted once the expiration has been committed; `commit()` raises a `ValueError` in that case. Before committing, `commit()` loads the latest table metadata from the catalog and expires nothing if `gc.enabled` is `false` there (`ValidationException`), if a branch or tag there points at a snapshot selected for expiration (`ValueError`), or if the table is encrypted and has no key management client (`ValueError`). The commit also requires every branch and tag other than `main` to still point where it pointed in that metadata, so if another writer moves or removes one before the commit lands, the commit fails with a `CommitFailedException` and nothing is deleted. If another writer sets `gc.enabled` to `false` between that load and the commit, the expiration stays committed, a warning is logged, and no files are deleted. Two changes made by another writer between that load and the commit are not detected: creating a branch or tag on a snapshot selected for expiration, and resetting `main` to one. The catalog then removes that branch or tag together with the snapshot, and the snapshot's files are deleted.
+
+A file that is already missing is skipped without a warning, and any other deletion `OSError` is skipped and a warning is logged. If a manifest list or manifest needed for the check cannot be read, no files are deleted; if the cleanup raises any other exception, the files not deleted yet are kept. In both cases a warning with the traceback is logged and the expiration stays committed. The expired snapshots are then gone from the metadata, so the cleanup cannot be run again for them, and the files left behind can only be removed by an orphan file cleanup in another engine, such as Spark's `remove_orphan_files` procedure.
+
 #### Real-world Example
 
 ```python
