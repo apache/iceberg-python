@@ -1723,6 +1723,59 @@ def test_unknown_commit_outcome_keeps_the_committed_files(catalog: Catalog) -> N
     assert catalog.load_table("default.unknown_outcome").scan().to_arrow().to_pylist() == [{"x": 1}]
 
 
+def test_bad_request_validation_error_keeps_committed_files_when_commit_landed(catalog: Catalog) -> None:
+    """A REST 400 ValidationException after a landed commit must not delete the live manifest files."""
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    catalog.create_table("default.rest_validation_landed", schema=schema)
+
+    table = catalog.load_table("default.rest_validation_landed")
+    real_commit = catalog.commit_table
+
+    def commit_then_raise_validation(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise BadRequestValidationError("ValidationException: replayed commit")
+
+    with (
+        patch.object(catalog, "commit_table", side_effect=commit_then_raise_validation),
+        pytest.raises(BadRequestValidationError),
+    ):
+        table.append(pa.table({"x": [1]}))
+
+    assert catalog.load_table("default.rest_validation_landed").scan().to_arrow().to_pylist() == [{"x": 1}]
+
+
+def test_bad_request_validation_error_keeps_committed_files_when_refresh_fails(catalog: Catalog) -> None:
+    """If refresh fails while checking whether a BadRequestValidationError landed, files are kept."""
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    catalog.create_table("default.rest_validation_refresh_fails", schema=schema)
+
+    table = catalog.load_table("default.rest_validation_refresh_fails")
+    real_commit = catalog.commit_table
+
+    def commit_then_raise_validation(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise BadRequestValidationError("ValidationException: replayed commit")
+
+    with (
+        patch.object(catalog, "commit_table", side_effect=commit_then_raise_validation),
+        patch.object(table, "refresh", side_effect=RuntimeError("catalog unavailable")),
+        pytest.raises(CommitStateUnknownException),
+    ):
+        table.append(pa.table({"x": [1]}))
+
+    assert catalog.load_table("default.rest_validation_refresh_fails").scan().to_arrow().to_pylist() == [{"x": 1}]
+
+
 def test_reusing_a_failed_transaction_cannot_publish_deleted_files(catalog: Catalog) -> None:
     """A transaction whose commit failed is invalidated, so reusing it cannot publish deleted files.
 
