@@ -60,8 +60,6 @@ from pyiceberg.utils.datetime import (
     micros_to_days,
     micros_to_nanos,
     micros_to_time,
-    micros_to_timestamp,
-    micros_to_timestamptz,
     nanos_to_days,
     nanos_to_micros,
     time_str_to_micros,
@@ -70,7 +68,9 @@ from pyiceberg.utils.datetime import (
     timestamp_to_nanos,
     timestamptz_to_micros,
     timestamptz_to_nanos,
+    to_human_timestamp,
     to_human_timestamp_ns,
+    to_human_timestamptz,
     to_human_timestamptz_ns,
 )
 from pyiceberg.utils.decimal import decimal_to_unscaled, unscaled_to_decimal
@@ -543,7 +543,7 @@ class TimestampLiteral(Literal[int]):
 
     @model_serializer
     def ser_model(self) -> str:
-        return micros_to_timestamp(self.root).isoformat()
+        return to_human_timestamp(self.root)
 
     def increment(self) -> Literal[int]:
         return type(self)(self.value + 1)
@@ -581,7 +581,7 @@ class TimestamptzLiteral(TimestampLiteral):
 
     @model_serializer
     def ser_model(self) -> str:
-        return micros_to_timestamptz(self.root).isoformat()
+        return to_human_timestamptz(self.root)
 
     @singledispatchmethod
     def to(self, type_var: IcebergType) -> Literal:
