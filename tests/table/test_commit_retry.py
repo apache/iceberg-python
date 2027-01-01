@@ -1115,6 +1115,40 @@ def test_clean_all_uncommitted_on_validation_exception(catalog: Catalog) -> None
         assert producer._uncommitted_manifests == []
 
 
+def test_clean_all_uncommitted_on_rest_validation_error(catalog: Catalog) -> None:
+    """A commit rejected with BadRequestValidationError cleans up like any other ValidationException."""
+    catalog.create_namespace("default")
+    catalog.create_table("default.clean_rest_test", schema=_test_schema())
+
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    tbl = catalog.load_table("default.clean_rest_test")
+    captured_producers: list[Any] = []
+    original_clean_all = _SnapshotProducer._clean_all_uncommitted
+
+    def capturing_clean_all(self_producer: Any) -> None:
+        captured_producers.append(self_producer)
+        original_clean_all(self_producer)
+
+    with (
+        patch.object(
+            catalog, "commit_table", side_effect=BadRequestValidationError("ValidationException: rejected")
+        ) as mock_commit,
+        patch.object(_SnapshotProducer, "_clean_all_uncommitted", capturing_clean_all),
+        pytest.raises(BadRequestValidationError),
+    ):
+        tbl.append(pa.table({"x": [1, 2, 3]}))
+
+    assert mock_commit.call_count == 1
+    assert len(captured_producers) > 0
+    for producer in captured_producers:
+        assert producer._written_manifests == []
+        assert producer._uncommitted_manifests == []
+
+
 def test_mixed_delete_overwrite_starts_from_catalog_snapshot(catalog: Catalog) -> None:
     """Mixed full-file and partial deletes should validate from the original table snapshot."""
     from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -1687,6 +1721,59 @@ def test_unknown_commit_outcome_keeps_the_committed_files(catalog: Catalog) -> N
 
     # The commit landed, so the table must still be readable.
     assert catalog.load_table("default.unknown_outcome").scan().to_arrow().to_pylist() == [{"x": 1}]
+
+
+def test_bad_request_validation_error_keeps_committed_files_when_commit_landed(catalog: Catalog) -> None:
+    """A REST 400 ValidationException after a landed commit must not delete the live manifest files."""
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    catalog.create_table("default.rest_validation_landed", schema=schema)
+
+    table = catalog.load_table("default.rest_validation_landed")
+    real_commit = catalog.commit_table
+
+    def commit_then_raise_validation(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise BadRequestValidationError("ValidationException: replayed commit")
+
+    with (
+        patch.object(catalog, "commit_table", side_effect=commit_then_raise_validation),
+        pytest.raises(BadRequestValidationError),
+    ):
+        table.append(pa.table({"x": [1]}))
+
+    assert catalog.load_table("default.rest_validation_landed").scan().to_arrow().to_pylist() == [{"x": 1}]
+
+
+def test_bad_request_validation_error_keeps_committed_files_when_refresh_fails(catalog: Catalog) -> None:
+    """If refresh fails while checking whether a BadRequestValidationError landed, files are kept."""
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    catalog.create_table("default.rest_validation_refresh_fails", schema=schema)
+
+    table = catalog.load_table("default.rest_validation_refresh_fails")
+    real_commit = catalog.commit_table
+
+    def commit_then_raise_validation(*args: Any, **kwargs: Any) -> Any:
+        real_commit(*args, **kwargs)
+        raise BadRequestValidationError("ValidationException: replayed commit")
+
+    with (
+        patch.object(catalog, "commit_table", side_effect=commit_then_raise_validation),
+        patch.object(table, "refresh", side_effect=RuntimeError("catalog unavailable")),
+        pytest.raises(CommitStateUnknownException),
+    ):
+        table.append(pa.table({"x": [1]}))
+
+    assert catalog.load_table("default.rest_validation_refresh_fails").scan().to_arrow().to_pylist() == [{"x": 1}]
 
 
 def test_reusing_a_failed_transaction_cannot_publish_deleted_files(catalog: Catalog) -> None:

@@ -36,7 +36,12 @@ from pydantic import Field
 
 from pyiceberg.encryption.kms import KeyManagementClient
 from pyiceberg.environment_context import EnvironmentContext
-from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
+from pyiceberg.exceptions import (
+    BadRequestValidationError,
+    CommitFailedException,
+    CommitStateUnknownException,
+    ValidationException,
+)
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.visitors import (
     ResidualEvaluator,
@@ -1346,6 +1351,13 @@ class Transaction:
                                 self._cleanup_uncommitted_manifests()
                                 break
                             self._rebuild_snapshot_updates()
+                except BadRequestValidationError:
+                    # A REST 400 ValidationException can be returned for a replayed commit that
+                    # already landed (e.g. after a lost response). Verify before deleting files.
+                    if not (self._snapshot_producers and self._attempt_landed()):
+                        for producer in self._snapshot_producers:
+                            producer._clean_all_uncommitted()
+                    raise
                 except (CommitFailedException, ValidationException):
                     # These exceptions guarantee the commit did not land, so it is safe to delete the
                     # files written for it. Any other exception (unknown outcome, or a commit that already
