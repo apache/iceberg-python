@@ -125,7 +125,7 @@ dev = [
     "papermill>=2.6.0",
     "nbformat>=5.10.0",
     "ipykernel>=6.29.0",
-    "ty==1.0.0",
+    "ty==1.5.0",
     "datafusion>=53",
     "datasketches>=5.1.0; python_version < '3.14'",
     "pytest-xdist==3.9.0",
