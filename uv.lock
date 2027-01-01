@@ -1693,7 +1693,7 @@ wheels = [
 
 [[package]]
 name = "google-cloud-bigquery"
-version = "3.47.0"
+version = "3.47.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-api-core", extra = ["grpc"] },
@@ -1704,9 +1704,9 @@ dependencies = [
     { name = "python-dateutil" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b0/96/482bde8e8b87b65f80aa9c0a4fa86e6e92ae407b6f50da574f264b923b64/google_cloud_bigquery-3.47.0.tar.gz", hash = "sha256:bca7a5ff52326172dc8c292e4592a5b46b491b6872010d242d7663d8ea89b12f", size = 553095, upload-time = "2026-10-29T17:35:33.836Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5c/69/1ec0d2bc6457b5e32f8867e6858555e7f1047f6e439dac15bb3fea5ea3fb/google_cloud_bigquery-3.47.2.tar.gz", hash = "sha256:5d888b9b04bb8390b78ab4ea684033900988d5b88ae297175cfad0040f223cc1", size = 560854, upload-time = "2026-12-10T21:08:22.099Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4b/48/79129b85526710828e84e83cb66efad3680587ac63dfc30ae6eb7ab2fb7b/google_cloud_bigquery-3.47.0-py3-none-any.whl", hash = "sha256:4e42781c3aa7acfc1d3a91ac4052aafcbc05288a4cc1796550f4f94cb9ee3aba", size = 275370, upload-time = "2026-10-29T17:35:31.888Z" },
+    { url = "https://files.pythonhosted.org/packages/34/46/60716dab3d20a7cc79597c65125ad842fcd49d8a8e9afa2ca68e77a07f24/google_cloud_bigquery-3.47.2-py3-none-any.whl", hash = "sha256:5e97f395dc0721b6e2b2fcadebfe7bc3bb8a44dc5afd333e1ebde45a70668dde", size = 276813, upload-time = "2026-12-10T21:08:20.529Z" },
 ]
 
 [[package]]
