@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=redefined-outer-name,arguments-renamed,fixme
 """FileIO implementation for reading and writing table files that uses pyarrow.fs.
 
 This file contains a FileIO implementation that relies on the filesystem interface provided
@@ -54,7 +53,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -67,6 +66,7 @@ from pyarrow.fs import (
     FileInfo,
     FileSystem,
     FileType,
+    LocalFileSystem,
 )
 from typing_extensions import override
 
@@ -272,7 +272,7 @@ class UnsupportedPyArrowTypeException(Exception):
         super().__init__(*args)
 
 
-class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
+class PyArrowLocalFileSystem(LocalFileSystem):
     def open_output_stream(self, path: str, *args: Any, **kwargs: Any) -> pyarrow.NativeFile:
         # In LocalFileSystem, parent directories must be first created before opening an output stream
         self.create_dir(os.path.dirname(path), recursive=True)
@@ -672,17 +672,18 @@ class PyArrowFileIO(FileIO):
         from pyarrow.fs import HadoopFileSystem
 
         hdfs_kwargs: dict[str, Any] = {}
+        if user := self.properties.get(HDFS_USER):
+            hdfs_kwargs["user"] = user
+        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
+            hdfs_kwargs["kerb_ticket"] = kerb_ticket
         if netloc:
-            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}")
+            query = f"/?{urlencode(hdfs_kwargs, safe='/', quote_via=quote)}" if hdfs_kwargs else ""
+            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}{query}")
         if host := self.properties.get(HDFS_HOST):
             hdfs_kwargs["host"] = host
         if port := self.properties.get(HDFS_PORT):
             # port should be an integer type
             hdfs_kwargs["port"] = int(port)
-        if user := self.properties.get(HDFS_USER):
-            hdfs_kwargs["user"] = user
-        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
-            hdfs_kwargs["kerb_ticket"] = kerb_ticket
 
         return HadoopFileSystem(**hdfs_kwargs)
 
@@ -1140,11 +1141,10 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
     for field_id, field in index_by_id(file_schema).items():
         if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
             continue
-        name = file_schema.find_column_name(field_id)
-        if name is None:
+        if field_id not in file_schema._lazy_id_to_field:
             continue
         arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in name.split("."):
+        for part in _field_path(file_schema, field_id):
             if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
                 break
             arrow_type = arrow_type.field(part).type
@@ -3676,6 +3676,11 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
     """
     from pyiceberg.utils.bin_packing import PackingIterator
 
+    if tbl.num_rows == 0:
+        return iter(())
+    if tbl.nbytes == 0:
+        return iter([tbl.to_batches()])
+
     avg_row_size_bytes = tbl.nbytes / tbl.num_rows
     target_rows_per_file = max(1, int(target_file_size / avg_row_size_bytes))
     batches = tbl.to_batches(max_chunksize=target_rows_per_file)
@@ -3874,6 +3879,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+PYARROW_CODECS_WITH_LEVEL = {"gzip", "brotli", "zstd"}
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
@@ -3896,6 +3902,9 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
     if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
+    # Like Java, only these codecs use the level. PyArrow raises an error if a codec does not support one.
+    if compression_codec.lower() not in PYARROW_CODECS_WITH_LEVEL:
+        compression_level = None
 
     kwargs: dict[str, Any] = {
         "compression": compression_codec,

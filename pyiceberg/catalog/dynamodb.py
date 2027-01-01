@@ -222,6 +222,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         )
 
         database_name, table_name = self.identifier_to_database_and_table(identifier)
+        self._check_table_does_not_exist(identifier)
 
         location = self._resolve_table_location(location, database_name, table_name)
         provider = load_location_provider(table_location=location, table_properties=properties)
@@ -319,6 +320,7 @@ class DynamoDbCatalog(MetastoreCatalog):
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
             NoSuchIcebergTableError: When the table's table_type is not Iceberg.
             NoSuchPropertyException: When the table has no table_type.
+            CommitFailedException: When the table is changed or dropped while it is being dropped.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
 
@@ -326,15 +328,17 @@ class DynamoDbCatalog(MetastoreCatalog):
         _check_iceberg_table_type(
             _convert_dynamo_item_to_regular_dict(dynamo_table_item), database_name=database_name, table_name=table_name
         )
+        version = dynamo_table_item[DYNAMODB_COL_VERSION]
 
         try:
             self._delete_dynamo_item(
                 namespace=database_name,
                 identifier=f"{database_name}.{table_name}",
-                condition_expression=f"attribute_exists({DYNAMODB_COL_IDENTIFIER})",
+                condition_expression=f"{DYNAMODB_COL_VERSION} = :v",
+                expression_attribute_values={":v": version},
             )
         except ConditionalCheckFailedException as e:
-            raise NoSuchTableError(f"Table does not exist: {database_name}.{table_name}") from e
+            raise CommitFailedException(f"Cannot drop {database_name}.{table_name}: concurrent update detected") from e
 
     @override
     def rename_table(self, from_identifier: str | Identifier, to_identifier: str | Identifier) -> Table:
@@ -739,7 +743,16 @@ class DynamoDbCatalog(MetastoreCatalog):
         ) as e:
             raise GenericDynamoDbError(_exception_message(e)) from e
 
-    def _delete_dynamo_item(self, namespace: str, identifier: str, condition_expression: str) -> None:
+    def _delete_dynamo_item(
+        self,
+        namespace: str,
+        identifier: str,
+        condition_expression: str,
+        expression_attribute_values: dict[str, Any] | None = None,
+    ) -> None:
+        delete_kwargs: dict[str, Any] = {}
+        if expression_attribute_values:
+            delete_kwargs["ExpressionAttributeValues"] = expression_attribute_values
         try:
             self.dynamodb.delete_item(
                 TableName=self.dynamodb_table_name,
@@ -752,6 +765,7 @@ class DynamoDbCatalog(MetastoreCatalog):
                     },
                 },
                 ConditionExpression=condition_expression,
+                **delete_kwargs,
             )
         except self.dynamodb.exceptions.ConditionalCheckFailedException as e:
             raise ConditionalCheckFailedException(

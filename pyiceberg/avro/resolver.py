@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=arguments-renamed,unused-argument
 import builtins
 from collections.abc import Callable
 from datetime import date, time
@@ -235,7 +234,7 @@ def resolve_writer(
     """
     if record_schema == file_schema:
         return construct_writer(file_schema)
-    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())
 
 
 def resolve_reader(
@@ -259,7 +258,7 @@ def resolve_reader(
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
     resolver = ReadSchemaResolver(read_types, read_enums, null_field_ids)
-    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())
 
 
 class EnumReader(Reader):
@@ -416,7 +415,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 
-        if not expected_struct:
+        # Empty nested structs can stand in for unknown partition fields.
+        if expected_struct is None or (self.context and not expected_struct):
             return StructReader(tuple(enumerate(field_readers)), struct_callable, struct)
 
         if not isinstance(expected_struct, StructType):
@@ -535,6 +535,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         return UUIDReader()
 
     def visit_fixed(self, fixed_type: FixedType, partner: IcebergType | None) -> Reader:
+        if isinstance(partner, UUIDType):
+            return UUIDReader()
         return FixedReader(len(fixed_type))
 
     def visit_binary(self, binary_type: BinaryType, partner: IcebergType | None) -> Reader:

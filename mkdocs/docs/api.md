@@ -125,7 +125,7 @@ schema = Schema(
         name="details",
         field_type=StructType(
             NestedField(
-                field_id=4, name="created_by", field_type=StringType(), required=False
+                field_id=6, name="created_by", field_type=StringType(), required=False
             ),
         ),
         required=False,
@@ -1782,7 +1782,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
+Expiration removes old snapshots from table metadata and leaves the underlying data files in storage. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -2238,8 +2238,8 @@ Bodo accelerates and scales Python code from single laptops to large clusters wi
 !!! note "Requirements"
     This requires [`bodo` to be installed](index.md).
 
-```python
-pip install pyiceberg['bodo']
+```sh
+pip install "pyiceberg[bodo]"
 ```
 <!-- prettier-ignore-end -->
 

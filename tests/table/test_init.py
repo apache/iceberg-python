@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 import gzip
 import json
 import re
@@ -1153,7 +1152,7 @@ def test_serialize_set_properties_updates() -> None:
 def test_add_column(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.add_column(path="b", field_type=IntegerType())
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
     assert len(apply_schema.fields) == 4
 
     assert apply_schema == Schema(
@@ -1281,7 +1280,7 @@ def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update.delete_column("z")
     update.add_column(path="z", field_type=StringType())
     update.move_after("z", "x")
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
 
     assert apply_schema == Schema(
         NestedField(field_id=1, name="x", field_type=LongType(), required=True),
@@ -1297,7 +1296,7 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     update.add_column(path="Z", field_type=StringType())
     update.move_first("z")
     update.move_after("y", "z")
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
 
     assert apply_schema == Schema(
         NestedField(field_id=4, name="Z", field_type=StringType(), required=False),
@@ -1327,7 +1326,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
         update.delete_column((column, "y"))
         update.add_column((column, "y"), StringType())
         update.move_before(f"{struct}.y", f"{struct}.z")
-        new_schema = update._apply()  # pylint: disable=W0212
+        new_schema = update._apply()
 
         assert new_schema.find_type(struct) == StructType(
             NestedField(14, "y", StringType()), NestedField(13, "z", DoubleType()), NestedField(x_id, "x", DoubleType())
@@ -1337,7 +1336,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
     update.add_column(("Person", "email"), StringType())
     update.move_before(("Person", "email"), ("Person", "name"))
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
 
     assert new_schema.find_type("person") == StructType(
         NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
@@ -1349,7 +1348,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
     update.add_column(("", "z"), StringType())
     update.move_first("z")
 
-    assert update._apply().as_struct() == StructType(  # pylint: disable=W0212
+    assert update._apply().as_struct() == StructType(
         NestedField(3, "z", IntegerType()),
         NestedField(1, "", StructType(NestedField(2, "x", IntegerType()), NestedField(4, "z", StringType()))),
     )
@@ -1368,7 +1367,7 @@ def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) ->
     update.add_column(("struct", "field2"), IntegerType())
     update.add_column(("STRUCT", "field3"), DoubleType())
     update.move_before("STRUCT.FIELD3", "struct.FIELD2")
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
 
     assert new_schema.find_type("points.element") == StructType(
         NestedField(4, "y", DoubleType()), NestedField(7, "z", DoubleType()), NestedField(3, "x", DoubleType())
@@ -1529,7 +1528,7 @@ def test_add_primitive_type_column(table_v2: Table) -> None:
         field_name = f"new_column_{name}"
         update = UpdateSchema(transaction=table_v2.transaction())
         update.add_column(path=field_name, field_type=type_, doc=f"new_column_{name}")
-        new_schema = update._apply()  # pylint: disable=W0212
+        new_schema = update._apply()
 
         field: NestedField = new_schema.find_field(field_name)
         assert field.field_type == type_
@@ -1545,7 +1544,7 @@ def test_add_nested_type_column(table_v2: Table) -> None:
         NestedField(2, "long", DoubleType()),
     )
     update.add_column(path=field_name, field_type=struct_)
-    schema_ = update._apply()  # pylint: disable=W0212
+    schema_ = update._apply()
     field: NestedField = schema_.find_field(field_name)
     assert field.field_type == StructType(
         NestedField(5, "lat", DoubleType()),
@@ -1560,7 +1559,7 @@ def test_add_nested_map_type_column(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     map_ = MapType(1, StringType(), 2, IntegerType(), False)
     update.add_column(path=field_name, field_type=map_)
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
     field: NestedField = new_schema.find_field(field_name)
     assert field.field_type == MapType(5, StringType(), 6, IntegerType(), False)
     assert new_schema.highest_field_id == 6
@@ -1579,7 +1578,7 @@ def test_add_nested_list_type_column(table_v2: Table) -> None:
         element_required=False,
     )
     update.add_column(path=field_name, field_type=list_)
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
     field: NestedField = new_schema.find_field(field_name)
     assert field.field_type == ListType(
         element_id=5,
@@ -2224,18 +2223,18 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
 
     test_context = _TableMetadataUpdateContext()
 
-    new_table_metadata = _apply_table_update(transaction._updates[0], base_metadata=table_v2.metadata, context=test_context)  # pylint: disable=W0212
+    new_table_metadata = _apply_table_update(transaction._updates[0], base_metadata=table_v2.metadata, context=test_context)
     assert len(new_table_metadata.schemas) == 3
     assert new_table_metadata.current_schema_id == 1
     assert len(test_context._updates) == 1
-    assert test_context._updates[0] == transaction._updates[0]  # pylint: disable=W0212
+    assert test_context._updates[0] == transaction._updates[0]
     assert test_context.is_added_schema(2)
 
-    new_table_metadata = _apply_table_update(transaction._updates[1], base_metadata=new_table_metadata, context=test_context)  # pylint: disable=W0212
+    new_table_metadata = _apply_table_update(transaction._updates[1], base_metadata=new_table_metadata, context=test_context)
     assert len(new_table_metadata.schemas) == 3
     assert new_table_metadata.current_schema_id == 2
     assert len(test_context._updates) == 2
-    assert test_context._updates[1] == transaction._updates[1]  # pylint: disable=W0212
+    assert test_context._updates[1] == transaction._updates[1]
     assert test_context.is_added_schema(2)
 
 
@@ -2273,7 +2272,7 @@ def test_update_metadata_table_schema(table_v2: Table) -> None:
     update = transaction.update_schema()
     update.add_column(path="b", field_type=IntegerType())
     update.commit()
-    new_metadata = update_table_metadata(table_v2.metadata, transaction._updates)  # pylint: disable=W0212
+    new_metadata = update_table_metadata(table_v2.metadata, transaction._updates)
     apply_schema: Schema = next(schema for schema in new_metadata.schemas if schema.schema_id == 2)
     assert len(apply_schema.fields) == 4
 
@@ -2762,7 +2761,7 @@ def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
 
     transaction.set_properties(owner="test", test_a="test_a", test_b="test_b", test_c="test_c")
 
-    test_updates = transaction._updates  # pylint: disable=W0212
+    test_updates = transaction._updates
 
     new_snapshot = Snapshot(
         snapshot_id=25,
@@ -2859,7 +2858,7 @@ def test_metadata_isolation_from_illegal_updates(table_v1: Table) -> None:
     schema_update_1 = transaction.update_schema()
     schema_update_1.add_column(path="b", field_type=IntegerType())
     schema_update_1.commit()
-    test_updates = transaction._updates  # pylint: disable=W0212
+    test_updates = transaction._updates
     new_snapshot = Snapshot(
         snapshot_id=25,
         parent_snapshot_id=19,
@@ -3805,7 +3804,7 @@ def test_add_snapshot_update_fails_with_smaller_first_row_id(table_v3: Table) ->
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match="Cannot add a snapshot with first row id smaller than the table's next-row-id",
     ):
         update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
@@ -3826,7 +3825,7 @@ def test_add_snapshot_update_fails_with_stale_sequence_number(table: Table) -> N
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match=(
             f"Cannot add snapshot with sequence number {last_sequence_number} "
             f"older than last sequence number {last_sequence_number}"
@@ -4217,6 +4216,67 @@ def test_delete_uses_the_residual_of_a_truncate_partition(catalog: Catalog) -> N
     assert delete(StartsWith("tenant_id", prefix_b)) == (Operation.DELETE, tenants[:2])
     # The partition cannot prove an equality and neither can the truncated bounds, so the file is rewritten
     assert delete(EqualTo("tenant_id", tenants[0])) == (Operation.OVERWRITE, tenants[1:2])
+
+
+def _table_with_pre_epoch_row_one_day_high(catalog: Catalog, identifier: str) -> Table:
+    """Write 1969-11-30 23:59:59.5 to the 1969-12-01 partition, the layout of apache/iceberg-rust#3315."""
+    from datetime import datetime
+
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import write_file
+    from pyiceberg.partitioning import PartitionFieldValue, PartitionKey
+    from pyiceberg.table import WriteTask
+
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "ts", TimestampType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day"))
+    table = catalog.create_table(identifier, schema=schema, partition_spec=spec)
+
+    rows = [{"id": 1, "ts": datetime(1969, 11, 30, 23, 59, 59, 500000)}, {"id": 2, "ts": datetime(1969, 12, 1, 8)}]
+    task = WriteTask(
+        write_uuid=uuid.uuid4(),
+        task_id=0,
+        schema=schema,
+        record_batches=pa.Table.from_pylist(rows, schema=schema.as_arrow()).to_batches(),
+        # Day -31 is 1969-12-01
+        partition_key=PartitionKey(field_values=[PartitionFieldValue(spec.fields[0], -31)], partition_spec=spec, schema=schema),
+    )
+    with table.transaction() as tx, tx.update_snapshot().fast_append() as fast_append:
+        for data_file in write_file(table.io, table.metadata, iter([task])):
+            fast_append.append_data_file(data_file)
+    return table
+
+
+def test_scan_reads_pre_epoch_row_written_one_day_high(catalog: Catalog) -> None:
+    """Scan and count a row before 1970 that is in the partition of the next day, as Java does."""
+    catalog.create_namespace("default")
+    table = _table_with_pre_epoch_row_one_day_high(catalog, "default.scan_pre_epoch_day")
+
+    for row_filter in [
+        "ts < '1969-12-01T00:00:00'",
+        "ts = '1969-11-30T23:59:59.5'",
+        "ts IN ('1969-11-30T23:59:59.5', '1970-01-02T00:00:00')",
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == [1]
+    # count() must read the file: its partition does not prove the filter for row 1
+    assert table.scan(row_filter="ts >= '1969-12-01T00:00:00'").count() == 1
+
+
+def test_delete_keeps_pre_epoch_row_written_one_day_high(catalog: Catalog) -> None:
+    """Rewrite instead of drop a file whose partition is one day high for a row before 1970, as Java does."""
+    catalog.create_namespace("default")
+    # Row 1 matches none of the filters, and is in the partition of 1969-12-01
+    for name, delete_filter in [
+        ("gt_eq", "ts >= '1969-12-01T00:00:00'"),
+        ("not_eq", "ts != '1969-11-30T23:59:59.5'"),
+        ("not_in", "ts NOT IN ('1969-11-30T23:59:59.5', '1970-01-02T00:00:00')"),
+        ("not_lt", "NOT (ts < '1969-12-01T00:00:00')"),
+    ]:
+        table = _table_with_pre_epoch_row_one_day_high(catalog, f"default.delete_pre_epoch_day_{name}")
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        assert (snapshot.summary.operation, table.scan().to_arrow()["id"].to_pylist()) == (Operation.OVERWRITE, [1])
 
 
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:

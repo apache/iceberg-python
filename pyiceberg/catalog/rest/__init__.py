@@ -411,7 +411,7 @@ else:
 
 def _retry_hook(retry_state: RetryCallState) -> None:
     rest_catalog: RestCatalog = retry_state.args[0]
-    rest_catalog._refresh_token()  # pylint: disable=protected-access
+    rest_catalog._refresh_token()
 
 
 def _user_agent() -> str:
@@ -1395,7 +1395,7 @@ class RestCatalog(Catalog):
         )
         return Table(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {
@@ -1418,7 +1418,7 @@ class RestCatalog(Catalog):
         credential_config = self._resolve_storage_credentials(table_response.storage_credentials, credential_location)
         return StagedTable(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {
@@ -2291,5 +2291,6 @@ class RestCatalog(Catalog):
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
+        super().close()
         self._session.close()
         self._close_auth_manager()

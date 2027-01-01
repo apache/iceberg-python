@@ -23,7 +23,7 @@ from pyiceberg.exceptions import ValidationError
 class ParseNumberFromBrackets:
     """Extracts the size from a string in the form of prefix[22]."""
 
-    regex: Pattern  # type: ignore
+    regex: Pattern
     prefix: str
 
     def __init__(self, prefix: str):

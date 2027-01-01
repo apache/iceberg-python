@@ -1122,12 +1122,15 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
     def _cast_if_necessary(self, iceberg_type: IcebergType, literal: L | set[L]) -> L | set[L]:
         if self.cast_int_to_date:
             iceberg_type_class = type(iceberg_type)
-            conversions = {TimestampType: micros_to_timestamp, TimestamptzType: micros_to_timestamptz}
+            conversions: dict[type[IcebergType], Callable[[Any], Any]] = {
+                TimestampType: micros_to_timestamp,
+                TimestamptzType: micros_to_timestamptz,
+            }
             if iceberg_type_class in conversions:
                 conversion_function = conversions[iceberg_type_class]
                 if isinstance(literal, set):
-                    return {conversion_function(lit) for lit in literal}  # type: ignore
-                return conversion_function(literal)  # type: ignore
+                    return {conversion_function(lit) for lit in literal}
+                return conversion_function(literal)
         return literal
 
     def visit_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:

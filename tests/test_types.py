@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0123,W0613
 import json
 import pickle
 import re
@@ -556,12 +555,24 @@ def test_deserialization_fixed() -> None:
     assert fixed == FixedType(22)
     assert len(fixed) == 22
 
+    for type_str in ["fixed[ 22 ]", "fixed[22 ]", "fixed[ 22]", "fixed[\t22\n]"]:
+        assert FixedType.model_validate(type_str) == FixedType(22)
+
 
 def test_deserialization_fixed_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _ = FixedType.model_validate_json('"fixed[abc]"')
 
     assert "Could not match fixed[abc], expected format fixed[22]" in str(exc_info.value)
+
+
+def test_fixed_length_must_not_be_negative() -> None:
+    for length in [-1, -22]:
+        with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+            FixedType(length)
+
+    with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+        FixedType.model_validate({"length": -1})
 
 
 def test_str_fixed() -> None:
