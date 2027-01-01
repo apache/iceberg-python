@@ -937,6 +937,95 @@ def test_adls_account_name_resolved_per_location() -> None:
     assert account_names == ["accountone", "accounttwo"]
 
 
+ADLS_HOST_ONE = "accountone.dfs.core.windows.net"
+ADLS_HOST_TWO = "accounttwo.dfs.core.windows.net"
+ADLS_BOTH_TOKENS = {f"adls.sas-token.{ADLS_HOST_ONE}": "token-one", f"adls.sas-token.{ADLS_HOST_TWO}": "token-two"}
+ADLS_CUSTOM_HOST = {
+    "adls.account-name": "devstoreaccount1",
+    "adls.account-host": "storage.example.com",
+    "adls.sas-token.storage.example.com": "token-custom",
+}
+
+
+@pytest.mark.parametrize(
+    "properties, location, expected_account, expected_token",
+    [
+        pytest.param(ADLS_BOTH_TOKENS, f"abfss://data@{ADLS_HOST_ONE}/a", "accountone", "token-one", id="first-account"),
+        pytest.param(ADLS_BOTH_TOKENS, f"abfss://data@{ADLS_HOST_TWO}/b", "accounttwo", "token-two", id="second-account"),
+        pytest.param(
+            ADLS_BOTH_TOKENS, "wasbs://data@accounttwo.blob.core.windows.net/b", "accounttwo", "token-two", id="blob-endpoint"
+        ),
+        pytest.param(
+            {"adls.sas-token.accounttwo": "token-two"},
+            f"abfss://data@{ADLS_HOST_TWO}/b",
+            "accounttwo",
+            "token-two",
+            id="key-without-host-suffix",
+        ),
+        pytest.param(
+            {f"adls.sas-token.{ADLS_HOST_ONE}": "token-one"},
+            f"abfss://data@{ADLS_HOST_TWO}/b",
+            "accounttwo",
+            None,
+            id="token-of-another-account-not-used",
+        ),
+        pytest.param(
+            {"adls.sas-token.accounttwo.blob.core.windows.net": "token-blob", **ADLS_BOTH_TOKENS},
+            f"abfss://data@{ADLS_HOST_TWO}/b",
+            "accounttwo",
+            "token-two",
+            id="exact-host-preferred",
+        ),
+        pytest.param(
+            ADLS_CUSTOM_HOST,
+            "abfss://data@storage.example.com/b",
+            "devstoreaccount1",
+            "token-custom",
+            id="custom-host-with-explicit-account",
+        ),
+        pytest.param(
+            {"adls.account-name": "accountone", **ADLS_BOTH_TOKENS},
+            f"abfss://data@{ADLS_HOST_TWO}/b",
+            "accountone",
+            "token-two",
+            id="exact-host-preferred-over-explicit-account",
+        ),
+        pytest.param(
+            {"adls.sas-token": "token", **ADLS_BOTH_TOKENS},
+            f"abfss://data@{ADLS_HOST_TWO}/b",
+            "accounttwo",
+            "token",
+            id="token-without-host-preferred",
+        ),
+        pytest.param(ADLS_BOTH_TOKENS, "abfss://data/b", "accountone", "token-one", id="no-host"),
+        pytest.param(
+            {"adls.account-name": "accounttwo", **ADLS_BOTH_TOKENS},
+            "abfss://data/b",
+            "accounttwo",
+            "token-two",
+            id="no-host-with-explicit-account",
+        ),
+        pytest.param(
+            {"adls.account-name": "accountthree", **ADLS_BOTH_TOKENS},
+            "abfss://data/b",
+            "accountthree",
+            None,
+            id="no-host-token-of-another-account-not-used",
+        ),
+        pytest.param(ADLS_CUSTOM_HOST, "abfss://data/b", "devstoreaccount1", "token-custom", id="no-host-with-account-host"),
+    ],
+)
+def test_adls_sas_token_resolved_per_location(
+    properties: Properties, location: str, expected_account: str, expected_token: str | None
+) -> None:
+    """Each location must use the SAS token of its own host or account."""
+    with mock.patch("adlfs.AzureBlobFileSystem") as mock_adlfs:
+        FsspecFileIO(properties=properties).new_input(location=location)
+
+    client_kwargs = mock_adlfs.call_args.kwargs
+    assert (client_kwargs["account_name"], client_kwargs["sas_token"]) == (expected_account, expected_token)
+
+
 def test_adls_does_not_mutate_properties() -> None:
     """Resolving an account or SAS token from a location must not write it back into the shared properties."""
     original_properties: Properties = {
