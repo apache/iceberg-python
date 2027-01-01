@@ -1249,16 +1249,22 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
     }
 
 
+def _range_array(start: int, stop: int) -> pa.Array:
+    """Create a contiguous int64 range array [start, stop) using pa.arange when available (PyArrow >= 21)."""
+    # Keep range() fallback while pyproject.toml supports pyarrow>=18.0.0.
+    arange = getattr(pa, "arange", None)
+    if arange is not None:
+        return arange(start, stop)
+    return pa.array(range(start, stop), type=pa.int64())
+
+
 def _combine_positional_deletes(positional_deletes: list[pa.ChunkedArray], start_index: int, end_index: int) -> pa.Array:
     if len(positional_deletes) == 1:
         all_chunks = positional_deletes[0]
     else:
         all_chunks = pa.chunked_array(itertools.chain(*[arr.chunks for arr in positional_deletes]))
 
-    # Create the full range array with pyarrow
-    full_range = pa.array(range(start_index, end_index))
-    # When available, replace with Arrow generator to improve performance
-    # See https://github.com/apache/iceberg-python/issues/1271 for details
+    full_range = _range_array(start_index, end_index)
 
     # Filter out values in all_chunks from full_range
     result = pc.filter(full_range, pc.invert(pc.is_in(full_range, value_set=all_chunks)))
@@ -2023,7 +2029,7 @@ def _task_to_record_batches(
             next_index = next_index + len(batch)
             current_index = next_index - len(batch)
             current_batch = batch
-            positions = pa.array(range(current_index, next_index), type=pa.int64()) if row_id_index is not None else None
+            positions = _range_array(current_index, next_index) if row_id_index is not None else None
 
             if positional_deletes:
                 # Create the mask of indices that we're interested in

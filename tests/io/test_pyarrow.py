@@ -103,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     PyArrowFileIO,
     StatsAggregator,
     _check_pyarrow_schema_compatible,
+    _combine_positional_deletes,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -2985,6 +2986,46 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     expected_file_path = next(iter(deletes.keys()))
     assert set(deletes.keys()) == {expected_file_path}
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
+
+
+@pytest.mark.parametrize(
+    ("positional_deletes", "start_index", "end_index", "expected"),
+    [
+        ([pa.chunked_array([[1, 3, 5]], type=pa.int64())], 0, 6, [0, 2, 4]),
+        ([pa.chunked_array([[11, 14]], type=pa.int64())], 10, 16, [0, 2, 3, 5]),
+        (
+            [
+                pa.chunked_array([[5, 1, 1, -1], [None, 3, 6]], type=pa.int64()),
+                pa.chunked_array([[3, -(1 << 63), (1 << 63) - 1]], type=pa.int64()),
+            ],
+            0,
+            6,
+            [0, 2, 4],
+        ),
+        ([pa.chunked_array([[1, 3]], type=pa.int32())], 0, 5, [0, 2, 4]),
+        ([pa.chunked_array([[0, 1, 2]], type=pa.int64())], 0, 3, []),
+        ([pa.chunked_array([], type=pa.int64())], 4, 7, [0, 1, 2]),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 5, []),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 3, []),
+    ],
+)
+def test_combine_positional_deletes(
+    positional_deletes: list[pa.ChunkedArray],
+    start_index: int,
+    end_index: int,
+    expected: list[int],
+) -> None:
+    result = _combine_positional_deletes(positional_deletes, start_index, end_index)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == expected
+
+
+def test_combine_positional_deletes_without_pa_arange(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(pa, "arange", raising=False)
+    deletes = [pa.chunked_array([[11, 13]], type=pa.int64())]
+    result = _combine_positional_deletes(deletes, 10, 15)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == [0, 2, 4]
 
 
 def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
