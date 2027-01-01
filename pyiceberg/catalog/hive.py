@@ -45,6 +45,7 @@ from hive_metastore.ttypes import (
     LockState,
     LockType,
     MetaException,
+    NoSuchLockException,
     NoSuchObjectException,
     PrincipalType,
     SerDeInfo,
@@ -658,6 +659,21 @@ class HiveCatalog(MetastoreCatalog):
 
         return _do_wait_for_lock()
 
+    def _ensure_lock_active(self, database_name: str, table_name: str, lockid: int, open_client: Client) -> None:
+        """Renew the lock, or raise CommitFailedException if the metastore dropped it.
+
+        The metastore drops a lock that has had no heartbeat for hive.txn.timeout (5 minutes by default). Another writer can
+        then have committed, and altering the table would overwrite that commit. Checking a lock also counts as a heartbeat.
+        """
+        try:
+            response: LockResponse = open_client.check_lock(CheckLockRequest(lockid=lockid))
+        except NoSuchLockException as e:
+            raise CommitFailedException(f"Lost the lock for {database_name}.{table_name} during the commit") from e
+        if response.state != LockState.ACQUIRED:
+            raise CommitFailedException(
+                f"Lost the lock for {database_name}.{table_name} during the commit, state: {response.state}"
+            )
+
     @override
     def commit_table(
         self, table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
@@ -744,6 +760,7 @@ class HiveCatalog(MetastoreCatalog):
                         updated_staged_table.location(),
                         self._hive2_compatible,
                     )
+                    self._ensure_lock_active(database_name, table_name, cast(int, lock.lockid), open_client)
                     open_client.alter_table_with_environment_context(
                         dbname=database_name,
                         tbl_name=table_name,
