@@ -302,7 +302,7 @@ class BucketTransform(Transform[S, int]):
         raise NotImplementedError
 
     def apply(self, value: S | None) -> int | None:
-        return (self.hash(value) & IntegerType.max) % self._num_buckets if value else None
+        return (self.hash(value) & IntegerType.max) % self._num_buckets if value is not None else None
 
     def result_type(self, source: IcebergType) -> IcebergType:
         return IntegerType()

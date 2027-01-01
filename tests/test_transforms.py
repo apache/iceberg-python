@@ -233,6 +233,13 @@ def test_bucket_method(type_var: PrimitiveType) -> None:
     assert bucket_transform.to_human_string(type_var, "test") == "test"
 
 
+def test_bucket_transform_apply_falsy_value() -> None:
+    bucket_transform = BucketTransform(8)  # type: ignore
+    assert bucket_transform.apply(None) is None
+    with pytest.raises(NotImplementedError):
+        bucket_transform.apply(0)
+
+
 @pytest.mark.parametrize(
     "test_transform",
     [
