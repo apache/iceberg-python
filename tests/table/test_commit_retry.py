@@ -1123,7 +1123,6 @@ def test_clean_all_uncommitted_on_rest_validation_error(catalog: Catalog) -> Non
     import pyarrow as pa
 
     from pyiceberg.exceptions import BadRequestValidationError
-    from pyiceberg.table import Table
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     tbl = catalog.load_table("default.clean_rest_test")
@@ -1135,12 +1134,15 @@ def test_clean_all_uncommitted_on_rest_validation_error(catalog: Catalog) -> Non
         original_clean_all(self_producer)
 
     with (
-        patch.object(Table, "_do_commit", side_effect=BadRequestValidationError("ValidationException: rejected")),
+        patch.object(
+            catalog, "commit_table", side_effect=BadRequestValidationError("ValidationException: rejected")
+        ) as mock_commit,
         patch.object(_SnapshotProducer, "_clean_all_uncommitted", capturing_clean_all),
         pytest.raises(BadRequestValidationError),
     ):
         tbl.append(pa.table({"x": [1, 2, 3]}))
 
+    assert mock_commit.call_count == 1
     assert len(captured_producers) > 0
     for producer in captured_producers:
         assert producer._written_manifests == []
