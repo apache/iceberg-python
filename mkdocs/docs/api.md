@@ -1206,6 +1206,7 @@ Expert Iceberg users may choose to commit existing parquet files to the Iceberg 
 | `file_paths`            | ✔️      | List[str]      | The list of full file paths to be added as data files to the table      |
 | `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
 | `check_duplicate_files` |           | bool           | Whether to check for duplicate files. Defaults to `True`             |
+| `skip_duplicate_files`  |           | bool           | Whether to skip files that are already referenced by the table and add the rest. Requires `check_duplicate_files=True`. Defaults to `False` |
 
 ### Example
 
@@ -1255,6 +1256,20 @@ assert tbl.name_mapping() is not None
 # Verify that the snapshot property was set correctly
 assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 ```
+
+Skip files that are already referenced by the table and inspect the returned `AddFilesResult`:
+
+```python
+result = tbl.add_files(file_paths=file_paths, skip_duplicate_files=True)
+print(result.added_file_paths)
+print(result.skipped_file_paths)
+```
+
+- Duplicate detection matches strings in `file_paths` against the table's data file paths; file contents are not compared.
+- If the commit is retried after a conflict, files referenced by concurrent writers in the meantime are also skipped.
+- No snapshot is created when all provided files are already referenced by the table.
+- The initial check uses the local metadata cached on `tbl`; call `tbl.refresh()` first if the table may be stale.
+- The `AddFilesResult` returned by `Transaction.add_files` can be updated during commit retries; read it after the transaction commits.
 
 ## Delete Files
 
