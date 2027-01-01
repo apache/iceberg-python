@@ -67,6 +67,8 @@ from pyiceberg.catalog.rest import (
 )
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
+    BadRequestError,
+    BadRequestValidationError,
     CommitFailedException,
     CommitStateUnknownException,
     NamespaceAlreadyExistsError,
@@ -80,6 +82,7 @@ from pyiceberg.exceptions import (
     ServerError,
     ServiceUnavailableError,
     TableAlreadyExistsError,
+    ValidationException,
     ViewAlreadyExistsError,
 )
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL, load_file_io
@@ -3872,6 +3875,7 @@ def test_commit_table_error_mapping(rest_mock: Mocker) -> None:
     )
     for status_code, error_type, expected_exception in [
         (404, "NoSuchTableException", NoSuchTableError),
+        (400, "ValidationException", BadRequestValidationError),
         (409, "CommitFailedException", CommitFailedException),
         (500, "ServiceFailureException", CommitStateUnknownException),
         (502, "BadGatewayException", CommitStateUnknownException),
@@ -3886,6 +3890,30 @@ def test_commit_table_error_mapping(rest_mock: Mocker) -> None:
         )
         with pytest.raises(expected_exception, match="Commit error"):
             catalog.commit_table(table, (), ())
+
+
+def test_commit_table_bad_request_with_other_error_type(rest_mock: Mocker) -> None:
+    catalog = RestCatalog("catalog_name", uri=TEST_URI, token=TEST_TOKEN)
+    table = Table(
+        identifier=("namespace", "table_name"),
+        metadata=None,  # type: ignore
+        metadata_location="s3://some_bucket/metadata.json",
+        io=None,  # type: ignore
+        catalog=catalog,
+    )
+    for response, message in [
+        ({"json": {"error": {"message": "Commit error", "type": "BadRequestException", "code": 400}}}, "Commit error"),
+        ({"text": "not json"}, "not json"),
+    ]:
+        rest_mock.post(
+            url=f"{TEST_URI}v1/namespaces/namespace/tables/table_name",
+            status_code=400,
+            request_headers=TEST_HEADERS,
+            **response,
+        )
+        with pytest.raises(BadRequestError, match=message) as exc:
+            catalog.commit_table(table, (), ())
+        assert not isinstance(exc.value, ValidationException)
 
 
 def test_register_view_200(rest_mock: Mocker, example_view_metadata_rest_json: dict[str, Any]) -> None:

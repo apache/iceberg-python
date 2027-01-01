@@ -148,6 +148,10 @@ class ValidationException(Exception):
     """Raised when validation fails."""
 
 
+class BadRequestValidationError(BadRequestError, ValidationException):
+    """Raised when the REST catalog rejects a request with a ValidationException (HTTP 400)."""
+
+
 class NoSuchSnapshotRefError(ValueError):
     """Raised when a named snapshot ref (branch or tag) does not exist."""
 

@@ -24,6 +24,7 @@ from requests import HTTPError
 from pyiceberg.exceptions import (
     AuthorizationExpiredError,
     BadRequestError,
+    BadRequestValidationError,
     ForbiddenError,
     OAuthError,
     RESTError,
@@ -82,7 +83,7 @@ def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Excep
     if code in error_handler:
         exception = error_handler[code]
     elif code == 400:
-        exception = BadRequestError
+        exception = BadRequestValidationError if _error_type(exc) == "ValidationException" else BadRequestError
     elif code == 401:
         exception = UnauthorizedError
     elif code == 403:

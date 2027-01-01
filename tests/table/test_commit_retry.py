@@ -1115,6 +1115,38 @@ def test_clean_all_uncommitted_on_validation_exception(catalog: Catalog) -> None
         assert producer._uncommitted_manifests == []
 
 
+def test_clean_all_uncommitted_on_rest_validation_error(catalog: Catalog) -> None:
+    """A commit rejected with BadRequestValidationError cleans up like any other ValidationException."""
+    catalog.create_namespace("default")
+    catalog.create_table("default.clean_rest_test", schema=_test_schema())
+
+    import pyarrow as pa
+
+    from pyiceberg.exceptions import BadRequestValidationError
+    from pyiceberg.table import Table
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    tbl = catalog.load_table("default.clean_rest_test")
+    captured_producers: list[Any] = []
+    original_clean_all = _SnapshotProducer._clean_all_uncommitted
+
+    def capturing_clean_all(self_producer: Any) -> None:
+        captured_producers.append(self_producer)
+        original_clean_all(self_producer)
+
+    with (
+        patch.object(Table, "_do_commit", side_effect=BadRequestValidationError("ValidationException: rejected")),
+        patch.object(_SnapshotProducer, "_clean_all_uncommitted", capturing_clean_all),
+        pytest.raises(BadRequestValidationError),
+    ):
+        tbl.append(pa.table({"x": [1, 2, 3]}))
+
+    assert len(captured_producers) > 0
+    for producer in captured_producers:
+        assert producer._written_manifests == []
+        assert producer._uncommitted_manifests == []
+
+
 def test_mixed_delete_overwrite_starts_from_catalog_snapshot(catalog: Catalog) -> None:
     """Mixed full-file and partial deletes should validate from the original table snapshot."""
     from pyiceberg.partitioning import PartitionField, PartitionSpec
