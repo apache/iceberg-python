@@ -178,9 +178,14 @@ With a PyArrow schema, a column's description is read only from the `doc` key in
 Another API to create a table is using the `create_table_transaction`. This follows the same APIs when making updates to a table. This is a friendly API for both setting the partition specification and sort-order, because you don't have to deal with field-IDs.
 
 ```python
-with catalog.create_table_transaction(identifier="docs_example.bids", schema=schema) as txn:
+from pyiceberg.schema import Schema
+from pyiceberg.types import NestedField, StringType
+
+transaction_schema = Schema(NestedField(1, "symbol", StringType(), required=True))
+
+with catalog.create_table_transaction(identifier="docs_example.bids_txn", schema=transaction_schema) as txn:
     with txn.update_schema() as update_schema:
-        update_schema.add_column(path="new_column", field_type='string')
+        update_schema.add_column(path="new_column", field_type=StringType())
 
     with txn.update_spec() as update_spec:
         update_spec.add_identity("symbol")
