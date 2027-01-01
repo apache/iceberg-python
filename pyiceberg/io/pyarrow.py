@@ -3814,7 +3814,18 @@ def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_
         yield data_file
 
 
-def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
+def parquet_file_to_data_file(
+    io: FileIO, table_metadata: TableMetadata, file_path: str, file_schemas: dict[bytes, Schema] | None = None
+) -> DataFile:
+    """Describe a Parquet file as a DataFile of the table.
+
+    Args:
+        io: The FileIO to read the Parquet footer with.
+        table_metadata: The metadata of the table the file is added to.
+        file_path: The location of the Parquet file.
+        file_schemas: The checked schemas of other files added to the same table metadata, by serialized Arrow schema.
+            Files that share a schema are then converted and checked once.
+    """
     input_file = io.new_input(file_path)
     with input_file.open() as input_stream:
         parquet_metadata = pq.read_metadata(cast(IO[Any], input_stream))
@@ -3822,11 +3833,17 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
+    # Arrow schemas that only differ in their field IDs are equal, so the key is the serialized schema. The metadata
+    # of the schema itself is left out: it is not used, and can differ for every file, as in files written by pandas.
+    schema_key = arrow_schema.remove_metadata().serialize().to_pybytes()
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     try:
-        file_schema = _check_pyarrow_schema_compatible(
-            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
-        )
+        if file_schemas is None or (file_schema := file_schemas.get(schema_key)) is None:
+            file_schema = _check_pyarrow_schema_compatible(
+                schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+            )
+            if file_schemas is not None:
+                file_schemas[schema_key] = file_schema
     except _DuplicateFieldIdError as e:
         # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.

@@ -119,6 +119,7 @@ from pyiceberg.io.pyarrow import (
     compute_statistics_plan,
     data_file_statistics_from_parquet_metadata,
     expression_to_pyarrow,
+    parquet_file_to_data_file,
     parquet_path_to_id_mapping,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -4689,6 +4690,40 @@ def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCat
     table = catalog.load_table(identifier)
     for row_filter in ("a = 2", "b = 1"):
         assert table.scan(row_filter=row_filter).to_arrow().to_pylist() == [{"a": 2, "b": 1}]
+
+
+def test_add_files_reuses_checked_schemas(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.add_files_reuses_checked_schemas",
+        Schema(NestedField(1, "a", StringType(), required=False), NestedField(2, "b", StringType(), required=False)),
+    )
+
+    # The second file swaps the field IDs, which Arrow ignores when it compares schemas.
+    # The third file only differs from the first one in the metadata of its schema, like files written by pandas.
+    data_files: list[DataFile] = []
+    file_schemas: dict[bytes, Schema] = {}
+    with patch(
+        "pyiceberg.io.pyarrow._check_pyarrow_schema_compatible", side_effect=_check_pyarrow_schema_compatible
+    ) as check_schema:
+        for pos, (field_ids, metadata) in enumerate([((1, 2), None), ((2, 1), None), ((1, 2), {"pandas": "3 rows"})]):
+            arrow_schema = pa.schema(
+                [
+                    pa.field(name, pa.string(), metadata={"PARQUET:field_id": str(field_id)})
+                    for name, field_id in zip(("a", "b"), field_ids, strict=True)
+                ],
+                metadata=metadata,
+            )
+            file_loc = f"{tmp_path}/file_{pos}.parquet"
+            pq.write_table(pa.table({"a": ["first"], "b": ["second"]}, schema=arrow_schema), file_loc)
+            data_files.append(parquet_file_to_data_file(table.io, table.metadata, file_loc, file_schemas))
+        assert check_schema.call_count == 2
+
+    assert [data_file.lower_bounds for data_file in data_files] == [
+        {1: b"first", 2: b"second"},
+        {2: b"first", 1: b"second"},
+        {1: b"first", 2: b"second"},
+    ]
 
 
 def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, tmp_path: str) -> None:

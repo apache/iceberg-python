@@ -3377,6 +3377,9 @@ def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list
     from pyiceberg.io.pyarrow import parquet_file_to_data_file
 
     executor = ExecutorFactory.get_or_create()
-    futures = [executor.submit(parquet_file_to_data_file, io, table_metadata, file_path) for file_path in file_paths]
+    file_schemas: dict[bytes, Schema] = {}
+    futures = [
+        executor.submit(parquet_file_to_data_file, io, table_metadata, file_path, file_schemas) for file_path in file_paths
+    ]
 
     return [f.result() for f in futures if f.result()]

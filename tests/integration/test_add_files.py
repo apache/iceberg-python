@@ -265,12 +265,16 @@ def test_add_files_parallelized(spark: SparkSession, session_catalog: Catalog, f
     # it was executed from
     with mock.patch("pyiceberg.io.pyarrow.parquet_file_to_data_file") as patch_func:
 
-        def mock_parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
+        def mock_parquet_file_to_data_file(
+            io: FileIO, table_metadata: TableMetadata, file_path: str, file_schemas: dict[bytes, Schema] | None = None
+        ) -> DataFile:
             lock.acquire()
             thread_id = threading.get_ident()  # the current thread ID
             unique_threads_seen.add(thread_id)
             lock.release()
-            return real_parquet_file_to_data_file(io=io, table_metadata=table_metadata, file_path=file_path)
+            return real_parquet_file_to_data_file(
+                io=io, table_metadata=table_metadata, file_path=file_path, file_schemas=file_schemas
+            )
 
         patch_func.side_effect = mock_parquet_file_to_data_file
 
