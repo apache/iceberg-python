@@ -1,0 +1,57 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Detect docs-only changes
+
+on:
+  workflow_call:
+    outputs:
+      docs_only:
+        description: Whether the entire change is confined to mkdocs/
+        value: ${{ jobs.changes.outputs.docs_only }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-slim
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        # A merge group can span multiple commits. Only the trees are needed for the diff.
+        fetch-depth: 0
+        sparse-checkout: .github/workflows
+    - id: diff
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      shell: bash
+      run: |
+        docs_only=false
+        # Compare the tested merge against its base, including every PR in a merge group.
+        if [[ "$GITHUB_EVENT_NAME" != pull_request || "$(git rev-parse HEAD^1)" == "$BASE_SHA" ]] &&
+          git merge-base --is-ancestor "$BASE_SHA" "$GITHUB_SHA" &&
+          git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- ':(top,exclude)mkdocs/**'; then
+          # Exit 1 means docs changed; an empty diff (0) or a Git error must run full CI.
+          git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- ':(top)mkdocs/**' || {
+            if [[ $? == 1 ]]; then docs_only=true; fi
+          }
+        fi
+        echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
