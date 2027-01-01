@@ -4353,6 +4353,23 @@ def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
         _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
 
 
+def test_schema_compatible_missing_required_field_with_projected_value(table_schema_simple: Schema) -> None:
+    other_schema = pa.schema((pa.field("foo", pa.string(), nullable=True), pa.field("baz", pa.bool_(), nullable=True)))
+
+    # A projected value that is not null, such as an identity partition value, fills a required field the file lacks
+    for value in (0, 7):
+        file_schema = _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: value})
+        assert file_schema.field_ids == {1, 3}
+
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+Missing"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: None})
+
+    # A field that the file has is checked as before
+    nullable_bar = other_schema.insert(1, pa.field("bar", pa.int32(), nullable=True))
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+2: bar: optional int"):
+        _check_pyarrow_schema_compatible(table_schema_simple, nullable_bar, projected_field_values={2: 7})
+
+
 def test_schema_compatible_missing_nullable_field_nested(table_schema_nested: Schema) -> None:
     schema = table_schema_nested.as_arrow()
     schema = schema.remove(6).insert(

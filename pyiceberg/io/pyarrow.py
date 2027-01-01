@@ -3772,13 +3772,16 @@ def _check_pyarrow_schema_compatible(
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
     name_mapping: NameMapping | None = None,
+    projected_field_values: dict[int, Any] = EMPTY_DICT,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
     If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
-    `requested_schema`.
+    `requested_schema`. A required field that is not inside an optional field can be missing from `provided_schema` when
+    `projected_field_values` holds a non-null value for it, as the scan reads an identity partition value for a column
+    missing from a data file.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3811,7 +3814,7 @@ def _check_pyarrow_schema_compatible(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."
         ) from e
-    _check_schema_compatible(requested_schema, iceberg_schema)
+    _check_schema_compatible(requested_schema, iceberg_schema, projected_field_values)
     return iceberg_schema
 
 
@@ -3830,10 +3833,30 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
+    partition_spec = table_metadata.spec()
+    # Local paths on Windows separate directories with a backslash
+    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
+    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
+    path_partition = partition_spec._partition_from_path(hive_path, schema)
+    # The scan reads a column missing from the file as its identity partition value, so a path value can fill a required one.
+    # A column in an optional struct is null in the rows where the struct is null, so its path value cannot fill a required one.
+    path_values = (
+        {
+            field.source_id: path_partition[pos]
+            for pos, field in enumerate(partition_spec.fields)
+            if isinstance(field.transform, IdentityTransform)
+        }
+        if path_partition is not None
+        else EMPTY_DICT
+    )
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     try:
         file_schema = _check_pyarrow_schema_compatible(
-            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+            schema,
+            arrow_schema,
+            format_version=table_metadata.format_version,
+            name_mapping=table_metadata.name_mapping(),
+            projected_field_values=path_values,
         )
     except _DuplicateFieldIdError as e:
         # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
@@ -3857,12 +3880,8 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         stats_columns=stats_columns,
         parquet_column_mapping=parquet_column_mapping,
     )
-    partition_spec = table_metadata.spec()
     partition = statistics.partition(partition_spec, schema)
-    # Local paths on Windows separate directories with a backslash
-    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
-    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
-    if (path_partition := partition_spec._partition_from_path(hive_path, schema)) is not None:
+    if path_partition is not None:
         # Identity values are constants in Java, so the path only supplies columns missing from the file
         file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
