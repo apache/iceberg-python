@@ -3103,8 +3103,9 @@ def compute_statistics_plan(
     The resulting list is assumed to have the same length and same order as the columns in the pyarrow table.
     This allows the list to map from the column index to the Iceberg column ID.
     For each element, the desired metrics collection that was provided by the user in the configuration
-    is computed and then adjusted according to the data type of the column. For nested columns the minimum
-    and maximum values are not computed. And truncation is only applied to text of binary strings.
+    is computed and then adjusted according to the data type of the column. For fields inside
+    lists and maps the minimum and maximum values are not computed. And truncation is only applied to text
+    or binary strings.
 
     Following Java's MetricsConfig, source columns of order-preserving sort fields are promoted
     to a mode that includes bounds (unless a mode is configured for the column), and source
