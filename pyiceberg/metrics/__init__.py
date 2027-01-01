@@ -36,7 +36,7 @@ PY_METRICS_REPORTER_IMPL = "py-metrics-reporter-impl"
 _SUMMARY_CREATED_MANIFESTS_COUNT = "manifests-created"
 _SUMMARY_REPLACED_MANIFESTS_COUNT = "manifests-replaced"
 _SUMMARY_KEPT_MANIFESTS_COUNT = "manifests-kept"
-_SUMMARY_PROCESSED_MANIFEST_ENTRY_COUNT = "manifest-entries-processed"
+_SUMMARY_PROCESSED_MANIFEST_ENTRY_COUNT = "entries-processed"
 
 
 class Unit(StrEnum):
