@@ -49,6 +49,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
+    TypeAlias,
     TypeVar,
     cast,
     overload,
@@ -1869,6 +1870,118 @@ class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
         return primitive
 
 
+class _ContainerStep(Enum):
+    LIST_ELEMENT = 1
+    MAP_KEY = 2
+    MAP_VALUE = 3
+
+
+_SchemaPath: TypeAlias = tuple[str | _ContainerStep, ...]
+
+
+class _PathTrackingPyArrowVisitor(PyArrowSchemaVisitor[T], ABC):
+    """Track the structural path to each field, list element, map key, and map value."""
+
+    def __init__(self) -> None:
+        self._path: builtins.list[str | _ContainerStep] = []
+
+    def before_field(self, field: pa.Field) -> None:
+        self._path.append(field.name)
+
+    def after_field(self, field: pa.Field) -> None:
+        self._path.pop()
+
+    def before_list_element(self, element: pa.Field) -> None:
+        self._path.append(_ContainerStep.LIST_ELEMENT)
+
+    def after_list_element(self, element: pa.Field) -> None:
+        self._path.pop()
+
+    def before_map_key(self, key: pa.Field) -> None:
+        self._path.append(_ContainerStep.MAP_KEY)
+
+    def after_map_key(self, key: pa.Field) -> None:
+        self._path.pop()
+
+    def before_map_value(self, value: pa.Field) -> None:
+        self._path.append(_ContainerStep.MAP_VALUE)
+
+    def after_map_value(self, value: pa.Field) -> None:
+        self._path.pop()
+
+
+class _CollectDictionaryEncoding(_PathTrackingPyArrowVisitor[None]):
+    """Record whether each primitive leaf path in an Arrow schema is dictionary-encoded."""
+
+    def __init__(self, encodings: dict[_SchemaPath, set[bool]]) -> None:
+        super().__init__()
+        self._encodings = encodings
+
+    def _record(self, path: _SchemaPath, data_type: pa.DataType) -> None:
+        if pa.types.is_dictionary(data_type) or not pa.types.is_nested(data_type):
+            self._encodings.setdefault(path, set()).add(pa.types.is_dictionary(data_type))
+
+    def schema(self, schema: pa.Schema, struct_result: None) -> None:
+        return None
+
+    def struct(self, struct: pa.StructType, field_results: builtins.list[None]) -> None:
+        return None
+
+    def field(self, field: pa.Field, field_result: None) -> None:
+        self._record((*self._path, field.name), field.type)
+
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: None) -> None:
+        self._record((*self._path, _ContainerStep.LIST_ELEMENT), list_type.value_type)
+
+    def map(self, map_type: pa.MapType, key_result: None, value_result: None) -> None:
+        self._record((*self._path, _ContainerStep.MAP_KEY), map_type.key_type)
+        self._record((*self._path, _ContainerStep.MAP_VALUE), map_type.item_type)
+
+    def primitive(self, primitive: pa.DataType) -> None:
+        return None
+
+
+class _DecodeDictionaryTypes(_PathTrackingPyArrowVisitor[Any], _ConvertPrimitiveTypes):
+    """Rebuild an Arrow schema, decoding dictionary types only at the specified paths."""
+
+    def __init__(self, decode_paths: set[_SchemaPath]) -> None:
+        super().__init__()
+        self._decode_paths = decode_paths
+
+    def _resolve_type(self, path: _SchemaPath, original: pa.DataType, result: pa.DataType) -> pa.DataType:
+        if isinstance(original, pa.DictionaryType) and path not in self._decode_paths:
+            return pa.dictionary(original.index_type, cast(Any, result), ordered=original.ordered)
+        return result
+
+    def field(self, field: pa.Field, field_result: pa.DataType) -> pa.Field:
+        return field.with_type(self._resolve_type((*self._path, field.name), field.type, field_result))
+
+    def list(self, list_type: pa.ListType | pa.LargeListType | pa.FixedSizeListType, element_result: pa.DataType) -> pa.DataType:
+        value_field = list_type.value_field.with_type(
+            self._resolve_type((*self._path, _ContainerStep.LIST_ELEMENT), list_type.value_type, element_result)
+        )
+        if isinstance(list_type, pa.FixedSizeListType):
+            return pa.list_(value_field, list_type.list_size)
+        if isinstance(list_type, pa.LargeListType):
+            return pa.large_list(value_field)
+        return pa.list_(value_field)
+
+    def map(self, map_type: pa.MapType, key_result: pa.DataType, value_result: pa.DataType) -> pa.DataType:
+        # pyarrow-stubs spells keys_sorted as key_sorted and rejects pa.Field arguments
+        return pa.map_(  # ty: ignore[no-matching-overload]
+            map_type.key_field.with_type(
+                self._resolve_type((*self._path, _ContainerStep.MAP_KEY), map_type.key_type, key_result)
+            ),
+            map_type.item_field.with_type(
+                self._resolve_type((*self._path, _ContainerStep.MAP_VALUE), map_type.item_type, value_result)
+            ),
+            keys_sorted=map_type.keys_sorted,
+        )
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        return primitive
+
+
 class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
     """
     Converts PyArrowSchema to Iceberg Schema with all -1 ids.
@@ -2139,37 +2252,48 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
     return deletes_per_file
 
 
+def _is_requested_dictionary_path(path: _SchemaPath, dictionary_columns: tuple[str, ...]) -> bool:
+    if not dictionary_columns:
+        return False
+    if path[0] in dictionary_columns:
+        return True
+    dotted_fields = ".".join(step for step in path if isinstance(step, str))
+    return dotted_fields in dictionary_columns
+
+
 def _decode_mixed_dictionary_columns(tables: list[pa.Table], dictionary_columns: tuple[str, ...]) -> list[pa.Table]:
-    """Decode dictionary-encoded columns only in tables whose encoding differs from other tables.
+    """Decode dictionary-encoded fields only in tables whose encoding differs from other tables.
 
     Files with dictionary-encoded columns and files with plain columns produce different batch
-    schemas, which cannot be concatenated. Decoding only the columns where the tables disagree
-    gives the batches one logical schema, while columns that are dictionary-encoded in every
-    table, and columns requested as dictionaries, stay as they are.
+    schemas, which cannot be concatenated. Decoding only the fields (including fields nested in
+    structs, lists, and maps) where the tables disagree gives the batches one logical schema,
+    while fields that are dictionary-encoded in every table, and columns requested as
+    dictionaries, stay as they are.
     """
-    mixed_columns = {
-        field.name
-        for field in tables[0].schema
-        if field.name not in dictionary_columns
-        and len({pa.types.is_dictionary(table.schema.field(field.name).type) for table in tables}) > 1
-    }
-    if not mixed_columns:
+    if len(tables) <= 1:
         return tables
 
-    return [
-        table.cast(
-            pa.schema(
-                (
-                    field.with_type(field.type.value_type)
-                    if field.name in mixed_columns and pa.types.is_dictionary(field.type)
-                    else field
-                    for field in table.schema
-                ),
-                metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
-            )
-        )
-        for table in tables
-    ]
+    first_schema = tables[0].schema
+    if all(table.schema == first_schema for table in tables[1:]):
+        return tables
+
+    encodings: dict[_SchemaPath, set[bool]] = {}
+    for table in tables:
+        visit_pyarrow(table.schema, _CollectDictionaryEncoding(encodings))
+
+    mixed_paths = {
+        path
+        for path, is_dict_values in encodings.items()
+        if len(is_dict_values) > 1 and not _is_requested_dictionary_path(path, dictionary_columns)
+    }
+    if not mixed_paths:
+        return tables
+
+    result: list[pa.Table] = []
+    for table in tables:
+        target_schema = visit_pyarrow(table.schema, _DecodeDictionaryTypes(mixed_paths))
+        result.append(table if target_schema.equals(table.schema, check_metadata=True) else table.cast(target_schema))
+    return result
 
 
 class ArrowScan:

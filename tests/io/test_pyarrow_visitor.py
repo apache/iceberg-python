@@ -43,6 +43,7 @@ from pyiceberg.io.pyarrow import (
     _ConvertToIcebergWithoutIDs,
     _ConvertToStorageTypes,
     _ConvertViewTypes,
+    _decode_mixed_dictionary_columns,
     _expression_to_complementary_pyarrow,
     _geoarrow_crs_to_iceberg,
     _HasIds,
@@ -1127,6 +1128,46 @@ def test_convert_view_and_storage_types_keep_structure() -> None:
     assert views_replaced.equals(schema_with(pa.large_string(), pa.uuid()), check_metadata=True)
     storage_types = visit_pyarrow(arrow_schema, _ConvertToStorageTypes())
     assert storage_types.equals(schema_with(pa.string_view(), pa.binary(16)), check_metadata=True)
+
+
+def test_decode_mixed_dictionary_columns_nested_types() -> None:
+    kept_dict = pa.array(["k"], type=pa.dictionary(pa.int8(), pa.string()))
+    mixed_dict = pa.array(["a", "b"]).dictionary_encode()
+    mixed_plain = pa.array(["c", "d"])
+
+    t_dict = pa.table(
+        {
+            "kept": kept_dict,
+            "ll": pa.LargeListArray.from_arrays([0, 2], mixed_dict),
+            "fl": pa.FixedSizeListArray.from_arrays(mixed_dict, 2),
+            "nested": pa.ListArray.from_arrays([0, 2], pa.StructArray.from_arrays([mixed_dict], ["s"])),
+            "map_k": pa.MapArray.from_arrays([0, 2], mixed_dict, mixed_plain),
+        },
+        metadata={"m": "1"},
+    )
+    t_plain = pa.table(
+        {
+            "kept": kept_dict,
+            "ll": pa.LargeListArray.from_arrays([0, 2], mixed_plain),
+            "fl": pa.FixedSizeListArray.from_arrays(mixed_plain, 2),
+            "nested": pa.ListArray.from_arrays([0, 2], pa.StructArray.from_arrays([mixed_plain], ["s"])),
+            "map_k": pa.MapArray.from_arrays([0, 2], mixed_plain, mixed_plain),
+        },
+        metadata={"m": "1"},
+    )
+
+    decoded_dict, decoded_plain = _decode_mixed_dictionary_columns([t_dict, t_plain], dictionary_columns=())
+    assert decoded_plain is t_plain
+    assert decoded_dict.schema.metadata == {b"m": b"1"}
+    # Non-mixed narrow-index dictionary column stays dictionary<int8, string>
+    assert decoded_dict.schema.field("kept").type == pa.dictionary(pa.int8(), pa.string())
+    assert decoded_dict.schema.field("ll").type == pa.large_list(pa.string())
+    assert decoded_dict.schema.field("fl").type == pa.list_(pa.string(), 2)
+    assert decoded_dict.schema.field("nested").type == pa.list_(pa.struct([pa.field("s", pa.string())]))
+    assert decoded_dict.schema.field("map_k").type == pa.map_(pa.string(), pa.string())
+
+    combined = pa.concat_tables([decoded_dict, decoded_plain], promote_options="permissive")
+    assert combined.num_rows == 2
 
 
 @pytest.fixture
