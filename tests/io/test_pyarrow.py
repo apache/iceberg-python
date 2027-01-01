@@ -1506,6 +1506,43 @@ def test_row_filter_casts_a_fixed_binary_column_to_uuid() -> None:
     assert filtered["id"].to_pylist() == [value.bytes]
 
 
+def test_row_filter_reuses_predicate_on_renamed_column() -> None:
+    """A predicate is not bound again for a file with the same column type, and filters the column by its name in the file."""
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+
+    table_schema = Schema(NestedField(1, "new", LongType(), required=False))
+    file_schema = Schema(NestedField(1, "old", LongType(), required=False))
+    arrow_table = pa.table({"old": pa.array([1, 2, 3, None], type=pa.int64())})
+
+    for row_filter, expected in (
+        (In("new", [1, 3]), [1, 3]),
+        (NotIn("new", [1, 3]), [2, None]),
+        (GreaterThan("new", 1), [2, 3]),
+        (IsNull("new"), [None]),
+    ):
+        bound_filter = bind(table_schema, row_filter, case_sensitive=True)
+        resolved_filter = resolve_missing_columns(bound_filter, file_schema)
+        assert resolved_filter is bound_filter
+        assert arrow_table.filter(expression_to_pyarrow(resolved_filter, file_schema))["old"].to_pylist() == expected
+
+
+def test_row_filter_is_null_on_required_field_of_null_struct() -> None:
+    """A field that is required in the file is still null where its optional struct is null."""
+    from pyiceberg.expressions.visitors import bind, resolve_missing_columns
+
+    def schema(required: bool) -> Schema:
+        return Schema(NestedField(1, "s", StructType(NestedField(2, "x", LongType(), required=required)), required=False))
+
+    struct_type = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    arrow_table = pa.table({"s": pa.array([{"x": 1}, None], type=struct_type)})
+
+    for row_filter, expected in ((IsNull("s.x"), [None]), (NotNull("s.x"), [{"x": 1}])):
+        bound_filter = bind(schema(required=False), row_filter, case_sensitive=True)
+        resolved_filter = resolve_missing_columns(bound_filter, schema(required=True))
+        filtered = arrow_table.filter(expression_to_pyarrow(resolved_filter, schema(required=True)))
+        assert filtered["s"].to_pylist() == expected
+
+
 def test_row_filter_on_uuid_column(catalog: InMemoryCatalog) -> None:
     """Row filters on uuid columns compare the values in the data files, also in nested fields and with nulls."""
     first, second, third = (uuid.UUID(int=value) for value in (1, 2**127 - 1, 2**127))
