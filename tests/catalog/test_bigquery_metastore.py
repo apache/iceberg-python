@@ -99,6 +99,26 @@ def test_create_table_already_exists(
     assert not list(tmp_path.iterdir())
 
 
+def test_create_and_register_table_in_missing_namespace(
+    mocker: MockFixture, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str, tmp_path: Path
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.side_effect = NotFound("Not found: Dataset")
+    client_mock.create_table.side_effect = NotFound("Not found: Dataset")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+    identifier = (gcp_dataset_name, table_name)
+
+    with pytest.raises(NoSuchNamespaceError, match=f"^Namespace does not exist: {gcp_dataset_name}$"):
+        catalog.create_table(identifier, table_schema_nested, location=tmp_path.as_uri())
+
+    # Register the metadata file that the failed create_table has written
+    metadata_location = next((tmp_path / "metadata").iterdir()).as_uri()
+    with pytest.raises(NoSuchNamespaceError, match=f"^Namespace does not exist: {gcp_dataset_name}$"):
+        catalog.register_table(identifier, metadata_location)
+
+
 def test_create_v3_table_from_pyarrow_schema(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
     client_mock = MagicMock()
     client_mock.get_dataset.return_value = dataset_mock()
