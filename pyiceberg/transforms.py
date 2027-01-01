@@ -668,7 +668,7 @@ class DayTransform(TimeTransform[S]):
         elif isinstance(source, (TimestampNanoType, TimestamptzNanoType)):
 
             def day_func(v: Any) -> int:
-                # python datetime has no nanoseconds suppot.
+                # python datetime has no nanoseconds support.
                 # nanosecond datetimes will be expressed as int as a workaround
                 return datetime.nanos_to_days(v)
 
