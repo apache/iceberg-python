@@ -229,6 +229,10 @@ def test_bucket_method(type_var: PrimitiveType) -> None:
     assert bucket_transform.can_transform(type_var)
     assert bucket_transform.result_type(type_var) == IntegerType()
     assert bucket_transform.num_buckets == 8
+    assert bucket_transform.apply(None) is None
+    for value in (0, Decimal(0), "", b""):
+        with pytest.raises(NotImplementedError):
+            bucket_transform.apply(value)  # type: ignore[arg-type]
     
     assert bucket_transform.to_human_string(type_var, "test") == "test"
 
