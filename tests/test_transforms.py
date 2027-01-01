@@ -886,18 +886,24 @@ def test_projection_day_literal(bound_reference_timestamp: BoundReference) -> No
     ) == EqualTo(term="name", literal=19)
 
 
-def test_projection_timestamp_ns() -> None:
-    term = BoundReference(
-        field=NestedField(1, "field", TimestampNanoType(), required=False), accessor=Accessor(position=0, inner=None)
-    )
-    # Midnight of 2022-11-06, so one nanosecond earlier is in the previous day and hour
-    midnight = TimestampNanoLiteral(1667692800_000_000_000)
+@pytest.mark.parametrize("type_var", [TimestampNanoType(), TimestamptzNanoType()], ids=["timestamp_ns", "timestamptz_ns"])
+def test_projection_timestamp_ns(type_var: PrimitiveType) -> None:
+    term = BoundReference(field=NestedField(1, "field", type_var, required=False), accessor=Accessor(position=0, inner=None))
+    # Midnight UTC on 2024-01-01 is a year, month, day, and hour boundary.
+    midnight = TimestampNanoLiteral(1_704_067_200_000_000_000)
+    before_midnight = midnight.decrement()
 
-    for transform, ordinal in [(DayTransform(), 19302), (HourTransform(), 463248)]:
+    for transform, ordinal in [
+        (YearTransform(), 54),
+        (MonthTransform(), 648),
+        (DayTransform(), 19723),
+        (HourTransform(), 473352),
+    ]:
+        assert transform.project("name", BoundEqualTo(term, before_midnight)) == EqualTo("name", ordinal - 1)
         assert transform.project("name", BoundEqualTo(term, midnight)) == EqualTo("name", ordinal)
         assert transform.project("name", BoundLessThan(term, midnight)) == LessThanOrEqual("name", ordinal - 1)
         assert transform.project("name", BoundLessThanOrEqual(term, midnight)) == LessThanOrEqual("name", ordinal)
-        assert transform.project("name", BoundGreaterThan(term, midnight.decrement())) == GreaterThanOrEqual("name", ordinal)
+        assert transform.project("name", BoundGreaterThan(term, before_midnight)) == GreaterThanOrEqual("name", ordinal)
         assert transform.strict_project("name", BoundGreaterThanOrEqual(term, midnight)) == GreaterThan("name", ordinal - 1)
         assert transform.strict_project("name", BoundLessThan(term, midnight)) == LessThan("name", ordinal)
 
