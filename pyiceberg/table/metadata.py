@@ -35,7 +35,7 @@ from pydantic import (
 )
 from pydantic import ValidationError as PydanticValidationError
 
-from pyiceberg.exceptions import ValidationError
+from pyiceberg.exceptions import ValidationError, ValidationException
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, PartitionField, PartitionSpec, assign_fresh_partition_spec_ids
 from pyiceberg.schema import Schema, assign_fresh_schema_ids
 from pyiceberg.table.name_mapping import NameMapping, parse_mapping_from_json
@@ -636,6 +636,27 @@ def _check_properties_format_version_compatibility(properties: Properties, forma
     )
     if encryption_properties:
         raise ValueError(f"Invalid properties for v{format_version}: {encryption_properties}")
+
+
+def _check_format_version_compatibility(table_metadata: TableMetadata) -> None:
+    """Check that the current schema and the properties are compatible for the format version of the table.
+
+    Args:
+      table_metadata: The table metadata to check.
+
+    Raises:
+      ValidationException: If the table contains features that its format version does not support.
+    """
+    format_version = table_metadata.format_version
+    try:
+        # A table that is being created does not have a schema yet
+        if schema := table_metadata.schema_by_id(table_metadata.current_schema_id):
+            schema.check_format_version_compatibility(format_version)
+        _check_properties_format_version_compatibility(table_metadata.properties, format_version)
+    except ValueError as e:
+        raise ValidationException(
+            f"Cannot change v{format_version} table with unsupported features, remove them all in one transaction first: {e}"
+        ) from e
 
 
 def new_table_metadata(
