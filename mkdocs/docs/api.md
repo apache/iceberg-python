@@ -535,10 +535,12 @@ long: [[-74.006],[4.896029,-122.431297,6.0989]]
 ```
 
 If the PyIceberg table is partitioned, you can use `tbl.dynamic_partition_overwrite(df)` to replace the existing partitions with new ones provided in the dataframe. The partitions to be replaced are detected automatically from the provided arrow table.
-For example, with an iceberg table with a partition specified on `"city"` field:
+For example, create a table partitioned by the `city` field:
 
 ```python
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import DoubleType, NestedField, StringType
 
 schema = Schema(
@@ -548,7 +550,7 @@ schema = Schema(
 )
 
 tbl = catalog.create_table(
-    "default.cities",
+    "default.partitioned_cities",
     schema=schema,
     partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1001, transform=IdentityTransform(), name="city_identity"))
 )
