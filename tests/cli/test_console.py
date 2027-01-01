@@ -35,6 +35,7 @@ from pyiceberg.exceptions import NoSuchTableError, NoSuchViewError
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Properties
 from pyiceberg.types import LongType, NestedField, TimestampNanoType, TimestamptzNanoType
@@ -66,6 +67,33 @@ def test_hive_catalog_missing_uri_shows_helpful_error(mocker: MockFixture) -> No
     assert result.exit_code == 1
     assert "URI missing, please provide using --uri" in result.output
     assert "'uri'" not in result.output
+
+
+def test_list_refs_max_age(mocker: MockFixture) -> None:
+    catalog = MagicMock(spec=InMemoryCatalog)
+    table = catalog.load_table.return_value
+    table.properties = {"history.expire.max-ref-age-ms": "86400000"}
+    branch = SnapshotRef(snapshot_id=1, snapshot_ref_type=SnapshotRefType.BRANCH)
+    table.refs.return_value = {
+        "main": branch,
+        "dev": branch,
+        "release": SnapshotRef(snapshot_id=1, snapshot_ref_type=SnapshotRefType.TAG),
+        "short": SnapshotRef(snapshot_id=1, snapshot_ref_type=SnapshotRefType.TAG, max_ref_age_ms=500),
+    }
+    mocker.patch("pyiceberg.cli.console.load_catalog", return_value=catalog)
+    result = CliRunner().invoke(run, ["--output", "json", "list-refs", "db.table"])
+    assert result.exit_code == 0, result.output
+    assert {ref["name"]: ref["max_ref_age_ms"] for ref in json.loads(result.output)} == {
+        "main": "forever",
+        "dev": "86400000",
+        "release": "86400000",
+        "short": "500",
+    }
+
+    table.properties = {}
+    result = CliRunner().invoke(run, ["--output", "json", "list-refs", "db.table"])
+    assert result.exit_code == 0, result.output
+    assert {ref["name"]: ref["max_ref_age_ms"] for ref in json.loads(result.output)}["dev"] == "forever"
 
 
 def test_version_does_not_load_catalog(mocker: MockFixture) -> None:

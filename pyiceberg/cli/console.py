@@ -32,7 +32,7 @@ from pyiceberg.cli.output import ConsoleOutput, JsonOutput, Output
 from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchPropertyException, NoSuchTableError, NoSuchViewError
 from pyiceberg.io import WAREHOUSE
 from pyiceberg.table import Table, TableProperties
-from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
+from pyiceberg.table.refs import MAIN_BRANCH, SnapshotRef, SnapshotRefType
 from pyiceberg.typedef import Properties
 from pyiceberg.utils.properties import property_as_int
 from pyiceberg.view import View
@@ -515,7 +515,7 @@ def list_refs(ctx: Context, identifier: str, type: str, verbose: bool) -> None:
             raise ValueError(f"Type must be either branch or tag, got: {type}")
 
     relevant_refs = [
-        (ref_name, ref.snapshot_ref_type, _retention_properties(ref, table.properties))
+        (ref_name, ref.snapshot_ref_type, _retention_properties(ref_name, ref, table.properties))
         for (ref_name, ref) in refs.items()
         if not type or ref.snapshot_ref_type == type
     ]
@@ -572,7 +572,7 @@ def expire_snapshots(
     output.text(f"Expired snapshots on {identifier}")
 
 
-def _retention_properties(ref: SnapshotRef, table_properties: dict[str, str]) -> dict[str, str]:
+def _retention_properties(ref_name: str, ref: SnapshotRef, table_properties: dict[str, str]) -> dict[str, str]:
     retention_properties = {}
     if ref.snapshot_ref_type == SnapshotRefType.BRANCH:
         default_min_snapshots_to_keep = property_as_int(
@@ -597,6 +597,11 @@ def _retention_properties(ref: SnapshotRef, table_properties: dict[str, str]) ->
         retention_properties["min_snapshots_to_keep"] = "N/A"
         retention_properties["max_snapshot_age_ms"] = "N/A"
 
-    retention_properties["max_ref_age_ms"] = str(ref.max_ref_age_ms) if ref.max_ref_age_ms else "forever"
+    max_ref_age_ms = None
+    if ref_name != MAIN_BRANCH:
+        max_ref_age_ms = ref.max_ref_age_ms
+        if max_ref_age_ms is None:
+            max_ref_age_ms = property_as_int(table_properties, TableProperties.MAX_REF_AGE_MS)
+    retention_properties["max_ref_age_ms"] = str(max_ref_age_ms) if max_ref_age_ms is not None else "forever"
 
     return retention_properties
