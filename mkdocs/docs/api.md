@@ -664,8 +664,7 @@ To explore the table metadata, tables can be inspected.
 <!-- prettier-ignore-start -->
 
 !!! tip "Time Travel"
-    To inspect a tables's metadata with the time travel feature, call the inspect table method with the `snapshot_id` argument.
-    Time travel is supported on all metadata tables except `snapshots` and `refs`.
+    Pass `snapshot_id` to `entries()`, `partitions()`, `manifests()`, `files()`, `data_files()`, or `delete_files()` to inspect metadata for a specific snapshot.
     ```python
     table.inspect.entries(snapshot_id=805611270568163028)
     ```
