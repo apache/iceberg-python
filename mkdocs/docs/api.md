@@ -238,7 +238,7 @@ static_table = StaticTable.from_metadata(
 )
 ```
 
-The static-table does not allow for write operations. If your table metadata directory contains a `version-hint.text` file, you can just specify  the table root path, and the latest `metadata.json` file will be resolved automatically:
+The static-table does not allow for write operations. If the table has a `metadata/version-hint.text` file, pass the table root path to load the metadata file selected by that hint:
 
 ```python
 from pyiceberg.table import StaticTable
