@@ -594,7 +594,7 @@ long: [[2.349014],[4.896029],[6.0989],[-122.431297]]
 
 ### Upsert
 
-PyIceberg supports upsert operations, meaning that it is able to merge an Arrow table into an Iceberg table. Rows are considered the same based on the [identifier field](https://iceberg.apache.org/spec/?column-projection#identifier-field-ids). If a row is already in the table, it will update that row. If a row cannot be found, it will insert that new row.
+PyIceberg supports upsert operations, meaning that it is able to merge an Arrow table into an Iceberg table. Rows match on the columns supplied in `join_cols`. When `join_cols` is omitted, PyIceberg uses the table schema's identifier fields. If a row is already in the table, it will update that row. If a row cannot be found, it will insert that new row.
 
 Consider the following table, with some data:
 
@@ -607,7 +607,7 @@ import pyarrow as pa
 schema = Schema(
     NestedField(1, "city", StringType(), required=True),
     NestedField(2, "inhabitants", IntegerType(), required=True),
-    # Mark City as the identifier field, also known as the primary-key
+    # Use city as the default matching column for upserts
     identifier_field_ids=[1]
 )
 
