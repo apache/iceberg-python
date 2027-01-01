@@ -291,6 +291,14 @@ class Record(StructProtocol):
         """Return hash value of the Record class."""
         return hash(str(self))
 
+    def __copy__(self) -> Self:
+        """Return a shallow copy with an independent backing `_data` list."""
+        copied = self.__class__.__new__(self.__class__)
+        copied._data = self._data.copy()
+        if hasattr(self, "__dict__"):
+            copied.__dict__.update(self.__dict__)
+        return copied
+
 
 TableVersion: TypeAlias = Literal[1, 2, 3]
 ViewVersion: TypeAlias = Literal[1]

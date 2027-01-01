@@ -1571,8 +1571,7 @@ class ManifestListWriterV3(ManifestListWriterV2):
         return self._next_row_id
 
     def prepare_manifest(self, manifest_file: ManifestFile) -> ManifestFile:
-        # Rebind to a fresh record so that assigning `first_row_id` never mutates the caller's manifest file
-        wrapped_manifest_file = super().prepare_manifest(ManifestFile(*manifest_file._data))
+        wrapped_manifest_file = super().prepare_manifest(manifest_file)
 
         if wrapped_manifest_file.content != ManifestContent.DATA:
             wrapped_manifest_file.first_row_id = None

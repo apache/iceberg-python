@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from copy import copy
 from datetime import date
 from typing import Annotated
 
@@ -110,6 +111,32 @@ def test_record_equality_compares_nested_records_once() -> None:
         calls = 0
         assert left != right
         assert calls <= depth, suffix
+
+
+def test_record_shallow_copy_isolates_data_and_preserves_subclass_attrs() -> None:
+    record = Record(1, "a")
+    copied = copy(record)
+    assert copied is not record
+    assert copied._data is not record._data
+    copied[0] = 99
+    assert record[0] == 1
+    assert copied[0] == 99
+
+    class TaggedRecord(Record):
+        def __init__(self, *data: object, tag: str) -> None:
+            super().__init__(*data)
+            self.tag = tag
+
+    tagged = TaggedRecord(1, 2, tag="orig")
+    tagged_copy = copy(tagged)
+    assert isinstance(tagged_copy, TaggedRecord)
+    assert tagged_copy._data is not tagged._data
+    assert tagged_copy.__dict__ is not tagged.__dict__
+    assert tagged_copy.tag == "orig"
+    tagged_copy[0] = 42
+    tagged_copy.tag = "changed"
+    assert tagged[0] == 1
+    assert tagged.tag == "orig"
 
 
 def test_model_dump_nested_exclude() -> None:

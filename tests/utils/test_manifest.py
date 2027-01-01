@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +36,7 @@ from pyiceberg.manifest import (
     DATA_FILE_TYPE,
     MANIFEST_ENTRY_SCHEMAS,
     MANIFEST_LIST_FILE_SCHEMAS,
+    UNASSIGNED_SEQ,
     DataFile,
     DataFileContent,
     FileFormat,
@@ -1117,6 +1119,9 @@ def test_manifest_cache_deduplicates_manifest_files() -> None:
             avro_compression="zstandard",
         ) as list_writer:
             list_writer.add_manifests([manifest_file1])
+        # Mark manifest1 as already committed at seq 1 (write_manifest_list no longer mutates its input).
+        manifest_file1.sequence_number = 1
+        manifest_file1.min_sequence_number = 1
 
         # Create manifest list 2: contains manifest1 and manifest2 (overlapping manifest1)
         manifest_list2_path = f"{tmp_dir}/manifest-list2.avro"
@@ -1129,6 +1134,8 @@ def test_manifest_cache_deduplicates_manifest_files() -> None:
             avro_compression="zstandard",
         ) as list_writer:
             list_writer.add_manifests([manifest_file1, manifest_file2])
+        manifest_file2.sequence_number = 2
+        manifest_file2.min_sequence_number = 2
 
         # Create manifest list 3: contains all three manifests (overlapping manifest1 and manifest2)
         manifest_list3_path = f"{tmp_dir}/manifest-list3.avro"
@@ -1227,6 +1234,8 @@ def test_manifest_cache_efficiency_with_many_overlapping_lists() -> None:
                 avro_compression="zstandard",
             ) as list_writer:
                 list_writer.add_manifests(manifest_files[: i + 1])
+            manifest_files[i].sequence_number = i + 1
+            manifest_files[i].min_sequence_number = i + 1
             manifest_list_paths.append(list_path)
 
         # Read all manifest lists
@@ -1922,6 +1931,62 @@ def test_write_manifest_list_v3_does_not_mutate_input_manifests() -> None:
         _write_v3_manifest_list(tmp_dir + "/manifest-list-v3.avro", [data])
 
     assert data.first_row_id is None
+
+
+def test_write_manifest_list_v2_does_not_mutate_input_manifests() -> None:
+    io = load_file_io()
+    manifest = ManifestFile.from_args(
+        manifest_path="/data-v2.avro",
+        manifest_length=128,
+        partition_spec_id=0,
+        content=ManifestContent.DATA,
+        sequence_number=UNASSIGNED_SEQ,
+        min_sequence_number=UNASSIGNED_SEQ,
+        added_snapshot_id=1,
+        added_files_count=1,
+        existing_files_count=0,
+        deleted_files_count=0,
+        added_rows_count=10,
+        existing_rows_count=0,
+        deleted_rows_count=0,
+    )
+
+    with TemporaryDirectory() as tmp_dir:
+        for seq_num in (5, 6):
+            path = f"{tmp_dir}/manifest-list-v2-{seq_num}.avro"
+            with write_manifest_list(
+                format_version=2,
+                output_file=io.new_output(path),
+                snapshot_id=1,
+                parent_snapshot_id=None,
+                sequence_number=seq_num,
+                avro_compression="null",
+            ) as writer:
+                writer.add_manifests([manifest])
+
+            assert manifest.sequence_number == UNASSIGNED_SEQ
+            assert manifest.min_sequence_number == UNASSIGNED_SEQ
+            read_back = list(read_manifest_list(io.new_input(path)))
+            assert [(m.sequence_number, m.min_sequence_number) for m in read_back] == [(seq_num, seq_num)]
+
+
+def test_copy_data_file_preserves_spec_id_and_isolates_data() -> None:
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path="/data/f1.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=10,
+        file_size_in_bytes=128,
+        spec_id=3,
+    )
+    copied = copy(data_file)
+    assert copied is not data_file
+    assert copied._data is not data_file._data
+    assert copied.spec_id == 3
+    copied[4] = 99
+    assert data_file.record_count == 10
+    assert copied.record_count == 99
 
 
 def test_write_manifest_list_v3_requires_first_row_id() -> None:
