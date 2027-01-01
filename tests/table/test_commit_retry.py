@@ -1582,6 +1582,30 @@ def test_commit_retry_after_commit_to_another_branch(catalog: Catalog) -> None:
             assert sequence_numbers == list(range(1, len(sequence_numbers) + 1))
 
 
+def test_commit_retry_on_new_branch_keeps_table_readable(catalog: Catalog) -> None:
+    """A stale write to a new branch must not move last-sequence-number back, which makes the table unreadable."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.stale_new_branch",
+        _test_schema(),
+        properties={"format-version": "2", TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1"},
+    )
+    tbl.append(pa.table({"x": [1]}))
+
+    stale = catalog.load_table("default.stale_new_branch")
+    # An overwrite adds two snapshots, so last-sequence-number moves past the number that the stale writer planned to use
+    tbl.overwrite(pa.table({"x": [2]}))
+    stale.append(pa.table({"x": [3]}), branch="audit")
+
+    refreshed = catalog.load_table("default.stale_new_branch")
+    assert [snapshot.sequence_number for snapshot in refreshed.metadata.snapshots] == [1, 2, 3, 4]
+    assert refreshed.metadata.last_sequence_number == 4
+    assert refreshed.scan().to_arrow()["x"].to_pylist() == [2]
+    assert 3 in refreshed.scan().use_ref("audit").to_arrow()["x"].to_pylist()
+
+
 def test_commit_to_another_branch_without_retries_cleans_up(catalog: Catalog) -> None:
     """Without retries left, a stale sequence number fails the commit and its files are deleted."""
     import pyarrow as pa

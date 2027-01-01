@@ -511,10 +511,17 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         base_metadata.format_version >= 2
         and isinstance(base_metadata, (TableMetadataV2, TableMetadataV3))
         and update.snapshot.sequence_number is not None
-        and update.snapshot.sequence_number <= base_metadata.last_sequence_number
-        and update.snapshot.parent_snapshot_id is not None
+        and (
+            update.snapshot.sequence_number < base_metadata.last_sequence_number
+            # Like Java, a snapshot without a parent can reuse the last sequence number, as it starts a new history
+            or (
+                update.snapshot.sequence_number == base_metadata.last_sequence_number
+                and update.snapshot.parent_snapshot_id is not None
+            )
+        )
     ):
-        # Like Java's RetryableValidationException: a commit to another branch can take the sequence number
+        # Like Java's RetryableValidationException: a commit to another branch can take the sequence number.
+        # Adding the snapshot would move last-sequence-number back, and the table could not be loaded anymore.
         raise CommitFailedException(
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
