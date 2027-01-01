@@ -100,6 +100,18 @@ def _values_differ(
     source_values: pa.Array | pa.ChunkedArray, target_values: pa.Array | pa.ChunkedArray
 ) -> pa.Array | pa.ChunkedArray:
     """Return a mask of the positions where the values are not equal, treating two nulls and two NaNs as equal."""
+    if source_values.type == target_values.type and pa.types.is_struct(source_values.type):
+        struct_type = cast(pa.StructType, source_values.type)
+        if all(pa.types.is_integer(field.type) and struct_type.get_field_index(field.name) >= 0 for field in struct_type):
+            # A null struct differs from a valid struct whose fields are all null.
+            changed = cast(pa.Array | pa.ChunkedArray, pc.xor(pc.is_null(source_values), pc.is_null(target_values)))
+            for index in range(struct_type.num_fields):
+                # struct_field propagates parent nulls into the selected field.
+                source_field = cast(pa.Array | pa.ChunkedArray, pc.struct_field(source_values, index))
+                target_field = cast(pa.Array | pa.ChunkedArray, pc.struct_field(target_values, index))
+                changed = cast(pa.Array | pa.ChunkedArray, pc.or_(changed, _values_differ(source_field, target_field)))
+            return changed
+
     try:
         equal = pc.fill_null(pc.equal(source_values, target_values), cast(Any, False))
     except (pa.ArrowNotImplementedError, pa.ArrowInvalid, pa.ArrowTypeError):

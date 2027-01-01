@@ -33,7 +33,7 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, UpsertResult
 from pyiceberg.table.snapshots import Operation
-from pyiceberg.table.upsert_util import create_match_filter, get_rows_to_update
+from pyiceberg.table.upsert_util import _values_differ, create_match_filter, get_rows_to_update
 from pyiceberg.transforms import DayTransform
 from pyiceberg.types import IntegerType, NestedField, StringType, StructType, TimestampType
 from tests.catalog.test_base import InMemoryCatalog
@@ -1127,6 +1127,23 @@ def test_get_rows_to_update_compares_nested_values() -> None:
     target = pa.table({"pk": [1, 2], "value": pa.array([{"a": 1}, {"a": 3}])})
 
     assert get_rows_to_update(source, target, ["pk"]).to_pydict() == {"pk": [2], "value": [{"a": 2}]}
+
+
+def test_values_differ_for_integer_structs_with_parent_nulls() -> None:
+    source = pa.StructArray.from_arrays(
+        [pa.array([0, 1, None, None, 3, 4]), pa.array([0, 7, None, None, 8, 9])],
+        names=["a", "b"],
+        mask=pa.array([False, True, True, False, False, False]),
+    ).slice(1)
+    target = pa.StructArray.from_arrays(
+        [pa.array([90, None, None, 3, 4]), pa.array([91, None, None, 8, 10])],
+        names=["a", "b"],
+        mask=pa.array([True, False, True, False, False]),
+    )
+    source_chunks = pa.chunked_array([source.slice(0, 2), source.slice(2)])
+    target_chunks = pa.chunked_array([target.slice(0, 1), target.slice(1)])
+
+    assert _values_differ(source_chunks, target_chunks).to_pylist() == [False, True, True, False, True]
 
 
 def test_get_rows_to_update_treats_nans_as_equal() -> None:
