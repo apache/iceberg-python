@@ -101,7 +101,7 @@ def test_commit_metrics_result_from_snapshot_summary() -> None:
         "manifests-created": "2",
         "manifests-replaced": "1",
         "manifests-kept": "4",
-        "manifest-entries-processed": "25",
+        "entries-processed": "25",
     }
 
     result = CommitMetricsResult.from_snapshot_summary(summary, total_duration_ns=500_000_000, attempts=2)
