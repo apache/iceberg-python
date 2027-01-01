@@ -153,17 +153,17 @@ with table.update_schema() as update_schema:
     update_schema.union_by_name(df.schema)
 ```
 
-And now we can write the new dataframe to the Iceberg table:
+Write the new Arrow table and print the updated Iceberg schema:
 
 ```python
 table.overwrite(df)
-print(table.scan().to_arrow())
+print(table.schema())
 ```
 
-And the new column is there:
+The schema now includes `tip_per_mile`:
 
-```python
-taxi_dataset(
+```text
+table {
   1: VendorID: optional long,
   2: tpep_pickup_datetime: optional timestamp,
   3: tpep_dropoff_datetime: optional timestamp,
@@ -184,7 +184,7 @@ taxi_dataset(
   18: congestion_surcharge: optional double,
   19: airport_fee: optional double,
   20: tip_per_mile: optional double
-),
+}
 ```
 
 And we can see that 2371784 rows have a tip-per-mile:
