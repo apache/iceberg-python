@@ -445,6 +445,20 @@ Alternatively, you can also directly set the catalog implementation:
 | type            | rest                         | Type of catalog, one of `rest`, `sql`, `hive`, `glue`, `dymamodb`. Default to `rest`             |
 | py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `Catalog` |
 
+### Metrics reporting
+
+PyIceberg logs table commit reports by default. To use a custom reporter, set `py-metrics-reporter-impl` to the fully qualified Python class name in the catalog configuration.
+
+```yaml
+catalog:
+  default:
+    type: rest
+    uri: http://rest-catalog/ws/
+    py-metrics-reporter-impl: my_package.metrics.MyMetricsReporter
+```
+
+The class must subclass `pyiceberg.metrics.MetricsReporter`, provide a no-argument constructor, and implement `report(report)`. It can implement `initialize(properties)` to receive the catalog properties and `close()` to release resources when the catalog is closed.
+
 ### REST Catalog
 
 ```yaml
