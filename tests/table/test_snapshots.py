@@ -14,11 +14,12 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name,eval-used
 import gc
 import re
 import uuid
 import weakref
+from collections import Counter
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -30,6 +31,7 @@ from pyiceberg import __version__
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import ValidationException
 from pyiceberg.expressions import AlwaysFalse
+from pyiceberg.io import FileIO
 from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestFile
 from pyiceberg.partitioning import PartitionField, PartitionSpec
@@ -152,6 +154,20 @@ def test_summary_as_mapping() -> None:
     assert "deleted-records" not in summary
 
 
+def test_summary_get() -> None:
+    summary = Summary(Operation.APPEND, **{"added-records": "3"})
+    assert summary.get("added-records", "0") == "3"
+    assert summary.get("operation", "unknown") == Operation.APPEND
+    assert summary.get("OPERATION", "unknown") == Operation.APPEND
+    assert summary.get("deleted-records", "0") == "0"
+    assert summary.get("deleted-records", default="0") == "0"
+    assert summary.get("deleted-records") is None
+
+    # A key that is present with a None value does not fall back to the default
+    summary["added-records"] = None
+    assert summary.get("added-records", "0") is None
+
+
 def test_deserialize_snapshot(snapshot: Snapshot) -> None:
     payload = (
         '{"snapshot-id": 25, "parent-snapshot-id": 19, "sequence-number": 200, "timestamp-ms": 1602638573590, '
@@ -178,6 +194,11 @@ def test_deserialize_snapshot_with_properties(snapshot_with_properties: Snapshot
     )
     snapshot = Snapshot.model_validate_json(payload)
     assert snapshot == snapshot_with_properties
+
+
+def test_snapshot_repr_escapes() -> None:
+    snapshot = Snapshot(snapshot_id=1, manifest_list="s3://bucket/team's/list.avro", key_id=r"team\new")
+    assert eval(repr(snapshot)) == snapshot
 
 
 def test_snapshot_repr(snapshot: Snapshot) -> None:
@@ -556,6 +577,13 @@ def test_invalid_operation() -> None:
     assert "Operation not implemented: Operation.REPLACE" in str(e.value)
 
 
+def test_invalid_summary_count() -> None:
+    for name in ("added-records", "deleted-records"):
+        summary = Summary(Operation.OVERWRITE, **{name: "oops"})
+        with pytest.raises(ValueError, match=f"Could not parse summary property {name} to an int: oops"):
+            update_snapshot_summaries(summary, {"total-records": "10"})
+
+
 def test_invalid_type() -> None:
     with pytest.raises(ValueError) as e:
         update_snapshot_summaries(
@@ -612,6 +640,45 @@ def test_ancestors_of_recursive_error(table_v2_with_extensive_snapshots: Table) 
         )
         == 2000
     )
+
+
+def test_ancestors_of_scans_snapshots_once(table_v2_with_extensive_snapshots: Table) -> None:
+    class CountingList(list[Snapshot]):
+        scans = 0
+
+        def __iter__(self) -> Iterator[Snapshot]:
+            self.scans += 1
+            return super().__iter__()
+
+    snapshots = CountingList(table_v2_with_extensive_snapshots.snapshots())
+    metadata = table_v2_with_extensive_snapshots.metadata.model_copy(update={"snapshots": snapshots})
+
+    ancestors = iter(ancestors_of(snapshots[-1], metadata))
+    # The snapshots are not read before the first parent is needed.
+    assert next(ancestors) == snapshots[-1]
+    assert snapshots.scans == 0
+
+    assert list(ancestors) == table_v2_with_extensive_snapshots.snapshots()[-2::-1]
+    assert snapshots.scans == 1
+
+
+def test_ancestors_of_follows_parent_ids(table_v2: Table) -> None:
+    # 0 <- 1 <- 2, with 3 branching off 0
+    root, child, grandchild, sibling = [
+        Snapshot(snapshot_id=snapshot_id, parent_snapshot_id=parent_snapshot_id, manifest_list="s3://a/b/1.avro")
+        for snapshot_id, parent_snapshot_id in [(0, None), (1, 0), (2, 1), (3, 0)]
+    ]
+    # Parents do not have to be listed before their children.
+    metadata = table_v2.metadata.model_copy(update={"snapshots": [grandchild, sibling, child, root]})
+
+    assert list(ancestors_of(grandchild, metadata)) == [grandchild, child, root]
+    assert list(ancestors_of(sibling, metadata)) == [sibling, root]
+    assert list(ancestors_of(None, metadata)) == []
+
+    # The walk stops at an expired parent.
+    metadata = metadata.model_copy(update={"snapshots": [grandchild, sibling, child]})
+    assert list(ancestors_of(grandchild, metadata)) == [grandchild, child]
+    assert list(ancestors_of(sibling, metadata)) == [sibling]
 
 
 def test_ancestors_between(table_v2_with_extensive_snapshots: Table) -> None:
@@ -682,6 +749,18 @@ def test_ancestors_between_ids_missing_from_snapshot(table_v2: Table) -> None:
             from_snapshot_id_exclusive=None, to_snapshot_id_inclusive=snapshot_id, table_metadata=table_v2.metadata
         )
     ] == [snapshot_id, ancestor_snapshot_id]
+
+
+def test_latest_ancestor_at_epoch() -> None:
+    from pyiceberg.table.metadata import TableMetadataV2
+
+    before = Snapshot(snapshot_id=1, timestamp_ms=-1, manifest_list="before.avro")
+    epoch = Snapshot(snapshot_id=2, parent_snapshot_id=1, timestamp_ms=0, manifest_list="epoch.avro")
+    metadata = TableMetadataV2.model_construct(current_snapshot_id=2, snapshots=[before, epoch])
+
+    assert latest_ancestor_before_timestamp(metadata, 1) == epoch
+    assert latest_ancestor_before_timestamp(metadata, 0) == before
+    assert latest_ancestor_before_timestamp(metadata, -1) is None
 
 
 def test_latest_ancestor_before_timestamp() -> None:
@@ -925,6 +1004,44 @@ def test_overwrite_replaces_existing_file(overwrite_table: Table, arrow_table_si
     assert _total_data_file_count(overwrite_table) == 1
 
 
+def test_overwrite_reads_each_parent_manifest_once(
+    catalog: Catalog, arrow_table_simple: pa.Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.overwrite_reads_each_parent_manifest_once", arrow_table_simple.schema)
+    for _ in range(3):
+        table.append(arrow_table_simple)
+
+    table = catalog.load_table(table.name())
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    data_manifests = {
+        manifest.manifest_path for manifest in snapshot.manifests(table.io) if manifest.content == ManifestContent.DATA
+    }
+    assert len(data_manifests) == 3
+
+    file_to_delete = next(iter(table.scan().plan_files())).file
+    reads: Counter[str] = Counter()
+    original_fetch = ManifestFile.fetch_manifest_entry
+
+    def counting_fetch(
+        self: ManifestFile,
+        io: FileIO,
+        discard_deleted: bool = True,
+        entry_filter: Callable[[ManifestEntry], bool] | None = None,
+    ) -> list[ManifestEntry]:
+        reads[self.manifest_path] += 1
+        return original_fetch(self, io, discard_deleted=discard_deleted, entry_filter=entry_filter)
+
+    monkeypatch.setattr(ManifestFile, "fetch_manifest_entry", counting_fetch)
+
+    with table.transaction() as tx, tx.update_snapshot().overwrite() as overwrite:
+        overwrite.delete_data_file(file_to_delete)
+
+    assert set(reads) == data_manifests
+    assert set(reads.values()) == {1}
+
+
 def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: Catalog, overwrite_table: Table) -> None:
     stale_file = next(iter(overwrite_table.scan().plan_files())).file
     stale_rows = overwrite_table.scan().to_arrow()
@@ -951,6 +1068,34 @@ def test_overwrite_rejects_explicit_delete_missing_from_base_snapshot(catalog: C
     committed = catalog.load_table(overwrite_table.name())
     assert committed.scan().to_arrow()["foo"].to_pylist() == []
     assert _total_data_file_count(committed) == 0
+
+
+def test_overwrite_missing_required_delete_does_not_leave_rewritten_manifest(
+    catalog: Catalog, arrow_table_simple: pa.Table
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.overwrite_missing_required_delete_does_not_leave_rewritten_manifest", arrow_table_simple.schema
+    )
+    kept_file = _write_data_file(table, arrow_table_simple)
+    deleted_file = _write_data_file(table, arrow_table_simple)
+    with table.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        append.append_data_file(kept_file)
+        append.append_data_file(deleted_file)
+
+    table = catalog.load_table(table.name())
+    missing_file = _write_data_file(table, arrow_table_simple)
+
+    with (
+        pytest.raises(ValidationException, match="Missing required files to delete"),
+        table.transaction() as tx,
+        tx.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.delete_data_file(deleted_file)
+        overwrite.delete_data_file(missing_file)
+
+    metadata_path = Path(urlparse(table.location()).path) / "metadata"
+    assert not any(metadata_path.glob(f"{overwrite.commit_uuid}-m*.avro"))
 
 
 def test_overwrite_rejects_explicit_delete_without_parent_snapshot(

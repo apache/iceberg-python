@@ -79,21 +79,22 @@ Iceberg tables support table properties to configure table behavior.
 
 | Key                                      | Options                            | Default                    | Description                                                                                                                                          |
 |------------------------------------------|------------------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy}`  | zstd                       | Sets the Parquet compression codec.                                                                                                                  |
-| `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg                                                                           |
+| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy,lz4,brotli}` | zstd                       | Sets the Parquet compression codec. PyArrow writes `LZ4_RAW` when `lz4` is selected.                                                                 |
+| `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg. Only used for `gzip`, `brotli` and `zstd`                                |
 | `write.parquet.row-group-limit`          | Number of rows                     | 1048576                    | The upper bound of the number of entries within a single row group                                                                                   |
 | `write.parquet.page-size-bytes`          | Size in bytes                      | 1MB                        | Set a target threshold for the approximate encoded size of data pages within a column chunk                                                          |
-| `write.parquet.page-row-limit`           | Number of rows                     | 20000                      | Set a target threshold for the maximum number of rows within a column chunk                                                                          |
+| `write.parquet.page-row-limit`           | Number of rows                     | 20000                      | Maximum number of rows per Parquet data page. Requires PyArrow 23.0 or later.                                                                          |
 | `write.parquet.page-index-enabled`       | Boolean                            | True                       | Write Parquet column and offset indexes so readers can skip non-matching pages during predicate evaluation. Set to false to disable                     |
 | `write.parquet.dict-size-bytes`          | Size in bytes                      | 2MB                        | Set the dictionary page size limit per row group                                                                                                     |
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
+| `write.delete.mode`                      | `{copy-on-write,merge-on-read}`    | copy-on-write              | PyIceberg uses copy-on-write. Setting `merge-on-read` emits a warning when `delete()`, `overwrite()`, or `dynamic_partition_overwrite()` performs a delete. |
 | `write.manifest.compression-codec`       | `{uncompressed,gzip,zstd,snappy}`  | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
 | `write.avro.compression-codec`           | `{uncompressed,gzip,zstd,snappy}`  |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
 | `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
 | `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
 | `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
-| `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. The default of 0 disables them          |
+| `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. Above the limit, all per-partition summaries are omitted. Whenever partitions change, `changed-partition-count` is recorded regardless of this limit. The default of `0` disables per-partition summaries. |
 | `write.metadata.previous-versions-max`   | Integer                            | 100                        | The max number of previous version metadata files to keep before deleting after commit.                                                              |
 | `write.metadata.delete-after-commit.enabled` | Boolean                        | False                      | Whether to automatically delete old *tracked* metadata files after each table commit. It will retain a number of the most recent metadata files, which can be set using property `write.metadata.previous-versions-max`. |
 | `write.metadata.compression-codec`       | `{none,gzip}`                      | none                       | Compression for the table metadata files that PyIceberg writes. `gzip` names new metadata files `*.gz.metadata.json` and gzips them. |
@@ -155,7 +156,7 @@ You can also set the FileIO explicitly:
 
 | Key        | Example                          | Description                                                                                     |
 | ---------- | -------------------------------- | ----------------------------------------------------------------------------------------------- |
-| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `FileIO` |
 
 For the FileIO there are several configuration options available:
 
@@ -224,7 +225,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 
 | Key                  | Example             | Description                                      |
 | -------------------- | ------------------- | ------------------------------------------------ |
-| hdfs.host            | <https://10.0.19.25/> | Configure the HDFS host to connect to            |
+| hdfs.host            | namenode.example.com | HDFS hostname. Set the port with `hdfs.port`.     |
 | hdfs.port            | 9000                | Configure the HDFS port to connect to.           |
 | hdfs.user            | user                | Configure the HDFS username used for connection. |
 | hdfs.kerberos_ticket | kerberos_ticket     | Configure the path to the Kerberos ticket cache. |
@@ -269,6 +270,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 | gcs.consistency             | md5                 | Configure the check method when writing files. Must be one of 'none', 'size', or 'md5'                                                                                                                                                              |
 | gcs.cache-timeout           | 60                  | Configure the cache expiration time in seconds for object metadata cache                                                                                                                                                                            |
 | gcs.requester-pays          | False               | Configure whether to use requester-pays requests                                                                                                                                                                                                    |
+| gcs.user-project            | my-billing-project  | Configure the user project billed for requester-pays requests, used when `gcs.requester-pays` is not set explicitly.                                                                                                                                |
 | gcs.session-kwargs          | {}                  | Configure a dict of parameters to pass on to aiohttp.ClientSession; can contain, for example, proxy settings.                                                                                                                                       |
 | gcs.service.host            | <http://0.0.0.0:4443> | Configure an alternative endpoint for the GCS FileIO to access (format protocol://host:port) If not given, defaults to the value of environment variable "STORAGE_EMULATOR_HOST"; if that is not set either, will use the standard Google endpoint. |
 | gcs.default-bucket-location | US                  | Configure the default location where buckets are created, like 'US' or 'EUROPE-WEST3'.                                                                                                                                                              |
@@ -441,7 +443,7 @@ Alternatively, you can also directly set the catalog implementation:
 | Key             | Example                      | Description                                                                                      |
 | --------------- | ---------------------------- | ------------------------------------------------------------------------------------------------ |
 | type            | rest                         | Type of catalog, one of `rest`, `sql`, `hive`, `glue`, `dymamodb`. Default to `rest`             |
-| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `Catalog` |
 
 ### REST Catalog
 
@@ -459,6 +461,8 @@ catalog:
         key: /absolute/path/to/client.key
       cabundle: /absolute/path/to/cabundle.pem
 ```
+
+`ssl.cabundle` takes precedence over the `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` environment variables, which apply when it is not set.
 
 <!-- markdown-link-check-disable -->
 
@@ -505,9 +509,10 @@ only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP statu
 `502`, `503`, `504`. Other failures are not retried.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
-`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry. Retries of a
-keyed request stop once the next attempt would land after the advertised lifetime, since the server may no
-longer recognize the key.
+`Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for
+each retry. A `POST` without the key is not retried, except on `429`, or on `503` with a `Retry-After` header.
+Retries of a keyed request stop once the next attempt would land after the advertised lifetime, since the
+server may no longer recognize the key.
 
 #### Headers in REST Catalog
 
@@ -777,7 +782,7 @@ catalog:
 
 ### SQL Catalog
 
-The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. The `strict_mode` (or `jdbc.strict-mode`) property is optional and defaults to False, matching Java's `JdbcCatalog`. If it is set to True, creating or registering a table or view fails when its namespace does not exist. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
+The SQL catalog requires a database for its backend. Install `pyiceberg[sql-postgres]` to use PostgreSQL with psycopg2, or `pyiceberg[sql-sqlite]` to use SQLite with Python's built-in `sqlite3` driver. Set the database connection using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. The `strict_mode` (or `jdbc.strict-mode`) property is optional and defaults to False, matching Java's `JdbcCatalog`. If it is set to True, creating or registering a table or view fails when its namespace does not exist. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
 
 For PostgreSQL:
 

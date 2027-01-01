@@ -35,6 +35,7 @@ from cachetools import LRUCache
 from pydantic import Field
 
 from pyiceberg.encryption.kms import KeyManagementClient
+from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.visitors import (
@@ -55,6 +56,12 @@ from pyiceberg.manifest import (
     ManifestEntry,
     ManifestEntryStatus,
     ManifestFile,
+)
+from pyiceberg.metrics import (
+    CommitMetricsResult,
+    CommitReport,
+    LoggingMetricsReporter,
+    MetricsReporter,
 )
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
@@ -109,7 +116,7 @@ from pyiceberg.table.update.snapshot import ManageSnapshots, UpdateSnapshot, _Fa
 from pyiceberg.table.update.sorting import UpdateSortOrder
 from pyiceberg.table.update.spec import UpdateSpec
 from pyiceberg.table.update.statistics import UpdateStatistics
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import IdentityTransform, VoidTransform
 from pyiceberg.typedef import (
     EMPTY_DICT,
     ArrowStreamExportable,
@@ -710,10 +717,15 @@ class Transaction:
         if not isinstance(df, pa.Table):
             raise ValueError(f"Expected PyArrow table, got: {df}")
 
-        if self.table_metadata.spec().is_unpartitioned():
+        non_void_fields = [
+            (pos, field)
+            for pos, field in enumerate(self.table_metadata.spec().fields)
+            if not isinstance(field.transform, VoidTransform)
+        ]
+        if not non_void_fields:
             raise ValueError("Cannot apply dynamic overwrite on an unpartitioned table.")
 
-        for field in self.table_metadata.spec().fields:
+        for _, field in non_void_fields:
             if not isinstance(field.transform, IdentityTransform):
                 raise ValueError(
                     f"For now dynamic overwrite does not support a table with non-identity-transform field "
@@ -739,10 +751,9 @@ class Transaction:
             )
         )
 
-        partitions_to_overwrite = {data_file.partition for data_file in data_files}
-        partitions_fields = [
-            self.table_metadata.schema().find_field(field.source_id).name for field in self.table_metadata.spec().fields
-        ]
+        # data_file.partition is positional over spec.fields, including void fields, so project to the active ones
+        partitions_to_overwrite = {Record(*(data_file.partition[pos] for pos, _ in non_void_fields)) for data_file in data_files}
+        partitions_fields = [self.table_metadata.schema().find_field(field.source_id).name for _, field in non_void_fields]
         delete_filter = self._build_partition_predicate(
             partition_records=partitions_to_overwrite, partition_fields=partitions_fields
         )
@@ -865,7 +876,7 @@ class Transaction:
 
         A delete may produce zero or more snapshots based on the operation:
 
-            - DELETE: In case existing Parquet files can be dropped completely.
+            - DELETE: In case existing Parquet files can be dropped completely, also when a rewrite leaves no rows.
             - OVERWRITE: In case existing Parquet files need to be rewritten to drop rows that match the delete filter.
 
         Args:
@@ -1299,7 +1310,7 @@ class Transaction:
                 try:
                     for attempt in range(num_retries + 1):
                         try:
-                            self._table._do_commit(  # pylint: disable=W0212
+                            self._table._do_commit(
                                 updates=self._updates,
                                 requirements=self._requirements,
                             )
@@ -1473,7 +1484,7 @@ class CreateTableTransaction(Transaction):
             The table with the updates applied.
         """
         if len(self._updates) > 0:
-            self._table._do_commit(  # pylint: disable=W0212
+            self._table._do_commit(
                 updates=self._updates,
                 requirements=(AssertCreate(),),
             )
@@ -1534,6 +1545,7 @@ class Table:
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
     _referenced_by: tuple[Identifier, ...] | None
+    _metrics_reporter: MetricsReporter
 
     def __init__(
         self,
@@ -1546,6 +1558,7 @@ class Table:
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
         referenced_by: Sequence[Identifier] | None = None,
+        metrics_reporter: MetricsReporter | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1557,6 +1570,12 @@ class Table:
         self.labels = labels if labels is not None else Labels()
         self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
+        if metrics_reporter is not None:
+            self._metrics_reporter = metrics_reporter
+        else:
+            from pyiceberg.catalog import Catalog as BaseCatalog
+
+            self._metrics_reporter = catalog.metrics_reporter() if isinstance(catalog, BaseCatalog) else LoggingMetricsReporter()
 
     @property
     def encryption_manager(self) -> EncryptionManager | None:
@@ -1575,6 +1594,11 @@ class Table:
                 self.metadata, EncryptionManager.from_table_metadata(self._kms_client, self.metadata)
             )
         return cached.manager
+
+    @property
+    def metrics_reporter(self) -> MetricsReporter:
+        """Return the MetricsReporter associated with this table."""
+        return self._metrics_reporter
 
     def transaction(self) -> Transaction:
         """Create a new transaction object to first stage the changes, and then commit them to the catalog.
@@ -1697,6 +1721,7 @@ class Table:
 
         The incremental append scan returns the rows added by append snapshots in a snapshot
         range that match the provided row_filter, projected onto the table's current schema.
+        Non-append snapshots in the range are skipped, so this is not a changelog scan.
 
         Args:
             from_snapshot_id_exclusive:
@@ -2125,8 +2150,42 @@ class Table:
         if current != refreshed:
             raise ValueError(f"Table UUID does not match: current={current} != refreshed={refreshed}")
 
+    def _full_table_name(self) -> str:
+        # Mirrors CatalogUtil.fullTableName in Java, URI-like catalog names use / as separator
+        ident_str = ".".join(self._identifier)
+        catalog_name = self.catalog.name
+        if "/" in catalog_name or ":" in catalog_name:
+            separator = "" if catalog_name.endswith("/") else "/"
+            return f"{catalog_name}{separator}{ident_str}"
+        return f"{catalog_name}.{ident_str}"
+
+    def _report_commit_metrics(self, updates: tuple[TableUpdate, ...], total_duration_ns: int, attempts: int) -> None:
+        for update in updates:
+            if isinstance(update, AddSnapshotUpdate):
+                committed_snapshot = self.metadata.snapshot_by_id(update.snapshot.snapshot_id) or update.snapshot
+                if committed_snapshot.summary is None:
+                    continue
+                try:
+                    report = CommitReport(
+                        table_name=self._full_table_name(),
+                        snapshot_id=committed_snapshot.snapshot_id,
+                        sequence_number=committed_snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER,
+                        operation=committed_snapshot.summary.operation.value,
+                        commit_metrics=CommitMetricsResult.from_snapshot_summary(
+                            committed_snapshot.summary.additional_properties,
+                            total_duration_ns=total_duration_ns,
+                            attempts=attempts,
+                        ),
+                        metadata=EnvironmentContext.get(),
+                    )
+                    self._metrics_reporter.report(report)
+                except Exception:
+                    logger.warning("Failed to report commit metrics for table %s", self._full_table_name(), exc_info=True)
+
     def _do_commit(self, updates: tuple[TableUpdate, ...], requirements: tuple[TableRequirement, ...]) -> None:
+        start_ns = time.perf_counter_ns()
         response = self.catalog.commit_table(self, requirements, updates)
+        total_duration_ns = time.perf_counter_ns() - start_ns
 
         # Ensure table uuid has not changed
         self._check_uuid(self.metadata, response.metadata)
@@ -2142,6 +2201,7 @@ class Table:
 
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
+        self._report_commit_metrics(updates, total_duration_ns=total_duration_ns, attempts=1)
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Table class."""
@@ -2418,7 +2478,6 @@ class TableScan(BaseScan):
     """A base class for table scans targeting a single snapshot."""
 
     snapshot_id: int | None
-    _branch_name: str | None
     catalog: Catalog | None
     table_identifier: Identifier | None
     table_config: Properties
@@ -2437,8 +2496,7 @@ class TableScan(BaseScan):
         table_identifier: Identifier | None = None,
         table_config: Properties = EMPTY_DICT,
         encryption_manager: EncryptionManager | None = None,
-        *,
-        _branch_name: str | None = None,
+        ref: str | None = None,
     ):
         super().__init__(
             table_metadata=table_metadata,
@@ -2451,10 +2509,10 @@ class TableScan(BaseScan):
             encryption_manager=encryption_manager,
         )
         self.snapshot_id = snapshot_id
-        self._branch_name = _branch_name
         self.catalog = catalog
         self.table_identifier = table_identifier
         self.table_config = table_config
+        self.ref = ref
 
     def snapshot(self) -> Snapshot | None:
         if self.snapshot_id is not None:
@@ -2463,7 +2521,7 @@ class TableScan(BaseScan):
 
     def _scan_schema(self) -> Schema:
         current_schema = self.table_metadata.schema()
-        if self.snapshot_id is not None and self._branch_name is None:
+        if self.snapshot_id is not None and not self._reads_branch():
             snapshot = self.table_metadata.snapshot_by_id(self.snapshot_id)
             if snapshot is not None:
                 if snapshot.schema_id is not None:
@@ -2483,17 +2541,17 @@ class TableScan(BaseScan):
         return project_schema(current_schema, self.selected_fields, self.case_sensitive, self.table_metadata.format_version)
 
     def use_ref(self, name: str) -> Self:
-        """Select a branch using the table schema or a tag using its snapshot schema."""
         if self.snapshot_id is not None:
             raise ValueError(f"Cannot override ref, already set snapshot id={self.snapshot_id}")
         if snapshot := self.table_metadata.snapshot_by_name(name):
-            ref = self.table_metadata.refs[name]
-            return self.update(
-                snapshot_id=snapshot.snapshot_id,
-                _branch_name=name if ref.snapshot_ref_type == SnapshotRefType.BRANCH else None,
-            )
+            return self.update(snapshot_id=snapshot.snapshot_id, ref=name)
 
         raise ValueError(f"Cannot scan unknown ref={name}")
+
+    def _reads_branch(self) -> bool:
+        # Like Java's SnapshotUtil.schemaFor(table, ref): a branch reads with the table schema, a tag with its snapshot's
+        ref = self.table_metadata.refs.get(self.ref) if self.ref is not None else None
+        return ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH
 
     @abstractmethod
     def count(self) -> int: ...
@@ -2822,8 +2880,10 @@ class DataScan(TableScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's DataScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
@@ -2839,6 +2899,8 @@ class DataScan(TableScan):
     def count(self) -> int:
         # Usage: Calculates the total number of records in a Scan that haven't had positional deletes.
         res = 0
+        # Reject invalid selected fields, even though they are not read
+        self.projection()
         # every task is a FileScanTask
         tasks = self.plan_files()
 
@@ -2858,7 +2920,7 @@ class DataScan(TableScan):
                 arrow_scan = ArrowScan(
                     table_metadata=self.table_metadata,
                     io=self.io,
-                    projected_schema=self.projection(),
+                    projected_schema=Schema(),  # Only the row count is needed, ArrowScan adds the columns of the row filter
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
@@ -3031,8 +3093,10 @@ class IncrementalAppendScan(BaseScan):
             pa.RecordBatchReader: Arrow RecordBatchReader from the Iceberg table's IncrementalAppendScan
                 which can be used to read a stream of record batches one by one.
         """
+        # Field IDs are dropped, as in to_arrow() and __arrow_c_stream__. They only have
+        # meaning inside this table, and a write to another table would match columns by them.
         return _to_arrow_batch_reader_via_file_scan_tasks(
-            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns
+            self, self.projection(), self.plan_files(), dictionary_columns=dictionary_columns, include_field_ids=False
         )
 
     def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:

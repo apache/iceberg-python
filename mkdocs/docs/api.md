@@ -125,7 +125,7 @@ schema = Schema(
         name="details",
         field_type=StructType(
             NestedField(
-                field_id=4, name="created_by", field_type=StringType(), required=False
+                field_id=6, name="created_by", field_type=StringType(), required=False
             ),
         ),
         required=False,
@@ -1782,7 +1782,7 @@ PyIceberg provides table maintenance operations through the `table.maintenance` 
 
 ### Snapshot Expiration
 
-Expire old snapshots to clean up table metadata and reduce storage costs. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
+Expiration removes old snapshots from table metadata and leaves the underlying data files in storage. Expiration is rejected with `ValidationException` when the table property `gc.enabled` is `false`:
 
 ```python
 # Expire snapshots older than three days
@@ -2094,6 +2094,13 @@ table.scan(
 ).to_arrow_batch_reader()
 ```
 
+For Parquet tables, pass `dictionary_columns` to `to_arrow()` or `to_arrow_batch_reader()` to read selected columns as Arrow dictionary arrays.
+This can reduce memory usage for columns with many repeated values. For example, using the cities table from above:
+
+```python
+cities = tbl.scan(selected_fields=("city",)).to_arrow(dictionary_columns=("city",))
+```
+
 ### Pandas
 
 <!-- prettier-ignore-start -->
@@ -2231,8 +2238,8 @@ Bodo accelerates and scales Python code from single laptops to large clusters wi
 !!! note "Requirements"
     This requires [`bodo` to be installed](index.md).
 
-```python
-pip install pyiceberg['bodo']
+```sh
+pip install "pyiceberg[bodo]"
 ```
 <!-- prettier-ignore-end -->
 
@@ -2455,6 +2462,40 @@ shape: (11, 4)
 │ 21        ┆ 566         ┆ Incorrect billing amount   ┆ 2022-04-17 10:53:20 │
 └───────────┴─────────────┴────────────────────────────┴─────────────────────┘
 ```
+
+## Incremental append scan
+
+`incremental_append_scan()` reads only the rows appended to a table between two snapshots:
+
+```python
+tbl.incremental_append_scan(
+    from_snapshot_id_exclusive=from_snapshot_id,
+    to_snapshot_id_inclusive=to_snapshot_id,
+).to_arrow()
+```
+
+Both bounds are optional. Without an end, the scan reads up to the current snapshot, and without a start, from the end snapshot's oldest ancestor. The start must be an earlier snapshot in the end snapshot's history, or a `ValueError` is raised. When polling for new rows, skip the scan if the current snapshot is still the last one read, because a start equal to the end raises.
+
+It takes the same `row_filter`, `selected_fields`, `case_sensitive` and `limit` arguments as [`scan()`](#query-the-data), and can be read with `to_arrow()`, `to_arrow_batch_reader()`, `to_pandas()`, `to_duckdb()`, `to_ray()` or `to_polars()`. It's always planned on the client, even when a REST catalog uses server-side planning for `scan()`.
+
+The scan can also be built by chaining methods, each of which returns a new scan. Besides `filter()` and `select()`, there are methods for the bounds, and `from_snapshot_id_inclusive()` includes the start snapshot:
+
+```python
+(
+    tbl.incremental_append_scan()
+    .from_snapshot_id_inclusive(snapshot_id)
+    .filter("lat > 40.0")
+    .select("city")
+    .to_arrow()
+)
+```
+
+<!-- prettier-ignore-start -->
+
+!!! warning "Only appends are read"
+    Only `append` snapshots, such as those committed by `append()` and `add_files()`, are read. Other snapshots are skipped, including any rows they add. Deletes aren't reported, so a row that was deleted after it was appended is still returned, and after an `upsert()` an updated row can be returned with both its old and its new values.
+
+<!-- prettier-ignore-end -->
 
 ## Type mapping
 

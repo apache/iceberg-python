@@ -143,6 +143,7 @@ GCS_ACCESS = "gcs.access"
 GCS_CONSISTENCY = "gcs.consistency"
 GCS_CACHE_TIMEOUT = "gcs.cache-timeout"
 GCS_REQUESTER_PAYS = "gcs.requester-pays"
+GCS_USER_PROJECT = "gcs.user-project"
 GCS_SESSION_KWARGS = "gcs.session-kwargs"
 GCS_SERVICE_HOST = "gcs.service.host"
 GCS_DEFAULT_LOCATION = "gcs.default-bucket-location"
@@ -472,6 +473,8 @@ def _import_file_io(io_impl: str, properties: Properties) -> FileIO | None:
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, FileIO)):
+            raise ValueError(f"py-io-impl should be a subclass of FileIO, got: {io_impl}")
         return class_(properties)
     except ModuleNotFoundError:
         logger.warning("Could not initialize FileIO: %s", io_impl, exc_info=logger.isEnabledFor(logging.DEBUG))

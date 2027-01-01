@@ -14,7 +14,7 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import boto3
@@ -31,11 +31,13 @@ from pyiceberg.catalog.dynamodb import (
     DYNAMODB_COL_CREATED_AT,
     DYNAMODB_COL_IDENTIFIER,
     DYNAMODB_COL_NAMESPACE,
+    DYNAMODB_COL_VERSION,
     DYNAMODB_TABLE_NAME_DEFAULT,
     DynamoDbCatalog,
     _add_property_prefix,
 )
 from pyiceberg.exceptions import (
+    CommitFailedException,
     GenericDynamoDbError,
     NamespaceAlreadyExistsError,
     NamespaceNotEmptyError,
@@ -214,9 +216,12 @@ def test_create_duplicated_table(
         "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
     )
     test_catalog.create_namespace(namespace=database_name)
-    test_catalog.create_table(identifier, table_schema_nested)
+    table = test_catalog.create_table(identifier, table_schema_nested)
     with pytest.raises(TableAlreadyExistsError):
         test_catalog.create_table(identifier, table_schema_nested)
+
+    metadata_files = boto3.client("s3").list_objects_v2(Bucket=BUCKET_NAME)["Contents"]
+    assert [f"s3://{BUCKET_NAME}/{file['Key']}" for file in metadata_files] == [table.metadata_location]
 
 
 @mock_aws
@@ -246,7 +251,6 @@ def test_create_v1_table(
     assert table.format_version == 1
     assert properties == {"format-version": "1", "owner": "etl", "enabled": True}
 
-    # pylint: disable=W0212
     item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
     assert item[_add_property_prefix("owner")] == {"S": "etl"}
     assert item[_add_property_prefix("enabled")] == {"S": "true"}
@@ -344,6 +348,73 @@ def test_drop_non_exist_table(_bucket_initialize: None, database_name: str, tabl
 
 
 @mock_aws
+def test_drop_non_iceberg_table(_dynamodb: boto3.client, _bucket_initialize: None, database_name: str, table_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    cases = [
+        ({TABLE_TYPE: "non-iceberg-table-type", METADATA_LOCATION: "test-metadata-location"}, NoSuchIcebergTableError),
+        ({METADATA_LOCATION: "test-metadata-location"}, NoSuchPropertyException),
+    ]
+    for index, (properties, expected_exception) in enumerate(cases):
+        identifier = (database_name, f"{table_name}_{index}")
+        item = {
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{identifier[1]}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            DYNAMODB_COL_VERSION: {"S": "test-version"},
+            DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+        }
+        item.update({_add_property_prefix(key): {"S": val} for key, val in properties.items()})
+        test_catalog._put_dynamo_item(
+            item=item,
+            condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+        )
+
+        with pytest.raises(expected_exception):
+            test_catalog.drop_table(identifier)
+
+        response = _dynamodb.get_item(
+            TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+            Key={
+                DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{identifier[1]}"},
+                DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            },
+        )
+        assert "Item" in response
+
+
+@mock_aws
+def test_drop_iceberg_table_without_metadata_location(
+    _dynamodb: boto3.client, _bucket_initialize: None, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog("test_ddb_catalog", warehouse=f"s3://{BUCKET_NAME}")
+    test_catalog.create_namespace(namespace=database_name)
+
+    test_catalog._put_dynamo_item(
+        item={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+            DYNAMODB_COL_VERSION: {"S": "test-version"},
+            DYNAMODB_COL_CREATED_AT: {"S": "test-1873287263487623"},
+            _add_property_prefix(TABLE_TYPE): {"S": "ICEBERG"},
+        },
+        condition_expression=f"attribute_not_exists({DYNAMODB_COL_IDENTIFIER})",
+    )
+
+    test_catalog.drop_table(identifier)
+
+    response = _dynamodb.get_item(
+        TableName=DYNAMODB_TABLE_NAME_DEFAULT,
+        Key={
+            DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
+            DYNAMODB_COL_NAMESPACE: {"S": database_name},
+        },
+    )
+    assert "Item" not in response
+
+
+@mock_aws
 def test_rename_table(
     _bucket_initialize: None, moto_endpoint_url: str, table_schema_nested: Schema, database_name: str, table_name: str
 ) -> None:
@@ -396,6 +467,133 @@ def test_rename_table_from_self_identifier(
 
 
 @mock_aws
+def test_rename_table_detects_concurrent_update(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    new_identifier = (database_name, f"{table_name}_new")
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+    ensure_namespace_exists = test_catalog._ensure_namespace_exists
+
+    def commit_from_another_writer(database_name: str) -> dict[str, Any]:
+        # Another writer commits after the rename has read the table item
+        test_catalog.dynamodb.update_item(
+            TableName=test_catalog.dynamodb_table_name,
+            Key={DYNAMODB_COL_IDENTIFIER: {"S": ".".join(identifier)}, DYNAMODB_COL_NAMESPACE: {"S": database_name}},
+            UpdateExpression="SET #location = :location, #version = :version",
+            ExpressionAttributeNames={
+                "#location": _add_property_prefix(METADATA_LOCATION),
+                "#version": DYNAMODB_COL_VERSION,
+            },
+            ExpressionAttributeValues={":location": {"S": "new-location"}, ":version": {"S": "new-version"}},
+        )
+        return ensure_namespace_exists(database_name)
+
+    with (
+        mock.patch.object(test_catalog, "_ensure_namespace_exists", side_effect=commit_from_another_writer),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        test_catalog.rename_table(identifier, new_identifier)
+
+    # The table keeps its name and the other writer's commit
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix(METADATA_LOCATION)] == {"S": "new-location"}
+    assert not test_catalog.table_exists(new_identifier)
+
+
+@mock_aws
+def test_drop_table_detects_concurrent_update(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+    delete_dynamo_item = test_catalog._delete_dynamo_item
+
+    def commit_from_another_writer(**kwargs: Any) -> None:
+        # Another writer commits after the drop has read the table item
+        test_catalog.dynamodb.update_item(
+            TableName=test_catalog.dynamodb_table_name,
+            Key={DYNAMODB_COL_IDENTIFIER: {"S": ".".join(identifier)}, DYNAMODB_COL_NAMESPACE: {"S": database_name}},
+            UpdateExpression="SET #location = :location, #version = :version",
+            ExpressionAttributeNames={
+                "#location": _add_property_prefix(METADATA_LOCATION),
+                "#version": DYNAMODB_COL_VERSION,
+            },
+            ExpressionAttributeValues={":location": {"S": "new-location"}, ":version": {"S": "new-version"}},
+        )
+        delete_dynamo_item(**kwargs)
+
+    with (
+        mock.patch.object(test_catalog, "_delete_dynamo_item", side_effect=commit_from_another_writer),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        test_catalog.drop_table(identifier)
+
+    item = test_catalog._get_iceberg_table_item(database_name=database_name, table_name=table_name)
+    assert item[_add_property_prefix(METADATA_LOCATION)] == {"S": "new-location"}
+    assert item[DYNAMODB_COL_VERSION] == {"S": "new-version"}
+
+
+@mock_aws
+def test_rename_table_to_existing_table(
+    _bucket_initialize: None, moto_endpoint_url: str, table_schema_simple: Schema, database_name: str, table_name: str
+) -> None:
+    identifier = (database_name, table_name)
+    new_identifier = (database_name, f"{table_name}_new")
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    table = test_catalog.create_table(identifier, table_schema_simple)
+    other_table = test_catalog.create_table(new_identifier, table_schema_simple)
+
+    for to_identifier in (new_identifier, identifier):
+        with pytest.raises(TableAlreadyExistsError):
+            test_catalog.rename_table(identifier, to_identifier)
+
+    assert test_catalog.load_table(identifier).metadata_location == table.metadata_location
+    assert test_catalog.load_table(new_identifier).metadata_location == other_table.metadata_location
+
+
+@mock_aws
+@pytest.mark.parametrize("error_code", ["TransactionCanceledException", "ThrottlingException"])
+def test_rename_table_wraps_dynamodb_errors(
+    _bucket_initialize: None,
+    moto_endpoint_url: str,
+    table_schema_simple: Schema,
+    database_name: str,
+    table_name: str,
+    error_code: str,
+) -> None:
+    identifier = (database_name, table_name)
+    new_identifier = (database_name, f"{table_name}_new")
+    test_catalog = DynamoDbCatalog(
+        "test_ddb_catalog", client=None, **{"warehouse": f"s3://{BUCKET_NAME}", "s3.endpoint": moto_endpoint_url}
+    )
+    test_catalog.create_namespace(namespace=database_name)
+    test_catalog.create_table(identifier, table_schema_simple)
+
+    # The cancellation has no CancellationReasons, which are optional
+    # from_code returns a plain ClientError for the codes that the botocore version does not know
+    error = test_catalog.dynamodb.exceptions.from_code(error_code)(
+        {"Error": {"Code": error_code, "Message": "try again"}}, "TransactWriteItems"
+    )
+    with (
+        mock.patch.object(test_catalog.dynamodb, "transact_write_items", side_effect=error),
+        pytest.raises(GenericDynamoDbError, match="try again"),
+    ):
+        test_catalog.rename_table(identifier, new_identifier)
+
+
+@mock_aws
 def test_fail_on_rename_table_with_missing_required_params(_bucket_initialize: None, database_name: str, table_name: str) -> None:
     new_database_name = f"{database_name}_new"
     new_table_name = f"{table_name}_new"
@@ -406,7 +604,6 @@ def test_fail_on_rename_table_with_missing_required_params(_bucket_initialize: N
     test_catalog.create_namespace(namespace=new_database_name)
 
     # Missing required params
-    # pylint: disable=W0212
     test_catalog._put_dynamo_item(
         item={
             DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},
@@ -432,7 +629,6 @@ def test_fail_on_rename_non_iceberg_table(
     test_catalog.create_namespace(namespace=new_database_name)
 
     # Wrong TABLE_TYPE param
-    # pylint: disable=W0212
     test_catalog._put_dynamo_item(
         item={
             DYNAMODB_COL_IDENTIFIER: {"S": f"{database_name}.{table_name}"},

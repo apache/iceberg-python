@@ -207,9 +207,9 @@ class SqlCatalog(MetastoreCatalog):
                 return
 
             # 2. Tables exist at this point, so detect the schema version with a probe.
+            probe_stmt = text("SELECT iceberg_type FROM iceberg_tables LIMIT 0")
             try:
-                stmt = text("SELECT iceberg_type FROM iceberg_tables LIMIT 0")
-                session.execute(stmt)
+                session.execute(probe_stmt)
                 self._schema_version = "v1"
                 return
             except (OperationalError, ProgrammingError):
@@ -221,8 +221,14 @@ class SqlCatalog(MetastoreCatalog):
                     stmt = text(f"ALTER TABLE {IcebergTables.__tablename__} ADD COLUMN iceberg_type VARCHAR(5)")
                     session.execute(stmt)
                     session.commit()
-                except (OperationalError, ProgrammingError):
+                except (OperationalError, ProgrammingError) as alter_error:
                     session.rollback()
+                    # Another process may have added the column between the probe and ALTER TABLE.
+                    try:
+                        session.execute(probe_stmt)
+                    except (OperationalError, ProgrammingError):
+                        session.rollback()
+                        raise alter_error from None
                 self._schema_version = "v1"
             else:
                 logger.warning(
@@ -318,6 +324,7 @@ class SqlCatalog(MetastoreCatalog):
         namespace_identifier = Catalog.namespace_from(identifier)
         table_name = Catalog.table_name_from(identifier)
         self._check_namespace_exists_in_strict_mode(namespace_identifier)
+        self._check_table_does_not_exist(identifier)
 
         namespace = Catalog.namespace_to_string(namespace_identifier)
         location = self._resolve_table_location(location, namespace, table_name)
@@ -528,7 +535,7 @@ class SqlCatalog(MetastoreCatalog):
                         stmt = stmt.where(type_filter)
                     result = cast(CursorResult[Any], session.execute(stmt))
                     if result.rowcount < 1:
-                        raise NoSuchTableError(f"Table does not exist: {from_table_name}")
+                        raise NoSuchTableError(f"Table does not exist: {from_namespace}.{from_table_name}")
                 else:
                     try:
                         query = (
@@ -546,7 +553,7 @@ class SqlCatalog(MetastoreCatalog):
                         tbl.table_namespace = to_namespace
                         tbl.table_name = to_table_name
                     except NoResultFound as e:
-                        raise NoSuchTableError(f"Table does not exist: {from_table_name}") from e
+                        raise NoSuchTableError(f"Table does not exist: {from_namespace}.{from_table_name}") from e
                 session.commit()
             except IntegrityError as e:
                 raise TableAlreadyExistsError(f"Table {to_namespace}.{to_table_name} already exists") from e
@@ -820,8 +827,11 @@ class SqlCatalog(MetastoreCatalog):
 
         table_stmt = select(IcebergTables.table_namespace).where(IcebergTables.catalog_name == self.name)
         namespace_stmt = select(IcebergNamespaceProperties.namespace).where(IcebergNamespaceProperties.catalog_name == self.name)
+        namespace_tuple = Catalog.identifier_to_tuple(namespace)
         if namespace:
-            namespace_like = Catalog.namespace_to_string(namespace, NoSuchNamespaceError) + "%"
+            namespace_name = Catalog.namespace_to_string(namespace, NoSuchNamespaceError)
+            namespace_tuple = Catalog.identifier_to_tuple(namespace_name)
+            namespace_like = namespace_name + "%"
             table_stmt = table_stmt.where(IcebergTables.table_namespace.like(namespace_like))
             namespace_stmt = namespace_stmt.where(IcebergNamespaceProperties.namespace.like(namespace_like))
         stmt = union(
@@ -829,7 +839,6 @@ class SqlCatalog(MetastoreCatalog):
             namespace_stmt,
         )
         with Session(self.engine) as session:
-            namespace_tuple = Catalog.identifier_to_tuple(namespace)
             sub_namespaces_level_length = len(namespace_tuple) + 1
 
             return list(
@@ -1185,3 +1194,4 @@ class SqlCatalog(MetastoreCatalog):
         """
         if hasattr(self, "engine"):
             self.engine.dispose()
+        super().close()

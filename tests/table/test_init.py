@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 import gzip
 import json
 import re
@@ -37,10 +36,12 @@ from pyiceberg.exceptions import ValidationError as IcebergValidationError
 from pyiceberg.expressions import (
     AlwaysTrue,
     And,
+    BooleanExpression,
     EqualTo,
     In,
     IsNaN,
     IsNull,
+    StartsWith,
 )
 from pyiceberg.expressions.visitors import bind
 from pyiceberg.io import PY_IO_IMPL, FileIO, load_file_io
@@ -116,6 +117,7 @@ from pyiceberg.transforms import (
     BucketTransform,
     DayTransform,
     IdentityTransform,
+    TruncateTransform,
     VoidTransform,
 )
 from pyiceberg.typedef import Record
@@ -407,6 +409,26 @@ def test_table_scan_ref_does_not_exists(table_v2: Table) -> None:
         _ = scan.use_ref("boom")
 
     assert "Cannot scan unknown ref=boom" in str(exc_info.value)
+
+
+def test_table_scan_ref_projects_branch_with_table_schema_and_tag_with_snapshot_schema(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.refs", schema=Schema(NestedField(1, "x", LongType(), required=False)))
+    table.append(pa.table({"x": pa.array([1], pa.int64())}))
+    snapshot_id = table.metadata.current_snapshot_id
+    assert snapshot_id is not None
+    table.manage_snapshots().create_branch(snapshot_id, "b").create_tag(snapshot_id, "t").commit()
+
+    with table.update_schema() as update:
+        update.add_column("y", StringType())
+
+    # A schema change does not create a snapshot, so the branch tip still names the old schema
+    assert table.scan().use_ref("b").to_arrow().to_pylist() == [{"x": 1, "y": None}]
+    assert table.scan().use_ref(MAIN_BRANCH).to_arrow().to_pylist() == [{"x": 1, "y": None}]
+    assert table.scan().use_ref("t").to_arrow().to_pylist() == [{"x": 1}]
+    assert table.scan(snapshot_id=snapshot_id).to_arrow().to_pylist() == [{"x": 1}]
 
 
 def test_table_scan_projection_full_schema(table_v2: Table) -> None:
@@ -744,6 +766,86 @@ def test_data_scan_count_respects_limit(catalog: Catalog) -> None:
         assert table.scan(row_filter="id >= 3", limit=limit).count() == expected
 
 
+def _corrupt_column(table: Table, name: str) -> None:
+    """Overwrite a column in all data files, so that reading it fails."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for task in table.scan().plan_files():
+        with table.io.new_input(task.file.file_path).open() as input_stream:
+            content = bytearray(input_stream.read())
+        row_group = pq.read_metadata(pa.BufferReader(bytes(content))).row_group(0)
+        for column in map(row_group.column, range(row_group.num_columns)):
+            if column.path_in_schema == name:
+                start = column.dictionary_page_offset or column.data_page_offset
+                content[start : start + column.total_compressed_size] = bytes(column.total_compressed_size)
+        with table.io.new_output(task.file.file_path).create(overwrite=True) as output_stream:
+            output_stream.write(content)
+
+
+def test_data_scan_count_only_reads_filter_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "text", StringType(), required=False),
+        NestedField(
+            3,
+            "point",
+            StructType(NestedField(4, "x", LongType(), required=False), NestedField(5, "y", LongType(), required=False)),
+            required=False,
+        ),
+    )
+    table = catalog.create_table("default.count_columns", schema=schema)
+    rows = [{"id": i, "text": f"text-{i}", "point": {"x": i, "y": None if i < 2 else i}} for i in range(5)]
+    table.append(pa.Table.from_pylist(rows, schema=table.schema().as_arrow()))
+    with table.update_schema() as update:
+        update.add_column("added", LongType())
+
+    _corrupt_column(table, "text")
+    with pytest.raises(OSError):
+        table.scan(row_filter="id >= 3").to_arrow()
+
+    for row_filter, limit, expected in [
+        ("id >= 3", None, 2),
+        ("id >= 1", 2, 2),
+        ("point.y is null", None, 2),
+        ("id >= 3 and point.y = 4", None, 1),
+        ("id >= 3 and added is null", None, 2),
+        ("id >= 3 and added = 1", None, 0),
+    ]:
+        assert table.scan(row_filter=row_filter, limit=limit).count() == expected, row_filter
+
+    # The selected fields are not read, but have to exist
+    assert table.scan(row_filter="id >= 3", selected_fields=("text",)).count() == 2
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(row_filter="id >= 3", selected_fields=("unknown",)).count()
+    # Also when the count comes from metadata only
+    with pytest.raises(ValueError, match="Could not find column: 'unknown'"):
+        table.scan(selected_fields=("unknown",)).count()
+
+
+def test_data_scan_count_with_positional_deletes_only_reads_filter_columns(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "text", StringType(), required=False))
+    table = catalog.create_table("default.count_columns_deletes", schema=schema, properties={"format-version": "2"})
+    table.append(pa.Table.from_pylist([{"id": i, "text": f"text-{i}"} for i in range(5)], schema=schema.as_arrow()))
+    _corrupt_column(table, "text")
+
+    data_file = next(iter(table.scan().plan_files())).file
+    for pos in (0, 4):
+        commit_partition_position_delete(table, Record(), data_file.file_path, pos=pos)
+
+    for row_filter, expected in [(AlwaysTrue(), 3), (EqualTo("id", 3), 1), (EqualTo("id", 4), 0)]:
+        scan = table.scan(row_filter=row_filter)
+        with pytest.raises(OSError):
+            scan.to_arrow()
+        assert scan.count() == expected, row_filter
+
+
 def test_scan_rejects_negative_limit(catalog: Catalog) -> None:
     import pyarrow as pa
 
@@ -960,6 +1062,26 @@ def test_incremental_append_scan_admits_expired_from_snapshot(example_table_meta
     assert scan._validate_and_resolve_snapshots() == (expired_snapshot_id, remaining_snapshot_id)
 
 
+def test_incremental_append_scan_from_snapshot_expired_by_maintenance(catalog: Catalog) -> None:
+    # Same as the test above, but the snapshot is removed by `expire_snapshots`, which must keep
+    # the parent id of the remaining child so that the expired `from` is still accepted.
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.expired_from_snapshot", schema=pa.schema([("n", pa.int64())]))
+    appended_snapshot_ids: list[int] = []
+    for n in (10, 20, 30):
+        table.append(pa.table({"n": [n]}))
+        appended_snapshot_ids.append(table.current_snapshot().snapshot_id)  # type: ignore[union-attr]
+
+    table.maintenance.expire_snapshots().by_id(appended_snapshot_ids[0]).commit()
+
+    assert table.snapshot_by_id(appended_snapshot_ids[0]) is None
+    # Only the rows appended after the expired `from` snapshot, i.e. by the second and third appends.
+    result = table.incremental_append_scan(from_snapshot_id_exclusive=appended_snapshot_ids[0]).to_arrow()
+    assert sorted(result["n"].to_pylist()) == [20, 30]
+
+
 def test_incremental_append_scan_update_preserves_type(table_v2: Table) -> None:
     # `update()` lives on BaseScan and uses `type(self)(...)` to construct the copy;
     # verify the concrete type is preserved through both `update` and the fluent helpers.
@@ -1160,7 +1282,7 @@ def test_serialize_set_properties_updates() -> None:
 def test_add_column(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     update.add_column(path="b", field_type=IntegerType())
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
     assert len(apply_schema.fields) == 4
 
     assert apply_schema == Schema(
@@ -1288,7 +1410,7 @@ def test_move_column_deleted_and_added_back(table_v2: Table) -> None:
     update.delete_column("z")
     update.add_column(path="z", field_type=StringType())
     update.move_after("z", "x")
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
 
     assert apply_schema == Schema(
         NestedField(field_id=1, name="x", field_type=LongType(), required=True),
@@ -1304,7 +1426,7 @@ def test_move_column_deleted_and_added_back_case_insensitive(table_v2: Table) ->
     update.add_column(path="Z", field_type=StringType())
     update.move_first("z")
     update.move_after("y", "z")
-    apply_schema: Schema = update._apply()  # pylint: disable=W0212
+    apply_schema: Schema = update._apply()
 
     assert apply_schema == Schema(
         NestedField(field_id=4, name="Z", field_type=StringType(), required=False),
@@ -1334,7 +1456,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
         update.delete_column((column, "y"))
         update.add_column((column, "y"), StringType())
         update.move_before(f"{struct}.y", f"{struct}.z")
-        new_schema = update._apply()  # pylint: disable=W0212
+        new_schema = update._apply()
 
         assert new_schema.find_type(struct) == StructType(
             NestedField(14, "y", StringType()), NestedField(13, "z", DoubleType()), NestedField(x_id, "x", DoubleType())
@@ -1344,7 +1466,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False)
     update.add_column(("Person", "email"), StringType())
     update.move_before(("Person", "email"), ("Person", "name"))
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
 
     assert new_schema.find_type("person") == StructType(
         NestedField(13, "email", StringType()), NestedField(2, "name", StringType()), NestedField(3, "age", IntegerType())
@@ -1356,7 +1478,7 @@ def test_move_nested_column_added_in_same_update(table_v2: Table) -> None:
     update.add_column(("", "z"), StringType())
     update.move_first("z")
 
-    assert update._apply().as_struct() == StructType(  # pylint: disable=W0212
+    assert update._apply().as_struct() == StructType(
         NestedField(3, "z", IntegerType()),
         NestedField(1, "", StructType(NestedField(2, "x", IntegerType()), NestedField(4, "z", StringType()))),
     )
@@ -1375,7 +1497,7 @@ def test_move_relative_to_nested_column_added_in_same_update(table_v2: Table) ->
     update.add_column(("struct", "field2"), IntegerType())
     update.add_column(("STRUCT", "field3"), DoubleType())
     update.move_before("STRUCT.FIELD3", "struct.FIELD2")
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
 
     assert new_schema.find_type("points.element") == StructType(
         NestedField(4, "y", DoubleType()), NestedField(7, "z", DoubleType()), NestedField(3, "x", DoubleType())
@@ -1536,7 +1658,7 @@ def test_add_primitive_type_column(table_v2: Table) -> None:
         field_name = f"new_column_{name}"
         update = UpdateSchema(transaction=table_v2.transaction())
         update.add_column(path=field_name, field_type=type_, doc=f"new_column_{name}")
-        new_schema = update._apply()  # pylint: disable=W0212
+        new_schema = update._apply()
 
         field: NestedField = new_schema.find_field(field_name)
         assert field.field_type == type_
@@ -1552,7 +1674,7 @@ def test_add_nested_type_column(table_v2: Table) -> None:
         NestedField(2, "long", DoubleType()),
     )
     update.add_column(path=field_name, field_type=struct_)
-    schema_ = update._apply()  # pylint: disable=W0212
+    schema_ = update._apply()
     field: NestedField = schema_.find_field(field_name)
     assert field.field_type == StructType(
         NestedField(5, "lat", DoubleType()),
@@ -1567,7 +1689,7 @@ def test_add_nested_map_type_column(table_v2: Table) -> None:
     update = UpdateSchema(transaction=table_v2.transaction())
     map_ = MapType(1, StringType(), 2, IntegerType(), False)
     update.add_column(path=field_name, field_type=map_)
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
     field: NestedField = new_schema.find_field(field_name)
     assert field.field_type == MapType(5, StringType(), 6, IntegerType(), False)
     assert new_schema.highest_field_id == 6
@@ -1586,7 +1708,7 @@ def test_add_nested_list_type_column(table_v2: Table) -> None:
         element_required=False,
     )
     update.add_column(path=field_name, field_type=list_)
-    new_schema = update._apply()  # pylint: disable=W0212
+    new_schema = update._apply()
     field: NestedField = new_schema.find_field(field_name)
     assert field.field_type == ListType(
         element_id=5,
@@ -1695,6 +1817,69 @@ def test_update_map_value_required_fails_without_allow_incompatible(table_v2: Ta
     update2 = UpdateSchema(transaction=table_v2.transaction(), schema=schema_with_map)
     with pytest.raises(ValueError, match="Cannot change column nullability"):
         update2.update_column(("metadata", "value"), required=True)._apply()
+
+
+def test_rename_doc_default_on_list_element_and_map_value_fail(table_v2: Table) -> None:
+    """A list element and a map value have no name, doc, or default, so those changes raise instead of dropping."""
+    schema = Schema(
+        NestedField(1, "lst", ListType(2, IntegerType(), element_required=False), required=False),
+        NestedField(3, "mp", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=False),
+        NestedField(
+            6,
+            "pts",
+            ListType(7, StructType(NestedField(8, "x", IntegerType(), required=False)), element_required=False),
+            required=False,
+        ),
+    )
+
+    def update(**kwargs: Any) -> UpdateSchema:
+        return UpdateSchema(transaction=table_v2.transaction(), schema=schema, **kwargs)
+
+    for path, kind in [("lst.element", "list element"), ("mp.value", "map value")]:
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update().rename_column(path, "renamed")
+        with pytest.raises(ValueError, match=f"Cannot set doc for a {kind}"):
+            update().update_column(path, doc="a doc")
+        with pytest.raises(ValueError, match=f"Cannot set a default value for a {kind}"):
+            update().set_default_value(path, 5)
+        # allow_incompatible_changes does not bypass these, same as map keys
+        with pytest.raises(ValueError, match=f"Cannot rename a {kind}"):
+            update(allow_incompatible_changes=True).rename_column(path, "renamed")
+
+    # A doc combined with a type change raises before anything is staged
+    combined = update()
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        combined.update_column("lst.element", field_type=LongType(), doc="a doc")
+    assert combined._apply() == schema
+
+    # Type and required changes on element and value still apply
+    promoted = update().update_column("lst.element", field_type=LongType())._apply()
+    assert promoted.find_field("lst").field_type == ListType(2, LongType(), element_required=False)
+    required = update(allow_incompatible_changes=True).update_column(("mp", "value"), required=True)._apply()
+    assert required.find_field("mp").field_type == MapType(4, StringType(), 5, IntegerType(), value_required=True)
+
+    # No-ops stay allowed
+    assert update().rename_column("lst.element", "element")._apply() == schema
+    assert update().set_default_value("mp.value", None)._apply() == schema
+
+    # A struct field inside an element keeps its name, doc, and default
+    renamed = update().rename_column("pts.element.x", "z")._apply()
+    assert renamed.find_field("pts.element.z").field_id == 8
+    documented = update().update_column("pts.element.x", doc="the x")._apply()
+    assert documented.find_field("pts.element.x").doc == "the x"
+    defaulted = update().set_default_value("pts.element.x", 5)._apply()
+    assert defaulted.find_field("pts.element.x").write_default == 5
+
+    # Case-insensitive paths raise too, and so does the apply-time backstop
+    with pytest.raises(ValueError, match="Cannot set doc for a list element"):
+        UpdateSchema(transaction=table_v2.transaction(), schema=schema, case_sensitive=False).update_column(
+            "LST.ELEMENT", doc="a doc"
+        )
+    for path, field_id, kind in [("lst.element", 2, "list element"), ("mp.value", 5, "map value")]:
+        staged = update().update_column(path, field_type=LongType())
+        staged._updates[field_id] = NestedField(field_id, "zz", LongType(), required=False)
+        with pytest.raises(ValueError, match=f"Cannot update name, doc, or default of a {kind}"):
+            staged._apply()
 
 
 def test_update_column_required_after_pending_optional(table_v2: Table) -> None:
@@ -2168,18 +2353,18 @@ def test_apply_add_schema_update(table_v2: Table) -> None:
 
     test_context = _TableMetadataUpdateContext()
 
-    new_table_metadata = _apply_table_update(transaction._updates[0], base_metadata=table_v2.metadata, context=test_context)  # pylint: disable=W0212
+    new_table_metadata = _apply_table_update(transaction._updates[0], base_metadata=table_v2.metadata, context=test_context)
     assert len(new_table_metadata.schemas) == 3
     assert new_table_metadata.current_schema_id == 1
     assert len(test_context._updates) == 1
-    assert test_context._updates[0] == transaction._updates[0]  # pylint: disable=W0212
+    assert test_context._updates[0] == transaction._updates[0]
     assert test_context.is_added_schema(2)
 
-    new_table_metadata = _apply_table_update(transaction._updates[1], base_metadata=new_table_metadata, context=test_context)  # pylint: disable=W0212
+    new_table_metadata = _apply_table_update(transaction._updates[1], base_metadata=new_table_metadata, context=test_context)
     assert len(new_table_metadata.schemas) == 3
     assert new_table_metadata.current_schema_id == 2
     assert len(test_context._updates) == 2
-    assert test_context._updates[1] == transaction._updates[1]  # pylint: disable=W0212
+    assert test_context._updates[1] == transaction._updates[1]
     assert test_context.is_added_schema(2)
 
 
@@ -2217,7 +2402,7 @@ def test_update_metadata_table_schema(table_v2: Table) -> None:
     update = transaction.update_schema()
     update.add_column(path="b", field_type=IntegerType())
     update.commit()
-    new_metadata = update_table_metadata(table_v2.metadata, transaction._updates)  # pylint: disable=W0212
+    new_metadata = update_table_metadata(table_v2.metadata, transaction._updates)
     apply_schema: Schema = next(schema for schema in new_metadata.schemas if schema.schema_id == 2)
     assert len(apply_schema.fields) == 4
 
@@ -2389,7 +2574,8 @@ def test_update_remove_snapshots(table_v2: Table) -> None:
     new_metadata = update_table_metadata(table_v2.metadata, (update,))
     assert len(new_metadata.snapshots) == 1
     assert new_metadata.snapshots[0].snapshot_id == keep_snapshot
-    assert new_metadata.snapshots[0].parent_snapshot_id is None
+    # remove_snapshot is keep_snapshot's parent in the fixture; the parent id is kept even though it now dangles
+    assert new_metadata.snapshots[0].parent_snapshot_id == remove_snapshot
     assert new_metadata.current_snapshot_id == keep_snapshot
     assert new_metadata.last_updated_ms > table_v2.metadata.last_updated_ms
     assert len(new_metadata.snapshot_log) == 1
@@ -2705,7 +2891,7 @@ def test_update_metadata_with_multiple_updates(table_v1: Table) -> None:
 
     transaction.set_properties(owner="test", test_a="test_a", test_b="test_b", test_c="test_c")
 
-    test_updates = transaction._updates  # pylint: disable=W0212
+    test_updates = transaction._updates
 
     new_snapshot = Snapshot(
         snapshot_id=25,
@@ -2802,7 +2988,7 @@ def test_metadata_isolation_from_illegal_updates(table_v1: Table) -> None:
     schema_update_1 = transaction.update_schema()
     schema_update_1.add_column(path="b", field_type=IntegerType())
     schema_update_1.commit()
-    test_updates = transaction._updates  # pylint: disable=W0212
+    test_updates = transaction._updates
     new_snapshot = Snapshot(
         snapshot_id=25,
         parent_snapshot_id=19,
@@ -3748,7 +3934,7 @@ def test_add_snapshot_update_fails_with_smaller_first_row_id(table_v3: Table) ->
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match="Cannot add a snapshot with first row id smaller than the table's next-row-id",
     ):
         update_table_metadata(table_v3.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
@@ -3769,7 +3955,7 @@ def test_add_snapshot_update_fails_with_stale_sequence_number(table: Table) -> N
     )
 
     with pytest.raises(
-        ValueError,
+        CommitFailedException,
         match=(
             f"Cannot add snapshot with sequence number {last_sequence_number} "
             f"older than last sequence number {last_sequence_number}"
@@ -4105,6 +4291,124 @@ def test_partial_delete_keeps_earlier_deletes_outside_the_filter(catalog: Catalo
     assert table.scan().to_arrow()["k"].to_pylist() == [3]
 
 
+def test_delete_drops_files_whose_partition_decides_the_filter(catalog: Catalog) -> None:
+    """Drop a file from metadata when its partition decides what its column bounds cannot prove."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "tenant_id", StringType(), required=False), NestedField(2, "kind", StringType(), required=False)
+    )
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="tenant_id"))
+    table = catalog.create_table("default.delete_partition_residual", schema=schema, partition_spec=spec)
+
+    # The default truncate(16) metrics keep the same prefix of each tenant as the bounds, so they prove no equality.
+    tenant_a, tenant_b, tenant_c = (f"00000000-0000-4000-8000-00000000000{tenant}" for tenant in "abc")
+    rows = [(tenant_a, "x"), (tenant_b, "x"), (tenant_c, "x"), (tenant_c, "y"), (None, "x")]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant, "kind": kind} for tenant, kind in rows], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[tuple[str | None, str]]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        remaining = table.scan().to_arrow().sort_by([("tenant_id", "ascending"), ("kind", "ascending")]).to_pylist()
+        return snapshot.summary.operation, [(row["tenant_id"], row["kind"]) for row in remaining]
+
+    # The partition decides the whole filter
+    assert delete(EqualTo("tenant_id", tenant_a)) == (Operation.DELETE, rows[1:])
+    # The partition decides its part of the filter, and the bounds of kind prove the rest
+    assert delete(And(EqualTo("tenant_id", tenant_b), EqualTo("kind", "x"))) == (Operation.DELETE, rows[2:])
+    # The bounds of kind cannot prove the rest, so the file is rewritten
+    assert delete(And(EqualTo("tenant_id", tenant_c), EqualTo("kind", "x"))) == (Operation.OVERWRITE, rows[3:])
+
+
+def test_delete_uses_the_residual_of_a_truncate_partition(catalog: Catalog) -> None:
+    """Drop a file whose truncate partition proves the filter, and rewrite a file whose partition cannot prove it."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(NestedField(1, "tenant_id", StringType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=TruncateTransform(24), name="tenant_id_trunc"))
+    table = catalog.create_table("default.delete_truncate_residual", schema=schema, partition_spec=spec)
+
+    # Two tenants share the first partition and its file, the third is alone in the second
+    prefix_a, prefix_b = "00000000-0000-4000-8000-", "11111111-1111-4111-8111-"
+    tenants = [f"{prefix_a}00000000000a", f"{prefix_a}00000000000b", f"{prefix_b}00000000000a"]
+    table.append(pa.Table.from_pylist([{"tenant_id": tenant} for tenant in tenants], schema=schema.as_arrow()))
+
+    def delete(delete_filter: BooleanExpression) -> tuple[Operation, list[str]]:
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        return snapshot.summary.operation, sorted(table.scan().to_arrow()["tenant_id"].to_pylist())
+
+    # The partition proves a prefix as long as its width, which column bounds never prove
+    assert delete(StartsWith("tenant_id", prefix_b)) == (Operation.DELETE, tenants[:2])
+    # The partition cannot prove an equality and neither can the truncated bounds, so the file is rewritten
+    assert delete(EqualTo("tenant_id", tenants[0])) == (Operation.OVERWRITE, tenants[1:2])
+
+
+def _table_with_pre_epoch_row_one_day_high(catalog: Catalog, identifier: str) -> Table:
+    """Write 1969-11-30 23:59:59.5 to the 1969-12-01 partition, the layout of apache/iceberg-rust#3315."""
+    from datetime import datetime
+
+    import pyarrow as pa
+
+    from pyiceberg.io.pyarrow import write_file
+    from pyiceberg.partitioning import PartitionFieldValue, PartitionKey
+    from pyiceberg.table import WriteTask
+
+    schema = Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "ts", TimestampType(), required=False))
+    spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=DayTransform(), name="ts_day"))
+    table = catalog.create_table(identifier, schema=schema, partition_spec=spec)
+
+    rows = [{"id": 1, "ts": datetime(1969, 11, 30, 23, 59, 59, 500000)}, {"id": 2, "ts": datetime(1969, 12, 1, 8)}]
+    task = WriteTask(
+        write_uuid=uuid.uuid4(),
+        task_id=0,
+        schema=schema,
+        record_batches=pa.Table.from_pylist(rows, schema=schema.as_arrow()).to_batches(),
+        # Day -31 is 1969-12-01
+        partition_key=PartitionKey(field_values=[PartitionFieldValue(spec.fields[0], -31)], partition_spec=spec, schema=schema),
+    )
+    with table.transaction() as tx, tx.update_snapshot().fast_append() as fast_append:
+        for data_file in write_file(table.io, table.metadata, iter([task])):
+            fast_append.append_data_file(data_file)
+    return table
+
+
+def test_scan_reads_pre_epoch_row_written_one_day_high(catalog: Catalog) -> None:
+    """Scan and count a row before 1970 that is in the partition of the next day, as Java does."""
+    catalog.create_namespace("default")
+    table = _table_with_pre_epoch_row_one_day_high(catalog, "default.scan_pre_epoch_day")
+
+    for row_filter in [
+        "ts < '1969-12-01T00:00:00'",
+        "ts = '1969-11-30T23:59:59.5'",
+        "ts IN ('1969-11-30T23:59:59.5', '1970-01-02T00:00:00')",
+    ]:
+        assert table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == [1]
+    # count() must read the file: its partition does not prove the filter for row 1
+    assert table.scan(row_filter="ts >= '1969-12-01T00:00:00'").count() == 1
+
+
+def test_delete_keeps_pre_epoch_row_written_one_day_high(catalog: Catalog) -> None:
+    """Rewrite instead of drop a file whose partition is one day high for a row before 1970, as Java does."""
+    catalog.create_namespace("default")
+    # Row 1 matches none of the filters, and is in the partition of 1969-12-01
+    for name, delete_filter in [
+        ("gt_eq", "ts >= '1969-12-01T00:00:00'"),
+        ("not_eq", "ts != '1969-11-30T23:59:59.5'"),
+        ("not_in", "ts NOT IN ('1969-11-30T23:59:59.5', '1970-01-02T00:00:00')"),
+        ("not_lt", "NOT (ts < '1969-12-01T00:00:00')"),
+    ]:
+        table = _table_with_pre_epoch_row_one_day_high(catalog, f"default.delete_pre_epoch_day_{name}")
+        table.delete(delete_filter)
+        snapshot = table.current_snapshot()
+        assert snapshot is not None and snapshot.summary is not None
+        assert (snapshot.summary.operation, table.scan().to_arrow()["id"].to_pylist()) == (Operation.OVERWRITE, [1])
+
+
 def test_static_table_forwards_location_to_table_file_io(metadata_location: str, monkeypatch: pytest.MonkeyPatch) -> None:
     seen_locations: list[str | None] = []
     real_load_file_io = load_file_io
@@ -4150,6 +4454,104 @@ def test_table_to_polars_forwards_kwargs(table_v2: Table, monkeypatch: pytest.Mo
         table_v2,
         {"storage_options": storage_options, "snapshot_id": 12345, "reader_override": "native"},
     )
+
+
+@pytest.mark.parametrize("upgrade_to_v2", [False, True])
+def test_dynamic_partition_overwrite_with_void_partition_field(catalog: Catalog, upgrade_to_v2: bool) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "region", StringType(), required=False),
+        NestedField(3, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="region"),
+    )
+    table = catalog.create_table(
+        f"default.dynamic_overwrite_void_{upgrade_to_v2}",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"category": ["A", "A", "B"], "region": ["us", "eu", "eu"], "value": [1, 2, 3]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    with table.update_spec() as update:
+        update.remove_field("region")
+    if upgrade_to_v2:
+        with table.transaction() as tx:
+            tx.upgrade_table_version(2)
+
+    table.dynamic_partition_overwrite(pa.table({"category": ["A"], "region": ["us"], "value": [100]}, schema=schema.as_arrow()))
+
+    rows = sorted(zip(*table.scan().to_arrow().to_pydict().values(), strict=True))
+    assert rows == [("A", "us", 100), ("B", "eu", 3)]
+
+
+def test_dynamic_partition_overwrite_with_leading_void_partition_field(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "region", StringType(), required=False),
+        NestedField(3, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="region"),
+    )
+    table = catalog.create_table(
+        "default.dynamic_overwrite_leading_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"category": ["A", "B"], "region": ["us", "eu"], "value": [1, 2]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    with table.update_spec() as update:
+        update.remove_field("category")
+
+    table.dynamic_partition_overwrite(pa.table({"category": ["C"], "region": ["eu"], "value": [200]}, schema=schema.as_arrow()))
+
+    rows = sorted(zip(*table.scan().to_arrow().to_pydict().values(), strict=True))
+    assert rows == [("A", "us", 1), ("C", "eu", 200)]
+
+
+def test_dynamic_partition_overwrite_all_void_partition_fields_raises(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "category", StringType(), required=False),
+        NestedField(2, "value", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="category"),
+    )
+    table = catalog.create_table(
+        "default.dynamic_overwrite_all_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    with table.update_spec() as update:
+        update.remove_field("category")
+
+    with pytest.raises(ValueError, match="Cannot apply dynamic overwrite on an unpartitioned table"):
+        table.dynamic_partition_overwrite(pa.table({"category": ["A"], "value": [1]}, schema=schema.as_arrow()))
 
 
 def test_dynamic_partition_overwrite_after_update_spec_in_transaction(catalog: Catalog) -> None:
@@ -4205,6 +4607,53 @@ def test_dynamic_partition_overwrite_after_add_column_in_transaction(catalog: Ca
     result = sorted((row["a"], row["b"], row["w"]) for row in table.scan().to_arrow().to_pylist())
     assert result == [(1, 2, 7), (1, 9, None), (2, 1, None)]
     assert [row["a"] for row in table.scan(row_filter="w == 7").to_arrow().to_pylist()] == [1]
+
+
+def test_dynamic_partition_overwrite_after_remove_field_with_void_field_in_transaction(catalog: Catalog) -> None:
+    """Ensure staged spec removal alongside an existing void field uses the transaction's spec."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "p", StringType(), required=False),
+        NestedField(2, "q", StringType(), required=False),
+        NestedField(3, "r", StringType(), required=False),
+        NestedField(4, "id", LongType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="p"),
+        PartitionField(source_id=2, field_id=1001, transform=IdentityTransform(), name="q"),
+        PartitionField(source_id=3, field_id=1002, transform=IdentityTransform(), name="r"),
+    )
+    table = catalog.create_table(
+        "default.overwrite_staged_remove_with_void",
+        schema=schema,
+        partition_spec=spec,
+        properties={"format-version": "1"},
+    )
+    table.append(
+        pa.table(
+            {"p": ["A", "B", "C"], "q": ["X", "Y", "Z"], "r": ["U", None, "V"], "id": [1, 2, 3]},
+            schema=schema.as_arrow(),
+        )
+    )
+
+    with table.update_spec() as update:
+        update.remove_field("q")
+    with table.transaction() as tx:
+        tx.upgrade_table_version(2)
+
+    with table.transaction() as tx:
+        tx.update_spec().remove_field("p").commit()
+        tx.dynamic_partition_overwrite(
+            pa.table(
+                {"p": ["N"], "q": ["Q"], "r": ["U"], "id": [100]},
+                schema=schema.as_arrow(),
+            )
+        )
+
+    ids = sorted(row["id"] for row in table.scan().to_arrow().to_pylist())
+    assert ids == [2, 3, 100]
 
 
 def test_manifest_compression_codec(catalog: Catalog) -> None:

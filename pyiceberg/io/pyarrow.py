@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=redefined-outer-name,arguments-renamed,fixme
 """FileIO implementation for reading and writing table files that uses pyarrow.fs.
 
 This file contains a FileIO implementation that relies on the filesystem interface provided
@@ -54,7 +53,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -67,6 +66,7 @@ from pyarrow.fs import (
     FileInfo,
     FileSystem,
     FileType,
+    LocalFileSystem,
 )
 from typing_extensions import override
 
@@ -74,7 +74,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import _new_data_file_key_metadata
 from pyiceberg.exceptions import ResolveError
-from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, BooleanExpression, BoundIsNaN, BoundTerm, Or
+from pyiceberg.expressions import AlwaysTrue, BooleanExpression, BoundTerm
 from pyiceberg.expressions.literals import Literal
 from pyiceberg.expressions.visitors import (
     BoundBooleanExpressionVisitor,
@@ -170,6 +170,7 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import NameMapping, apply_name_mapping
+from pyiceberg.table.sorting import SortOrder
 from pyiceberg.transforms import IdentityTransform, TruncateTransform, VoidTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties, Record, TableVersion
 from pyiceberg.types import (
@@ -255,6 +256,8 @@ def _import_retry_strategy(impl: str) -> S3RetryStrategy | None:
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, S3RetryStrategy)):
+            raise ValueError(f"retry-strategy-impl should be a subclass of S3RetryStrategy, got: {impl}")
         return class_()
     except (ModuleNotFoundError, AttributeError):
         warnings.warn(f"Could not initialize S3 retry strategy: {impl}", stacklevel=2)
@@ -269,7 +272,7 @@ class UnsupportedPyArrowTypeException(Exception):
         super().__init__(*args)
 
 
-class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
+class PyArrowLocalFileSystem(LocalFileSystem):
     def open_output_stream(self, path: str, *args: Any, **kwargs: Any) -> pyarrow.NativeFile:
         # In LocalFileSystem, parent directories must be first created before opening an output stream
         self.create_dir(os.path.dirname(path), recursive=True)
@@ -669,17 +672,18 @@ class PyArrowFileIO(FileIO):
         from pyarrow.fs import HadoopFileSystem
 
         hdfs_kwargs: dict[str, Any] = {}
+        if user := self.properties.get(HDFS_USER):
+            hdfs_kwargs["user"] = user
+        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
+            hdfs_kwargs["kerb_ticket"] = kerb_ticket
         if netloc:
-            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}")
+            query = f"/?{urlencode(hdfs_kwargs, safe='/', quote_via=quote)}" if hdfs_kwargs else ""
+            return HadoopFileSystem.from_uri(f"{scheme}://{netloc}{query}")
         if host := self.properties.get(HDFS_HOST):
             hdfs_kwargs["host"] = host
         if port := self.properties.get(HDFS_PORT):
             # port should be an integer type
             hdfs_kwargs["port"] = int(port)
-        if user := self.properties.get(HDFS_USER):
-            hdfs_kwargs["user"] = user
-        if kerb_ticket := self.properties.get(HDFS_KERB_TICKET):
-            hdfs_kwargs["kerb_ticket"] = kerb_ticket
 
         return HadoopFileSystem(**hdfs_kwargs)
 
@@ -1113,97 +1117,6 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
         return left_result | right_result
 
 
-class _NaNUnmentionedTermsCollector(BoundBooleanExpressionVisitor[None]):
-    # BoundTerms which have either is_nan or is_not_nan appearing at least once in the boolean expr.
-    is_nan_or_not_bound_terms: set[BoundTerm]
-    # The remaining BoundTerms appearing in the boolean expr.
-    nan_unmentioned_bound_terms: set[BoundTerm]
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.is_nan_or_not_bound_terms = set()
-        self.nan_unmentioned_bound_terms = set()
-
-    def _handle_explicit_is_nan_or_not(self, term: BoundTerm) -> None:
-        """Handle the predicate case where either is_nan or is_not_nan is included."""
-        if term in self.nan_unmentioned_bound_terms:
-            self.nan_unmentioned_bound_terms.remove(term)
-        self.is_nan_or_not_bound_terms.add(term)
-
-    def _handle_nan_unmentioned(self, term: BoundTerm) -> None:
-        """Handle the predicate case where neither is_nan or is_not_nan is included."""
-        if term not in self.is_nan_or_not_bound_terms:
-            self.nan_unmentioned_bound_terms.add(term)
-
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_is_nan(self, term: BoundTerm) -> None:
-        self._handle_explicit_is_nan_or_not(term)
-
-    def visit_not_nan(self, term: BoundTerm) -> None:
-        self._handle_explicit_is_nan_or_not(term)
-
-    # NaN is a non-null value, so a null check decides NaN rows by itself and does not mark the term as NaN unmentioned
-    def visit_is_null(self, term: BoundTerm) -> None:
-        return
-
-    def visit_not_null(self, term: BoundTerm) -> None:
-        return
-
-    def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_not_starts_with(self, term: BoundTerm, literal: Literal[Any]) -> None:
-        self._handle_nan_unmentioned(term)
-
-    def visit_true(self) -> None:
-        return
-
-    def visit_false(self) -> None:
-        return
-
-    def visit_not(self, child_result: None) -> None:
-        return
-
-    def visit_and(self, left_result: None, right_result: None) -> None:
-        return
-
-    def visit_or(self, left_result: None, right_result: None) -> None:
-        return
-
-    def collect(
-        self,
-        expr: BooleanExpression,
-    ) -> None:
-        """Collect bound references categorized by NaN predicates.
-
-        Categorizes by having at least one is_nan or is_not_nan in the expr and the remaining.
-        """
-        boolean_expression_visit(expr, self)
-
-
 def expression_to_pyarrow(
     expr: BooleanExpression, schema: Schema | None = None, downcast_ns_types: dict[int, pa.DataType] = EMPTY_DICT
 ) -> pc.Expression:
@@ -1228,11 +1141,10 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
     for field_id, field in index_by_id(file_schema).items():
         if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
             continue
-        name = file_schema.find_column_name(field_id)
-        if name is None:
+        if field_id not in file_schema._lazy_id_to_field:
             continue
         arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in name.split("."):
+        for part in _field_path(file_schema, field_id):
             if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
                 break
             arrow_type = arrow_type.field(part).type
@@ -1250,22 +1162,10 @@ def _expression_to_complementary_pyarrow(expr: BooleanExpression, schema: Schema
     Could not use expression_to_pyarrow(Not(expr)) to achieve this complementary effect because
     ~ in pyarrow.compute.Expression does not handle null: where expr evaluates to null, Not(expr) is null too
     and the row is dropped. Only the rows where expr is true are deleted, so null is read as false.
+    Not is rewritten first, as in a scan: for NaN, Not(x > 1) is true but the rewritten x <= 1 is false, and a
+    delete must use the same row predicate as a scan.
     """
-    collector = _NaNUnmentionedTermsCollector()
-    collector.collect(expr)
-
-    # Convert the set of terms to a sorted list so that layout of the expression to build is deterministic.
-    nan_unmentioned_bound_terms: list[BoundTerm] = sorted(
-        collector.nan_unmentioned_bound_terms, key=lambda term: term.ref().field.name
-    )
-
-    preserve_expr = ~pc.coalesce(cast(Any, expression_to_pyarrow(expr, schema)), cast(Any, pc.scalar(False)))
-    nan_expr: BooleanExpression = AlwaysFalse()
-    for term in nan_unmentioned_bound_terms:
-        nan_expr = Or(nan_expr, BoundIsNaN(term=term))
-    if nan_expr == AlwaysFalse():
-        return preserve_expr
-    return preserve_expr | expression_to_pyarrow(nan_expr, schema)
+    return ~pc.coalesce(cast(Any, expression_to_pyarrow(rewrite_not(expr), schema)), cast(Any, pc.scalar(False)))
 
 
 def _create_arrow_read_format(file_format: FileFormat, key_metadata: bytes | None, **kwargs: Any) -> ds.FileFormat:
@@ -1326,26 +1226,27 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
                 buffer_size=ONE_MEGABYTE,
             ).make_fragment(cast(IO[Any], fi))
             table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
-        table = table.unify_dictionaries()
-        return {
-            file.as_py(): table.filter(pc.field("file_path") == file).column("pos")
-            for file in cast(pa.DictionaryArray, table.column("file_path").chunks[0]).dictionary
-        }
-    if data_file.file_format == FileFormat.ORC:
+    elif data_file.file_format == FileFormat.ORC:
         with io.new_input(data_file.file_path).open() as fi:
             delete_fragment = _create_arrow_read_format(data_file.file_format, data_file.key_metadata).make_fragment(
                 cast(IO[Any], fi)
             )
             table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
-            # For ORC, file_path columns are not dictionary-encoded, so we use unique() directly
-            return {
-                path.as_py(): table.filter(pc.field("file_path") == path).column("pos")
-                for path in table.column("file_path").unique()
-            }
     elif data_file.file_format == FileFormat.PUFFIN:
         return {dv.referenced_data_file: dv.to_vector() for dv in read_deletion_vectors(io, data_file)}
     else:
         raise ValueError(f"Delete file format not supported: {data_file.file_format}")
+
+    unique_paths = table.column("file_path").unique()
+    # Spark writes one delete file per data file by default (write.delete.granularity=file), skip the group-by
+    if len(unique_paths) == 1:
+        return {cast(str, unique_paths.to_pylist()[0]): table.column("pos")}
+
+    grouped = table.unify_dictionaries().group_by("file_path", use_threads=False).aggregate([("pos", "list")])
+    return {
+        file_path.as_py(): pa.chunked_array([positions.values])
+        for file_path, positions in zip(grouped.column("file_path"), grouped.column("pos_list"), strict=True)
+    }
 
 
 def _combine_positional_deletes(positional_deletes: list[pa.ChunkedArray], start_index: int, end_index: int) -> pa.Array:
@@ -2001,6 +1902,20 @@ def _get_column_projection_values(
     return projected_missing_fields
 
 
+def _has_min_max_statistics(fragment: ds.Fragment, column_name: str | None) -> bool:
+    """Return whether a row group of the Parquet file has a min and max value for the column."""
+    if not isinstance(fragment, ds.ParquetFileFragment):
+        return False
+
+    metadata = fragment.metadata
+    column_index = next((pos for pos in range(metadata.num_columns) if metadata.schema.column(pos).path == column_name), None)
+    if column_index is None:
+        return False
+
+    all_statistics = (metadata.row_group(pos).column(column_index).statistics for pos in range(metadata.num_row_groups))
+    return any(statistics is not None and statistics.has_min_max for statistics in all_statistics)
+
+
 def _task_to_record_batches(
     io: FileIO,
     task: FileScanTask,
@@ -2051,7 +1966,7 @@ def _task_to_record_batches(
         )
 
         pyarrow_filter = None
-        filters_uuid = False
+        filters_extension_statistics = False
         if bound_row_filter is not AlwaysTrue():
             # Keep the predicates on a column whose file type would narrow a promoted literal bound to the table schema,
             # so integer to long, float to double, and decimal precision promotions compare in the table's type.
@@ -2065,9 +1980,15 @@ def _task_to_record_batches(
                 file_schema,
                 _downcast_ns_types(file_schema, physical_schema) if downcast_ns_timestamp_to_us else EMPTY_DICT,
             )
-            # Arrow cannot compare the Parquet statistics of an arrow.uuid column, so a filter on it cannot be pushed down
-            filters_uuid = any(
-                isinstance(file_schema.find_type(field_id), UUIDType) for field_id in extract_field_ids(file_row_filter)
+            # Arrow cannot compare the Parquet statistics of an arrow.uuid or geoarrow.wkb column, so a filter on it cannot
+            # be pushed down. Columns with the GEOMETRY or GEOGRAPHY logical type have no such statistics.
+            filters_extension_statistics = any(
+                isinstance(field_type := file_schema.find_type(field_id), UUIDType)
+                or (
+                    isinstance(field_type, (GeometryType, GeographyType))
+                    and _has_min_max_statistics(fragment, file_schema.find_column_name(field_id))
+                )
+                for field_id in extract_field_ids(file_row_filter)
             )
 
         file_project_schema = prune_columns(file_schema, projected_field_ids, select_full_types=False)
@@ -2076,7 +1997,7 @@ def _task_to_record_batches(
         row_id_index = next(
             (index for index, field in enumerate(projected_schema.fields) if field.field_id == ROW_ID.field_id), None
         )
-        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_uuid
+        filter_after_read = bool(positional_deletes) or row_id_index is not None or filters_extension_statistics
         last_updated_index = next(
             (
                 index
@@ -2091,7 +2012,7 @@ def _task_to_record_batches(
             schema=physical_schema,
             # This will push down the query to Arrow.
             # But in case there are positional deletes or row IDs, rows must be counted before filtering,
-            # and a filter on a UUID column can only run on the rows that were read
+            # and a filter on extension type statistics can only run on the rows that were read
             filter=pyarrow_filter if not filter_after_read else None,
             columns=[col.name for col in file_project_schema.columns],
         )
@@ -2116,12 +2037,16 @@ def _task_to_record_batches(
                 # (https://github.com/apache/arrow/pull/46057): RecordBatch.filter raises
                 # IndexError on PyArrow <21 when the result is empty; Table.filter does not.
                 table = pa.Table.from_batches([current_batch])
+                # Avoid conflicts with the data columns
+                position_column = _POSITION_COLUMN
+                while position_column in table.column_names:
+                    position_column = f"_{position_column}"
                 if positions is not None:
-                    table = table.append_column(_POSITION_COLUMN, positions)
+                    table = table.append_column(position_column, positions)
                 table = table.filter(pyarrow_filter)
                 if positions is not None:
-                    positions = table.column(_POSITION_COLUMN).combine_chunks()
-                    table = table.drop_columns([_POSITION_COLUMN])
+                    positions = table.column(position_column).combine_chunks()
+                    table = table.drop_columns([position_column])
                 current_batch = current_batch.slice(0, 0) if table.num_rows == 0 else table.combine_chunks().to_batches()[0]
 
             # skip empty batches
@@ -2206,6 +2131,39 @@ def _read_all_delete_files(io: FileIO, tasks: Iterable[FileScanTask]) -> dict[st
                     deletes_per_file[file] = [arr]
 
     return deletes_per_file
+
+
+def _decode_mixed_dictionary_columns(tables: list[pa.Table], dictionary_columns: tuple[str, ...]) -> list[pa.Table]:
+    """Decode dictionary-encoded columns only in tables whose encoding differs from other tables.
+
+    Files with dictionary-encoded columns and files with plain columns produce different batch
+    schemas, which cannot be concatenated. Decoding only the columns where the tables disagree
+    gives the batches one logical schema, while columns that are dictionary-encoded in every
+    table, and columns requested as dictionaries, stay as they are.
+    """
+    mixed_columns = {
+        field.name
+        for field in tables[0].schema
+        if field.name not in dictionary_columns
+        and len({pa.types.is_dictionary(table.schema.field(field.name).type) for table in tables}) > 1
+    }
+    if not mixed_columns:
+        return tables
+
+    return [
+        table.cast(
+            pa.schema(
+                (
+                    field.with_type(field.type.value_type)
+                    if field.name in mixed_columns and pa.types.is_dictionary(field.type)
+                    else field
+                    for field in table.schema
+                ),
+                metadata=cast(dict[bytes | str, bytes | str] | None, table.schema.metadata),
+            )
+        )
+        for table in tables
+    ]
 
 
 class ArrowScan:
@@ -2302,9 +2260,9 @@ class ArrowScan:
 
         # Note: cannot use pa.Table.from_batches(itertools.chain([first_batch], batches)))
         #       as different batches can use different schema's (due to large_ types)
-        return pa.concat_tables(
-            (pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)), promote_options="permissive"
-        )
+        tables = [pa.Table.from_batches([batch]) for batch in itertools.chain([first_batch], batches)]
+        tables = _decode_mixed_dictionary_columns(tables, self._dictionary_columns)
+        return pa.concat_tables(tables, promote_options="permissive")
 
     def to_record_batches(self, tasks: Iterable[FileScanTask]) -> Iterator[pa.RecordBatch]:
         """Scan the Iceberg table and return an Iterator[pa.RecordBatch].
@@ -2324,6 +2282,8 @@ class ArrowScan:
             ResolveError: When a required field cannot be found in the file
             ValueError: When a field type in the file cannot be projected to the schema type
         """
+        # Delete-file discovery and data reads both need to iterate over the tasks.
+        tasks = list(tasks)
         deletes_per_file = _read_all_delete_files(self._io, tasks)
 
         total_row_count = 0
@@ -2599,16 +2559,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 array = self._cast_if_needed(field, field_array)
                 field_arrays.append(array)
                 fields.append(self._construct_field(field, array.type))
+            elif field.field_id in self._projected_missing_fields:
+                # An identity partition column that is not stored in the data file takes its value from the partition
+                projected_value = self._projected_missing_fields[field.field_id]
+                # A null can fill a required field only where its parent struct is null as well
+                parent_is_null = not isinstance(struct_array, pa.RecordBatch) and struct_array.null_count == len(struct_array)
+                if projected_value is None and field.required and not parent_is_null:
+                    raise ResolveError(f"Field is required, but its identity partition value is null: {field}")
+                arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
+                # pyarrow-stubs lacks fallback overloads accepting a general DataType / Scalar
+                field_arrays.append(
+                    pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                )
+                fields.append(self._construct_field(field, arrow_type))
             elif field.optional or field.initial_default is not None:
                 # When an optional field is added, or when a required field with a non-null initial default is added
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
-                if field.field_id in self._projected_missing_fields:
-                    projected_value = self._projected_missing_fields[field.field_id]
-                    # pyarrow-stubs lacks fallback overloads accepting a general DataType / Scalar
-                    field_arrays.append(
-                        pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
-                    )
-                elif field.initial_default is None:
+                if field.initial_default is None:
                     field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
                     field_arrays.append(
@@ -2621,7 +2588,11 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         return pa.StructArray.from_arrays(
             arrays=field_arrays,
             fields=fields,
-            mask=struct_array.is_null() if isinstance(struct_array, pa.StructArray) else None,
+            # Casting a map aborts if its struct keys have a validity bitmap: https://github.com/apache/arrow/issues/51029
+            # A struct without projected fields takes its length from the mask
+            mask=struct_array.is_null()
+            if isinstance(struct_array, pa.StructArray) and (struct_array.null_count or not field_arrays)
+            else None,
         )
 
     def field(self, field: NestedField, _: pa.Array | None, field_array: pa.Array | None) -> pa.Array | None:
@@ -2630,25 +2601,23 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     def list(self, list_type: ListType, list_array: pa.Array | None, value_array: pa.Array | None) -> pa.Array | None:
         if isinstance(list_array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)) and value_array is not None:
             list_initializer = pa.large_list if isinstance(list_array, pa.LargeListArray) else pa.list_
-            if isinstance(value_array, pa.StructArray):
-                # This can be removed once this has been fixed:
-                # https://github.com/apache/arrow/issues/38809
-                # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
-                if isinstance(list_array, pa.FixedSizeListArray):
-                    array_type = pa.list_(value_array.type, list_array.type.list_size)
-                    buffers = list_array.buffers()[:1]
-                else:
-                    array_type = list_initializer(value_array.type)
-                    buffers = list_array.buffers()[:2]
-                list_array = pa.Array.from_buffers(
-                    array_type,
-                    len(list_array),
-                    buffers,
-                    list_array.null_count,
-                    list_array.offset,
-                    [value_array],
-                )
             value_array = self._cast_if_needed(list_type.element_field, value_array)
+            # Casting the original list would match nested struct fields by name, so rebuild it around the projected values
+            # Keep the validity and offsets buffers of the original array, otherwise null lists become empty lists
+            if isinstance(list_array, pa.FixedSizeListArray):
+                array_type = pa.list_(value_array.type, list_array.type.list_size)
+                buffers = list_array.buffers()[:1]
+            else:
+                array_type = list_initializer(value_array.type)
+                buffers = list_array.buffers()[:2]
+            list_array = pa.Array.from_buffers(
+                array_type,
+                len(list_array),
+                buffers,
+                list_array.null_count,
+                list_array.offset,
+                [value_array],
+            )
             arrow_field = list_initializer(self._construct_field(list_type.element_field, value_array.type))
             return list_array.cast(arrow_field)
         return None
@@ -2663,21 +2632,25 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                 cast(pa.DataType, self._construct_field(map_type.key_field, key_result.type)),
                 cast(pa.DataType, self._construct_field(map_type.value_field, value_result.type)),
             )
-            if isinstance(value_result, pa.StructArray):
-                # Arrow does not allow reordering of fields, therefore we have to copy the array :(
-                entries = pa.StructArray.from_arrays(
-                    [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            if not pa.types.is_nested(key_result.type) and not pa.types.is_dictionary(key_result.type):
+                # A row filter leaves a validity bitmap on the keys, which aborts a later cast of the map in PyArrow < 26.
+                # This can be removed once we require PyArrow >= 26: https://github.com/apache/arrow/issues/51029
+                key_result = pa.Array.from_buffers(
+                    key_result.type, len(key_result), [None, *key_result.buffers()[1:]], 0, key_result.offset
                 )
-                # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
-                return pa.Array.from_buffers(
-                    arrow_field,
-                    len(map_array),
-                    map_array.buffers()[:2],
-                    map_array.null_count,
-                    map_array.offset,
-                    [entries],
-                )
-            return map_array.cast(arrow_field)
+            # Arrow does not allow reordering of fields, therefore we have to copy the array :(
+            entries = pa.StructArray.from_arrays(
+                [key_result, value_result], fields=[arrow_field.key_field, arrow_field.item_field]
+            )
+            # Keep the validity and offsets buffers of the original array, otherwise null maps become empty maps
+            return pa.Array.from_buffers(
+                arrow_field,
+                len(map_array),
+                map_array.buffers()[:2],
+                map_array.null_count,
+                map_array.offset,
+                [entries],
+            )
         return None
 
     def primitive(self, _: PrimitiveType, array: pa.Array | None) -> pa.Array | None:
@@ -2977,6 +2950,13 @@ def _limit_metrics_field_ids(schema: Schema, limit: int) -> set[int]:
     return limiter.field_ids
 
 
+def _promote_to_include_bounds(mode: MetricsMode) -> MetricsMode:
+    """Promote a metrics mode so that it includes bounds, mirroring Java's MetricsConfig.promoteToIncludeBounds."""
+    if mode.type in [MetricModeTypes.NONE, MetricModeTypes.COUNTS]:
+        return MetricsMode(MetricModeTypes.TRUNCATE, DEFAULT_TRUNCATION_LENGTH)
+    return mode
+
+
 @dataclass(frozen=True)
 class StatisticsCollector:
     field_id: int
@@ -2992,9 +2972,17 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
     _default_mode: str
     _configured_default: bool
     _inferred_field_ids: set[int]
+    _sort_field_ids: frozenset[int]
+    _partition_field_ids: frozenset[int]
     _collection_depth: int = 0
 
-    def __init__(self, schema: Schema, properties: dict[str, str]):
+    def __init__(
+        self,
+        schema: Schema,
+        properties: dict[str, str],
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
+    ):
         from pyiceberg.table import TableProperties
 
         self._schema = schema
@@ -3017,6 +3005,18 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
             )
             max_inferred = TableProperties.METRICS_MAX_INFERRED_COLUMN_DEFAULTS_DEFAULT
         self._inferred_field_ids = _limit_metrics_field_ids(schema, max_inferred)
+        # Mirrors Java's MetricsConfig: only sort fields and partition fields whose
+        # transform preserves order promote the metrics of their source column.
+        self._sort_field_ids = (
+            frozenset(field.source_id for field in sort_order.fields if field.transform.preserves_order)
+            if sort_order is not None
+            else frozenset()
+        )
+        self._partition_field_ids = (
+            frozenset(field.source_id for field in partition_spec.fields if field.transform.preserves_order)
+            if partition_spec is not None
+            else frozenset()
+        )
 
     def schema(
         self, schema: Schema, struct_result: Callable[[], builtins.list[StatisticsCollector]]
@@ -3076,6 +3076,16 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
         else:
             metrics_mode = match_metrics_mode(self._default_mode)
 
+        if not col_mode and self._field_id in self._sort_field_ids:
+            # Sort columns collect bounds by default; an explicit column mode, resolved
+            # above, still wins. Mirrors Java's MetricsConfig.sortColumnModes.
+            metrics_mode = _promote_to_include_bounds(metrics_mode)
+
+        if self._field_id in self._partition_field_ids:
+            # Forced even over an explicit column mode, as in Java's
+            # MetricsConfig.partitionColumnModes, which is applied last.
+            metrics_mode = MetricsMode(MetricModeTypes.FULL)
+
         if not isinstance(primitive, (StringType, BinaryType)) and metrics_mode.type == MetricModeTypes.TRUNCATE:
             metrics_mode = MetricsMode(MetricModeTypes.FULL)
 
@@ -3089,6 +3099,8 @@ class PyArrowStatisticsCollector(PreOrderSchemaVisitor[list[StatisticsCollector]
 def compute_statistics_plan(
     schema: Schema,
     table_properties: dict[str, str],
+    sort_order: SortOrder | None = None,
+    partition_spec: PartitionSpec | None = None,
 ) -> dict[int, StatisticsCollector]:
     """
     Compute the statistics plan for all columns.
@@ -3099,12 +3111,18 @@ def compute_statistics_plan(
     is computed and then adjusted according to the data type of the column. For nested columns the minimum
     and maximum values are not computed. And truncation is only applied to text of binary strings.
 
+    Following Java's MetricsConfig, source columns of order-preserving sort fields are promoted
+    to a mode that includes bounds (unless a mode is configured for the column), and source
+    columns of order-preserving partition fields are forced to full metrics.
+
     Args:
         table_properties (from pyiceberg.table.metadata.TableMetadata): The Iceberg table metadata properties.
             They are required to compute the mapping of column position to iceberg schema type id. It's also
             used to set the mode for column metrics collection
+        sort_order: The table's sort order, used to promote the metrics of its source columns.
+        partition_spec: The table's partition spec, used to promote the metrics of its source columns.
     """
-    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties))
+    stats_cols = pre_order_visit(schema, PyArrowStatisticsCollector(schema, table_properties, sort_order, partition_spec))
     result: dict[int, StatisticsCollector] = {}
     for stats_col in stats_cols:
         result[stats_col.field_id] = stats_col
@@ -3481,6 +3499,8 @@ class ParquetFormatWriter(FileFormatWriter):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> None:
         self._output_file = output_file
         self._file_schema = file_schema
@@ -3488,7 +3508,7 @@ class ParquetFormatWriter(FileFormatWriter):
         self._fos: OutputStream | None = None
         self._parquet_writer_kwargs = _get_parquet_writer_kwargs(properties)
         self._parquet_writer_kwargs["encryption_properties"] = _parquet_encryption_properties(key_metadata)
-        self._stats_columns = compute_statistics_plan(file_schema, properties)
+        self._stats_columns = compute_statistics_plan(file_schema, properties, sort_order, partition_spec)
         self._nan_value_counts: dict[int, int] = {}
         self._row_group_size = property_as_int(
             properties=properties,
@@ -3546,8 +3566,10 @@ class ParquetFormatModel(FileFormatModel):
         file_schema: Schema,
         properties: Properties,
         key_metadata: StandardKeyMetadata | None = None,
+        sort_order: SortOrder | None = None,
+        partition_spec: PartitionSpec | None = None,
     ) -> ParquetFormatWriter:
-        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata)
+        return ParquetFormatWriter(output_file, file_schema, properties, key_metadata, sort_order, partition_spec)
 
     def add_field_metadata(self, field: NestedField, metadata: dict[bytes, bytes], include_field_ids: bool) -> None:
         if include_field_ids:
@@ -3609,7 +3631,14 @@ def write_file(io: FileIO, table_metadata: TableMetadata, tasks: Iterator[WriteT
         )
         fo = io.new_output(file_path)
         key_metadata = _new_data_file_key_metadata(table_metadata)
-        writer = format_model.create_writer(fo, file_schema, file_properties, key_metadata=key_metadata)
+        writer = format_model.create_writer(
+            fo,
+            file_schema,
+            file_properties,
+            key_metadata=key_metadata,
+            sort_order=table_metadata.sort_order(),
+            partition_spec=table_metadata.spec(),
+        )
         with writer:
             writer.write(arrow_table)
         statistics = writer.result()
@@ -3651,6 +3680,11 @@ def bin_pack_arrow_table(tbl: pa.Table, target_file_size: int) -> Iterator[list[
         ``OutputStream.tell()`` (#2998).
     """
     from pyiceberg.utils.bin_packing import PackingIterator
+
+    if tbl.num_rows == 0:
+        return iter(())
+    if tbl.nbytes == 0:
+        return iter([tbl.to_batches()])
 
     avg_row_size_bytes = tbl.nbytes / tbl.num_rows
     target_rows_per_file = max(1, int(target_file_size / avg_row_size_bytes))
@@ -3803,7 +3837,11 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.
         raise ValueError(f"Multiple file columns resolve to field ID {e.field_id}: {', '.join(sorted(e.field_names))}") from e
 
-    stats_columns = compute_statistics_plan(schema, table_metadata.properties)
+    # Uses the table metadata's current spec and sort order, so a file written under an
+    # older spec is evaluated against the current one
+    stats_columns = compute_statistics_plan(
+        schema, table_metadata.properties, sort_order=table_metadata.sort_order(), partition_spec=table_metadata.spec()
+    )
     parquet_column_mapping = _file_parquet_path_to_id_mapping(parquet_metadata, file_schema)
     if additional_paths := sorted(path for path, field_id in parquet_column_mapping.items() if field_id not in stats_columns):
         raise ValueError(
@@ -3818,7 +3856,10 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     )
     partition_spec = table_metadata.spec()
     partition = statistics.partition(partition_spec, schema)
-    if (path_partition := partition_spec._partition_from_path(file_path, schema)) is not None:
+    # Local paths on Windows separate directories with a backslash
+    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
+    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
+    if (path_partition := partition_spec._partition_from_path(hive_path, schema)) is not None:
         # Identity values are constants in Java, so the path only supplies columns missing from the file
         file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
@@ -3843,6 +3884,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+PYARROW_CODECS_WITH_LEVEL = {"gzip", "brotli", "zstd"}
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
@@ -3865,6 +3907,9 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
     if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
+    # Like Java, only these codecs use the level. PyArrow raises an error if a codec does not support one.
+    if compression_codec.lower() not in PYARROW_CODECS_WITH_LEVEL:
+        compression_level = None
 
     kwargs: dict[str, Any] = {
         "compression": compression_codec,

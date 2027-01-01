@@ -38,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _RestSession, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -70,6 +70,7 @@ from pyiceberg.io import (
     GCS_SESSION_KWARGS,
     GCS_TOKEN,
     GCS_TOKEN_EXPIRES_AT_MS,
+    GCS_USER_PROJECT,
     GCS_VERSION_AWARE,
     HF_ENDPOINT,
     HF_TOKEN,
@@ -137,7 +138,7 @@ class S3V4RestSigner(S3RequestSigner):
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
-        self._session = requests.Session()
+        self._session = _RestSession()
         # The signer calls the catalog, so it needs the same TLS settings.
         if ssl_config := self.properties.get(SSL):
             if not isinstance(ssl_config, dict):
@@ -331,13 +332,21 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 
+    requester_pays: bool | str
+    if properties.get(GCS_REQUESTER_PAYS) not in (None, ""):
+        requester_pays = property_as_bool(properties, GCS_REQUESTER_PAYS, False)
+    elif user_project := properties.get(GCS_USER_PROJECT):
+        requester_pays = user_project
+    else:
+        requester_pays = False
+
     return GCSFileSystem(
         project=properties.get(GCS_PROJECT_ID),
         access=properties.get(GCS_ACCESS, "full_control"),
         token=token,
         consistency=properties.get(GCS_CONSISTENCY, "none"),
         cache_timeout=properties.get(GCS_CACHE_TIMEOUT),
-        requester_pays=property_as_bool(properties, GCS_REQUESTER_PAYS, False),
+        requester_pays=requester_pays,
         session_kwargs=json.loads(properties.get(GCS_SESSION_KWARGS, "{}")),
         endpoint_url=properties.get(GCS_SERVICE_HOST),
         default_location=properties.get(GCS_DEFAULT_LOCATION),

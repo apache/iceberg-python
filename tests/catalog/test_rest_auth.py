@@ -25,6 +25,7 @@ import pytest
 import requests
 from requests_mock import Mocker
 
+from pyiceberg.catalog import load_catalog
 from pyiceberg.catalog.rest import (
     REST_CLIENT_CONNECTION_TIMEOUT_MS,
     REST_CLIENT_MAX_RETRIES,
@@ -44,6 +45,7 @@ from pyiceberg.catalog.rest.auth import (
     OAuth2AuthManager,
     OAuth2TokenProvider,
 )
+from pyiceberg.utils.config import Config
 from tests.catalog.test_rest import _local_rest_server_503_then_200
 
 TEST_URI = "https://iceberg-test-catalog/"
@@ -361,6 +363,56 @@ def test_rest_catalog_passes_ssl_settings_to_oauth2_token_request(rest_mock: Moc
 
     assert rest_mock.last_request.verify == "/ca.pem"
     assert rest_mock.last_request.cert == ("/cert.pem", "/key.pem")
+
+
+def test_load_catalog_with_oauth2_numeric_options_from_configuration_file(
+    rest_mock: Mocker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_url = f"{TEST_URI}v1/oauth/tokens"
+    rest_mock.get(f"{TEST_URI}v1/config", json={"defaults": {}, "overrides": {}})
+    # The OAuth2 example of the configuration docs
+    (tmp_path / ".pyiceberg.yaml").write_text(
+        "catalog:\n"
+        "  oauth2:\n"
+        "    type: rest\n"
+        f"    uri: {TEST_URI}\n"
+        "    auth:\n"
+        "      type: oauth2\n"
+        "      oauth2:\n"
+        "        client_id: my-client-id\n"
+        "        client_secret: my-client-secret\n"
+        f"        token_url: {token_url}\n"
+        "        scope: read\n"
+        "        refresh_margin: 60\n"
+        "        expires_in: 3600\n"
+    )
+    monkeypatch.setenv("PYICEBERG_HOME", str(tmp_path))
+    config = Config()
+    monkeypatch.setattr("pyiceberg.catalog.get_env_config", lambda: config)
+
+    # Without `expires_in` in the token response, the configured `expires_in` is used
+    for token_response in (
+        {"access_token": "token", "token_type": "Bearer", "expires_in": 3600},
+        {"access_token": "token", "token_type": "Bearer"},
+    ):
+        rest_mock.post(token_url, json=token_response)
+        load_catalog("oauth2")
+        assert rest_mock.last_request.headers["Authorization"] == "Bearer token"
+
+
+def test_oauth2_token_provider_parses_numeric_options() -> None:
+    provider = OAuth2TokenProvider("client", "secret", TEST_URI)
+    assert (provider.refresh_margin, provider.expires_in) == (60, None)
+    provider = OAuth2TokenProvider("client", "secret", TEST_URI, refresh_margin=90, expires_in=900)
+    assert (provider.refresh_margin, provider.expires_in) == (90, 900)
+    # Values from .pyiceberg.yaml are strings
+    provider = OAuth2TokenProvider("client", "secret", TEST_URI, refresh_margin="90", expires_in="900")  # type: ignore[arg-type]
+    assert (provider.refresh_margin, provider.expires_in) == (90, 900)
+
+    with pytest.raises(ValueError, match="refresh_margin to an integer: sixty"):
+        OAuth2TokenProvider("client", "secret", TEST_URI, refresh_margin="sixty")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="expires_in to an integer: 1h"):
+        OAuth2TokenProvider("client", "secret", TEST_URI, expires_in="1h")  # type: ignore[arg-type]
 
 
 def test_oauth2_token_provider_pickle_round_trip(requests_mock: Mocker) -> None:

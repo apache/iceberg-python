@@ -51,7 +51,7 @@ try:
 
 except ImportError:
 
-    class SnappyCodec(Codec):  # type: ignore
+    class SnappyCodec(Codec):
         @staticmethod
         def compress(data: bytes) -> tuple[bytes, int]:
             raise ImportError("Snappy support not installed, please install using `pip install pyiceberg[snappy]`")

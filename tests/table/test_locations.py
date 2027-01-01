@@ -23,7 +23,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.table import TableProperties
 from pyiceberg.table.locations import LocationProvider, load_location_provider
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.typedef import EMPTY_DICT
+from pyiceberg.typedef import EMPTY_DICT, Properties
 from pyiceberg.types import NestedField, StringType
 
 PARTITION_FIELD = PartitionField(source_id=1, field_id=1002, transform=IdentityTransform(), name="string_field")
@@ -75,6 +75,19 @@ def test_custom_location_provider_not_found(caplog: Any) -> None:
         )
     assert "Could not initialize LocationProvider: module.not_found" in caplog.text
     assert "ModuleNotFoundError: No module named 'module'" in caplog.text
+
+
+class NotALocationProvider:
+    def __init__(self, table_location: str, table_properties: Properties) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_custom_location_provider_not_a_location_provider() -> None:
+    for impl in (f"{__name__}.NotALocationProvider", "os.path.join"):
+        with pytest.raises(
+            ValueError, match=rf"write\.py-location-provider\.impl should be a subclass of LocationProvider, got: {impl}"
+        ):
+            load_location_provider(table_location="table_location", table_properties={"write.py-location-provider.impl": impl})
 
 
 def test_object_storage_no_partition() -> None:
@@ -220,6 +233,25 @@ def test_object_location_provider_write_data_path_within_table_location() -> Non
     )
 
     assert provider.new_data_location("file.parquet") == "s3://warehouse/db/tbl/custom/0010/1111/0101/11011101/file.parquet"
+
+
+def test_object_location_provider_sibling_prefix_keeps_path_context() -> None:
+    from pyiceberg.table.locations import ObjectStoreLocationProvider
+
+    sibling = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl_shared",
+        },
+    )
+    assert sibling.new_data_location("file.parquet") == "s3://warehouse/db/tbl_shared/0010/1111/0101/11011101/db/tbl/file.parquet"
+
+    exact = ObjectStoreLocationProvider(
+        table_location="s3://warehouse/db/tbl/",
+        table_properties={TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl"},
+    )
+    assert exact.new_data_location("file.parquet") == "s3://warehouse/db/tbl/0010/1111/0101/11011101/file.parquet"
 
 
 def test_simple_location_provider_write_data_path() -> None:

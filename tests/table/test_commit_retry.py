@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import pyarrow.parquet as pq
 import pytest
+from pytest_mock import MockerFixture
 
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
@@ -165,6 +166,62 @@ def test_rebuild_snapshot_updates_preserves_non_snapshot_updates(catalog: Catalo
     refreshed = catalog.load_table("default.rebuild_test")
     assert refreshed.metadata.properties.get("test_key") == "test_value"
     assert len(refreshed.scan().to_arrow()) == 2
+
+
+def test_schema_evolution_and_append_survive_commit_retry(catalog: Catalog, mocker: MockerFixture) -> None:
+    """Keep schema changes and all rows when an append needs a commit retry."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.schema_retry",
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "name", StringType(), required=False),
+        ),
+    )
+    table.append(pa.table({"id": [1], "name": ["seed"]}))
+    writer_a = catalog.load_table(table.name())
+    writer_b = catalog.load_table(table.name())
+
+    # Writer A adds a column and a row in the same transaction.
+    transaction = writer_a.transaction()
+    with transaction.update_schema() as update:
+        update.add_column("category", StringType(), required=False)
+    staged_schema = transaction.table_metadata.schema()
+    category_id = staged_schema.find_field("category").field_id
+    transaction.append(pa.table({"id": [2], "name": ["A"], "category": ["alpha"]}))
+
+    # Writer B commits first, so Writer A must retry.
+    writer_b.append(pa.table({"id": [3], "name": ["B"]}))
+    b_snapshot = writer_b.current_snapshot()
+    assert b_snapshot is not None
+
+    rebuild = mocker.spy(type(transaction), "_rebuild_snapshot_updates")
+    transaction.commit_transaction()
+    rebuild.assert_called_once_with(transaction)
+
+    refreshed = catalog.load_table(table.name())
+    assert refreshed.schema() == staged_schema
+    assert refreshed.metadata.current_schema_id == staged_schema.schema_id
+    assert refreshed.schema().find_field("category").field_id == category_id
+    assert len(refreshed.metadata.schemas) == 2
+
+    expected_rows = [
+        {"id": 1, "name": "seed", "category": None},
+        {"id": 2, "name": "A", "category": "alpha"},
+        {"id": 3, "name": "B", "category": None},
+    ]
+    assert refreshed.scan().to_arrow().sort_by("id").to_pylist() == expected_rows
+
+    snapshot = refreshed.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.parent_snapshot_id == b_snapshot.snapshot_id
+    assert snapshot.schema_id == staged_schema.schema_id
+    assert len(refreshed.metadata.snapshots) == 3
+
+    assert writer_a.metadata == refreshed.metadata
+    assert writer_a.scan().to_arrow().sort_by("id").to_pylist() == expected_rows
 
 
 def test_refresh_for_retry_resets_producer_state(catalog: Catalog) -> None:
@@ -1143,14 +1200,11 @@ def test_commit_window_keeps_missing_starting_snapshot_id(catalog: Catalog) -> N
 
 def _hiding_snapshots(rebuild: Any, hidden_ids: Callable[[Any], set[int]]) -> Any:
     def patched_rebuild(self_tx: Any) -> None:
-        metadata_cls = type(self_tx._table.metadata)
-        original_snapshot_by_id = metadata_cls.snapshot_by_id
+        metadata = self_tx._table.metadata
         hidden = hidden_ids(self_tx)
+        snapshots = [snapshot for snapshot in metadata.snapshots if snapshot.snapshot_id not in hidden]
 
-        def snapshot_by_id(self_md: Any, snapshot_id: int) -> Any:
-            return None if snapshot_id in hidden else original_snapshot_by_id(self_md, snapshot_id)
-
-        with patch.object(metadata_cls, "snapshot_by_id", snapshot_by_id):
+        with patch.object(self_tx._table, "metadata", metadata.model_copy(update={"snapshots": snapshots})):
             rebuild(self_tx)
 
     return patched_rebuild
@@ -1496,6 +1550,62 @@ def test_commit_retry_delete_on_non_main_branch(catalog: Catalog) -> None:
     result = refreshed.scan(snapshot_id=branch_snapshot_id).to_arrow()
     # Original: 1,2,3,4,5,6 + append 7,8,9 - delete x==1 = 2,3,4,5,6,7,8,9
     assert sorted(result.column("x").to_pylist()) == [2, 3, 4, 5, 6, 7, 8, 9]
+
+
+def test_commit_retry_after_commit_to_another_branch(catalog: Catalog) -> None:
+    """A commit to another branch does not conflict, but it takes the sequence number that this writer planned to use."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    operations: list[tuple[str, Callable[[Table, str], None], list[int]]] = [
+        ("append", lambda tbl, branch: tbl.append(pa.table({"x": [4]}), branch=branch), [1, 2, 3, 4]),
+        ("delete", lambda tbl, branch: tbl.delete("x == 1", branch=branch), [2, 3]),
+        ("overwrite", lambda tbl, branch: tbl.overwrite(pa.table({"x": [4]}), "x == 1", branch=branch), [2, 3, 4]),
+    ]
+    for operation, write, expected in operations:
+        for branch, other_branch in (("main", "audit"), ("audit", "main")):
+            identifier = f"default.{operation}_on_{branch}"
+            tbl = catalog.create_table(
+                identifier, _test_schema(), properties={"format-version": "2", TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1"}
+            )
+            tbl.append(pa.table({"x": [1, 2, 3]}))
+            tbl.manage_snapshots().create_branch(snapshot_id=tbl.metadata.snapshots[-1].snapshot_id, branch_name="audit").commit()
+
+            stale = catalog.load_table(identifier)
+            tbl.append(pa.table({"x": [5]}), branch=other_branch)
+            write(stale, branch)
+
+            refreshed = catalog.load_table(identifier)
+            assert sorted(refreshed.scan().use_ref(branch).to_arrow()["x"].to_pylist()) == expected
+            assert sorted(refreshed.scan().use_ref(other_branch).to_arrow()["x"].to_pylist()) == [1, 2, 3, 5]
+            sequence_numbers = [snapshot.sequence_number for snapshot in refreshed.metadata.snapshots]
+            assert sequence_numbers == list(range(1, len(sequence_numbers) + 1))
+
+
+def test_commit_to_another_branch_without_retries_cleans_up(catalog: Catalog) -> None:
+    """Without retries left, a stale sequence number fails the commit and its files are deleted."""
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.stale_sequence_number_cleanup",
+        _test_schema(),
+        properties={"format-version": "2", TableProperties.COMMIT_NUM_RETRIES: "0"},
+    )
+    tbl.append(pa.table({"x": [1]}))
+    tbl.manage_snapshots().create_branch(snapshot_id=tbl.metadata.snapshots[-1].snapshot_id, branch_name="audit").commit()
+
+    tx = catalog.load_table("default.stale_sequence_number_cleanup").transaction()
+    tx.append(pa.table({"x": [2]}))
+    staged = tx.table_metadata.current_snapshot()
+    assert staged is not None
+    staged_files = [staged.manifest_list, staged.manifests(tbl.io)[0].manifest_path]
+    tbl.append(pa.table({"x": [3]}), branch="audit")
+
+    with pytest.raises(CommitFailedException, match="older than last sequence number"):
+        tx.commit_transaction()
+
+    assert not any(tbl.io.new_input(path).exists() for path in staged_files)
 
 
 def test_negative_num_retries_still_commits(catalog: Catalog) -> None:

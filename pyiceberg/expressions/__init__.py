@@ -22,16 +22,16 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Sequence
 from functools import cached_property
-from typing import Any
+from typing import Any, Self
 from typing import Literal as TypingLiteral
 
 from pydantic import ConfigDict, Field, PrivateAttr, model_validator
 from pydantic_core.core_schema import ValidatorFunctionWrapHandler
 
-from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, literal
+from pyiceberg.expressions.literals import AboveMax, BelowMin, Literal, StringLiteral, literal
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import IcebergBaseModel, IcebergRootModel, L, LiteralValue, StructProtocol
-from pyiceberg.types import DoubleType, FloatType, NestedField
+from pyiceberg.types import BinaryType, DoubleType, FixedType, FloatType, NestedField
 from pyiceberg.utils.singleton import Singleton
 
 
@@ -196,7 +196,7 @@ class BoundTerm(Term, Bound, ABC):
         """Return the bound reference."""
 
     @abstractmethod
-    def eval(self, struct: StructProtocol) -> Any:  # pylint: disable=W0613
+    def eval(self, struct: StructProtocol) -> Any:
         """Return the value at the referenced field's position in an object that abides by the StructProtocol."""
 
 
@@ -568,7 +568,7 @@ class BoundUnaryPredicate(BoundPredicate, ABC):
 
 
 class BoundIsNull(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         if term.ref().field.required:
             return AlwaysFalse()
         return super().__new__(cls)
@@ -583,7 +583,7 @@ class BoundIsNull(BoundUnaryPredicate):
 
 
 class BoundNotNull(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         if term.ref().field.required:
             return AlwaysTrue()
         return super().__new__(cls)
@@ -628,7 +628,7 @@ class NotNull(UnaryPredicate):
 
 
 class BoundIsNaN(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         bound_type = term.ref().field.field_type
         if isinstance(bound_type, (FloatType, DoubleType)):
             return super().__new__(cls)
@@ -644,7 +644,7 @@ class BoundIsNaN(BoundUnaryPredicate):
 
 
 class BoundNotNaN(BoundUnaryPredicate):
-    def __new__(cls, term: BoundTerm) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm) -> BooleanExpression:
         bound_type = term.ref().field.field_type
         if isinstance(bound_type, (FloatType, DoubleType)):
             return super().__new__(cls)
@@ -704,15 +704,11 @@ class SetPredicate(UnboundPredicate, ABC):
         if literals is None and "values" in kwargs:
             literals = kwargs["values"]
 
-        # A one-shot iterable (generator, iterator) is already exhausted by
-        # __new__, so reuse the set it built instead of iterating again.
-        stashed = getattr(self, "_literal_set", None)
-        if stashed is not None and literals is not None and iter(literals) is literals:
-            literal_set = stashed
-        elif literals is None:
-            literal_set = set()
-        else:
-            literal_set = _to_literal_set(literals)
+        # __new__ already consumed the input. Even an iterable that returns a
+        # separate iterator may read from a single shared cursor.
+        literal_set = getattr(self, "_literal_set", None)
+        if literal_set is None:
+            literal_set = set() if literals is None else _to_literal_set(literals)
         self._literal_set = None
         super().__init__(term=_to_unbound_term(term), values=literal_set)
 
@@ -739,6 +735,10 @@ class SetPredicate(UnboundPredicate, ABC):
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the SetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Return a deep copy of the SetPredicate expression."""
+        return type(self)(copy.deepcopy(self.term, memo), copy.deepcopy(self.literals, memo))
 
     def __getnewargs__(self) -> tuple[UnboundTerm, set[Any]]:
         """Pickle the SetPredicate class."""
@@ -787,7 +787,7 @@ class BoundSetPredicate(BoundPredicate, ABC):
 
 
 class BoundIn(BoundSetPredicate):
-    def __new__(cls, term: BoundTerm, literals: set[LiteralValue]) -> BooleanExpression:  # pylint: disable=W0221
+    def __new__(cls, term: BoundTerm, literals: set[LiteralValue]) -> BooleanExpression:
         count = len(literals)
         if count == 0:
             return AlwaysFalse()
@@ -809,7 +809,7 @@ class BoundIn(BoundSetPredicate):
 
 
 class BoundNotIn(BoundSetPredicate):
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls,
         term: BoundTerm,
         literals: set[LiteralValue],
@@ -838,7 +838,7 @@ class In(SetPredicate):
     ) -> None:
         super().__init__(term, literals, **kwargs)
 
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
     ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
@@ -874,7 +874,7 @@ class NotIn(SetPredicate, ABC):
     ) -> None:
         super().__init__(term, literals, **kwargs)
 
-    def __new__(  # pylint: disable=W0221
+    def __new__(
         cls, term: str | UnboundTerm, literals: Iterable[Any] | Iterable[LiteralValue] | None = None, **kwargs: Any
     ) -> BooleanExpression:
         if literals is None and "values" in kwargs:
@@ -920,7 +920,15 @@ class LiteralPredicate(UnboundPredicate, ABC):
 
     def bind(self, schema: Schema, case_sensitive: bool = True) -> BooleanExpression:
         bound_term = self.term.bind(schema, case_sensitive)
-        lit = self.literal.to(bound_term.ref().field.field_type)
+        field_type = bound_term.ref().field.field_type
+        # A string is a prefix of text, not hex-encoded bytes, so don't decode it for starts-with
+        if (
+            isinstance(self, (StartsWith, NotStartsWith))
+            and isinstance(self.literal, StringLiteral)
+            and isinstance(field_type, (BinaryType, FixedType))
+        ):
+            raise TypeError(f"Cannot convert StringLiteral into {field_type} for {type(self).__name__}")
+        lit = self.literal.to(field_type)
 
         if isinstance(lit, AboveMax):
             if isinstance(self, (LessThan, LessThanOrEqual, NotEqualTo)):
@@ -959,7 +967,7 @@ class LiteralPredicate(UnboundPredicate, ABC):
 class BoundLiteralPredicate(BoundPredicate, ABC):
     literal: LiteralValue
 
-    def __init__(self, term: BoundTerm, literal: LiteralValue):  # pylint: disable=W0621
+    def __init__(self, term: BoundTerm, literal: LiteralValue):
         super().__init__(term=term, literal=literal)
 
     def __eq__(self, other: object) -> bool:

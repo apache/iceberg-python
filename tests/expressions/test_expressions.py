@@ -14,17 +14,18 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name,eval-used
 
 import copy
 import pickle
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import assert_type
 
 import pytest
 
+import pyiceberg.expressions.parser as parser
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -68,9 +69,11 @@ from pyiceberg.expressions.visitors import _from_byte_buffer, bind, rewrite_not
 from pyiceberg.schema import Accessor, Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
@@ -301,6 +304,19 @@ def test_in_not_in_with_iterator() -> None:
     schema = Schema(NestedField(1, "x", IntegerType(), required=False))
     assert In("x", (i for i in [1, 2])).bind(schema) == In("x", [1, 2]).bind(schema)
     assert NotIn("x", (i for i in [1, 2])).bind(schema) == NotIn("x", [1, 2]).bind(schema)
+
+
+def test_in_not_in_with_single_pass_iterable() -> None:
+    # Like SQLAlchemy's ScalarResult, the iterable shares a cursor but is not its own iterator.
+    class Ids:
+        def __init__(self) -> None:
+            self.cursor = iter([1, 3])
+
+        def __iter__(self) -> Iterator[int]:
+            yield from self.cursor
+
+    assert In("id", Ids()) == In("id", [1, 3])
+    assert NotIn("id", values=Ids()) == NotIn("id", [1, 3])
 
 
 def test_empty_bind_in(table_schema_simple: Schema) -> None:
@@ -1493,6 +1509,44 @@ def test_deepcopy_equal_to() -> None:
     assert copied is not expr
 
 
+def test_deepcopy_in() -> None:
+    expr = In("x", [1, 2, 3])
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
+
+
+def test_deepcopy_not_in() -> None:
+    expr = NotIn("x", ["a", "b"])
+    for copied in (copy.deepcopy(expr), expr.model_copy(deep=True)):
+        assert copied == expr
+        assert copied is not expr
+        assert copied.term is not expr.term
+        assert not {id(lit) for lit in copied.literals} & {id(lit) for lit in expr.literals}
+
+
+def test_deepcopy_nested_in_and_not_in() -> None:
+    for expr in (
+        And(In("a", [1, 2]), EqualTo("b", 3)),
+        Or(EqualTo("a", 1), NotIn("b", [2, 3])),
+        Not(In("a", [1, 2])),
+        parser.parse("a in (1, 2) and b not in ('x', 'y')"),
+    ):
+        copied = copy.deepcopy(expr)
+        assert copied == expr
+        assert copied is not expr
+
+
+def test_deepcopy_config_holding_in() -> None:
+    # Ray deep-copies a config that holds PyIceberg filters (#3297)
+    config = {"datasets": [{"row_filter": In("x", [1, 2])}]}
+    copied = copy.deepcopy(config)
+    assert copied == config
+    assert copied["datasets"][0]["row_filter"] is not config["datasets"][0]["row_filter"]
+
+
 def test_deepcopy_always_true() -> None:
     copied = copy.deepcopy(AlwaysTrue())
     assert copied is AlwaysTrue()
@@ -1552,3 +1606,26 @@ _assert_literal_predicate_type(NotIn("a", ("a", "b", "c")))
 assert_type(In("a", ("a", "b", "c")), In)
 assert_type(In("a", (1, 2, 3)), In)
 assert_type(NotIn("a", ("a", "b", "c")), NotIn)
+
+
+def test_bind_binary_and_fixed_predicates_after_json_round_trip() -> None:
+    schema = Schema(NestedField(1, "b", BinaryType()), NestedField(2, "x", FixedType(3)))
+    predicates: list[BooleanExpression] = [
+        EqualTo("b", b"\x00\xff"),
+        NotIn("b", [b"", b"abc"]),
+        LessThan("x", b"abc"),
+        In("x", [b"abc", b"def"]),
+    ]
+    for predicate in predicates:
+        restored = BooleanExpression.model_validate_json(predicate.model_dump_json())
+        assert bind(schema, restored, case_sensitive=True) == bind(schema, predicate, case_sensitive=True)
+
+
+@pytest.mark.parametrize("field_type", [BinaryType(), FixedType(1)])
+@pytest.mark.parametrize("predicate_type", [StartsWith, NotStartsWith])
+def test_bind_starts_with_string_on_binary_is_not_hex_decoded(
+    predicate_type: type[StartsWith] | type[NotStartsWith], field_type: PrimitiveType
+) -> None:
+    schema = Schema(NestedField(1, "b", field_type))
+    with pytest.raises(TypeError, match="Cannot convert StringLiteral"):
+        bind(schema, predicate_type("b", "00"), case_sensitive=True)

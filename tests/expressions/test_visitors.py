@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 
 import datetime as dt
 import uuid
@@ -184,27 +183,27 @@ class FooBoundBooleanExpressionVisitor(BoundBooleanExpressionVisitor[list[str]])
         self.visit_history.append("NOT_NULL")
         return self.visit_history
 
-    def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("EQUAL")
         return self.visit_history
 
-    def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_not_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("NOT_EQUAL")
         return self.visit_history
 
-    def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_greater_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("GREATER_THAN_OR_EQUAL")
         return self.visit_history
 
-    def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_greater_than(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("GREATER_THAN")
         return self.visit_history
 
-    def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_less_than(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("LESS_THAN")
         return self.visit_history
 
-    def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:  # pylint: disable=redefined-outer-name
+    def visit_less_than_or_equal(self, term: BoundTerm, literal: Literal[Any]) -> list[str]:
         self.visit_history.append("LESS_THAN_OR_EQUAL")
         return self.visit_history
 
@@ -2172,12 +2171,13 @@ def test_resolve_missing_columns_keeps_long_predicate_on_integer_file() -> None:
     [
         (StringType(), BinaryType(), b"abc"),
         (BinaryType(), StringType(), "abc"),
+        (BinaryType(), StringType(), "abcd"),
     ],
 )
 def test_resolve_missing_columns_keeps_predicate_after_string_binary_change(
     file_type: PrimitiveType, table_type: PrimitiveType, value: str | bytes
 ) -> None:
-    """A predicate on a column changed between string and binary keeps the table's type, as its literal cannot convert."""
+    """A predicate on a column changed between string and binary keeps the table's type, as its literal must not be converted."""
     table_schema = Schema(NestedField(field_id=1, name="s", field_type=table_type, required=False), schema_id=1)
     file_schema = Schema(NestedField(field_id=1, name="s", field_type=file_type, required=False))
 

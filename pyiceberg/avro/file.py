@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0621
 """Avro reader for reading Avro files."""
 
 from __future__ import annotations
@@ -73,8 +72,10 @@ _SCHEMA_KEY = "avro.schema"
 
 
 @lru_cache(maxsize=32)
-def _avro_schema_string_to_iceberg(avro_schema_string: str) -> Schema:
-    return AvroSchemaConversion().avro_to_iceberg(json.loads(avro_schema_string))
+def _avro_schema_string_to_iceberg(avro_schema_string: str) -> tuple[Schema, frozenset[int]]:
+    conversion = AvroSchemaConversion()
+    schema = conversion.avro_to_iceberg(json.loads(avro_schema_string))
+    return schema, conversion.null_field_ids
 
 
 class AvroFileHeader(Record):
@@ -101,11 +102,11 @@ class AvroFileHeader(Record):
         if codec_name not in KNOWN_CODECS:
             raise ValueError(f"Unsupported codec: {codec_name}")
 
-        return KNOWN_CODECS[codec_name]  # type: ignore
+        return KNOWN_CODECS[codec_name]
 
     def get_schema(self) -> Schema:
         if _SCHEMA_KEY in self.meta:
-            return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])
+            return _avro_schema_string_to_iceberg(self.meta[_SCHEMA_KEY])[0]
         raise ValueError("No schema found in Avro file headers")
 
 
@@ -176,14 +177,18 @@ class AvroFile(Generic[D]):
         Return:
             A generator returning the AvroStructs.
         """
+        self.block = None
         with self.input_file.open() as f:
             self.decoder = new_decoder(f.read())
         self.header = self._read_header()
         self.schema = self.header.get_schema()
-        if not self.read_schema:
+        if self.read_schema is None:
             self.read_schema = self.schema
 
-        self.reader = resolve_reader(self.schema, self.read_schema, self.read_types, self.read_enums)
+        null_field_ids = _avro_schema_string_to_iceberg(self.header.meta[_SCHEMA_KEY])[1]
+        self.reader = resolve_reader(
+            self.schema, self.read_schema, self.read_types, self.read_enums, null_field_ids=null_field_ids
+        )
 
         return self
 
@@ -305,11 +310,17 @@ class AvroOutputFile(Generic[D]):
         if codec_name not in KNOWN_CODECS:
             raise ValueError(f"Unsupported codec: {codec_name}")
 
-        return KNOWN_CODECS[codec_name]  # type: ignore
+        return KNOWN_CODECS[codec_name]
 
     def write_block(self, objects: list[D]) -> None:
         for obj in objects:
-            self.writer.write(self._block_encoder, obj)
+            start = self._block.tell()
+            try:
+                self.writer.write(self._block_encoder, obj)
+            except Exception:
+                self._block.seek(start)
+                self._block.truncate()
+                raise
             self._block_records += 1
             if self._block.tell() >= self.sync_interval:
                 self._flush_block()
