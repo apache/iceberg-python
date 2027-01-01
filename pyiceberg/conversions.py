@@ -34,7 +34,7 @@ import math
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from functools import singledispatch
 from struct import Struct
 from typing import (
@@ -103,6 +103,10 @@ _MICROS_PER_DAY = 86_400 * 1_000_000
 _NANOS_PER_DAY = 86_400 * 1_000_000_000
 
 
+class _UnrepresentablePartitionValueError(ValueError):
+    """A partition value that parses, but that the partition type cannot hold without changing it."""
+
+
 def handle_none(func: Callable) -> Callable:
     """Handle cases where partition values are `None` or "__HIVE_DEFAULT_PARTITION__".
 
@@ -125,6 +129,9 @@ def partition_to_py(primitive_type: PrimitiveType, value_str: str) -> int | floa
     Args:
         primitive_type (PrimitiveType): An implementation of the PrimitiveType base class.
         value_str (str): A string representation of a partition value.
+
+    Raises:
+        ValueError: If a decimal value is non-finite or cannot fit the type exactly.
     """
     raise TypeError(f"Cannot convert '{value_str}' to unsupported type: {primitive_type}")
 
@@ -184,8 +191,30 @@ def _(_: PrimitiveType, value_str: str) -> bytes:
 
 @partition_to_py.register(DecimalType)
 @handle_none
-def _(_: DecimalType, value_str: str) -> Decimal:
-    return Decimal(value_str)
+def _(primitive_type: DecimalType, value_str: str) -> Decimal:
+    """Convert a string to a decimal with the scale of the type, such as 1.5 to 1.50 for decimal(10, 2).
+
+    Raises:
+        ValueError: If the value is not finite, or needs more digits than the precision and scale of the type allow.
+    """
+    value = Decimal(value_str)
+    if not value.is_finite():
+        raise _UnrepresentablePartitionValueError(
+            f"Cannot convert partition value {value_str} to {primitive_type}, value is not finite"
+        )
+    # Quantize raises if the result has more digits than the precision of the type, and rounds digits beyond the scale
+    try:
+        with localcontext(prec=primitive_type.precision):
+            rescaled = value.quantize(Decimal((0, (1,), -primitive_type.scale)))
+    except InvalidOperation as e:
+        raise _UnrepresentablePartitionValueError(
+            f"Cannot convert partition value {value_str} to {primitive_type} without losing digits"
+        ) from e
+    if rescaled != value:
+        raise _UnrepresentablePartitionValueError(
+            f"Cannot convert partition value {value_str} to {primitive_type} without losing digits"
+        )
+    return rescaled
 
 
 @partition_to_py.register(UnknownType)

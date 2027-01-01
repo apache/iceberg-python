@@ -262,6 +262,46 @@ def test_partition_to_py_raise_on_incorrect_precision_or_scale(
 
 
 @pytest.mark.parametrize(
+    "primitive_type, value, expected",
+    [
+        # Hive, Trino and Presto write decimal partition values without trailing zeros
+        (DecimalType(10, 2), "1.5", "1.50"),
+        (DecimalType(10, 2), "12345", "12345.00"),
+        (DecimalType(38, 20), "12345.67898", "12345.67898000000000000000"),
+        (DecimalType(10, 2), "1.500", "1.50"),
+        (DecimalType(10, 2), "1E+1", "10.00"),
+        (DecimalType(10, 2), "-99999999.9", "-99999999.90"),
+        (DecimalType(38, 0), "1.0", "1"),
+        # More digits than the default context precision of 28
+        (DecimalType(38, 2), "123456789012345678901234567890123456", "123456789012345678901234567890123456.00"),
+        # Zero has a single digit at any exponent
+        (DecimalType(10, 2), "0E+999999999999999999", "0.00"),
+    ],
+)
+def test_partition_to_py_decimal_has_scale_of_type(primitive_type: DecimalType, value: str, expected: str) -> None:
+    result = conversions.partition_to_py(primitive_type, value)
+    assert isinstance(result, Decimal)
+    # Decimal("1.5") == Decimal("1.50"), so compare the digits and the exponent
+    assert result.as_tuple() == Decimal(expected).as_tuple()
+
+
+@pytest.mark.parametrize(
+    "primitive_type, value, message",
+    [
+        (DecimalType(10, 2), "1.555", "without losing digits"),
+        (DecimalType(38, 0), "1.5", "without losing digits"),
+        (DecimalType(10, 2), "100000000", "without losing digits"),
+        (DecimalType(10, 2), "1E+99999999999", "without losing digits"),
+        (DecimalType(10, 2), "NaN", "value is not finite"),
+        (DecimalType(10, 2), "-Infinity", "value is not finite"),
+    ],
+)
+def test_partition_to_py_decimal_raises_when_value_does_not_fit(primitive_type: DecimalType, value: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        conversions.partition_to_py(primitive_type, value)
+
+
+@pytest.mark.parametrize(
     "primitive_type, b, result",
     [
         (BooleanType(), b"\x00", False),

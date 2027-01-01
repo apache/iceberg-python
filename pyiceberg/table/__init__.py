@@ -1172,6 +1172,7 @@ class Transaction:
             ValueError: Raises a ValueError given file_paths already referenced by table
             ValueError: Raises a ValueError given a file whose columns cannot be resolved unambiguously or are incompatible
                 with the table schema
+            ValueError: Raises a ValueError given a Hive-style decimal partition value in a file path that its column cannot hold
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
         if len(file_paths) != len(set(file_paths)):
@@ -2105,6 +2106,7 @@ class Table:
         Raises:
             FileNotFoundError: If the file does not exist.
             ValueError: If the columns of a file cannot be resolved unambiguously or are incompatible with the table schema.
+            ValueError: If a decimal value in a Hive-style file path does not fit its column, such as 1.555 for decimal(10, 2).
         """
         with self.transaction() as tx:
             tx.add_files(

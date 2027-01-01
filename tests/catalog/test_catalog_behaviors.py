@@ -2622,6 +2622,45 @@ def test_add_files_infers_date_partition_from_path(catalog: Catalog) -> None:
     assert tbl.scan(row_filter="country = 'US' and dt = '2024-03-07'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
+def test_add_files_infers_decimal_partition_from_path(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    identifier = f"default.add_files_decimal_path_{catalog.name}"
+    tbl = catalog.create_table(identifier, schema=pa.schema([("id", pa.int32()), ("price", pa.decimal128(10, 2))]))
+    with tbl.update_spec() as update:
+        update.add_identity("price")
+
+    def write_file(file_id: int, path_value: str, price: str | None = None) -> str:
+        # Without a price the file leaves out the partition column, so its value can only come from the path
+        file_path = f"{tbl.location()}/data/price={path_value}/{file_id}.parquet"
+        data = pa.table({"id": pa.array([file_id], type=pa.int32())})
+        if price is not None:
+            data = data.append_column("price", pa.array([price]).cast(pa.decimal128(10, 2)))
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(data, fos)
+        return file_path
+
+    # Hive, Trino and Presto leave out trailing zeros. Here 1.5 sits between the other values of the manifest
+    tbl.add_files([write_file(1, "1.25"), write_file(2, "1.5"), write_file(3, "2.75")])
+    assert tbl.scan(row_filter="price = 1.50").to_arrow()["id"].to_pylist() == [2]
+
+    # Here 0.500 and 12345 are the lowest and highest values of the manifest
+    tbl.add_files([write_file(4, "12345"), write_file(5, "0.500")])
+    prices = tbl.scan().to_arrow().sort_by("id")["price"].to_pylist()
+    assert [str(price) for price in prices] == ["1.25", "1.50", "2.75", "12345.00", "0.50"]
+
+    # Rounding 1.555 or registering it as null would change its value
+    with pytest.raises(ValueError, match=r"Cannot convert partition value 1\.555 to decimal\(10, 2\) without losing digits"):
+        tbl.add_files([write_file(6, "1.25"), write_file(7, "1.555"), write_file(8, "2.75")])
+    assert len(catalog.load_table(identifier).scan().to_arrow()) == 5
+
+    # A file that holds the column keeps its statistics value under a path that fits, and is refused under one that does not
+    tbl.add_files([write_file(9, "1.5", price="1.25")])
+    assert sorted(tbl.scan(row_filter="price = 1.25").to_arrow()["id"].to_pylist()) == [1, 9]
+    with pytest.raises(ValueError, match=r"Cannot convert partition value 1\.555 to decimal\(10, 2\) without losing digits"):
+        tbl.add_files([write_file(10, "1.555", price="1.25")])
+    assert len(catalog.load_table(identifier).scan().to_arrow()) == 6
+
+
 def test_append_signed_zero_to_identity_partitioned_table(catalog: Catalog) -> None:
     catalog.create_namespace("default")
     identifier = f"default.append_signed_zero_identity_partition_{catalog.name}"

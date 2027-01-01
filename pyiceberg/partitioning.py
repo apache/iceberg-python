@@ -244,9 +244,10 @@ class PartitionSpec(IcebergBaseModel):
         are optional, since partition_to_path writes them but other writers may leave them out.
         Java skips specs with void fields and uses an older matching spec, while add_files always uses the current spec.
         Returns None otherwise or for a non-Hive-style path, so the caller can fall back
-        to another inference strategy.
+        to another inference strategy. Raises ValueError for a decimal value that the column cannot hold
+        without changing it, such as 1.555 for a decimal(10, 2).
         """
-        from pyiceberg.conversions import HIVE_NULL, partition_to_py
+        from pyiceberg.conversions import HIVE_NULL, _UnrepresentablePartitionValueError, partition_to_py
         from pyiceberg.expressions.literals import literal
 
         active_fields = [field for field in self.fields if not isinstance(field.transform, VoidTransform)]
@@ -264,17 +265,24 @@ class PartitionSpec(IcebergBaseModel):
         segments = [segment for segment in location.split("/") if segment][:-1]  # exclude the file name
         partition_type = self.partition_type(schema)
 
-        # Match from the last field, as the path can have other directories before the partition
-        values: list[Any] = []
-        for partition_field, field_type in zip(reversed(self.fields), reversed(partition_type.fields), strict=True):
+        # Match from the last field, as the path can have other directories before the partition. Values are converted
+        # only for a complete match, so a path of another layout returns None even if one of its values would not fit
+        raw_values: list[str] = []
+        for partition_field in reversed(self.fields):
             key, separator, raw_value = segments[-1].partition("=") if segments else ("", "", "")
             if matches := bool(separator) and unquote(key).lower() == partition_field.name.lower():
                 segments.pop()
+            if not matches and not isinstance(partition_field.transform, VoidTransform):
+                return None
+            raw_values.append(raw_value)
+
+        values: list[Any] = []
+        for partition_field, field_type, raw_value in zip(
+            reversed(self.fields), reversed(partition_type.fields), raw_values, strict=True
+        ):
             if isinstance(partition_field.transform, VoidTransform):
                 values.append(None)
                 continue
-            if not matches:
-                return None
 
             value_str = unquote(raw_value)
             value: Any
@@ -287,6 +295,9 @@ class PartitionSpec(IcebergBaseModel):
                     value = literal(value_str).to(field_type.field_type).value
                 else:
                     value = partition_to_py(field_type.field_type, value_str)
+            except _UnrepresentablePartitionValueError:
+                # The path holds a value, so falling back would register null for a column missing from the file
+                raise
             except (ValueError, ArithmeticError):
                 return None
             values.append(value)
