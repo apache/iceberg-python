@@ -196,6 +196,8 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, date):
         result = DateLiteral(date_to_days(value))
     elif isinstance(value, time):
+        if value.utcoffset() is not None:
+            raise ValueError(f"Zone offset provided, but not expected: {value}")
         result = TimeLiteral(time_to_micros(value))
     else:
         raise TypeError(f"Invalid literal value: {value!r}")
