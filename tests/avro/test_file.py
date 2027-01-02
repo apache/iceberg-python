@@ -854,12 +854,18 @@ def test_avro_output_file_rejects_non_positive_sync_interval(sync_interval: int)
 
 
 def test_output_stream_closes(tmp_path: Path) -> None:
-    output = PyArrowFileIO().new_output(str(tmp_path / "invalid.avro"))
+    output = PyArrowFileIO().new_output(str(tmp_path / "output.avro"))
     schema = Schema(NestedField(1, "id", IntegerType(), required=True))
-    out = avro.AvroOutputFile[Record](output, schema, "t", metadata={"avro.codec": "invalid"})
+    out = avro.AvroOutputFile[Record](output, schema, "t")
+
     stream = BytesIO()
-    with patch.object(output, "create", return_value=stream), pytest.raises(ValueError, match="Unsupported codec"), out:
-        out.write_block([Record(1)])
+    with (
+        patch.object(output, "create", return_value=stream),
+        patch.object(out, "_flush_block", side_effect=OSError("flush failed")),
+        pytest.raises(OSError, match="flush failed"),
+        out,
+    ):
+        pass
     assert stream.closed
 
     stream = BytesIO()
