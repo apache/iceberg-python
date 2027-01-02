@@ -2395,6 +2395,9 @@ class BaseScan(ABC):
         self.limit = limit
         self.encryption_manager = encryption_manager
 
+    def _scan_schema(self) -> Schema:
+        return self.table_metadata.schema()
+
     @abstractmethod
     def plan_files(self) -> Iterable[ScanTask]: ...
 
@@ -2522,7 +2525,7 @@ class TableScan(BaseScan):
             return self.table_metadata.snapshot_by_id(self.snapshot_id)
         return self.table_metadata.current_snapshot()
 
-    def projection(self) -> Schema:
+    def _scan_schema(self) -> Schema:
         current_schema = self.table_metadata.schema()
         if self.snapshot_id is not None and not self._reads_branch():
             snapshot = self.table_metadata.snapshot_by_id(self.snapshot_id)
@@ -2536,6 +2539,10 @@ class TableScan(BaseScan):
                         warnings.warn(f"Metadata does not contain schema with id: {snapshot.schema_id}", stacklevel=2)
             else:
                 raise ValueError(f"Snapshot not found: {self.snapshot_id}")
+        return current_schema
+
+    def projection(self) -> Schema:
+        current_schema = self._scan_schema()
 
         return project_schema(current_schema, self.selected_fields, self.case_sensitive, self.table_metadata.format_version)
 
@@ -2710,6 +2717,7 @@ def _to_arrow_via_file_scan_tasks(
         scan.case_sensitive,
         scan.limit,
         dictionary_columns=dictionary_columns,
+        row_filter_schema=scan._scan_schema(),
     ).to_table(tasks)
 
 
@@ -2734,6 +2742,7 @@ def _to_arrow_batch_reader_via_file_scan_tasks(
         scan.case_sensitive,
         scan.limit,
         dictionary_columns=dictionary_columns,
+        row_filter_schema=scan._scan_schema(),
     ).to_record_batches(tasks)
 
     if dictionary_columns:
@@ -2762,6 +2771,7 @@ class DataScan(TableScan):
             row_filter=self.row_filter,
             case_sensitive=self.case_sensitive,
             options=self.options,
+            schema=self._scan_schema(),
         )
 
     @cached_property
@@ -2920,6 +2930,7 @@ class DataScan(TableScan):
                     row_filter=self.row_filter,
                     case_sensitive=self.case_sensitive,
                     limit=None if self.limit is None else self.limit - res,
+                    row_filter_schema=self._scan_schema(),
                 )
                 tbl = arrow_scan.to_table([task])
                 res += len(tbl)
@@ -3153,6 +3164,7 @@ class ManifestGroupPlanner:
     row_filter: BooleanExpression
     case_sensitive: bool
     options: Properties
+    schema: Schema
 
     def __init__(
         self,
@@ -3161,6 +3173,7 @@ class ManifestGroupPlanner:
         row_filter: str | BooleanExpression = ALWAYS_TRUE,
         case_sensitive: bool = True,
         options: Properties = EMPTY_DICT,
+        schema: Schema | None = None,
         _ignore_residuals: bool = False,
     ):
         self.table_metadata = table_metadata
@@ -3168,6 +3181,7 @@ class ManifestGroupPlanner:
         self.row_filter = _parse_row_filter(row_filter)
         self.case_sensitive = case_sensitive
         self.options = options
+        self.schema = schema if schema is not None else table_metadata.schema()
         # Set when the planned data files are read in full, as in a rewrite. Residuals are then always true, and delete
         # files are kept even if their bounds cannot match the row filter, as no residual drops the rows they delete.
         self._ignore_residuals = _ignore_residuals
@@ -3234,9 +3248,7 @@ class ManifestGroupPlanner:
         delete_index = DeleteFileIndex()
 
         residual_evaluators: dict[int, ResidualEvaluator] = KeyDefaultDict(self._build_residual_evaluator)
-        referenced_field_ids = extract_field_ids(
-            bind(self.table_metadata.schema(), self.row_filter, case_sensitive=self.case_sensitive)
-        )
+        referenced_field_ids = extract_field_ids(bind(self.schema, self.row_filter, case_sensitive=self.case_sensitive))
         partition_specs = self.table_metadata.specs()
         residual_cache_key_positions: dict[int, tuple[int, ...]] = KeyDefaultDict(
             lambda spec_id: tuple(
@@ -3296,16 +3308,16 @@ class ManifestGroupPlanner:
         ]
 
     def _build_partition_projection(self, spec_id: int) -> BooleanExpression:
-        project = inclusive_projection(self.table_metadata.schema(), self.table_metadata.specs()[spec_id], self.case_sensitive)
+        project = inclusive_projection(self.schema, self.table_metadata.specs()[spec_id], self.case_sensitive)
         return project(self.row_filter)
 
     def _build_manifest_evaluator(self, spec_id: int) -> Callable[[ManifestFile], bool]:
         spec = self.table_metadata.specs()[spec_id]
-        return manifest_evaluator(spec, self.table_metadata.schema(), self.partition_filters[spec_id], self.case_sensitive)
+        return manifest_evaluator(spec, self.schema, self.partition_filters[spec_id], self.case_sensitive)
 
     def _build_partition_evaluator(self, spec_id: int) -> Callable[[DataFile], bool]:
         spec = self.table_metadata.specs()[spec_id]
-        partition_type = spec.partition_type(self.table_metadata.schema())
+        partition_type = spec.partition_type(self.schema)
         partition_schema = Schema(*partition_type.fields)
         partition_expr = self.partition_filters[spec_id]
         evaluator = expression_evaluator(partition_schema, partition_expr, self.case_sensitive)
@@ -3315,7 +3327,7 @@ class ManifestGroupPlanner:
         return lambda data_file: evaluator(data_file.partition)
 
     def _build_metrics_evaluator(self) -> Callable[[DataFile], bool]:
-        schema = self.table_metadata.schema()
+        schema = self.schema
         include_empty_files = strtobool(self.options.get("include_empty_files", "false"))
 
         # Metrics evaluators keep file-specific state local to each call, so one
@@ -3336,7 +3348,7 @@ class ManifestGroupPlanner:
             spec=spec,
             expr=self.row_filter,
             case_sensitive=self.case_sensitive,
-            schema=self.table_metadata.schema(),
+            schema=self.schema,
         )
 
     @staticmethod
