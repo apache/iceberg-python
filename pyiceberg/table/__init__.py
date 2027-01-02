@@ -26,6 +26,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from functools import cached_property
 from itertools import chain
 from types import TracebackType
@@ -131,6 +132,7 @@ from pyiceberg.typedef import (
 from pyiceberg.types import strtobool
 from pyiceberg.utils.concurrent import ExecutorFactory
 from pyiceberg.utils.config import Config
+from pyiceberg.utils.deprecated import deprecation_message
 from pyiceberg.utils.properties import property_as_bool, property_as_int
 
 if TYPE_CHECKING:
@@ -159,6 +161,17 @@ class UpsertResult:
 
     rows_updated: int = 0
     rows_inserted: int = 0
+
+
+class DuplicateFileMode(Enum):
+    """How add_files handles files that are already referenced by the table."""
+
+    ERROR = "error"
+    """Raise an error and add no files."""
+    SKIP = "skip"
+    """Skip those files and add the rest."""
+    IGNORE = "ignore"
+    """Add all files without checking."""
 
 
 @dataclass()
@@ -1168,17 +1181,19 @@ class Transaction:
         self,
         file_paths: list[str],
         snapshot_properties: dict[str, str] = EMPTY_DICT,
-        check_duplicate_files: bool = True,
+        check_duplicate_files: bool | None = None,
         branch: str | None = MAIN_BRANCH,
-        skip_duplicate_files: bool = False,
+        duplicate_file_mode: DuplicateFileMode | None = None,
     ) -> AddFilesResult:
         """
         Shorthand API for adding files as data files to the table transaction.
 
         Args:
             file_paths: The list of full file paths to be added as data files to the table
-            skip_duplicate_files: Skip files already referenced by the table and add the rest. Requires
-                check_duplicate_files. The first check uses the local metadata; call table.refresh() first if it may be stale.
+            check_duplicate_files: Deprecated, use duplicate_file_mode instead. True is the same as DuplicateFileMode.ERROR
+                and False is the same as DuplicateFileMode.IGNORE.
+            duplicate_file_mode: How to handle files already referenced by the table. Defaults to DuplicateFileMode.ERROR.
+                The first check uses the local metadata; call table.refresh() first if it may be stale.
 
         Returns:
             AddFilesResult with the added and skipped paths. It can change on a commit retry and is final once the commit
@@ -1186,24 +1201,33 @@ class Transaction:
 
         Raises:
             FileNotFoundError: If the file does not exist.
-            ValueError: Raises a ValueError given skip_duplicate_files without check_duplicate_files
+            ValueError: Raises a ValueError given both check_duplicate_files and duplicate_file_mode
             ValueError: Raises a ValueError given file_paths contains duplicate files
-            ValueError: Raises a ValueError given file_paths already referenced by table, unless skip_duplicate_files is set
+            ValueError: Raises a ValueError given file_paths already referenced by table with DuplicateFileMode.ERROR
             ValueError: Raises a ValueError given a file whose columns cannot be resolved unambiguously or are incompatible
                 with the table schema
-            ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry, unless
-                skip_duplicate_files is set
+            ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry with
+                DuplicateFileMode.ERROR
         """
-        if skip_duplicate_files and not check_duplicate_files:
-            raise ValueError("skip_duplicate_files requires check_duplicate_files to be enabled")
+        if check_duplicate_files is not None:
+            if duplicate_file_mode is not None:
+                raise ValueError("Cannot set both check_duplicate_files and duplicate_file_mode")
+            deprecation_message(
+                deprecated_in="0.13.0",
+                removed_in="0.14.0",
+                help_message="Use duplicate_file_mode instead of check_duplicate_files.",
+            )
+            duplicate_file_mode = DuplicateFileMode.ERROR if check_duplicate_files else DuplicateFileMode.IGNORE
+        elif duplicate_file_mode is None:
+            duplicate_file_mode = DuplicateFileMode.ERROR
 
         if len(file_paths) != len(set(file_paths)):
             raise ValueError("File paths must be unique")
 
         referenced_paths: set[str] = set()
-        if check_duplicate_files:
+        if duplicate_file_mode != DuplicateFileMode.IGNORE:
             referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
-            if referenced_files and not skip_duplicate_files:
+            if referenced_files and duplicate_file_mode != DuplicateFileMode.SKIP:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
             referenced_paths = set(referenced_files)
 
@@ -1211,7 +1235,7 @@ class Transaction:
             added_file_paths=[path for path in file_paths if path not in referenced_paths],
             skipped_file_paths=[path for path in file_paths if path in referenced_paths],
         )
-        if skip_duplicate_files and not result.added_file_paths:
+        if duplicate_file_mode == DuplicateFileMode.SKIP and not result.added_file_paths:
             return result
 
         if self.table_metadata.name_mapping() is None:
@@ -1227,7 +1251,7 @@ class Transaction:
             for data_file in data_files:
                 append_files.append_data_file(data_file)
 
-            if skip_duplicate_files:
+            if duplicate_file_mode == DuplicateFileMode.SKIP:
                 initially_skipped = set(result.skipped_file_paths)
 
                 def skip_referenced_files() -> None:
@@ -1240,7 +1264,7 @@ class Transaction:
 
                 append_files._skip_if_empty = True
                 append_files._set_retry_validator(skip_referenced_files)
-            elif check_duplicate_files:
+            elif duplicate_file_mode != DuplicateFileMode.IGNORE:
 
                 def validate_duplicate_files() -> None:
                     referenced_files = [
@@ -2150,26 +2174,27 @@ class Table:
         self,
         file_paths: list[str],
         snapshot_properties: dict[str, str] = EMPTY_DICT,
-        check_duplicate_files: bool = True,
+        check_duplicate_files: bool | None = None,
         branch: str | None = MAIN_BRANCH,
-        skip_duplicate_files: bool = False,
+        duplicate_file_mode: DuplicateFileMode | None = None,
     ) -> AddFilesResult:
         """
         Shorthand API for adding files as data files to the table.
 
         Args:
             file_paths: The list of full file paths to be added as data files to the table
-            skip_duplicate_files: Skip files already referenced by the table and add the rest. Requires
-                check_duplicate_files. The first check uses the local metadata; call refresh() first if it may be stale.
+            check_duplicate_files: Deprecated, use duplicate_file_mode instead. True is the same as DuplicateFileMode.ERROR
+                and False is the same as DuplicateFileMode.IGNORE.
+            duplicate_file_mode: How to handle files already referenced by the table. Defaults to DuplicateFileMode.ERROR.
+                The first check uses the local metadata; call refresh() first if it may be stale.
 
         Returns:
             AddFilesResult with the added and skipped paths.
 
         Raises:
             FileNotFoundError: If the file does not exist.
-            ValueError: If skip_duplicate_files is set without check_duplicate_files.
-            ValueError: If file_paths contains duplicates, or is already referenced by the table unless skip_duplicate_files
-                is set.
+            ValueError: If both check_duplicate_files and duplicate_file_mode are set.
+            ValueError: If file_paths contains duplicates, or is already referenced by the table with DuplicateFileMode.ERROR.
             ValueError: If the columns of a file cannot be resolved unambiguously or are incompatible with the table schema.
         """
         with self.transaction() as tx:
@@ -2178,7 +2203,7 @@ class Table:
                 snapshot_properties=snapshot_properties,
                 check_duplicate_files=check_duplicate_files,
                 branch=branch,
-                skip_duplicate_files=skip_duplicate_files,
+                duplicate_file_mode=duplicate_file_mode,
             )
 
     def delete_files(

@@ -1194,8 +1194,8 @@ Expert Iceberg users may choose to commit existing parquet files to the Iceberg 
 !!! warning "Maintenance Operations"
     Because `add_files` commits the existing parquet files to the Iceberg Table as any other data file, destructive maintenance operations like expiring snapshots will remove them.
 
-!!! warning "Check Duplicate Files"
-    The `check_duplicate_files` parameter determines whether the method validates that the specified `file_paths` do not already exist in the Iceberg table. When set to True (the default), the method performs a validation against the table’s current data files to prevent accidental duplication, helping to maintain data consistency by ensuring the same file is not added multiple times. While this check is important for data integrity, it can introduce performance overhead for tables with a large number of files. Setting check_duplicate_files=False can improve performance but increases the risk of duplicate files, which may lead to data inconsistencies or table corruption. It is strongly recommended to keep this parameter enabled unless duplicate file handling is strictly enforced elsewhere.
+!!! warning "Duplicate Files"
+    The `duplicate_file_mode` parameter determines how `add_files` handles files that are already referenced by the table. `DuplicateFileMode.ERROR` (the default) raises an error and adds no files. `DuplicateFileMode.SKIP` skips those files and adds the rest. `DuplicateFileMode.IGNORE` adds all files without checking. This can be faster for tables with a large number of files, but increases the risk of duplicate files, which may lead to data inconsistencies or table corruption. It is strongly recommended not to use `DuplicateFileMode.IGNORE` unless duplicate file handling is strictly enforced elsewhere. The `check_duplicate_files` parameter is deprecated and will be removed in 0.14.0: use `DuplicateFileMode.ERROR` instead of `True`, and `DuplicateFileMode.IGNORE` instead of `False`.
 
 <!-- prettier-ignore-end -->
 
@@ -1205,8 +1205,8 @@ Expert Iceberg users may choose to commit existing parquet files to the Iceberg 
 | ------------------------- | --------- | -------------- | ----------------------------------------------------------------------- |
 | `file_paths`            | ✔️      | List[str]      | The list of full file paths to be added as data files to the table      |
 | `snapshot_properties`   |           | Dict[str, str] | Properties to set for the new snapshot. Defaults to an empty dictionary |
-| `check_duplicate_files` |           | bool           | Whether to check for duplicate files. Defaults to `True`             |
-| `skip_duplicate_files`  |           | bool           | Whether to skip files that are already referenced by the table and add the rest. Requires `check_duplicate_files=True`. Defaults to `False` |
+| `check_duplicate_files` |           | bool           | Deprecated, use `duplicate_file_mode` instead                           |
+| `duplicate_file_mode`   |           | DuplicateFileMode | How to handle files that are already referenced by the table. Defaults to `DuplicateFileMode.ERROR` |
 
 ### Example
 
@@ -1240,14 +1240,10 @@ file_paths = [
 # Custom snapshot properties
 snapshot_properties = {"abc": "def"}
 
-# Enable duplicate file checking
-check_duplicate_files = True
-
 # Add the Parquet files to the Iceberg table without rewriting
 tbl.add_files(
     file_paths=file_paths,
     snapshot_properties=snapshot_properties,
-    check_duplicate_files=check_duplicate_files
 )
 
 # NameMapping must have been set to enable reads
@@ -1260,7 +1256,9 @@ assert tbl.metadata.snapshots[-1].summary["abc"] == "def"
 Skip files that are already referenced by the table and inspect the returned `AddFilesResult`:
 
 ```python
-result = tbl.add_files(file_paths=file_paths, skip_duplicate_files=True)
+from pyiceberg.table import DuplicateFileMode
+
+result = tbl.add_files(file_paths=file_paths, duplicate_file_mode=DuplicateFileMode.SKIP)
 print(result.added_file_paths)
 print(result.skipped_file_paths)
 ```
