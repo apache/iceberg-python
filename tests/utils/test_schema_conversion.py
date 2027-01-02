@@ -249,6 +249,16 @@ def test_nested_type() -> None:
     assert AvroSchemaConversion()._convert_schema({"type": {"type": "string"}}) == StringType()
 
 
+def test_native_string_map() -> None:
+    field = MapType(2, StringType(), 3, IntegerType())
+    schema = Schema(NestedField(1, "scores", field, required=True))
+    conversion = AvroSchemaConversion()
+    result = conversion.iceberg_to_avro(schema, "t")
+    assert isinstance(result, dict)
+    assert result["fields"][0]["type"] == {"type": "map", "key-id": 2, "value-id": 3, "values": "int"}
+    assert conversion.avro_to_iceberg(result) == schema
+
+
 def test_map_type() -> None:
     avro_type = {
         "type": "map",
