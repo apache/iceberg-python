@@ -139,6 +139,7 @@ class AvroFile(Generic[D]):
     __slots__ = (
         "block",
         "decoder",
+        "file_size",
         "header",
         "input_file",
         "read_enums",
@@ -147,6 +148,7 @@ class AvroFile(Generic[D]):
         "reader",
         "schema",
     )
+    file_size: int
     input_file: InputFile
     read_schema: Schema | None
     read_types: dict[int, Callable[..., StructProtocol]]
@@ -179,7 +181,9 @@ class AvroFile(Generic[D]):
         """
         self.block = None
         with self.input_file.open() as f:
-            self.decoder = new_decoder(f.read())
+            data = f.read()
+            self.file_size = len(data)
+            self.decoder = new_decoder(data)
         self.header = self._read_header()
         self.schema = self.header.get_schema()
         if self.read_schema is None:
@@ -205,6 +209,11 @@ class AvroFile(Generic[D]):
             sync_marker = self.decoder.read(SYNC_SIZE)
             if sync_marker != self.header.sync:
                 raise ValueError(f"Expected sync bytes {self.header.sync!r}, but got {sync_marker!r}")
+            self.block = None
+
+        # EOF is only valid between complete blocks, after the sync marker.
+        if self.decoder.tell() == self.file_size:
+            return 0
         block_records = self.decoder.read_int()
 
         block_bytes = self.decoder.read_bytes()
@@ -219,12 +228,7 @@ class AvroFile(Generic[D]):
         if self.block and self.block.has_next():
             return next(self.block)
 
-        try:
-            new_block = self._read_block()
-        except EOFError as exc:
-            raise StopIteration from exc
-
-        if new_block > 0:
+        if self._read_block() > 0:
             return self.__next__()
         raise StopIteration
 
