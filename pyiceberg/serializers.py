@@ -162,8 +162,9 @@ class ToOutputFile:
         """Write a TableMetadata instance to an output file.
 
         Args:
+            metadata (TableMetadata): The table metadata instance to write.
             output_file (OutputFile): A custom implementation of the iceberg.io.file.OutputFile abstract base class.
-            overwrite (bool): Where to overwrite the file if it already exists. Defaults to `False`.
+            overwrite (bool): Whether to overwrite the file if it already exists. Defaults to `False`.
         """
         with output_file.create(overwrite=overwrite) as output_stream:
             # We need to serialize None values, in order to dump `None` current-snapshot-id as `-1`
@@ -178,8 +179,9 @@ class ToOutputFile:
         """Write a ViewMetadata instance to an output file.
 
         Args:
+            metadata (ViewMetadata): The view metadata instance to write.
             output_file (OutputFile): A custom implementation of the iceberg.io.file.OutputFile abstract base class.
-            overwrite (bool): Where to overwrite the file if it already exists. Defaults to `False`.
+            overwrite (bool): Whether to overwrite the file if it already exists. Defaults to `False`.
         """
         with output_file.create(overwrite=overwrite) as output_stream:
             json_bytes = metadata.model_dump_json().encode(UTF8)
