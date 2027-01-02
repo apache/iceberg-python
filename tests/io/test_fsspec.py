@@ -487,6 +487,16 @@ def test_fsspec_s3_rejects_unsupported_java_sse_type() -> None:
         FsspecFileIO(properties={"s3.sse.type": "custom"})
 
 
+def test_fsspec_s3_empty_endpoint_is_ignored() -> None:
+    """Test that an empty S3 endpoint is treated as not set."""
+    properties: Properties = {"s3.endpoint": "", "s3.region": "us-east-1"}
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=properties).new_input(location="s3://warehouse/file.parquet")
+
+    assert mock_s3fs.call_args.kwargs["client_kwargs"]["endpoint_url"] is None
+
+
 def test_fsspec_s3_session_properties_with_anonymous() -> None:
     session_properties: Properties = {
         "s3.anonymous": "true",
@@ -1032,6 +1042,16 @@ def test_fsspec_gcs_token_without_expiry() -> None:
         FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
 
     assert mock_gcsfs.call_args.kwargs["token"] == "token"
+
+
+def test_fsspec_gcs_empty_token_is_ignored() -> None:
+    """Test that an empty GCS token is treated as not set."""
+    properties: Properties = {"gcs.oauth2.token": ""}
+
+    with mock.patch("gcsfs.GCSFileSystem") as mock_gcsfs:
+        FsspecFileIO(properties=properties).new_input(location="gs://bucket/path/file.parquet")
+
+    assert mock_gcsfs.call_args.kwargs["token"] is None
 
 
 @pytest.mark.parametrize(
@@ -1652,8 +1672,7 @@ def test_s3v4_rest_signer_sends_the_remote_signing_config(requests_mock: Mocker)
 
 
 def test_s3v4_rest_signer_uses_the_ssl_settings(requests_mock: Mocker, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
-    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment.pem")
     requests_mock.post(f"{TEST_URI}/v1/aws/s3/sign", json={"uri": "https://bucket/object", "headers": {}})
     signer = S3V4RestSigner(
         properties={

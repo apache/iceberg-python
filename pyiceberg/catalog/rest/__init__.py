@@ -42,6 +42,7 @@ from urllib.parse import quote, unquote, urlencode
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator
 from requests import HTTPError, PreparedRequest, Response, Session
 from requests.adapters import DEFAULT_RETRIES, HTTPAdapter
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
 from tenacity import RetryCallState, retry, retry_if_exception_type, stop_after_attempt
 from typing_extensions import override
 from urllib3.connectionpool import ConnectionPool
@@ -57,7 +58,7 @@ from pyiceberg.catalog.rest.auth import (
     AuthManagerFactory,
     LegacyOAuth2AuthManager,
 )
-from pyiceberg.catalog.rest.response import _handle_non_200_response
+from pyiceberg.catalog.rest.response import _error_type, _handle_non_200_response
 from pyiceberg.catalog.rest.scan_planning import (
     FetchScanTasksRequest,
     PlanCancelled,
@@ -410,7 +411,7 @@ else:
 
 def _retry_hook(retry_state: RetryCallState) -> None:
     rest_catalog: RestCatalog = retry_state.args[0]
-    rest_catalog._refresh_token()  # pylint: disable=protected-access
+    rest_catalog._refresh_token()
 
 
 def _user_agent() -> str:
@@ -760,10 +761,23 @@ def _create_connection_adapter(
     )
 
 
+class _RestSession(Session):
+    """Session whose configured `verify` takes precedence over REQUESTS_CA_BUNDLE and CURL_CA_BUNDLE."""
+
+    @override
+    def merge_environment_settings(self, url: Any, proxies: Any, stream: Any, verify: bool | str | None, cert: Any) -> Any:
+        # The environment overrides the `verify` of a session, but not the `verify` of a request (psf/requests#3829).
+        # An empty string is not passed, because it would turn verification off even if the environment has a CA bundle.
+        if verify is None and self.verify != "":
+            verify = self.verify
+        return super().merge_environment_settings(url, proxies, stream, verify, cert)
+
+
 def _apply_ssl_config(session: Session, ssl_config: dict[str, Any]) -> None:
     """Set the server CA bundle and the client certificate of the session from the `ssl` property."""
     if (ssl_ca_bundle := ssl_config.get(CA_BUNDLE)) is not None:
-        session.verify = ssl_ca_bundle
+        # The environment also overrides `verify=True`, so `true` becomes the path of the default CA bundle.
+        session.verify = DEFAULT_CA_BUNDLE_PATH if ssl_ca_bundle is True else ssl_ca_bundle
     if ssl_client := ssl_config.get(CLIENT):
         if all(k in ssl_client for k in (CERT, KEY)):
             session.cert = (ssl_client[CERT], ssl_client[KEY])
@@ -797,7 +811,7 @@ class RestCatalog(Catalog):
 
     def _create_token_session(self) -> Session:
         """Create an unauthenticated Session sharing the catalog's HTTP adapter, SSL, and User-Agent settings."""
-        session = Session()
+        session = _RestSession()
         if (connection_adapter := _create_connection_adapter(self.properties)) is not None:
             session.mount("http://", connection_adapter)
             session.mount("https://", connection_adapter)
@@ -808,7 +822,7 @@ class RestCatalog(Catalog):
 
     def _create_session(self) -> Session:
         """Create a request session with provided catalog configuration."""
-        session = Session()
+        session = _RestSession()
 
         # Mount the retry/timeout adapter when `connection.*` properties are set.
         # SigV4's adapter mounted below at `self.uri` is a longer prefix and still wins for that host.
@@ -1381,7 +1395,7 @@ class RestCatalog(Catalog):
         )
         return Table(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {
@@ -1404,7 +1418,7 @@ class RestCatalog(Catalog):
         credential_config = self._resolve_storage_credentials(table_response.storage_credentials, credential_location)
         return StagedTable(
             identifier=identifier_tuple,
-            metadata_location=table_response.metadata_location,  # type: ignore
+            metadata_location=table_response.metadata_location,  # ty: ignore[invalid-argument-type]
             metadata=table_response.metadata,
             io=self._load_file_io(
                 {
@@ -1587,7 +1601,7 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: ViewAlreadyExistsError})
+            _handle_non_200_response(exc, {404: NoSuchNamespaceError, 409: ViewAlreadyExistsError})
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
@@ -1685,6 +1699,7 @@ class RestCatalog(Catalog):
 
         Raises:
             TableAlreadyExistsError: If the table already exists
+            NoSuchNamespaceError: If the namespace does not exist
         """
         self._check_endpoint(Capability.V1_REGISTER_TABLE)
         namespace_and_table = self._split_identifier_for_path(identifier)
@@ -1702,7 +1717,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: TableAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: TableAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         table_response = TableResponse.model_validate_json(response.text)
         return self._response_to_table(self.identifier_to_tuple(identifier), table_response)
@@ -2218,7 +2237,11 @@ class RestCatalog(Catalog):
         try:
             response.raise_for_status()
         except HTTPError as exc:
-            _handle_non_200_response(exc, {409: ViewAlreadyExistsError})
+            error_handler: dict[int, type[Exception]] = {409: ViewAlreadyExistsError}
+            # A 404 can also mean that the metadata file does not exist
+            if _error_type(exc) == "NoSuchNamespaceException":
+                error_handler[404] = NoSuchNamespaceError
+            _handle_non_200_response(exc, error_handler)
 
         view_response = ViewResponse.model_validate_json(response.text)
         return self._response_to_view(self.identifier_to_tuple(identifier), view_response)
@@ -2268,5 +2291,6 @@ class RestCatalog(Catalog):
 
         This method closes mounted HttpAdapters' pooled connections and any active Proxy pooled connections.
         """
+        super().close()
         self._session.close()
         self._close_auth_manager()

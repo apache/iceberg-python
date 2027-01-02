@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=eval-used
 
 import datetime
 import math
@@ -369,12 +368,49 @@ def test_decimal_to_decimal_conversion() -> None:
     with pytest.raises(ValueError) as e:
         _ = lit.to(DecimalType(9, 1))
     assert "Could not convert 34.11 into a decimal(9, 1)" in str(e.value)
-    with pytest.raises(ValueError) as e:
-        _ = lit.to(DecimalType(9, 3))
-    assert "Could not convert 34.11 into a decimal(9, 3)" in str(e.value)
-    with pytest.raises(ValueError) as e:
-        _ = literal(Decimal("1E+2")).to(DecimalType(9, 2))
-    assert "Could not convert 1E+2 into a decimal(9, 2)" in str(e.value)
+    # A larger scale keeps the value, so the literal is rescaled to the column's scale
+    assert lit.to(DecimalType(9, 3)).value.as_tuple() == Decimal("34.110").as_tuple()
+    assert lit.to(DecimalType(9, 4)).value.as_tuple() == Decimal("34.1100").as_tuple()
+    # A negative scale binds with the column's unscaled value, 1E+2 as 100.00 and not as 0.01
+    assert literal(Decimal("1E+2")).to(DecimalType(9, 2)).value.as_tuple() == Decimal("100.00").as_tuple()
+
+
+def test_decimal_and_string_to_decimal_with_another_scale() -> None:
+    for value, decimal_type, expected in [
+        ("9.5", DecimalType(10, 2), "9.50"),
+        ("-0.5", DecimalType(10, 2), "-0.50"),
+        # Trailing zeros past the column's scale
+        ("9.500", DecimalType(10, 2), "9.50"),
+        ("18.00", DecimalType(10, 0), "18"),
+        # Negative scales
+        ("1E+2", DecimalType(10, 2), "100.00"),
+        ("1.2E+3", DecimalType(10, 0), "1200"),
+        # More digits than the column holds, which binds like 1000.00 does
+        ("1000.0", DecimalType(5, 2), "1000.00"),
+        # The default decimal context keeps 28 digits, fewer than a decimal(38, s) value can have
+        ("1234567890123456789012345678.5", DecimalType(38, 10), "1234567890123456789012345678.5000000000"),
+        ("0.5", DecimalType(38, 37), "0.5000000000000000000000000000000000000"),
+    ]:
+        for lit in (literal(Decimal(value)), literal(value)):
+            converted = lit.to(decimal_type)
+            assert type(converted) is DecimalLiteral, (lit, decimal_type)
+            assert converted.value.as_tuple() == Decimal(expected).as_tuple(), (lit, decimal_type)
+
+    # Rounding 9.505 to 9.50 or 9.51 would change which rows match
+    for value, decimal_type in [("9.505", DecimalType(10, 2)), ("18.15", DecimalType(10, 0)), ("1E-30", DecimalType(38, 2))]:
+        for lit in (literal(Decimal(value)), literal(value)):
+            with pytest.raises(ValueError, match="value would be rounded"):
+                lit.to(decimal_type)
+
+    # A value with more digits than a decimal can hold raises ValueError, as other failed conversions do
+    for value in ("1E+1000000", "1E+99999999999", "1E+999999999999999999"):
+        for lit in (literal(Decimal(value)), literal(value)):
+            with pytest.raises(ValueError, match=r"Could not convert 1E[+]\d+ into a decimal[(]10, 2[)]"):
+                lit.to(DecimalType(10, 2))
+
+    # Zero has a single digit at any exponent
+    for lit in (literal(Decimal("0E+999999999999999999")), literal("0E+999999999999999999")):
+        assert lit.to(DecimalType(10, 2)).value.as_tuple() == Decimal("0.00").as_tuple()
 
 
 def test_timestamp_to_date() -> None:
@@ -456,6 +492,16 @@ def test_timestamp_with_zone_without_zone_in_literal() -> None:
     with pytest.raises(ValueError) as e:
         _ = timestamp_str.to(timestamp_str.to(TimestamptzType()))
     assert "Missing zone offset: 2017-08-18T14:21:01.919234 (must be ISO-8601)" in str(e.value)
+
+
+def test_timestamp_literal_json_fractional_seconds() -> None:
+    for micros, expected in [
+        (1_500_000, "1970-01-01T00:00:01.5"),
+        (-1_000, "1969-12-31T23:59:59.999"),
+        (1, "1970-01-01T00:00:00.000001"),
+    ]:
+        assert TimestampLiteral(micros).model_dump_json() == f'"{expected}"'
+        assert TimestamptzLiteral(micros).model_dump_json() == f'"{expected}+00:00"'
 
 
 def test_timestamptz_literal() -> None:
@@ -971,13 +1017,6 @@ def test_invalid_timestamp_conversions() -> None:
     )
 
 
-def test_invalid_decimal_conversion_scale() -> None:
-    lit = literal(Decimal("34.11"))
-    with pytest.raises(ValueError) as e:
-        lit.to(DecimalType(9, 4))
-    assert "Could not convert 34.11 into a decimal(9, 4)" in str(e.value)
-
-
 def test_invalid_decimal_conversions() -> None:
     assert_invalid_conversions(
         literal(Decimal("34.11")),
@@ -1225,10 +1264,7 @@ def test_string_to_time_type_invalid_value() -> None:
 def test_string_to_decimal_type_invalid_value() -> None:
     with pytest.raises(ValueError) as e:
         _ = literal("18.15").to(DecimalType(10, 0))
-    assert "Could not convert 18.15 into a decimal(10, 0), scales differ 0 <> 2" in str(e.value)
-    with pytest.raises(ValueError) as e:
-        _ = literal("1E+2").to(DecimalType(10, 2))
-    assert "Could not convert 1E+2 into a decimal(10, 2), scales differ 2 <> -2" in str(e.value)
+    assert "Could not convert 18.15 into a decimal(10, 0), value would be rounded" in str(e.value)
 
 
 def test_decimal_literal_increment() -> None:
