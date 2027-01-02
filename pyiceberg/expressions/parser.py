@@ -108,7 +108,8 @@ def validate_quoted_identifier(result: ParseResults) -> str:
 identifier = MatchFirst([unquoted_identifier, quoted_identifier]).set_results_name("identifier")
 column = DelimitedList(identifier, delim=".", combine=False).set_results_name("column").set_name("a column name")
 
-like_regex = r"(?P<valid_wildcard>(?<!\\)%$)|(?P<invalid_wildcard>(?<!\\)%)"
+# \Z only matches at the very end, "$" would also match before a trailing line break
+like_regex = r"(?P<valid_wildcard>(?<!\\)%\Z)|(?P<invalid_wildcard>(?<!\\)%)"
 
 
 @column.set_parse_action
@@ -117,7 +118,9 @@ def _(result: ParseResults) -> Reference:
 
 
 boolean = one_of(["true", "false"], caseless=True).set_name("a boolean")
-string = QuotedString("'", esc_quote="''", unquote_results=True, convert_whitespace_escapes=False).set_name("a quoted string")
+string = QuotedString("'", esc_quote="''", multiline=True, unquote_results=True, convert_whitespace_escapes=False).set_name(
+    "a quoted string"
+)
 decimal = common.real().set_name("a decimal number")
 integer = common.signed_integer().set_name("an integer")
 literal = Group((string | decimal | integer | boolean).set_name("a literal value"))

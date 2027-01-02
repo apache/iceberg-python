@@ -335,3 +335,17 @@ def test_literal_with_tab_does_not_depend_on_its_position() -> None:
     two_char_column = parser.parse("ab = 'x\ty'")
 
     assert one_char_column.literal.value == two_char_column.literal.value
+
+
+def test_literal_with_line_break() -> None:
+    for line_break in ["\n", "\r", "\r\n"]:
+        value = f"a{line_break}b"
+        assert EqualTo("foo", value) == parser.parse(f"foo = '{value}'")
+        assert In("foo", {value, "c"}) == parser.parse(f"foo in ('{value}', 'c')")
+        assert EqualTo("foo", value) == parser.parse(f"foo LIKE '{value}'")
+        assert StartsWith("foo", value) == parser.parse(f"foo LIKE '{value}%'")
+
+
+def test_like_wildcard_before_trailing_line_break() -> None:
+    with pytest.raises(ValueError, match="LIKE expressions only supports wildcard, '%', at the end of a string"):
+        parser.parse("foo LIKE 'data%\n'")
