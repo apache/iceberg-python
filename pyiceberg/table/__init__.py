@@ -26,10 +26,10 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, wraps
 from itertools import chain
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, NamedTuple, Self, cast
+from typing import TYPE_CHECKING, Any, Concatenate, NamedTuple, ParamSpec, Self, TypeVar, cast
 
 from cachetools import LRUCache
 from pydantic import Field
@@ -300,6 +300,24 @@ class TableProperties:
     WRITE_DELETE_ISOLATION_LEVEL = "write.delete.isolation-level"
     WRITE_UPDATE_ISOLATION_LEVEL = "write.update.isolation-level"
     WRITE_ISOLATION_LEVEL_DEFAULT = "serializable"
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _fail_on_partial_staging(func: Callable[Concatenate[Transaction, _P], _R]) -> Callable[Concatenate[Transaction, _P], _R]:
+    @wraps(func)
+    def wrapper(self: Transaction, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        staged = (len(self._updates), len(self._requirements), len(self._snapshot_producers))
+        try:
+            return func(self, *args, **kwargs)
+        except BaseException:
+            if staged != (len(self._updates), len(self._requirements), len(self._snapshot_producers)):
+                self._failed = True
+            raise
+
+    return wrapper
 
 
 class Transaction:
@@ -692,6 +710,7 @@ class Transaction:
                 for data_file in data_files:
                     append_files.append_data_file(data_file)
 
+    @_fail_on_partial_staging
     def dynamic_partition_overwrite(
         self, df: pa.Table, snapshot_properties: dict[str, str] = EMPTY_DICT, branch: str | None = MAIN_BRANCH
     ) -> None:
@@ -769,6 +788,7 @@ class Transaction:
             for data_file in data_files:
                 append_files.append_data_file(data_file)
 
+    @_fail_on_partial_staging
     def overwrite(
         self,
         df: pa.Table | pa.RecordBatchReader | ArrowStreamExportable,
@@ -863,6 +883,7 @@ class Transaction:
                 for data_file in data_files:
                     append_files.append_data_file(data_file)
 
+    @_fail_on_partial_staging
     def delete(
         self,
         delete_filter: str | BooleanExpression,
@@ -974,6 +995,7 @@ class Transaction:
         if not delete_snapshot.files_affected and not delete_snapshot.rewrites_needed:
             warnings.warn("Delete operation did not match any records", stacklevel=2)
 
+    @_fail_on_partial_staging
     def upsert(
         self,
         df: pa.Table,
@@ -1159,6 +1181,7 @@ class Transaction:
         )
         return [entry.data_file for entry in entries]
 
+    @_fail_on_partial_staging
     def add_files(
         self,
         file_paths: list[str],
@@ -1281,7 +1304,7 @@ class Transaction:
             The table with the updates applied.
         """
         if self._failed:
-            raise RuntimeError("This transaction failed to commit and cannot be reused; create a new transaction.")
+            raise RuntimeError("This transaction failed and cannot be reused; create a new transaction.")
         if len(self._updates) > 0:
             properties = self._table.metadata.properties
             num_retries: int = max(
@@ -1489,6 +1512,8 @@ class CreateTableTransaction(Transaction):
         Returns:
             The table with the updates applied.
         """
+        if self._failed:
+            raise RuntimeError("This transaction failed and cannot be reused; create a new transaction.")
         if len(self._updates) > 0:
             self._table._do_commit(
                 updates=self._updates,
