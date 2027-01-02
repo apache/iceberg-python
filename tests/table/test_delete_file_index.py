@@ -16,7 +16,9 @@
 # under the License.
 import pytest
 
-from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestEntry, ManifestEntryStatus
+from pyiceberg.expressions import EqualTo
+from pyiceberg.expressions.visitors import _InclusiveMetricsEvaluator
+from pyiceberg.manifest import POSITIONAL_DELETE_SCHEMA, DataFile, DataFileContent, FileFormat, ManifestEntry, ManifestEntryStatus
 from pyiceberg.table.delete_file_index import PATH_FIELD_ID, DeleteFileIndex, PositionDeletes
 from pyiceberg.typedef import Record
 
@@ -240,3 +242,182 @@ def test_record_equality_for_nan_partition_lookup() -> None:
     index.add_delete_file(_create_partition_delete(sequence_number=2, partition=Record(float("nan"))), Record(float("nan")))
 
     assert len(index.for_data_file(1, _create_data_file(), Record(float("nan")))) == 1
+
+
+def make_bounded_partition_delete(
+    sequence_number: int,
+    lower_path: bytes | None,
+    upper_path: bytes | None,
+    *,
+    record_count: int = 10,
+    spec_id: int = 0,
+    partition: Record | None = None,
+    value_counts: dict[int, int] | None = None,
+    null_value_counts: dict[int, int] | None = None,
+    nan_value_counts: dict[int, int] | None = None,
+    delete_path: str | None = None,
+) -> ManifestEntry:
+    delete_file = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path=delete_path or f"s3://bucket/bounded-delete-{sequence_number}.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=partition or Record(),
+        record_count=record_count,
+        file_size_in_bytes=100,
+        lower_bounds={PATH_FIELD_ID: lower_path},
+        upper_bounds={PATH_FIELD_ID: upper_path},
+        value_counts=value_counts,
+        null_value_counts=null_value_counts,
+        nan_value_counts=nan_value_counts,
+    )
+    delete_file._spec_id = spec_id
+    return ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, sequence_number=sequence_number, data_file=delete_file)
+
+
+def test_bounded_partition_deletes_match_metrics_evaluator_oracle() -> None:
+    partition = Record(1)
+    entries = [
+        make_bounded_partition_delete(
+            2, b"s3://bucket/a.parquet", b"s3://bucket/c.parquet", partition=partition, delete_path="s3://bucket/del-ac.parquet"
+        ),
+        make_bounded_partition_delete(
+            5, b"s3://bucket/b.parquet", b"s3://bucket/e.parquet", partition=partition, delete_path="s3://bucket/del-be.parquet"
+        ),
+        make_bounded_partition_delete(
+            1, b"s3://bucket/a.parquet", b"s3://bucket/z.parquet", partition=partition, delete_path="s3://bucket/del-span.parquet"
+        ),
+        make_bounded_partition_delete(
+            6,
+            b"s3://bucket/a.parquet",
+            b"s3://bucket/z.parquet",
+            record_count=0,
+            partition=partition,
+            delete_path="s3://bucket/del-empty.parquet",
+        ),
+        make_bounded_partition_delete(
+            6,
+            b"s3://bucket/d.parquet",
+            b"s3://bucket/e.parquet",
+            record_count=-1,
+            partition=partition,
+            delete_path="s3://bucket/del-unknown-count.parquet",
+        ),
+        make_bounded_partition_delete(
+            6,
+            b"s3://bucket/a.parquet",
+            b"s3://bucket/z.parquet",
+            partition=partition,
+            value_counts={PATH_FIELD_ID: 4},
+            null_value_counts={PATH_FIELD_ID: 4},
+            delete_path="s3://bucket/del-all-null.parquet",
+        ),
+        make_bounded_partition_delete(
+            6,
+            b"s3://bucket/a.parquet",
+            b"s3://bucket/z.parquet",
+            partition=partition,
+            value_counts={PATH_FIELD_ID: 4},
+            nan_value_counts={PATH_FIELD_ID: 4},
+            delete_path="s3://bucket/del-all-nan.parquet",
+        ),
+        make_bounded_partition_delete(
+            6,
+            b"s3://bucket/z.parquet",
+            b"s3://bucket/a.parquet",
+            partition=partition,
+            delete_path="s3://bucket/del-inverted.parquet",
+        ),
+        make_bounded_partition_delete(6, b"", b"", partition=partition, delete_path="s3://bucket/del-empty-bytes.parquet"),
+        make_bounded_partition_delete(
+            6, b"s3://bucket/c.parquet", None, partition=partition, delete_path="s3://bucket/del-half-lower.parquet"
+        ),
+        make_bounded_partition_delete(
+            6, None, b"s3://bucket/c.parquet", partition=partition, delete_path="s3://bucket/del-half-upper.parquet"
+        ),
+        make_bounded_partition_delete(6, None, None, partition=partition, delete_path="s3://bucket/del-both-none.parquet"),
+        make_bounded_partition_delete(
+            4,
+            "s3://bucket/café.parquet".encode(),
+            "s3://bucket/数据.parquet".encode(),
+            partition=partition,
+            delete_path="s3://bucket/del-unicode.parquet",
+        ),
+        _create_partition_delete(sequence_number=3, spec_id=0, partition=partition),
+    ]
+    index = DeleteFileIndex()
+    for entry in entries:
+        index.add_delete_file(entry, partition)
+    query_paths = [
+        "",
+        "s3://bucket/0.parquet",
+        "s3://bucket/a.parquet",
+        "s3://bucket/b.parquet",
+        "s3://bucket/c.parquet",
+        "s3://bucket/d.parquet",
+        "s3://bucket/f.parquet",
+        "s3://bucket/café.parquet",
+        "s3://bucket/数据.parquet",
+        "s3://bucket/🚀.parquet",
+    ]
+    query_seqs = [1, 2, 3, 5, 6, 7]
+
+    for query_seq in query_seqs:
+        for query_path in query_paths:
+            data_file = _create_data_file(file_path=query_path)
+            evaluator = _InclusiveMetricsEvaluator(POSITIONAL_DELETE_SCHEMA, EqualTo("file_path", query_path))
+            expected = {
+                entry.data_file
+                for entry in entries
+                if (entry.sequence_number or 0) >= query_seq
+                and (
+                    not entry.data_file.lower_bounds
+                    or not entry.data_file.upper_bounds
+                    or PATH_FIELD_ID not in entry.data_file.lower_bounds
+                    or PATH_FIELD_ID not in entry.data_file.upper_bounds
+                    or evaluator.eval(entry.data_file)
+                )
+            }
+
+            actual = index.for_data_file(query_seq, data_file, partition)
+
+            assert actual == expected, f"DeleteFileIndex mismatch for seq={query_seq}, path={query_path!r}"
+
+
+def test_invalid_utf8_bounds_defer_decode_error_until_evaluated() -> None:
+    partition = Record(1)
+    bad_entry = make_bounded_partition_delete(
+        3, b"\xff\xfe", b"s3://bucket/z.parquet", partition=partition, delete_path="s3://bucket/del-bad-utf8.parquet"
+    )
+    index = DeleteFileIndex()
+
+    index.add_delete_file(bad_entry, partition)
+    referenced = index.referenced_delete_files()
+    higher_seq_result = index.for_data_file(4, _create_data_file("s3://bucket/a.parquet"), partition)
+
+    assert referenced == [bad_entry.data_file], "Adding invalid-UTF-8 delete file must not fail eagerly"
+    assert higher_seq_result == set(), "Higher-sequence data file must not decode skipped delete bounds"
+    with pytest.raises(UnicodeDecodeError, match="utf-8"):
+        index.for_data_file(2, _create_data_file("s3://bucket/a.parquet"), partition)
+
+
+def test_filter_by_seq_and_referenced_delete_files_return_independent_lists() -> None:
+    empty_delete = make_bounded_partition_delete(
+        2, b"s3://bucket/a.parquet", b"s3://bucket/b.parquet", record_count=0, delete_path="s3://bucket/del-zero.parquet"
+    ).data_file
+    active_delete = make_bounded_partition_delete(
+        4, b"s3://bucket/a.parquet", b"s3://bucket/b.parquet", record_count=5, delete_path="s3://bucket/del-active.parquet"
+    ).data_file
+    group = PositionDeletes()
+    group.add(active_delete, 4)
+    group.add(empty_delete, 2)
+
+    filtered = group.filter_by_seq(2)
+    filtered.clear()
+    referenced = group.referenced_delete_files()
+    referenced.clear()
+
+    assert group.filter_by_seq(2) == [empty_delete, active_delete], "Mutating filter_by_seq output must not affect index"
+    assert group.filter_by_seq(3) == [active_delete], "filter_by_seq must retain sequence ordering after mutation"
+    assert group.referenced_delete_files() == [empty_delete, active_delete], (
+        "referenced_delete_files must return an independent list including zero-record delete files"
+    )
