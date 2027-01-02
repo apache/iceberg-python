@@ -1598,21 +1598,19 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     """Converts PyArrowSchema to Iceberg Schema."""
 
     _field_names: builtins.list[str]
-    _keep_orc_nanos: bool
+    _orc_timestamp_unit: bytes
 
     def __init__(
         self, downcast_ns_timestamp_to_us: bool = False, format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION
     ) -> None:
         self._field_names = []
-        self._keep_orc_nanos = False
+        self._orc_timestamp_unit = b"MICROS"
         self._downcast_ns_timestamp_to_us = downcast_ns_timestamp_to_us
         self._format_version = format_version
 
     def _enter_field(self, name: str, field: pa.Field) -> None:
         self._field_names.append(name)
-        self._keep_orc_nanos = (
-            self._format_version >= 3 and (field.metadata or {}).get(ORC_TIMESTAMP_UNIT_KEY, b"").upper() == b"NANOS"
-        )
+        self._orc_timestamp_unit = (field.metadata or {}).get(ORC_TIMESTAMP_UNIT_KEY, b"MICROS").upper()
 
     def _field_id(self, field: pa.Field) -> int:
         if (field_id := _get_field_id(field)) is not None:
@@ -1683,11 +1681,14 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
                 )
         elif pa.types.is_timestamp(primitive):
             primitive = cast(pa.TimestampType, primitive)
+            if self._orc_timestamp_unit not in (b"MICROS", b"NANOS"):
+                raise ValueError(f"Invalid {ORC_TIMESTAMP_UNIT_KEY.decode()}: {self._orc_timestamp_unit.decode()}")
+            keep_orc_nanos = self._format_version >= 3 and self._orc_timestamp_unit == b"NANOS"
             if primitive.unit in ("s", "ms", "us"):
                 # Supported types, will be upcast automatically to 'us'
                 pass
             elif primitive.unit == "ns":
-                if self._downcast_ns_timestamp_to_us and not self._keep_orc_nanos:
+                if self._downcast_ns_timestamp_to_us and not keep_orc_nanos:
                     logger.warning("Iceberg does not yet support 'ns' timestamp precision. Downcasting to 'us'.")
                 elif self._format_version >= 3:
                     if primitive.tz in UTC_ALIASES:

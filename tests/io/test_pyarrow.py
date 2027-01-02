@@ -7455,6 +7455,14 @@ def test_read_orc_timestamps_in_v3_table(tmp_path: Path) -> None:
     assert len(read(LessThan("ts", "9999-12-31T00:00:00"))) == 2
 
 
+def test_orc_invalid_timestamp_unit() -> None:
+    from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+    schema = pa.schema([pa.field("ts", pa.timestamp("ns"), metadata={"iceberg.id": "1", "iceberg.timestamp-unit": "SECONDS"})])
+    with pytest.raises(ValueError, match=r"Invalid iceberg\.timestamp-unit: SECONDS"):
+        pyarrow_to_schema(schema, format_version=3)
+
+
 def test_orc_row_filtering_predicate_pushdown(tmp_path: Path) -> None:
     """
     Test ORC row filtering and predicate pushdown functionality.
