@@ -104,6 +104,7 @@ from pyiceberg.io.pyarrow import (
     StatsAggregator,
     _check_pyarrow_schema_compatible,
     _combine_positional_deletes,
+    _ConvertOrcLogicalTypes,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -7452,6 +7453,12 @@ def test_read_orc_time_uuid_and_fixed(tmp_path: Path) -> None:
     assert read(AlwaysTrue()) == rows
     for row_filter in (EqualTo("t", second), EqualTo("u", uuids[1]), EqualTo("f", b"xyz"), EqualTo("s.t", second)):
         assert read(row_filter) == rows[1:2], str(row_filter)
+
+
+def test_orc_fixed_without_length() -> None:
+    schema = pa.schema([pa.field("f", pa.binary(), metadata={"iceberg.id": "1", "iceberg.binary-type": "FIXED"})])
+    with pytest.raises(ValueError, match=r"iceberg\.binary-type=FIXED has no iceberg\.length attribute"):
+        visit_pyarrow(schema, _ConvertOrcLogicalTypes())
 
 
 def test_orc_row_filtering_predicate_pushdown(tmp_path: Path) -> None:

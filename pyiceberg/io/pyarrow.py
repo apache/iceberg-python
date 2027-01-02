@@ -1901,7 +1901,9 @@ class _ConvertOrcLogicalTypes(_ConvertPrimitiveTypes):
                 # Read as fixed 16-byte binary, which promote() allows to read as uuid
                 return _UUID_STORAGE_TYPE
             if binary_type == b"FIXED":
-                return pa.binary(int(self._attributes[ORC_LENGTH_KEY]))
+                if (length := self._attributes.get(ORC_LENGTH_KEY)) is None:
+                    raise ValueError("ORC column with iceberg.binary-type=FIXED has no iceberg.length attribute")
+                return pa.binary(int(length))
         return primitive
 
 
