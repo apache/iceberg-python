@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=protected-access,unused-argument,redefined-outer-name
 import base64
 import json
 import logging
@@ -104,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     PyArrowFileIO,
     StatsAggregator,
     _check_pyarrow_schema_compatible,
+    _combine_positional_deletes,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -2988,6 +2988,46 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
+@pytest.mark.parametrize(
+    ("positional_deletes", "start_index", "end_index", "expected"),
+    [
+        ([pa.chunked_array([[1, 3, 5]], type=pa.int64())], 0, 6, [0, 2, 4]),
+        ([pa.chunked_array([[11, 14]], type=pa.int64())], 10, 16, [0, 2, 3, 5]),
+        (
+            [
+                pa.chunked_array([[5, 1, 1, -1], [None, 3, 6]], type=pa.int64()),
+                pa.chunked_array([[3, -(1 << 63), (1 << 63) - 1]], type=pa.int64()),
+            ],
+            0,
+            6,
+            [0, 2, 4],
+        ),
+        ([pa.chunked_array([[1, 3]], type=pa.int32())], 0, 5, [0, 2, 4]),
+        ([pa.chunked_array([[0, 1, 2]], type=pa.int64())], 0, 3, []),
+        ([pa.chunked_array([], type=pa.int64())], 4, 7, [0, 1, 2]),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 5, []),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 3, []),
+    ],
+)
+def test_combine_positional_deletes(
+    positional_deletes: list[pa.ChunkedArray],
+    start_index: int,
+    end_index: int,
+    expected: list[int],
+) -> None:
+    result = _combine_positional_deletes(positional_deletes, start_index, end_index)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == expected
+
+
+def test_combine_positional_deletes_without_pa_arange(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(pa, "arange", raising=False)
+    deletes = [pa.chunked_array([[11, 13]], type=pa.int64())]
+    result = _combine_positional_deletes(deletes, 10, 15)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == [0, 2, 4]
+
+
 def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
     positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
     table = pa.table(
@@ -4354,6 +4394,23 @@ def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
         _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
 
 
+def test_schema_compatible_missing_required_field_with_projected_value(table_schema_simple: Schema) -> None:
+    other_schema = pa.schema((pa.field("foo", pa.string(), nullable=True), pa.field("baz", pa.bool_(), nullable=True)))
+
+    # A projected value that is not null, such as an identity partition value, fills a required field the file lacks
+    for value in (0, 7):
+        file_schema = _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: value})
+        assert file_schema.field_ids == {1, 3}
+
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+Missing"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: None})
+
+    # A field that the file has is checked as before
+    nullable_bar = other_schema.insert(1, pa.field("bar", pa.int32(), nullable=True))
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+2: bar: optional int"):
+        _check_pyarrow_schema_compatible(table_schema_simple, nullable_bar, projected_field_values={2: 7})
+
+
 def test_schema_compatible_missing_nullable_field_nested(table_schema_nested: Schema) -> None:
     schema = table_schema_nested.as_arrow()
     schema = schema.remove(6).insert(
@@ -5599,6 +5656,77 @@ def test_initial_value() -> None:
         assert val.as_py() == 22
 
 
+def test_write_default_fills_missing_fields_on_write() -> None:
+    data = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+    input_schema = Schema(NestedField(1, "id", LongType(), required=True))
+    cases = [
+        ("new", "new", "new"),
+        ("new", "pending", "pending"),
+        ("new", None, None),
+        (None, "pending", "pending"),
+    ]
+    for initial_default, write_default, expected in cases:
+        schema = Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "status", StringType(), required=False, initial_default=initial_default, write_default=write_default),
+        )
+        result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+        assert result.column("status").to_pylist() == [expected, expected]
+        # Reads keep using the initial default
+        result = _to_requested_schema(schema, input_schema, data)
+        assert result.column("status").to_pylist() == [initial_default, initial_default]
+
+
+def test_write_default_fills_missing_required_and_nested_fields() -> None:
+    data = pa.record_batch(
+        [pa.array([1], type=pa.int64()), pa.array([{"x": 1}], type=pa.struct([pa.field("x", pa.int64())]))],
+        names=["id", "nested"],
+    )
+    input_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "nested", StructType(NestedField(3, "x", LongType(), required=True)), required=True),
+    )
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "nested",
+            StructType(
+                NestedField(3, "x", LongType(), required=True),
+                NestedField(4, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+            ),
+            required=True,
+        ),
+        NestedField(5, "status", StringType(), required=True, initial_default=None, write_default="pending"),
+    )
+    result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+    assert result.column("status").to_pylist() == ["pending"]
+    assert result.column("nested").to_pylist() == [{"x": 1, "status": "pending"}]
+
+
+def test_write_file_fills_write_default(tmp_path: Path) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+    )
+    table_metadata = TableMetadataV3(
+        location=f"file://{tmp_path}",
+        last_column_id=2,
+        format_version=3,
+        schemas=[schema],
+        partition_specs=[PartitionSpec()],
+    )
+    task = WriteTask(
+        write_uuid=uuid.uuid4(),
+        task_id=0,
+        record_batches=pa.table({"id": pa.array([1, 2], type=pa.int64())}).to_batches(),
+        schema=Schema(NestedField(1, "id", LongType(), required=True)),
+    )
+    (data_file,) = write_file(io=PyArrowFileIO(), table_metadata=table_metadata, tasks=iter([task]))
+    result = ds.dataset(data_file.file_path.replace("file://", "")).to_table()
+    assert result.column("status").to_pylist() == ["pending", "pending"]
+
+
 def test__to_requested_schema_timestamp_to_timestamptz_projection() -> None:
     # file is written with timestamp without timezone
     file_schema = Schema(NestedField(1, "ts_field", TimestampType(), required=False))
@@ -6689,6 +6817,37 @@ def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) 
         )
         actual = [v for batch in batches for v in batch.column("t").cast(pa.int64()).to_pylist()]
         assert actual == expected, row_filter
+
+
+def test_downcast_ns_types_and_filter_with_dotted_field_names() -> None:
+    """Dotted column and struct child names must be resolved via parent links, not split on '.'."""
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.io.pyarrow import _downcast_ns_types, pyarrow_to_schema
+
+    physical_schema = pa.schema(
+        [
+            pa.field("event.ts", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "outer",
+                pa.struct([pa.field("a.b", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]),
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        ]
+    )
+    file_schema = pyarrow_to_schema(physical_schema, downcast_ns_timestamp_to_us=True, format_version=2)
+    table = pa.table(
+        {
+            "event.ts": pa.array([500, -1], type=pa.timestamp("ns")),
+            "outer": pa.array([{"a.b": 500}, {"a.b": -1}], type=physical_schema.field("outer").type),
+        },
+        schema=physical_schema,
+    )
+
+    downcast = _downcast_ns_types(file_schema, physical_schema)
+    assert downcast == {1: pa.timestamp("us"), 3: pa.timestamp("us")}
+
+    expr = expression_to_pyarrow(bind(file_schema, EqualTo("event.ts", 0), case_sensitive=True), file_schema, downcast)
+    assert table.filter(expr)["event.ts"].cast(pa.int64()).to_pylist() == [500]
 
 
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:
@@ -8885,6 +9044,48 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    "region_path",
+    [pytest.param("", id="void-omitted"), pytest.param("region=null/", id="void-explicit")],
+)
+def test_add_files_infers_v1_date_and_string_partitions_with_void_field(
+    catalog: InMemoryCatalog, tmp_path: Path, region_path: str
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.v1_partition_inference",
+        pa.schema([("id", pa.int64()), ("day", pa.date32()), ("region", pa.string()), ("kind", pa.string())]),
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with table.update_spec() as update:
+        for name in ("day", "region", "kind"):
+            update.add_field(name, IdentityTransform())
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update:
+        update.delete_column("region")
+
+    first_day = date(2024, 1, 1)
+    second_day = date(2024, 1, 2)
+    partitions = [(first_day, "a"), (first_day, "b"), (second_day, "a")]
+    file_paths = []
+    for row_id, (day, kind) in enumerate(partitions, start=1):
+        file_path = tmp_path / f"day={day}/{region_path}kind={kind}" / "data.parquet"
+        file_path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [row_id]}), file_path)
+        file_paths.append(file_path.as_posix())
+
+    table.add_files(file_paths)
+
+    inferred = table.inspect.files()["partition"].to_pylist()
+    assert sorted(inferred, key=lambda partition: (partition["day"], partition["kind"])) == [
+        {"day": day, "region": None, "kind": kind} for day, kind in partitions
+    ]
+    scan = table.scan(row_filter=And(EqualTo("day", first_day.isoformat()), EqualTo("kind", "a")))
+    assert [task.file.file_path for task in scan.plan_files()] == [file_paths[0]]
+    assert scan.to_arrow().to_pylist() == [{"id": 1, "day": first_day, "kind": "a"}]
+
+
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
     """Test column projection on partitioned table after schema evolution (https://github.com/apache/iceberg-python/issues/2672)."""
     initial_schema = Schema(
@@ -9138,3 +9339,17 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
 
     assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
+
+
+@pytest.mark.parametrize(
+    "codec, expected_level",
+    [("snappy", None), ("uncompressed", None), ("lz4", None), ("zstd", 3), ("ZSTD", 3), ("gzip", 3), ("brotli", 3)],
+)
+def test_parquet_compression_level(tmp_path: Path, codec: str, expected_level: int | None) -> None:
+    """Like Java, write.parquet.compression-level is only used for gzip, brotli and zstd."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec, "write.parquet.compression-level": "3"})
+    assert kwargs["compression_level"] == expected_level
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+    assert pq.read_table(path).column("id").to_pylist() == [1, 2]

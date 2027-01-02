@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint: disable=protected-access,redefined-outer-name
 import base64
 import contextlib
 import copy
@@ -28,6 +27,7 @@ import uuid
 from collections.abc import Generator
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -44,6 +44,7 @@ from hive_metastore.ttypes import (
     LockResponse,
     LockState,
     MetaException,
+    NoSuchLockException,
     NoSuchObjectException,
     PrincipalType,
     SerDeInfo,
@@ -85,7 +86,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, visit
-from pyiceberg.table import CreateTableTransaction
+from pyiceberg.table import CreateTableTransaction, Table, TableProperties
 from pyiceberg.table.metadata import TableMetadataUtil, TableMetadataV1, TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
 from pyiceberg.table.snapshots import (
@@ -309,8 +310,8 @@ def test_create_table_uses_java_owner_property(
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog._client = MagicMock()
     catalog._client.__enter__().create_table.return_value = None
-    catalog._client.__enter__().get_table.return_value = hive_table
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_table.side_effect = [NoSuchObjectException(), hive_table]
+    catalog._client.__enter__().get_table_req.side_effect = [NoSuchObjectException(), GetTableResult(table=hive_table)]
     catalog._client.__enter__().get_database.return_value = hive_database
 
     catalog.create_table(
@@ -329,8 +330,8 @@ def test_create_table_prefers_native_owner_property(
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     catalog._client = MagicMock()
     catalog._client.__enter__().create_table.return_value = None
-    catalog._client.__enter__().get_table.return_value = hive_table
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_table.side_effect = [NoSuchObjectException(), hive_table]
+    catalog._client.__enter__().get_table_req.side_effect = [NoSuchObjectException(), GetTableResult(table=hive_table)]
     catalog._client.__enter__().get_database.return_value = hive_database
 
     catalog.create_table(
@@ -355,8 +356,8 @@ def test_create_table(
 
     catalog._client = MagicMock()
     catalog._client.__enter__().create_table.return_value = None
-    catalog._client.__enter__().get_table.return_value = hive_table
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_table.side_effect = [NoSuchObjectException(), hive_table]
+    catalog._client.__enter__().get_table_req.side_effect = [NoSuchObjectException(), GetTableResult(table=hive_table)]
     catalog._client.__enter__().get_database.return_value = hive_database
     catalog.create_table(("default", "table"), schema=table_schema_with_all_types, properties={"owner": "javaberg"})
 
@@ -535,8 +536,8 @@ def test_create_table_with_given_location_removes_trailing_slash(
 
     catalog._client = MagicMock()
     catalog._client.__enter__().create_table.return_value = None
-    catalog._client.__enter__().get_table.return_value = hive_table
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_table.side_effect = [NoSuchObjectException(), hive_table]
+    catalog._client.__enter__().get_table_req.side_effect = [NoSuchObjectException(), GetTableResult(table=hive_table)]
     catalog._client.__enter__().get_database.return_value = hive_database
     catalog.create_table(
         ("default", "table"), schema=table_schema_with_all_types, properties={"owner": "javaberg"}, location=f"{location}/"
@@ -721,7 +722,7 @@ def test_create_v1_table(table_schema_simple: Schema, hive_database: HiveDatabas
 
     catalog._client = MagicMock()
     catalog._client.__enter__().create_table.return_value = None
-    catalog._client.__enter__().get_table_req.return_value = GetTableResult(table=hive_table)
+    catalog._client.__enter__().get_table_req.side_effect = [NoSuchObjectException(), GetTableResult(table=hive_table)]
     catalog._client.__enter__().get_database.return_value = hive_database
     catalog.create_table(
         ("default", "table"), schema=table_schema_simple, properties={"owner": "javaberg", "format-version": "1"}
@@ -869,8 +870,8 @@ def test_load_table(hive_table: HiveTable) -> None:
 
 
 @pytest.mark.parametrize("table_type", ["non_iceberg", None])
-def test_create_table_transaction_table_already_exists(
-    table_schema_simple: Schema, hive_table: HiveTable, table_type: str | None
+def test_create_table_already_exists(
+    table_schema_simple: Schema, hive_table: HiveTable, table_type: str | None, tmp_path: Path
 ) -> None:
     catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
     if table_type is None:
@@ -885,6 +886,11 @@ def test_create_table_transaction_table_already_exists(
         catalog.create_table_transaction(("default", "new_table"), schema=table_schema_simple)
 
     assert "Table default.new_table already exists" in str(exc_info.value)
+
+    with pytest.raises(TableAlreadyExistsError, match=r"^Table default\.new_table already exists$"):
+        catalog.create_table(("default", "new_table"), schema=table_schema_simple, location=f"file://{tmp_path}")
+
+    assert not list(tmp_path.iterdir())
 
 
 def test_create_table_transaction(table_schema_simple: Schema, hive_database: HiveDatabase) -> None:
@@ -1314,7 +1320,13 @@ def test_purge_table(table_schema_simple: Schema, hive_database: HiveDatabase) -
     catalog._client = MagicMock()
     client = catalog._client.__enter__()
     client.get_database.return_value = hive_database
-    client.get_table_req.side_effect = lambda _: GetTableResult(table=client.create_table.call_args[0][0])
+
+    def get_table_req(_: GetTableRequest) -> GetTableResult:
+        if client.create_table.call_args is None:
+            raise NoSuchObjectException
+        return GetTableResult(table=client.create_table.call_args[0][0])
+
+    client.get_table_req.side_effect = get_table_req
     table = catalog.create_table(("default", "table"), schema=table_schema_simple)
     assert os.path.exists(table.metadata_location)
 
@@ -1879,6 +1891,63 @@ def test_hive_unlock_after_successful_commit(
         client.create_table.assert_called_once()
         client.unlock.assert_called_once_with(UnlockRequest(lockid=123))
         assert ("Failed to unlock Hive lock 123" in caplog.text) == (unlock_error is not None)
+
+
+def _create_table_with_mocked_client(location: str) -> tuple[HiveCatalog, MagicMock, Table]:
+    """Create a table in a catalog with a mocked client that keeps the Hive table, so that it can be altered and loaded again."""
+    hive_tables: list[HiveTable] = []
+
+    def get_table(_: GetTableRequest) -> GetTableResult:
+        if not hive_tables:
+            raise NoSuchObjectException(message="table not found")
+        return GetTableResult(table=deepcopy(hive_tables[-1]))
+
+    catalog = HiveCatalog(HIVE_CATALOG_NAME, uri=HIVE_METASTORE_FAKE_URL)
+    catalog._client = MagicMock()
+    client = catalog._client.__enter__()
+    client.create_table.side_effect = hive_tables.append
+    client.alter_table_with_environment_context.side_effect = lambda new_tbl, **_: hive_tables.append(new_tbl)
+    client.get_table_req.side_effect = get_table
+    client.lock.return_value = client.check_lock.return_value = LockResponse(lockid=123, state=LockState.ACQUIRED)
+
+    schema = Schema(NestedField(1, "x", LongType(), required=False))
+    properties = {TableProperties.COMMIT_MIN_RETRY_WAIT_MS: "1"}
+    return catalog, client, catalog.create_table("default.lock", schema, location=location, properties=properties)
+
+
+def test_hive_commit_retries_when_lock_expired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The metastore drops a lock without a heartbeat, so another writer can commit during a slow commit."""
+    import pyarrow as pa
+
+    catalog, client, table = _create_table_with_mocked_client(tmp_path.as_uri())
+    other = catalog.load_table("default.lock")
+    write_metadata = catalog._write_metadata
+
+    def write_metadata_slowly(**kwargs: Any) -> None:
+        monkeypatch.setattr(catalog, "_write_metadata", write_metadata)
+        write_metadata(**kwargs)
+        other.append(pa.table({"x": [1]}))
+        client.check_lock.side_effect = [NoSuchLockException(message="No such lock lockid:123"), client.lock.return_value]
+
+    monkeypatch.setattr(catalog, "_write_metadata", write_metadata_slowly)
+    table.append(pa.table({"x": [2]}))
+
+    # The commit of the other writer is kept
+    assert sorted(catalog.load_table("default.lock").scan().to_arrow()["x"].to_pylist()) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "check_lock", [NoSuchLockException(message="No such lock lockid:123"), LockResponse(lockid=123, state=LockState.WAITING)]
+)
+def test_hive_commit_fails_without_active_lock(check_lock: LockResponse | Exception, tmp_path: Path) -> None:
+    _, client, table = _create_table_with_mocked_client(tmp_path.as_uri())
+    client.check_lock.side_effect = [check_lock]
+
+    with pytest.raises(CommitFailedException, match=r"Lost the lock for default\.lock"):
+        table.transaction().set_properties(a="b").commit_transaction()
+
+    client.alter_table_with_environment_context.assert_not_called()
+    client.unlock.assert_called_once_with(UnlockRequest(lockid=123))
 
 
 def test_hive_lock_check_java_millisecond_properties() -> None:

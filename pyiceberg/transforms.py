@@ -50,13 +50,17 @@ from pyiceberg.expressions import (
     EqualTo,
     GreaterThan,
     GreaterThanOrEqual,
+    In,
     LessThan,
     LessThanOrEqual,
     NotEqualTo,
+    NotIn,
     NotStartsWith,
     Reference,
+    SetPredicate,
     StartsWith,
     UnboundPredicate,
+    UnboundTerm,
 )
 from pyiceberg.expressions.literals import (
     DateLiteral,
@@ -245,7 +249,7 @@ else:
     SerializedTransform = Annotated[
         Transform,
         BeforeValidator(parse_transform),
-        PlainSerializer(lambda c: str(c), return_type=str),  # pylint: disable=W0108
+        PlainSerializer(lambda c: str(c), return_type=str),
         WithJsonSchema({"type": "string"}, mode="serialization"),
     ]
 
@@ -313,11 +317,11 @@ class BucketTransform(Transform[S, int]):
         if isinstance(pred, BoundEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
         if isinstance(pred, BoundIn):  # NotIn can't be projected
-            return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
+            return _set_apply_transform(name, pred, transformer)
         # - Comparison predicates can't be projected, notEq can't be projected
         # - Small ranges can be projected:
         #   For example, (x > 0) and (x < 3) can be turned into in({1, 2}) and projected.
-        return None  # type: ignore
+        return None
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
         transformer = self.transform(pred.term.ref().field.field_type)
@@ -329,9 +333,9 @@ class BucketTransform(Transform[S, int]):
         if isinstance(pred, BoundNotEqualTo):
             return pred.as_unbound(Reference(name), _transform_literal(transformer, pred.literal))
         if isinstance(pred, BoundNotIn):
-            return pred.as_unbound(Reference(name), {_transform_literal(transformer, literal) for literal in pred.literals})  # type: ignore
+            return _set_apply_transform(name, pred, transformer)
         # no strict projection for comparison or equality
-        return None  # type: ignore
+        return None
 
     def can_transform(self, source: IcebergType) -> bool:
         return isinstance(
@@ -451,28 +455,55 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
     def transform(self, source: IcebergType) -> Callable[[Any | None], int | None]: ...
 
     def project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
-        transformer = self.transform(pred.term.ref().field.field_type)
+        source = pred.term.ref().field.field_type
+        transformer = self.transform(source)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
         if isinstance(pred, BoundLiteralPredicate):
-            return _truncate_number(name, pred, transformer)
-        if isinstance(pred, BoundIn):  # NotIn can't be projected
-            return _set_apply_transform(name, pred, transformer)
-        return None  # type: ignore
+            projected = _truncate_number(name, pred, transformer)
+        elif isinstance(pred, BoundIn):  # NotIn can't be projected
+            projected = _set_apply_transform(name, pred, transformer)
+        else:
+            return None
+        # Like Java, do not adjust day(date): the day of a date is the date itself, so it was never one too large
+        if self.granularity == TimeResolution.DAY and isinstance(source, DateType):
+            return projected
+        # Java's ProjectionUtil.fixInclusiveTimeProjection: also match values one too large. Iceberg Java 0.10.0 and
+        # earlier wrote such values before 1970, and pyiceberg-core wrote some days that way (apache/iceberg-rust#3315)
+        if isinstance(projected, LessThanOrEqual) and projected.literal.value < 0:
+            return LessThanOrEqual(projected.term, projected.literal.value + 1)
+        if isinstance(projected, EqualTo) and projected.literal.value < 0:
+            return _with_next_of_negatives(In, projected.term, {projected.literal.value})
+        if isinstance(projected, In) and any(lit.value < 0 for lit in projected.literals):
+            return _with_next_of_negatives(In, projected.term, {lit.value for lit in projected.literals})
+        return projected
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
-        transformer = self.transform(pred.term.ref().field.field_type)
+        source = pred.term.ref().field.field_type
+        transformer = self.transform(source)
         if isinstance(pred.term, BoundTransform):
             return _project_transform_predicate(self, name, pred)
         if isinstance(pred, BoundUnaryPredicate):
             return pred.as_unbound(Reference(name))
         if isinstance(pred, BoundLiteralPredicate):
-            return _truncate_number_strict(name, pred, transformer)
-        if isinstance(pred, BoundNotIn):
-            return _set_apply_transform(name, pred, transformer)
-        return None  # type: ignore
+            projected = _truncate_number_strict(name, pred, transformer)
+        elif isinstance(pred, BoundNotIn):
+            projected = _set_apply_transform(name, pred, transformer)
+        else:
+            return None
+        if self.granularity == TimeResolution.DAY and isinstance(source, DateType):
+            return projected
+        # Java's ProjectionUtil.fixStrictTimeProjection: be true only for partitions whose rows all match, also when
+        # some rows were written one partition value too large (see project)
+        if isinstance(projected, GreaterThan) and projected.literal.value <= 0:
+            return GreaterThan(projected.term, projected.literal.value + 1)
+        if isinstance(projected, NotEqualTo) and projected.literal.value < 0:
+            return _with_next_of_negatives(NotIn, projected.term, {projected.literal.value})
+        if isinstance(projected, NotIn) and any(lit.value < 0 for lit in projected.literals):
+            return _with_next_of_negatives(NotIn, projected.term, {lit.value for lit in projected.literals})
+        return projected
 
     @property
     def dedup_name(self) -> str:
@@ -858,7 +889,7 @@ class TruncateTransform(Transform[S, S]):
             return pred.as_unbound(Reference(name))
         if isinstance(pred, BoundIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        if isinstance(field_type, (IntegerType, LongType, DecimalType)):  # type: ignore
+        if isinstance(field_type, (IntegerType, LongType, DecimalType)):
             if isinstance(pred, BoundLiteralPredicate):
                 return _truncate_number(name, pred, self.transform(field_type))
         elif isinstance(field_type, (BinaryType, StringType)) and isinstance(pred, BoundLiteralPredicate):
@@ -886,7 +917,7 @@ class TruncateTransform(Transform[S, S]):
                 return _truncate_number_strict(name, pred, self.transform(field_type))
             if isinstance(pred, BoundNotIn):
                 return _set_apply_transform(name, pred, self.transform(field_type))
-            return None  # type: ignore
+            return None
 
         if isinstance(pred, BoundLiteralPredicate):
             if isinstance(pred, BoundStartsWith):
@@ -907,7 +938,7 @@ class TruncateTransform(Transform[S, S]):
             return _truncate_array_strict(name, pred, self.transform(field_type))
         if isinstance(pred, BoundNotIn):
             return _set_apply_transform(name, pred, self.transform(field_type))
-        return None  # type: ignore
+        return None
 
     @property
     def width(self) -> int:
@@ -1282,8 +1313,8 @@ def _remove_transform(partition_name: str, pred: BoundPredicate) -> UnboundPredi
         return pred.as_unbound(Reference(partition_name))
     if isinstance(pred, BoundLiteralPredicate):
         return pred.as_unbound(Reference(partition_name), pred.literal)
-    if isinstance(pred, (BoundIn, BoundNotIn)):
-        return pred.as_unbound(Reference(partition_name), pred.literals)  # type: ignore
+    if isinstance(pred, BoundSetPredicate):
+        return pred.as_unbound(Reference(partition_name), pred.literals)
     raise ValueError(f"Cannot replace transform in unknown predicate: {pred}")
 
 
@@ -1293,6 +1324,11 @@ def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable
         transformed_literals = {_transform_literal(transform, literal) for literal in literals}
         return pred.as_unbound(Reference(name=name), literals=transformed_literals)
     raise ValueError(f"Unknown BoundSetPredicate: {pred}")
+
+
+def _with_next_of_negatives(set_type: type[SetPredicate], term: UnboundTerm, values: set[int]) -> SetPredicate:
+    """Build an In or NotIn on the values, plus the value one larger than each negative value."""
+    return set_type(term, values | {value + 1 for value in values if value < 0})
 
 
 class BoundTransform(BoundTerm):

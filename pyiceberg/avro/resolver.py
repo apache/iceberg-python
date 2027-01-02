@@ -14,9 +14,9 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=arguments-renamed,unused-argument
 import builtins
 from collections.abc import Callable
+from datetime import date, time
 from enum import Enum
 
 from pyiceberg.avro.decoder import BinaryDecoder
@@ -234,7 +234,7 @@ def resolve_writer(
     """
     if record_schema == file_schema:
         return construct_writer(file_schema)
-    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())
 
 
 def resolve_reader(
@@ -258,7 +258,7 @@ def resolve_reader(
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
     resolver = ReadSchemaResolver(read_types, read_enums, null_field_ids)
-    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())
 
 
 class EnumReader(Reader):
@@ -294,13 +294,15 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         for writer, file_field in zip(file_writers, file_schema.fields, strict=True):
             if file_field.field_id in record_struct_positions:
                 results.append((record_struct_positions[file_field.field_id], writer))
+            elif file_field.write_default is not None:
+                default = file_field.write_default
+                if isinstance(default, (date, time)):
+                    from pyiceberg.expressions.literals import literal
+
+                    default = literal(default).value
+                results.append((None, DefaultWriter(writer=writer, value=default)))
             elif file_field.required:
-                # There is a default value
-                if file_field.write_default is not None:
-                    # The field is not in the record, but there is a write default value
-                    results.append((None, DefaultWriter(writer=writer, value=file_field.write_default)))
-                elif file_field.required:
-                    raise ValueError(f"Field is required, and there is no write default: {file_field}")
+                raise ValueError(f"Field is required, and there is no write default: {file_field}")
             else:
                 results.append((None, writer))
 
@@ -413,7 +415,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 
-        if not expected_struct:
+        # Empty nested structs can stand in for unknown partition fields.
+        if expected_struct is None or (self.context and not expected_struct):
             return StructReader(tuple(enumerate(field_readers)), struct_callable, struct)
 
         if not isinstance(expected_struct, StructType):
@@ -532,6 +535,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         return UUIDReader()
 
     def visit_fixed(self, fixed_type: FixedType, partner: IcebergType | None) -> Reader:
+        if isinstance(partner, UUIDType):
+            return UUIDReader()
         return FixedReader(len(fixed_type))
 
     def visit_binary(self, binary_type: BinaryType, partner: IcebergType | None) -> Reader:

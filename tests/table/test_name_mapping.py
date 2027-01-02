@@ -458,3 +458,26 @@ def test_mapping_preserves_field_defaults() -> None:
 
     assert mapped_field.initial_default == "init"
     assert mapped_field.write_default == "write"
+
+
+def test_update_mapping_reassigns_name_to_field_id_zero() -> None:
+    unmapped = Schema(NestedField(-1, "foo", IntegerType(), True))
+
+    mapping = NameMapping([MappedField(field_id=1, names=["foo"]), MappedField(field_id=0, names=["status"])])
+    updated = update_mapping(mapping, {0: NestedField(0, "foo", IntegerType(), True)}, {})
+    assert updated == NameMapping([MappedField(field_id=0, names=["status", "foo"])])
+    assert apply_name_mapping(unmapped, updated).find_field("foo").field_id == 0
+
+    added = update_mapping(
+        NameMapping([MappedField(field_id=1, names=["foo"])]),
+        {},
+        {-1: [NestedField(0, "foo", IntegerType(), True)]},
+    )
+    assert added == NameMapping([MappedField(field_id=0, names=["foo"])])
+    assert apply_name_mapping(unmapped, added).find_field("foo").field_id == 0
+
+    self_assigned = update_mapping(mapping, {0: NestedField(0, "status", IntegerType(), True)}, {})
+    assert self_assigned == mapping
+
+    from_zero = update_mapping(mapping, {1: NestedField(1, "status", StringType(), False)}, {})
+    assert from_zero == NameMapping([MappedField(field_id=1, names=["foo", "status"])])

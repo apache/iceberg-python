@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint: disable=redefined-outer-name,unused-argument
 from __future__ import annotations
 
 import base64
@@ -4261,6 +4260,24 @@ class TestRestCatalogClose:
         assert len(catalog._session.adapters) == self.EXPECTED_ADAPTERS
         # Second close should not raise any exception
         catalog.close()
+
+    def test_rest_catalog_metrics_reporter_from_config_and_close(self, rest_mock: Mocker) -> None:
+        from pyiceberg.metrics import PY_METRICS_REPORTER_IMPL
+        from tests.table.test_commit_metrics import _RecordingMetricsReporter
+
+        reporter_impl = f"{_RecordingMetricsReporter.__module__}.{_RecordingMetricsReporter.__name__}"
+        rest_mock.get(
+            f"{TEST_URI}v1/config",
+            json={"defaults": {PY_METRICS_REPORTER_IMPL: reporter_impl}, "overrides": {}},
+            status_code=200,
+        )
+
+        with RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN) as catalog:
+            reporter = catalog.metrics_reporter()
+            assert isinstance(reporter, _RecordingMetricsReporter)
+            assert not reporter.closed
+
+        assert reporter.closed
 
     def test_rest_catalog_close_sigv4(self, rest_mock: Mocker) -> None:
         catalog = None

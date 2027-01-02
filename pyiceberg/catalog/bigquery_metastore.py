@@ -135,6 +135,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             AlreadyExistsError: If a table with the name already exists.
+            NoSuchNamespaceError: If the namespace does not exist.
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
@@ -147,6 +148,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
         )
 
         dataset_name, table_name = self.identifier_to_database_and_table(identifier)
+        self._check_table_does_not_exist(identifier)
 
         location = self._resolve_table_location(location, dataset_name, table_name)
         provider = load_location_provider(table_location=location, table_properties=properties)
@@ -168,8 +170,22 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.create_table(table)
         except Conflict as e:
             raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
+        except NotFound as e:
+            raise NoSuchNamespaceError(f"Namespace does not exist: {dataset_name}") from e
 
         return self.load_table(identifier=identifier)
+
+    @override
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
+        # Ask BigQuery directly: load_table() would also read the metadata file of the existing table.
+        dataset_name, table_name = self.identifier_to_database_and_table(identifier)
+        dataset_ref = DatasetReference(project=self.project_id, dataset_id=dataset_name)
+        try:
+            self.client.get_table(TableReference(dataset_ref=dataset_ref, table_id=table_name))
+        except NotFound:
+            pass
+        else:
+            raise TableAlreadyExistsError(f"Table {dataset_name}.{table_name} already exists")
 
     @override
     def create_namespace(self, namespace: str | Identifier, properties: Properties = EMPTY_DICT) -> None:
@@ -315,6 +331,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             TableAlreadyExistsError: If the table already exists
+            NoSuchNamespaceError: If the namespace does not exist
         """
         if overwrite:
             raise NotImplementedError("`overwrite` isn't supported")
@@ -334,6 +351,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.create_table(table)
         except Conflict as e:
             raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
+        except NotFound as e:
+            raise NoSuchNamespaceError(f"Namespace does not exist: {dataset_name}") from e
 
         return self.load_table(identifier=identifier)
 

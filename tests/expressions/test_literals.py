@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=eval-used
 
 import datetime
 import math
@@ -493,6 +492,16 @@ def test_timestamp_with_zone_without_zone_in_literal() -> None:
     with pytest.raises(ValueError) as e:
         _ = timestamp_str.to(timestamp_str.to(TimestamptzType()))
     assert "Missing zone offset: 2017-08-18T14:21:01.919234 (must be ISO-8601)" in str(e.value)
+
+
+def test_timestamp_literal_json_fractional_seconds() -> None:
+    for micros, expected in [
+        (1_500_000, "1970-01-01T00:00:01.5"),
+        (-1_000, "1969-12-31T23:59:59.999"),
+        (1, "1970-01-01T00:00:00.000001"),
+    ]:
+        assert TimestampLiteral(micros).model_dump_json() == f'"{expected}"'
+        assert TimestamptzLiteral(micros).model_dump_json() == f'"{expected}+00:00"'
 
 
 def test_timestamptz_literal() -> None:

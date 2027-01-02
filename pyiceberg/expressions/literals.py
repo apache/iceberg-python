@@ -18,7 +18,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0613
 from __future__ import annotations
 
 import base64
@@ -61,8 +60,6 @@ from pyiceberg.utils.datetime import (
     micros_to_days,
     micros_to_nanos,
     micros_to_time,
-    micros_to_timestamp,
-    micros_to_timestamptz,
     nanos_to_days,
     nanos_to_micros,
     time_str_to_micros,
@@ -71,7 +68,9 @@ from pyiceberg.utils.datetime import (
     timestamp_to_nanos,
     timestamptz_to_micros,
     timestamptz_to_nanos,
+    to_human_timestamp,
     to_human_timestamp_ns,
+    to_human_timestamptz,
     to_human_timestamptz_ns,
 )
 from pyiceberg.utils.decimal import decimal_to_unscaled, unscaled_to_decimal
@@ -100,7 +99,7 @@ def _check_nanos_range(nanos: int, source: int | str) -> int:
     return nanos
 
 
-class Literal(IcebergRootModel[L], ABC, Generic[L]):  # type: ignore
+class Literal(IcebergRootModel[L], ABC, Generic[L]):  # ty: ignore[invalid-generic-class]
     """Literal which has a value and can be converted between types."""
 
     root: L = Field()
@@ -234,7 +233,7 @@ class FloatAboveMax(AboveMax[float], Singleton):
         super().__init__(FloatType.max, float)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of FloatAboveMax")
 
     @to.register(FloatType)
@@ -247,7 +246,7 @@ class FloatBelowMin(BelowMin[float], Singleton):
         super().__init__(FloatType.min, float)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of FloatBelowMin")
 
     @to.register(FloatType)
@@ -260,7 +259,7 @@ class IntAboveMax(AboveMax[int], Singleton):
         super().__init__(IntegerType.max, int)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of IntAboveMax")
 
     @to.register(IntegerType)
@@ -273,7 +272,7 @@ class IntBelowMin(BelowMin[int], Singleton):
         super().__init__(IntegerType.min, int)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of IntBelowMin")
 
     @to.register(IntegerType)
@@ -286,7 +285,7 @@ class LongAboveMax(AboveMax[int], Singleton):
         super().__init__(LongType.max, int)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of LongAboveMax")
 
     @to.register(LongType)
@@ -299,7 +298,7 @@ class LongBelowMin(BelowMin[int], Singleton):
         super().__init__(LongType.min, int)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError("Cannot change the type of LongBelowMin")
 
     @to.register(LongType)
@@ -325,7 +324,7 @@ class LongLiteral(Literal[int]):
         super().__init__(value, int)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert LongLiteral into {type_var}")
 
     def increment(self) -> Literal[int]:
@@ -451,7 +450,7 @@ class FloatLiteral(Literal[float]):
         return hash(self.value)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert FloatLiteral into {type_var}")
 
     @to.register(FloatType)
@@ -476,7 +475,7 @@ class DoubleLiteral(Literal[float]):
         return _serialize_float(self.root, info)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert DoubleLiteral into {type_var}")
 
     @to.register(DoubleType)
@@ -513,7 +512,7 @@ class DateLiteral(Literal[int]):
         return DateLiteral(self.value - 1)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert DateLiteral into {type_var}")
 
     @to.register(DateType)
@@ -530,7 +529,7 @@ class TimeLiteral(Literal[int]):
         return micros_to_time(self.root).isoformat()
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert TimeLiteral into {type_var}")
 
     @to.register(TimeType)
@@ -544,7 +543,7 @@ class TimestampLiteral(Literal[int]):
 
     @model_serializer
     def ser_model(self) -> str:
-        return micros_to_timestamp(self.root).isoformat()
+        return to_human_timestamp(self.root)
 
     def increment(self) -> Literal[int]:
         return type(self)(self.value + 1)
@@ -553,7 +552,7 @@ class TimestampLiteral(Literal[int]):
         return type(self)(self.value - 1)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert TimestampLiteral into {type_var}")
 
     @to.register(TimestampType)
@@ -582,10 +581,10 @@ class TimestamptzLiteral(TimestampLiteral):
 
     @model_serializer
     def ser_model(self) -> str:
-        return micros_to_timestamptz(self.root).isoformat()
+        return to_human_timestamptz(self.root)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert TimestamptzLiteral into {type_var}")
 
     @to.register(TimestampType)
@@ -624,7 +623,7 @@ class TimestampNanoLiteral(Literal[int]):
         return type(self)(self.value - 1)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert TimestampNanoLiteral into {type_var}")
 
     @to.register(TimestampNanoType)
@@ -656,7 +655,7 @@ class TimestamptzNanoLiteral(TimestampNanoLiteral):
         return to_human_timestamptz_ns(self.root)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert TimestamptzNanoLiteral into {type_var}")
 
     @to.register(TimestampNanoType)
@@ -697,7 +696,7 @@ class DecimalLiteral(Literal[Decimal]):
         return DecimalLiteral(unscaled_to_decimal(unscaled - 1, original_scale))
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert DecimalLiteral into {type_var}")
 
     @to.register(DecimalType)
@@ -764,7 +763,7 @@ class StringLiteral(Literal[str]):
         super().__init__(value, str)
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert StringLiteral into {type_var}")
 
     @to.register(StringType)
@@ -894,7 +893,7 @@ class UUIDLiteral(Literal[UUID]):
         return self.root
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert UUIDLiteral into {type_var}")
 
     @to.register(UUIDType)
@@ -921,7 +920,7 @@ class FixedLiteral(Literal[bytes]):
         return self.root.hex()
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert FixedLiteral into {type_var}")
 
     @to.register(FixedType)
@@ -954,7 +953,7 @@ class BinaryLiteral(Literal[bytes]):
         return self.root.hex()
 
     @singledispatchmethod
-    def to(self, type_var: IcebergType) -> Literal:  # type: ignore
+    def to(self, type_var: IcebergType) -> Literal:
         raise TypeError(f"Cannot convert BinaryLiteral into {type_var}")
 
     @to.register(BinaryType)

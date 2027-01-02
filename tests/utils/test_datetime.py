@@ -203,6 +203,20 @@ def test_timestamptz_to_nanos(timestamp: str, nanos: int) -> None:
     assert nanos == timestamptz_to_nanos(timestamp)
 
 
+def test_timestamptz_rejects_invalid_offsets() -> None:
+    for offset in ("+00:60", "-00:00:60", "+18:01", "-18:00:01", "+19:00"):
+        timestamp = f"1970-01-01T00:00:00{offset}"
+        for parse in (timestamptz_to_micros, timestamptz_to_nanos):
+            with pytest.raises(ValueError, match="Invalid zone offset"):
+                parse(timestamp)
+
+
+def test_timestamptz_offset_boundaries() -> None:
+    assert timestamptz_to_micros("1970-01-01T00:00:00+18:00") == -64_800_000_000
+    assert timestamptz_to_nanos("1970-01-01T00:00:00-18:00:00") == 64_800_000_000_000
+    assert timestamptz_to_micros("1970-01-01T00:00:00+17:59:59") == -64_799_000_000
+
+
 def test_timestamptz_to_nanos_missing_zone_offset() -> None:
     with pytest.raises(ValueError, match=r"Missing zone offset: 2025-02-23T20:21:44.375612001"):
         timestamptz_to_nanos("2025-02-23T20:21:44.375612001")
