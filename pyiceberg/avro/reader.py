@@ -112,6 +112,10 @@ class DefaultReader(Reader):
     def __init__(self, default_value: Any) -> None:
         self.default_value = default_value
 
+    def __getnewargs__(self) -> tuple[Any]:
+        """Supply the default value when copying or unpickling the reader."""
+        return (self.default_value,)
+
     def read(self, decoder: BinaryDecoder) -> Any:
         return self.default_value
 

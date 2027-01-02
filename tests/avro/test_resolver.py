@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import copy
+import pickle
 from collections.abc import Callable
 from datetime import date
 from tempfile import TemporaryDirectory
@@ -289,6 +291,18 @@ def test_column_assignment() -> None:
             records = list(reader)
 
     assert repr(records) == "[Ints[3, None]]"
+
+
+def test_default_reader_round_trip() -> None:
+    integer = DefaultReader(1)
+    boolean = DefaultReader(True)
+    assert integer is not boolean
+    for reader in (integer, boolean):
+        assert copy.copy(reader) is reader
+        assert copy.deepcopy(reader) is reader
+        assert pickle.loads(pickle.dumps(reader)) is reader
+    assert type(integer.default_value) is int
+    assert boolean.default_value is True
 
 
 def test_initial_default_types() -> None:
