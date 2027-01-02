@@ -27,6 +27,10 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
 from pyiceberg.table.deletion_vector import (
     _DV_BLOB_MAGIC_NUMBER,
+    DELETION_VECTOR_MAGIC,
+    MAX_POSITION,
+    PROPERTY_REFERENCED_DATA_FILE,
+    ROW_POSITION_FIELD_ID,
     DeletionVector,
     _deserialize_dv_blob,
     _has_deletion_vector_content_reference,
@@ -253,3 +257,77 @@ def test_map_high_vals() -> None:
 
     with pytest.raises(ValueError, match="Key 4022190063 is too large, max 2147483647 to maintain compatibility with Java impl"):
         _ = DeletionVector._deserialize_bitmap(puffin)
+
+
+def test_serialize_bitmap_round_trips() -> None:
+    for positions in [
+        [1, 2, 3],
+        [0],
+        [3, 1, 2, 1, 3],  # unordered with duplicates
+        [0, 1, 5, (1 << 32) + 7, (2 << 32) + 4],  # spread across multiple bitmap keys
+    ]:
+        dv = DeletionVector.from_positions("file.parquet", positions)
+
+        serialized = DeletionVector._serialize_bitmap(dv._bitmaps)
+        assert DeletionVector._serialize_bitmap(DeletionVector._deserialize_bitmap(serialized)) == serialized, positions
+        assert dv.to_vector().to_pylist() == sorted(set(positions)), positions
+
+
+def test_from_positions_rejects_negative() -> None:
+    with pytest.raises(ValueError, match=f"Invalid position: -1, must be between 0 and {MAX_POSITION}"):
+        DeletionVector.from_positions("file.parquet", [1, -1, 2])
+
+
+def test_from_positions_rejects_out_of_range() -> None:
+    too_large = MAX_POSITION + 1
+    with pytest.raises(ValueError, match=f"Invalid position: {too_large}, must be between 0 and {MAX_POSITION}"):
+        DeletionVector.from_positions("file.parquet", [1, too_large, 2])
+
+
+def test_serialize_bitmap_run_optimizes_contiguous_run() -> None:
+    # A long contiguous run serializes compactly thanks to run-length encoding and still round-trips.
+    positions = list(range(100_000))
+    dv = DeletionVector.from_positions("file.parquet", positions)
+
+    serialized = DeletionVector._serialize_bitmap(dv._bitmaps)
+    assert len(serialized) < 1_000  # ~16 KB without run optimization
+    assert DeletionVector._deserialize_bitmap(serialized) == dv._bitmaps
+
+
+def test_from_positions_rejects_empty() -> None:
+    with pytest.raises(ValueError, match="Deletion vector must contain at least one position"):
+        DeletionVector.from_positions("file.parquet", [])
+
+
+def test_to_blob_metadata() -> None:
+    blob = DeletionVector.from_positions("s3://bucket/file.parquet", [1, 2, 3, 3]).to_blob()
+
+    assert blob.type == "deletion-vector-v1"
+    assert blob.fields == [ROW_POSITION_FIELD_ID]
+    assert blob.properties[PROPERTY_REFERENCED_DATA_FILE] == "s3://bucket/file.parquet"
+    # duplicates collapse, so cardinality counts distinct positions
+    assert blob.properties["cardinality"] == "3"
+    # -1 marks the snapshot id and sequence number as inherited at commit time, matching Java's
+    # BaseDVFileWriter.toBlob
+    assert blob.snapshot_id == -1
+    assert blob.sequence_number == -1
+
+
+def test_to_blob_payload_layout() -> None:
+    blob = DeletionVector.from_positions("file.parquet", [1, 2, 3]).to_blob()
+
+    # Layout: length (4B big-endian) | DV magic (4B) | vector | CRC-32 (4B big-endian),
+    # where the length and CRC-32 both cover the magic bytes plus the vector.
+    length_prefix = int.from_bytes(blob.payload[0:4], "big")
+    assert blob.payload[4:8] == DELETION_VECTOR_MAGIC
+    vector = blob.payload[8 : 4 + length_prefix]
+    assert length_prefix == len(DELETION_VECTOR_MAGIC) + len(vector)
+    assert len(blob.payload) == 4 + length_prefix + 4
+    assert DeletionVector._deserialize_bitmap(vector) == DeletionVector.from_positions("file.parquet", [1, 2, 3])._bitmaps
+
+    assert int.from_bytes(blob.payload[-4:], "big") == zlib.crc32(DELETION_VECTOR_MAGIC + vector)
+
+    # Vector framing: number of non-empty bitmaps (8B little-endian) then the first key (4B
+    # little-endian). Positions 1..3 share key 0, so exactly one bitmap is written.
+    assert int.from_bytes(vector[0:8], "little") == 1
+    assert int.from_bytes(vector[8:12], "little") == 0
