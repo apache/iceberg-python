@@ -110,11 +110,15 @@ def truncate_decimal(value: Decimal, width: int) -> Decimal:
     Returns:
         Decimal: A truncated Decimal instance.
     """
+    _, _, exponent = value.as_tuple()
+    # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
+    if not isinstance(exponent, int):
+        raise ValueError(f"Cannot truncate non-finite Decimal value: {value!r}")
     unscaled_value = decimal_to_unscaled(value)
     applied_value = unscaled_value - (((unscaled_value % width) + width) % width)
     # A Decimal carries the negated scale as its exponent, so a value with a
     # non-negative exponent (1E+2) has a negative scale and abs() would read it wrong
-    return unscaled_to_decimal(applied_value, -int(value.as_tuple().exponent))
+    return unscaled_to_decimal(applied_value, -exponent)
 
 
 MAX_PRECISION = tuple(math.floor(math.log10(math.fabs(math.pow(2, 8 * pos - 1) - 1))) for pos in range(24))
@@ -131,6 +135,6 @@ def decimal_required_bytes(precision: int) -> int:
         The number of bytes required to store a decimal with a certain precision.
     """
     if precision <= 0 or precision >= 40:
-        raise ValueError(f"Unsupported precision, outside of (0, 40]: {precision}")
+        raise ValueError(f"Unsupported precision, outside of (0, 40): {precision}")
 
     return REQUIRED_LENGTH[precision]
