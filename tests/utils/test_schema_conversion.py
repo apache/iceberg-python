@@ -249,6 +249,16 @@ def test_nested_type() -> None:
     assert AvroSchemaConversion()._convert_schema({"type": {"type": "string"}}) == StringType()
 
 
+def test_native_string_map() -> None:
+    field = MapType(2, StringType(), 3, IntegerType())
+    schema = Schema(NestedField(1, "scores", field, required=True))
+    conversion = AvroSchemaConversion()
+    result = conversion.iceberg_to_avro(schema, "t")
+    assert isinstance(result, dict)
+    assert result["fields"][0]["type"] == {"type": "map", "key-id": 2, "value-id": 3, "values": "int"}
+    assert conversion.avro_to_iceberg(result) == schema
+
+
 def test_map_type() -> None:
     avro_type = {
         "type": "map",
@@ -259,6 +269,24 @@ def test_map_type() -> None:
     actual = AvroSchemaConversion()._convert_schema(avro_type)
     expected = MapType(key_id=101, key_type=StringType(), value_id=102, value_type=LongType(), value_required=False)
     assert actual == expected
+
+
+def test_map_struct_names() -> None:
+    key = StructType(NestedField(4, "id", IntegerType(), required=True))
+    value = StructType(NestedField(5, "name", StringType(), required=True))
+    schema = Schema(NestedField(1, "items", MapType(2, key, 3, value), required=True))
+    conversion = AvroSchemaConversion()
+    result = conversion.iceberg_to_avro(schema, "t")
+    assert isinstance(result, dict)
+    fields = result["fields"][0]["type"]["items"]["fields"]
+    assert [field["type"]["name"] for field in fields] == ["r2", "r3"]
+    assert conversion.avro_to_iceberg(result) == schema
+
+    schema = Schema(NestedField(1, "items", MapType(2, StringType(), 3, value), required=True))
+    result = conversion.iceberg_to_avro(schema, "t")
+    assert isinstance(result, dict)
+    assert result["fields"][0]["type"]["values"]["name"] == "r3"
+    assert conversion.avro_to_iceberg(result) == schema
 
 
 def test_fixed_type() -> None:

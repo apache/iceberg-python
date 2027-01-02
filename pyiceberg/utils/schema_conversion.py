@@ -567,17 +567,25 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
             element_result["name"] = f"r{self.last_list_field_id}"
         return {"type": "array", "element-id": self.last_list_field_id, "items": element_result}
 
+    @staticmethod
+    def _name_map_record(result: AvroType, field_id: int) -> AvroType:
+        if isinstance(result, dict) and result.get("type") == "record":
+            result["name"] = f"r{field_id}"
+        return result
+
     def map(self, map_type: MapType, key_result: AvroType, value_result: AvroType) -> AvroType:
-        if isinstance(key_result, StringType):
-            # Avro Maps does not support other keys than a String,
+        if isinstance(map_type.key_type, StringType):
+            # Avro maps only support string keys
             return {
                 "type": "map",
-                "values": value_result,
+                "values": self._name_map_record(value_result, map_type.value_id),
                 "key-id": self.last_map_key_field_id,
                 "value-id": self.last_map_value_field_id,
             }
         # Creates a logical map that's a list of schema's
         # binary compatible
+        key_result = self._name_map_record(key_result, map_type.key_id)
+        value_result = self._name_map_record(value_result, map_type.value_id)
         return {
             "type": "array",
             "items": {
