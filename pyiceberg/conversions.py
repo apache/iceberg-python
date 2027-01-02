@@ -781,9 +781,11 @@ def _(primitive_type: DecimalType, val: Any) -> Decimal:
     else:
         raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
     # A Decimal carries the negated scale as its exponent, which is a string for NaN and Infinity
-    exponent = decimal_val.as_tuple().exponent
+    _, digits, exponent = decimal_val.as_tuple()
     if not isinstance(exponent, int) or -exponent != primitive_type.scale:
         raise ValueError(f"Cannot deserialize value, scale of value does not match type {primitive_type}: {val}")
+    if len(digits) > primitive_type.precision:
+        raise ValueError(f"Cannot deserialize value, precision of value exceeds {primitive_type}: {val}")
     return decimal_val
 
 
