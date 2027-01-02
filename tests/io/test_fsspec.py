@@ -87,6 +87,21 @@ def test_fsspec_local_fs_exists_with_file_scheme(fsspec_fileio: FsspecFileIO, tm
     assert file_path.read_bytes() == b"foo"
 
 
+@pytest.mark.s3
+def test_fsspec_delete_does_not_expand_glob(fsspec_fileio: FsspecFileIO) -> None:
+    """Test delete removes only the named file when the name contains glob characters"""
+    prefix = f"s3://warehouse/{uuid.uuid4()}"
+    for name in ("data-1.parquet", "data-2.parquet", "data-[12].parquet"):
+        with fsspec_fileio.new_output(f"{prefix}/{name}").create() as f:
+            f.write(b"foo")
+
+    fsspec_fileio.delete(f"{prefix}/data-[12].parquet")
+
+    assert not fsspec_fileio.new_input(f"{prefix}/data-[12].parquet").exists()
+    assert fsspec_fileio.new_input(f"{prefix}/data-1.parquet").exists()
+    assert fsspec_fileio.new_input(f"{prefix}/data-2.parquet").exists()
+
+
 def test_fsspec_get_fs_instance_per_thread_caching(fsspec_fileio: FsspecFileIO) -> None:
     """Test that filesystem instances are cached per-thread by `FsspecFileIO.get_fs`"""
     fs_instances: list[AbstractFileSystem] = []
@@ -1500,9 +1515,24 @@ def test_s3v4_rest_signer_write_read_delete(request: pytest.FixtureRequest, requ
     assert not fileio.new_input(location).exists()
 
     signer_bodies = [signer_request.json() for signer_request in requests_mock.request_history]
+    delete_bodies = [
+        signer_body for signer_body in signer_bodies if signer_body["method"] == "DELETE" and filename in signer_body["uri"]
+    ]
+    assert len(delete_bodies) == 1
+
+    # Bulk deletes go through DeleteObjects, whose body is forwarded to the signer
+    bulk_filename = str(uuid.uuid4())
+    bulk_location = f"s3://warehouse/{bulk_filename}"
+    with fileio.new_output(bulk_location).create() as f:
+        f.write(b"foo")
+
+    fileio.get_fs("s3").rm([bulk_location])
+    assert not fileio.new_input(bulk_location).exists()
+
+    signer_bodies = [signer_request.json() for signer_request in requests_mock.request_history]
     request_bodies = [signer_body["body"] for signer_body in signer_bodies if "body" in signer_body]
     assert len(request_bodies) == 1
-    assert f"<Key>{filename}</Key>" in request_bodies[0]
+    assert f"<Key>{bulk_filename}</Key>" in request_bodies[0]
 
 
 def test_s3v4_rest_signer_endpoint(requests_mock: Mocker) -> None:
