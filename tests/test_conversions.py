@@ -294,6 +294,13 @@ def test_from_bytes(primitive_type: PrimitiveType, b: bytes, result: Any) -> Non
     assert conversions.from_bytes(primitive_type, b) == result
 
 
+def test_uuid_byte_length() -> None:
+    for size in (0, 15, 17):
+        with pytest.raises(ValueError, match="16 bytes"):
+            conversions.to_bytes(UUIDType(), bytes(size))
+    assert conversions.to_bytes(UUIDType(), bytes(16)) == bytes(16)
+
+
 def test_from_bytes_date_bound_promoted_to_timestamp() -> None:
     # A bound written before a date -> timestamp promotion keeps its 4-byte day count
     cases: list[tuple[PrimitiveType, bytes, int]] = [

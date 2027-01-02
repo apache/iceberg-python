@@ -292,6 +292,8 @@ def _(_: StringType, value: str) -> bytes:
 @to_bytes.register(UUIDType)
 def _(_: UUIDType, value: uuid.UUID | bytes) -> bytes:
     if isinstance(value, bytes):
+        if len(value) != 16:
+            raise ValueError(f"Expected 16 bytes for UUID, got {len(value)}")
         return value
     return value.bytes
 
