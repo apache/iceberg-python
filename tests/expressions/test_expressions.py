@@ -42,6 +42,7 @@ from pyiceberg.expressions import (
     BoundNotIn,
     BoundNotNaN,
     BoundNotNull,
+    BoundPredicate,
     BoundReference,
     EqualTo,
     GreaterThan,
@@ -1472,10 +1473,11 @@ def test_deepcopy_bound_predicates() -> None:
     for predicate in (In("x", [1, 2]), NotIn("x", [1, 2]), IsNull("x"), NotNull("x"), IsNaN("x"), NotNaN("x")):
         assert isinstance(predicate, UnboundPredicate)
         bound = predicate.bind(schema)
-        cloned = copy.deepcopy(bound)
-        assert cloned == bound
-        assert cloned is not bound
-        assert bound.model_copy(deep=True) == bound
+        assert isinstance(bound, BoundPredicate)
+        for cloned in (copy.deepcopy(bound), bound.model_copy(deep=True)):
+            assert cloned == bound
+            assert cloned is not bound
+            assert cloned.term is not bound.term
 
 
 def test_deepcopy_and() -> None:
