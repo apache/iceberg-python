@@ -1775,14 +1775,8 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         Returns:
             This for method chaining.
         """
-        if self._transaction.table_metadata.snapshot_by_id(snapshot_id) is None:
-            raise ValueError(f"Snapshot with ID {snapshot_id} does not exist.")
-
-        if snapshot_id in self._get_protected_snapshot_ids():
-            raise ValueError(f"Snapshot with ID {snapshot_id} is protected and cannot be expired.")
-
-        self._snapshot_ids_to_expire.add(snapshot_id)
-
+        exists = self._transaction.table_metadata.snapshot_by_id(snapshot_id) is not None
+        self._stage_snapshot_id(snapshot_id, exists, self._get_protected_snapshot_ids())
         return self
 
     def by_ids(self, snapshot_ids: list[int]) -> ExpireSnapshots:
@@ -1797,9 +1791,21 @@ class ExpireSnapshots(UpdateTableMetadata["ExpireSnapshots"]):
         Returns:
             This for method chaining.
         """
+        # Look up the IDs in sets, as by_id scans the snapshots of the table for each one
+        table_snapshot_ids = {snapshot.snapshot_id for snapshot in self._transaction.table_metadata.snapshots}
+        protected_ids = self._get_protected_snapshot_ids()
         for snapshot_id in snapshot_ids:
-            self.by_id(snapshot_id)
+            self._stage_snapshot_id(snapshot_id, snapshot_id in table_snapshot_ids, protected_ids)
         return self
+
+    def _stage_snapshot_id(self, snapshot_id: int, exists: bool, protected_ids: set[int]) -> None:
+        if not exists:
+            raise ValueError(f"Snapshot with ID {snapshot_id} does not exist.")
+
+        if snapshot_id in protected_ids:
+            raise ValueError(f"Snapshot with ID {snapshot_id} is protected and cannot be expired.")
+
+        self._snapshot_ids_to_expire.add(snapshot_id)
 
     def older_than(self, dt: datetime) -> ExpireSnapshots:
         """
