@@ -265,6 +265,19 @@ def test_long_to_decimal_conversion(decimal_type: DecimalType, decimal_value: st
     assert lit.to(decimal_type).value.as_tuple() == Decimal(decimal_value).as_tuple()
 
 
+def test_float_literal_comparison() -> None:
+    single = FloatLiteral(1.0)
+    double = DoubleLiteral(1.0)
+    assert single == double
+    assert double == single
+    assert single <= double
+    assert single >= double
+    assert single < DoubleLiteral(2.0)
+    assert single > DoubleLiteral(0.5)
+    assert single == 1.0
+    assert single < 2.0
+
+
 def test_float_to_double() -> None:
     lit = literal(34.56).to(FloatType())
     dbl_lit = lit.to(DoubleType())
