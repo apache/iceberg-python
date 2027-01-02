@@ -181,6 +181,10 @@ def test_bucket_hash_values(test_input: Any, test_type: PrimitiveType, expected:
     "transform,value,expected",
     [
         (BucketTransform(2).transform(IntegerType()), 0, 0),
+        (BucketTransform(8).transform(IntegerType()), 0, 4),
+        (BucketTransform(8).transform(StringType()), "", 0),
+        (BucketTransform(8).transform(BinaryType()), b"", 0),
+        (BucketTransform(8).transform(DecimalType(9, 2)), Decimal("0.00"), 7),
         (BucketTransform(100).transform(IntegerType()), 34, 79),
         (BucketTransform(100).transform(LongType()), 34, 79),
         (BucketTransform(100).transform(DateType()), 17486, 26),
@@ -205,6 +209,17 @@ def test_bucket_hash_values(test_input: Any, test_type: PrimitiveType, expected:
 )
 def test_buckets(transform: Callable[[Any], int], value: Any, expected: int) -> None:
     assert transform(value) == expected
+
+
+def test_bucket_apply_falsy_value() -> None:
+    class IdentityHashBucketTransform(BucketTransform[int]):
+        def hash(self, value: int) -> int:
+            return value
+
+    transform = IdentityHashBucketTransform(8)
+    assert transform.apply(None) is None
+    assert transform.apply(0) == 0
+    assert transform.apply(11) == 3
 
 
 @pytest.mark.parametrize(
