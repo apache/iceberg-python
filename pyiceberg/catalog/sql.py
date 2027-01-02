@@ -692,6 +692,20 @@ class SqlCatalog(MetastoreCatalog):
                 return True
         return False
 
+    @override
+    @staticmethod
+    def identifier_to_database_and_table(
+        identifier: str | Identifier,
+        err: type[ValueError | NoSuchTableError | NoSuchNamespaceError] = ValueError,
+    ) -> tuple[str, str]:
+        namespace = Catalog.namespace_from(identifier)
+        if not namespace:
+            raise err(f"Missing namespace in identifier: {identifier}")
+        table_name = Catalog.table_name_from(identifier)
+        if not table_name:
+            raise err(f"Missing table name in identifier: {identifier}")
+        return Catalog.namespace_to_string(namespace), table_name
+
     def _check_namespace_exists_in_strict_mode(self, namespace: str | Identifier) -> None:
         if self._strict_mode and not self.namespace_exists(namespace):
             raise NoSuchNamespaceError(f"Namespace does not exist: {namespace}")

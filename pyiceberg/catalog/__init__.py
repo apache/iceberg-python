@@ -1255,7 +1255,7 @@ class MetastoreCatalog(Catalog, ABC):
         )
         io = self._load_file_io(location=metadata_location, table_properties=properties)
         return StagedTable(
-            identifier=(database_name, table_name),
+            identifier=self.identifier_to_tuple(identifier),
             metadata=metadata,
             metadata_location=metadata_location,
             io=io,

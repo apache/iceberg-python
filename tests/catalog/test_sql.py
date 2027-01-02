@@ -40,6 +40,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.io import ARROW_FILE_IO, FSSPEC_FILE_IO, PY_IO_IMPL
 from pyiceberg.schema import Schema
+from pyiceberg.typedef import Identifier
 from pyiceberg.types import NestedField, StringType, strtobool
 from pyiceberg.view.metadata import SQLViewRepresentation, ViewRepresentation, ViewVersion
 
@@ -800,6 +801,43 @@ def test_strict_mode(warehouse: Path, table_schema_simple: Schema) -> None:
             for call in calls:
                 with pytest.raises(NoSuchNamespaceError):
                     call()
+
+
+def test_create_table_transaction_in_nested_namespace(warehouse: Path, table_schema_simple: Schema) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        catalog.create_namespace("level1.level2")
+
+        transaction = catalog.create_table_transaction("level1.level2.my_table", table_schema_simple)
+        with pytest.raises(NoSuchTableError):
+            catalog.load_table("level1.level2.my_table")
+
+        table = transaction.commit_transaction()
+
+        assert catalog.load_table("level1.level2.my_table") == table
+        assert table.name() == ("level1", "level2", "my_table")
+        assert table.location() == f"file://{warehouse}/level1.level2/my_table"
+        assert catalog.list_tables("level1.level2") == [("level1", "level2", "my_table")]
+
+
+def test_create_table_transaction_in_missing_nested_namespace_in_strict_mode(
+    warehouse: Path, table_schema_simple: Schema
+) -> None:
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}", strict_mode="true") as catalog:
+        catalog.create_namespace("level1")
+
+        transaction = catalog.create_table_transaction("level1.level2.my_table", table_schema_simple)
+
+        with pytest.raises(NoSuchNamespaceError):
+            transaction.commit_transaction()
+        assert catalog.list_tables("level1") == []
+
+
+def test_create_table_transaction_with_empty_table_name(warehouse: Path, table_schema_simple: Schema) -> None:
+    identifiers: list[str | Identifier] = ["ns.", "ns.sub.", ("ns", "sub", "")]
+    with SqlCatalog("test", uri="sqlite:///:memory:", warehouse=f"file://{warehouse}") as catalog:
+        for identifier in identifiers:
+            with pytest.raises(ValueError, match="Missing table name in identifier"):
+                catalog.create_table_transaction(identifier, table_schema_simple)
 
 
 def test_namespace_created_with_properties_survives_external_property_removal(warehouse: Path) -> None:
