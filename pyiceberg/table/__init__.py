@@ -915,7 +915,7 @@ class Transaction:
                 case_sensitive=case_sensitive,
                 _ignore_residuals=True,
             )
-            snapshot = self.table_metadata.snapshot_by_name(branch)
+            snapshot = self.table_metadata.snapshot_by_name(branch) or self.table_metadata.current_snapshot()
             files = planner.plan_files(snapshot.manifests(self._table.io)) if snapshot is not None else []
 
             commit_uuid = uuid.uuid4()
@@ -1138,8 +1138,8 @@ class Transaction:
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
     def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
-        """Return the live data files in a branch whose paths are in `file_paths`."""
-        snapshot = self.table_metadata.snapshot_by_name(branch)
+        """Return the live data files in a branch, or in main if the branch does not exist, whose paths are in `file_paths`."""
+        snapshot = self.table_metadata.snapshot_by_name(branch) or self.table_metadata.current_snapshot()
         if snapshot is None:
             return []
 
@@ -1424,9 +1424,12 @@ class Transaction:
         windows: dict[str | None, CommitWindow] = {}
         for producer in self._snapshot_producers:
             branch = producer._target_branch
-            if branch not in windows:
-                windows[branch] = CommitWindow.resolve(self._table.metadata, producer._starting_snapshot_id, branch)
-            producer._commit_window = windows[branch]
+            effective_branch = branch if (branch is None or branch in self._table.metadata.refs) else MAIN_BRANCH
+            if effective_branch not in windows:
+                windows[effective_branch] = CommitWindow.resolve(
+                    self._table.metadata, producer._starting_snapshot_id, effective_branch
+                )
+            producer._commit_window = windows[effective_branch]
 
     def _rebuild_snapshot_updates(self) -> None:
         """Rebuild snapshot updates for retry by re-executing registered producers."""

@@ -1264,3 +1264,41 @@ def test_manifest_list_has_no_first_row_id_for_v2(table_v2: Table) -> None:
 
     assert writer.call_args.kwargs["format_version"] == 2
     assert writer.call_args.kwargs["first_row_id"] is None
+
+
+def test_append_to_missing_branch_starts_from_main(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+    table.append(pa.table({"x": [1, 2]}))
+    main_snapshot_id = table.metadata.current_snapshot_id
+
+    table.append(pa.table({"x": [3]}), branch="b")
+
+    branch_snapshot = table.snapshot_by_name("b")
+    assert branch_snapshot is not None
+    assert branch_snapshot.parent_snapshot_id == main_snapshot_id
+    assert sorted(table.scan().use_ref("b").to_arrow()["x"].to_pylist()) == [1, 2, 3]
+
+
+def test_delete_from_missing_branch_starts_from_main(catalog: Catalog) -> None:
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+    table.append(pa.table({"x": [1, 2]}))
+
+    table.delete("x == 1", branch="b")
+
+    assert table.scan().use_ref("b").to_arrow()["x"].to_pylist() == [2]
+
+
+def test_add_files_to_missing_branch_checks_main(catalog: Catalog) -> None:
+    import pyarrow.parquet as pq
+
+    catalog.create_namespace("ns")
+    table = catalog.create_table("ns.t", schema=pa.schema([("x", pa.int64())]))
+    path = f"{table.location()}/data/f.parquet"
+    with table.io.new_output(path).create() as f:
+        pq.write_table(pa.table({"x": [1]}), f)
+    table.add_files([path])
+
+    with pytest.raises(ValueError, match="already referenced"):
+        table.add_files([path], branch="b")
