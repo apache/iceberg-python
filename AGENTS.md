@@ -69,6 +69,7 @@ Prefer the existing visitor pattern over hand-written recursion (e.g. `isinstanc
 
 - The [Iceberg spec](https://github.com/apache/iceberg/blob/main/format/spec.md) is the source of truth. Check changes to metadata, manifests, schemas, partitioning, transforms, or the commit path against it, and cite the relevant section when behavior is non-obvious.
 - Changes to the REST catalog (`pyiceberg/catalog/rest/`) must follow the [REST catalog OpenAPI spec](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml).
+- Changes to the row filter grammar (`pyiceberg/expressions/parser.py`) must follow ANSI SQL (ISO/IEC 9075) syntax and avoid dialect-specific forms. Null and NaN handling follows Iceberg expression semantics, which can differ from SQL.
 - Check every change, including catalog work, against the [Java reference implementation](https://github.com/apache/iceberg). Where the spec is ambiguous or silent, follow Java. Deviations from Java need a justification in the PR.
 
 ### Dependencies
