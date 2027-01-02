@@ -20,6 +20,8 @@ import io
 import struct
 import uuid
 
+import pytest
+
 from pyiceberg.avro.decoder import StreamingBinaryDecoder
 from pyiceberg.avro.encoder import BinaryEncoder
 
@@ -77,6 +79,19 @@ def test_write_int() -> None:
     assert buffer[15:21] == b"\xc4\xe0\xf6\xd2\xe3\x2a"
     assert buffer[21:28] == b"\xc4\xa0\xce\xe8\xe3\xb6\x3d"
     assert buffer[28:36] == b"\xc4\xa0\xb2\xae\x83\xf8\xe4\x7c"
+
+
+def test_write_long_overflow() -> None:
+    for value in (-(1 << 63) - 1, 1 << 63):
+        output = io.BytesIO()
+        encoder = BinaryEncoder(output)
+        with pytest.raises(OverflowError, match="Avro long"):
+            encoder.write_int(value)
+        with pytest.raises(OverflowError, match="Avro long"):
+            encoder.write_int_int_map({1: value})
+        with pytest.raises(OverflowError, match="Avro long"):
+            encoder.write_int_bytes_map({value: b"data"})
+        assert output.getvalue() == b""
 
 
 def test_write_int_boundaries() -> None:

@@ -27,6 +27,8 @@ _SINGLE_BYTES: tuple[bytes, ...] = tuple(bytes([i]) for i in range(128))
 
 def _append_varint(buf: bytearray, integer: int) -> None:
     """Append a variable-length zig-zag encoded integer to buf."""
+    if not -(1 << 63) <= integer < (1 << 63):
+        raise OverflowError(f"Value outside the signed 64-bit Avro long range: {integer}")
     datum = (integer << 1) ^ (integer >> 63)
     while (datum & ~0x7F) != 0:
         buf.append((datum & 0x7F) | 0x80)
