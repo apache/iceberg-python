@@ -646,7 +646,8 @@ def test_read_encrypted_manifest(generated_manifest_entry_file: str, tmp_path: P
     with pytest.raises(ValueError, match="GCM tag check failed"):
         manifest(str(encrypted_path), wrong_key.to_bytes()).fetch_manifest_entry(io)
 
-    with pytest.raises(ValueError, match="No schema found in Avro file headers"):
+    # Without key metadata, the Avro reader receives the encrypted stream directly.
+    with pytest.raises(ValueError, match="Invalid Avro magic: b'AGS1'"):
         manifest(str(encrypted_path), None).fetch_manifest_entry(io)
 
 

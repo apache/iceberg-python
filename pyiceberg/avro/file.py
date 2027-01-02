@@ -181,6 +181,8 @@ class AvroFile(Generic[D]):
         with self.input_file.open() as f:
             self.decoder = new_decoder(f.read())
         self.header = self._read_header()
+        if self.header.magic != MAGIC:
+            raise ValueError(f"Invalid Avro magic: {self.header.magic!r}")
         self.schema = self.header.get_schema()
         if self.read_schema is None:
             self.read_schema = self.schema

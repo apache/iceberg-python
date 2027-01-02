@@ -100,6 +100,18 @@ def get_null_compressor() -> None:
     assert header.compression_codec() is None
 
 
+def test_invalid_magic(tmp_path: Path) -> None:
+    path = tmp_path / "rows.avro"
+    schema = {"name": "t", "type": "record", "fields": [{"name": "id", "type": "int", "field-id": 1}]}
+    with path.open("wb") as f:
+        writer(f, schema, [{"id": 7}])
+    data = path.read_bytes()
+    for prefix in (b"Bad!", b"Obj\x02"):
+        path.write_bytes(prefix + data[4:])
+        with pytest.raises(ValueError, match="Invalid Avro magic"), avro.AvroFile[Record](PyArrowFileIO().new_input(str(path))):
+            pass
+
+
 def test_missing_codec_is_null() -> None:
     # the Avro specification: a file without avro.codec is uncompressed (iceberg-rust writes such manifests)
     header = AvroFileHeader(bytes(0), {}, bytes(16))
