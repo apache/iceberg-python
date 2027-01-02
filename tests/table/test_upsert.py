@@ -1251,3 +1251,198 @@ def test_upsert_after_renaming_join_column(catalog: Catalog) -> None:
         {"city_name": "Amsterdam", "population": 950000},
         {"city_name": "Berlin", "population": 3432000},
     ]
+
+
+_TIME_TYPES = (
+    ("time", pa.time64("ns"), pa.time64("us")),
+    ("timestamp", pa.timestamp("ns"), pa.timestamp("us")),
+    ("timestamptz", pa.timestamp("ns", "UTC"), pa.timestamp("us", "UTC")),
+)
+
+
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
+@pytest.mark.parametrize("operation", ["append", "overwrite", "dynamic_partition_overwrite"])
+def test_dictionary_ns_identity_partition(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType, operation: str
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table(f"default.test_{name}", pa.schema([("k", us), ("label", pa.string())]))
+    table.update_spec().add_identity("k").commit()
+    frame = pa.table({"k": pa.array([1000, 1001, 2000], ns).dictionary_encode(), "label": ["a", "b", "c"]})
+    with pytest.raises(ValueError, match="identity partition"):
+        getattr(table, operation)(frame)
+    assert table.current_snapshot() is None
+
+
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
+@pytest.mark.parametrize("update", [False, True])
+def test_upsert_ns_keys(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType, update: bool
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table("default.test_upsert_ns_keys", pa.schema([("k", us), ("v", pa.int64())]))
+    values = [1001, 2999] if name == "time" else [-1, 2999]
+    keys = pa.chunked_array([pa.array([value], ns) for value in values])
+    frame = pa.Table.from_arrays([keys, pa.array([1, 2])], names=["k", "v"])
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+    assert_upsert_result(table.upsert(frame, join_cols=["k"], when_matched_update_all=update), 0, 0)
+    stored = table.scan().to_arrow().sort_by("k")
+    assert stored["k"].cast(pa.int64()).to_pylist() == [value // 1000 for value in values]
+    assert frame["k"].type == ns
+    assert_upsert_result(table.upsert(stored, join_cols=["k"]), 0, 0)
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_upsert_duplicate_keys_after_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch, encoded: bool) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table(
+        "default.test_upsert_duplicate_keys_after_downcast", pa.schema([("id", pa.int64()), ("ts", pa.timestamp("us"))])
+    )
+    timestamps = pa.array([-999, -1], pa.timestamp("ns"))
+    frame = pa.table({"id": [1, 1], "ts": timestamps.dictionary_encode() if encoded else timestamps})
+    with pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        table.upsert(frame, join_cols=["id", "ts"])
+    assert table.current_snapshot() is None
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+@pytest.mark.parametrize("update", [False, True])
+def test_upsert_duplicate_keys_preserve_existing_table(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, encoded: bool, update: bool
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    existing = pa.table({"ts": pa.array([42], pa.timestamp("us")), "v": [1]})
+    table = catalog.create_table("default.test_upsert_duplicate_keys_preserve_existing_table", existing.schema)
+    table.append(existing)
+    snapshot_id = table.metadata.current_snapshot_id
+    keys = pa.array([1001, 1999], pa.timestamp("ns"))
+    frame = pa.table({"ts": keys.dictionary_encode() if encoded else keys, "v": [2, 3]})
+
+    # Catch the error inside the transaction so any staged writes would be committed.
+    with table.transaction() as tx, pytest.raises(ValueError, match="Duplicate rows found in source dataset"):
+        tx.upsert(frame, join_cols=["ts"], when_matched_update_all=update)
+
+    assert table.metadata.current_snapshot_id == snapshot_id
+    assert table.scan().to_arrow().equals(existing)
+
+
+@pytest.mark.parametrize("name,ns,us", _TIME_TYPES)
+def test_upsert_dictionary_ns_keys(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, name: str, ns: pa.DataType, us: pa.DataType
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table("default.test_upsert_dictionary_ns_keys", pa.schema([("k", us), ("label", pa.string())]))
+    values = [1001, 2999] if name == "time" else [-1, 2999]
+    keys = pa.array(values, ns)
+    frame = pa.table({"k": keys.dictionary_encode(), "label": pa.array(["a", "b"]).dictionary_encode()})
+    assert_upsert_result(table.upsert(frame, join_cols=["k"]), 0, 2)
+    stored = table.scan().to_arrow().sort_by("k")
+    assert stored["k"].cast(pa.int64()).to_pylist() == [value // 1000 for value in values]
+    assert pa.types.is_dictionary(stored["label"].type)
+    assert_upsert_result(table.upsert(frame.set_column(0, "k", keys), join_cols=["k"]), 0, 0)
+
+
+def test_upsert_ns_non_keys(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("t", pa.time64("us")),
+            ("nested", pa.struct([("ts", pa.timestamp("us", "UTC"))])),
+            ("events", pa.list_(pa.timestamp("us"))),
+            ("times", pa.map_(pa.string(), pa.time64("us"))),
+        ]
+    )
+    table = catalog.create_table("default.test_upsert_ns_non_keys", schema)
+    frame = pa.table(
+        {
+            "id": [1, 2],
+            "t": pa.array([1999, None], pa.time64("ns")),
+            "nested": pa.array([{"ts": -1}, None], pa.struct([("ts", pa.timestamp("ns", "UTC"))])),
+            "events": pa.array([[], [-1, 1999], None], pa.list_(pa.timestamp("ns"))).slice(1),
+            "times": pa.array([[("a", 1999)], None], pa.map_(pa.string(), pa.time64("ns"))),
+        }
+    )
+    with table.transaction() as tx:
+        assert_upsert_result(tx.upsert(frame, join_cols=["id"]), 0, 2)
+        assert_upsert_result(tx.upsert(frame, join_cols=["id"]), 0, 0)
+        changed = frame.set_column(1, "t", pa.array([2001, None], pa.time64("ns")))
+        assert_upsert_result(tx.upsert(changed, join_cols=["id"]), 1, 0)
+    stored = table.scan().to_arrow().sort_by("id")
+    assert stored["t"].cast(pa.int64()).to_pylist() == [2, None]
+    assert stored["nested"].flatten()[0].cast(pa.int64()).to_pylist() == [-1, None]
+    assert stored["events"].combine_chunks().values.cast(pa.int64()).to_pylist() == [-1, 1]
+    assert stored["times"].combine_chunks().items.cast(pa.int64()).to_pylist() == [1]
+
+
+@pytest.mark.parametrize("downcast", [False, True])
+@pytest.mark.parametrize("change", ["reuse", "swap", "a", "s.a", "items.element.a", "props.value.a"])
+def test_upsert_preserves_field_ids_after_rename(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, downcast: bool, change: str
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", str(downcast))
+    nested = pa.struct([("a", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("a", pa.string()),
+            ("b", pa.string()),
+            ("s", nested),
+            ("items", pa.list_(nested)),
+            ("props", pa.map_(pa.string(), nested)),
+        ]
+    )
+    appended = catalog.create_table("default.test_upsert_preserves_field_ids_after_rename_append", schema)
+    upserted = catalog.create_table("default.test_upsert_preserves_field_ids_after_rename", schema)
+    frame = pa.Table.from_pylist(
+        [{"id": 1, "a": "A", "b": "B", "s": {"a": "S"}, "items": [{"a": "L"}], "props": [("k", {"a": "M"})]}],
+        schema=schema_to_pyarrow(appended.schema()),
+    )
+    for table in (appended, upserted):
+        with table.update_schema() as update:
+            update.rename_column("a" if change in ("reuse", "swap") else change, "renamed")
+        if change == "reuse":
+            table.update_schema().add_column("a", StringType()).commit()
+        elif change == "swap":
+            table.update_schema().rename_column("b", "a").commit()
+            table.update_schema().rename_column("renamed", "b").commit()
+
+    appended.append(frame)
+    assert_upsert_result(upserted.upsert(frame, join_cols=["id"]), 0, 1)
+    assert upserted.scan().to_arrow().equals(appended.scan().to_arrow())
+
+
+@pytest.mark.parametrize("us", [pa.time64("us"), pa.timestamp("us"), pa.timestamp("us", "UTC")])
+@pytest.mark.parametrize("operation", ["append", "overwrite", "upsert", "insert_only"])
+def test_upsert_dictionary_microseconds(
+    catalog: Catalog, monkeypatch: pytest.MonkeyPatch, us: pa.DataType, operation: str
+) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    plain = pa.table({"k": pa.array([1, 2], us)})
+    table = catalog.create_table("default.test_upsert_dictionary_microseconds", plain.schema)
+    frame = pa.table({"k": plain["k"].dictionary_encode()})
+    if operation == "append":
+        table.append(frame)
+    elif operation == "overwrite":
+        table.append(plain.slice(0, 1))
+        table.overwrite(frame)
+    else:
+        table.append(plain)
+        assert_upsert_result(table.upsert(frame, join_cols=["k"], when_matched_update_all=operation == "upsert"), 0, 0)
+    assert table.scan().to_arrow().sort_by("k").equals(plain)
+
+
+def test_upsert_empty_with_downcast(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table("default.test_upsert_empty_with_downcast", pa.schema([("k", pa.timestamp("us"))]))
+    assert_upsert_result(table.upsert(pa.table({"k": pa.array([], pa.timestamp("ns"))}), join_cols=["k"]), 0, 0)
+    assert table.current_snapshot() is None
+
+
+def test_upsert_empty_checks_schema(catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    table = catalog.create_table("default.test_upsert_empty_checks_schema", pa.schema([("k", pa.int64())]))
+    frame = pa.table({"k": pa.array([], pa.int64()), "extra": pa.array([], pa.string())})
+    with pytest.raises(ValueError, match="PyArrow table contains more columns"):
+        table.upsert(frame, join_cols=["k"])
+    assert table.current_snapshot() is None

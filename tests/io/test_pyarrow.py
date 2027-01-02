@@ -6207,6 +6207,20 @@ def test_scan_renamed_struct_field_in_nested_list_and_map(catalog: InMemoryCatal
     assert tbl.scan().to_arrow().to_pylist() == [expected]
 
 
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_write_dictionary_ns_timestamps(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch, overwrite: bool) -> None:
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "true")
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.test_write_dictionary_ns_timestamps", pa.schema([("k", pa.timestamp("us"))]))
+    frame = pa.table({"k": pa.array([1001, 2999], pa.timestamp("ns")).dictionary_encode()})
+    if overwrite:
+        table.append(pa.table({"k": pa.array([0], pa.timestamp("us"))}))
+        table.overwrite(frame)
+    else:
+        table.append(frame)
+    assert table.scan().to_arrow()["k"].cast(pa.int64()).to_pylist() == [1, 2]
+
+
 def test_append_downcasts_nanoseconds_in_list_and_map(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
     """Nanosecond values below a list or map are truncated to microseconds, as in a top-level column."""
     monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")

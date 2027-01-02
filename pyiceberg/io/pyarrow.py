@@ -2450,6 +2450,15 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
 
         if field.field_type.is_primitive:
             if (target_type := schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)) != values.type:
+                if (
+                    self._downcast_ns_timestamp_to_us
+                    and isinstance(values, pa.DictionaryArray)
+                    and isinstance(field.field_type, (TimeType, TimestampType, TimestamptzType))
+                ):
+                    # Distinct dictionary entries can become equal at microsecond precision.
+                    values = values.dictionary_decode()
+                    if values.type == target_type:
+                        return values
                 if field.field_type == TimestampType():
                     source_tz_compatible = values.type.tz is None or (
                         self._allow_timestamp_tz_mismatch and values.type.tz in UTC_ALIASES

@@ -589,7 +589,7 @@ class Transaction:
         """Return the write input as Arrow data that matches the table schema."""
         import pyarrow as pa
 
-        from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible
+        from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _field_path, _get_field_from_arrow_table
 
         if isinstance(df, (pa.Table, pa.RecordBatchReader)):
             arrow_data, read_into_memory = df, False
@@ -604,15 +604,28 @@ class Transaction:
                 f"Arrow PyCapsule interface (__arrow_c_stream__), got: {df!r}"
             )
 
+        downcast = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
         _check_pyarrow_schema_compatible(
             self.table_metadata.schema(),
             provided_schema=arrow_data.schema,
-            downcast_ns_timestamp_to_us=Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False,
+            downcast_ns_timestamp_to_us=downcast,
             format_version=self.table_metadata.format_version,
         )
 
         if read_into_memory and isinstance(arrow_data, pa.RecordBatchReader):
-            return arrow_data.read_all()
+            arrow_data = arrow_data.read_all()
+        # Reject before overwrite stages a delete. Partition filters cannot distinguish sub-microsecond keys.
+        if downcast and isinstance(arrow_data, pa.Table) and len(arrow_data):
+            for field in self.table_metadata.spec().fields:
+                if isinstance(field.transform, IdentityTransform):
+                    path = _field_path(self.table_metadata.schema(), field.source_id)
+                    dtype = _get_field_from_arrow_table(arrow_data, path).type
+                    if (
+                        isinstance(dtype, pa.DictionaryType)
+                        and isinstance(dtype.value_type, (pa.TimestampType, pa.Time64Type))
+                        and dtype.value_type.unit == "ns"
+                    ):
+                        raise ValueError(f"Cannot downcast dictionary-encoded nanoseconds for identity partition {field.name}")
         return arrow_data
 
     def append(
@@ -712,7 +725,7 @@ class Transaction:
         except ModuleNotFoundError as e:
             raise ModuleNotFoundError("For writes PyArrow needs to be installed") from e
 
-        from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _dataframe_to_data_files
+        from pyiceberg.io.pyarrow import _dataframe_to_data_files
 
         if not isinstance(df, pa.Table):
             raise ValueError(f"Expected PyArrow table, got: {df}")
@@ -732,13 +745,7 @@ class Transaction:
                     f"in the latest partition spec: {field}"
                 )
 
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
-        _check_pyarrow_schema_compatible(
-            self.table_metadata.schema(),
-            provided_schema=df.schema,
-            downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
-            format_version=self.table_metadata.format_version,
-        )
+        self._prepare_arrow_input(df)
 
         # If dataframe does not have data, there is no need to overwrite
         if df.shape[0] == 0:
@@ -1051,18 +1058,44 @@ class Transaction:
         if not when_matched_update_all and not when_not_matched_insert_all:
             raise ValueError("no upsert options selected...exiting")
 
+        from pyiceberg.io.fileformat import FileFormatFactory
+        from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible, _to_requested_schema
+
+        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
+
+        def check_schema() -> Schema:
+            return _check_pyarrow_schema_compatible(
+                self.table_metadata.schema(),
+                provided_schema=df.schema,
+                downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
+                format_version=self.table_metadata.format_version,
+            )
+
+        project = downcast_ns_timestamp_to_us and len(df) > 0
+        if project:
+            provided_schema = check_schema()
+            # Combine flat batches to reduce projection work. Dictionary chunks may use incompatible indices.
+            if all(not pa.types.is_nested(t) and not pa.types.is_dictionary(t) for t in df.schema.types):
+                df = df.combine_chunks()
+            format_model = FileFormatFactory.get(FileFormat.PARQUET)
+            # Keep the IDs so the writer can resolve renamed fields in the projected input.
+            df = pa.Table.from_batches(
+                _to_requested_schema(
+                    provided_schema,
+                    provided_schema,
+                    batch,
+                    downcast_ns_timestamp_to_us=True,
+                    include_field_ids=True,
+                    format_model=format_model,
+                )
+                for batch in df.to_batches()
+            )
+
         if upsert_util.has_duplicate_rows(df, join_cols):
             raise ValueError("Duplicate rows found in source dataset based on the key columns. No upsert executed")
 
-        from pyiceberg.io.pyarrow import _check_pyarrow_schema_compatible
-
-        downcast_ns_timestamp_to_us = Config().get_bool(DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE) or False
-        _check_pyarrow_schema_compatible(
-            self.table_metadata.schema(),
-            provided_schema=df.schema,
-            downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us,
-            format_version=self.table_metadata.format_version,
-        )
+        if not project:
+            check_schema()
 
         # get list of rows that exist so we don't have to load the entire target table
         matched_predicate = upsert_util.create_match_filter(df, join_cols)
