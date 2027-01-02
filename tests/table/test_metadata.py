@@ -1354,3 +1354,30 @@ def test_duplicate_ids_rejected(example_fixture: str, collection: str, label: st
 
     with pytest.raises(ValidationError, match=f"Duplicate {label} {metadata[collection][0][label]}"):
         TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+@pytest.mark.parametrize(
+    ("collection", "label"),
+    [
+        ("schemas", "schema-id"),
+        ("partition-specs", "spec-id"),
+        ("sort-orders", "order-id"),
+        ("snapshots", "snapshot-id"),
+    ],
+)
+def test_duplicate_ids_rejected_v1(example_table_metadata_v1: dict[str, Any], collection: str, label: str) -> None:
+    metadata = deepcopy(example_table_metadata_v1)
+    if not metadata.get(collection):
+        metadata[collection] = [deepcopy(metadata["schema"])] if collection == "schemas" else [_v1_entry(collection)]
+    metadata[collection].append(deepcopy(metadata[collection][0]))
+
+    with pytest.raises(ValidationError, match=f"Duplicate {label} "):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def _v1_entry(collection: str) -> dict[str, Any]:
+    if collection == "partition-specs":
+        return {"spec-id": 0, "fields": []}
+    if collection == "sort-orders":
+        return {"order-id": 0, "fields": []}
+    raise AssertionError(collection)
