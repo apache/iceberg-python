@@ -50,7 +50,7 @@ from pyiceberg.catalog.rest.scan_planning import RESTDataFile, RESTDeleteFile, R
 from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.stream import _encrypt_ags1
-from pyiceberg.exceptions import ResolveError
+from pyiceberg.exceptions import ResolveError, ValidationException
 from pyiceberg.expressions import (
     AlwaysFalse,
     AlwaysTrue,
@@ -120,6 +120,7 @@ from pyiceberg.io.pyarrow import (
     compute_statistics_plan,
     data_file_statistics_from_parquet_metadata,
     expression_to_pyarrow,
+    parquet_file_to_data_file,
     parquet_path_to_id_mapping,
     schema_to_pyarrow,
     visit_pyarrow,
@@ -4564,6 +4565,50 @@ def test_schema_compatible_with_name_mapping(table_schema_simple: Schema) -> Non
     assert file_schema.find_field("qux").field_id == 1
     with pytest.raises(ValueError, match="PyArrow table contains more columns: foo"):
         _check_pyarrow_schema_compatible(renamed_schema, other_schema)
+
+
+@pytest.mark.parametrize(
+    ("filename", "encoded_filename"),
+    [("event logs.parquet", "event%20logs.parquet"), ("event%20logs.parquet", "event%2520logs.parquet")],
+)
+def test_add_files_resolves_escaped_local_file_uri(tmp_path: Path, filename: str, encoded_filename: str) -> None:
+    path = tmp_path / filename
+    source = pa.table({"id": [1]})
+    pq.write_table(source, path)
+    pq.write_table(pa.table({"id": [2]}), tmp_path / encoded_filename)
+
+    with InMemoryCatalog("test", warehouse=(tmp_path / "warehouse").as_uri()) as catalog:
+        catalog.create_namespace("test")
+        table = catalog.create_table("test.events", source.schema)
+        table.add_files([path.as_uri()])
+
+        assert table.scan().to_arrow() == source
+        with pytest.raises(ValueError, match="already referenced"):
+            table.add_files([str(path)])
+        table.delete_files([path.as_uri()])
+        assert table.scan().to_arrow().num_rows == 0
+
+
+def test_delete_files_rejects_ambiguous_local_file_uri(tmp_path: Path) -> None:
+    path = tmp_path / "event logs.parquet"
+    location = path.as_uri()
+    source = pa.table({"id": [1]})
+    pq.write_table(source, path)
+    pq.write_table(pa.table({"id": [2]}), tmp_path / "event%20logs.parquet")
+
+    with InMemoryCatalog("test", warehouse=(tmp_path / "warehouse").as_uri()) as catalog:
+        catalog.create_namespace("test")
+        table = catalog.create_table("test.events", source.schema)
+        table.add_files([location])
+
+        # Simulate a manifest that already contains a literal file URI.
+        with table.transaction() as transaction, transaction.update_snapshot().fast_append() as append:
+            append.append_data_file(parquet_file_to_data_file(table.io, table.metadata, location))
+
+        with pytest.raises(ValidationException, match="Ambiguous file path to delete"):
+            table.delete_files([location])
+
+        assert table.scan().count() == 2
 
 
 def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_path: str) -> None:
