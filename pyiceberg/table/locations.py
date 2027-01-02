@@ -31,11 +31,18 @@ logger = logging.getLogger(__name__)
 
 # RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
 _URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+# A local Windows path starts with a drive letter, such as `C:\`, or is a UNC path, such as `\\server\share`.
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:[\\/]|\\\\")
 
 
 def has_scheme(location: str) -> bool:
     """Return whether the location starts with a URI scheme such as `s3:`, `hdfs:` or `file:`."""
     return _URI_SCHEME.match(location) is not None
+
+
+def _to_forward_slashes(location: str) -> str:
+    """Return a local Windows path with `/` as the separator, and any other location as-is."""
+    return location.replace("\\", "/") if _WINDOWS_PATH.match(location) else location
 
 
 def resolve_location(table_location: str, location: str) -> str:
@@ -174,10 +181,11 @@ class ObjectStoreLocationProvider(LocationProvider):
         )
         # Like Java, files of a data path outside the table location, which other tables may share,
         # go under the table's parent and table directory names after the hash.
-        base_location = table_location.rstrip("/")
+        base_location = _to_forward_slashes(table_location).rstrip("/")
+        data_path = _to_forward_slashes(self.data_path)
         self._path_context = (
             None
-            if self.data_path == base_location or self.data_path.startswith(f"{base_location}/")
+            if data_path == base_location or data_path.startswith(f"{base_location}/")
             else self._compute_path_context(table_location)
         )
 
@@ -199,7 +207,7 @@ class ObjectStoreLocationProvider(LocationProvider):
     @staticmethod
     def _compute_path_context(table_location: str) -> str:
         """Return the names of the table location's parent directory and of the table location, such as `db/table`."""
-        path = table_location.rstrip("/")
+        path = _to_forward_slashes(table_location).rstrip("/")
         # With a scheme, only the path counts, so neither the scheme nor a bucket or host gets into the context.
         # The path from urlparse would end at the first "#" or "?", which are valid in a location.
         if scheme := urlparse(path).scheme:
