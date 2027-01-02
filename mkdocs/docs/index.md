@@ -32,10 +32,10 @@ Before installing PyIceberg, make sure that you're on an up-to-date version of `
 pip install --upgrade pip
 ```
 
-You can install the latest release version from pypi:
+Install the latest release with the SQLite and PyArrow extras for the local walkthrough:
 
 ```sh
-pip install "pyiceberg[s3fs,hive]"
+pip install "pyiceberg[sql-sqlite,pyarrow]"
 ```
 
 You can mix and match optional dependencies depending on your needs:

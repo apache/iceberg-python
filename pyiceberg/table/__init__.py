@@ -1084,11 +1084,13 @@ class Transaction:
         batches_to_overwrite = []
         overwrite_predicates = []
         rows_to_insert = df
+        matched_keys = []
 
         for batch in matched_iceberg_record_batches:
             rows = pa.Table.from_batches([batch])
 
             if when_matched_update_all:
+                matched_keys.append(rows.select(join_cols))
                 # function get_rows_to_update is doing a check on non-key columns to see if any of the
                 # values have actually changed. We don't want to do just a blanket overwrite for matched
                 # rows if the actual non-key column data hasn't changed.
@@ -1110,6 +1112,10 @@ class Transaction:
                 # Filter rows per batch.
                 # a null match result means no match
                 rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
+
+        # get_rows_to_update only finds the duplicates within one batch
+        if len(matched_keys) > 1 and upsert_util.has_duplicate_rows(pa.concat_tables(matched_keys), join_cols):
+            raise ValueError("Target table has duplicate rows, aborting upsert")
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -3377,7 +3383,7 @@ def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list
     from pyiceberg.io.pyarrow import parquet_file_to_data_file
 
     executor = ExecutorFactory.get_or_create()
-    file_schemas: dict[bytes, Schema] = {}
+    file_schemas: dict[tuple[bytes, frozenset[int]], Schema] = {}
     futures = [
         executor.submit(parquet_file_to_data_file, io, table_metadata, file_path, file_schemas) for file_path in file_paths
     ]

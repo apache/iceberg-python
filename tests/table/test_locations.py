@@ -21,7 +21,13 @@ import pytest
 from pyiceberg.partitioning import PartitionField, PartitionFieldValue, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import TableProperties
-from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.locations import (
+    LocationProvider,
+    has_scheme,
+    load_location_provider,
+    relativize_location,
+    resolve_location,
+)
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import EMPTY_DICT, Properties
 from pyiceberg.types import NestedField, StringType
@@ -279,6 +285,70 @@ def test_location_provider_metadata_location_with_custom_path() -> None:
     )
 
     assert provider.new_metadata_location("metadata.json") == "s3://table-location/custom/path/metadata.json"
+
+
+def test_has_scheme() -> None:
+    for location in ["s3://bucket/path", "file:/tmp/table", "file:///tmp/table", "git+ssh://host/repo", "a1.b-c:x", "S3:"]:
+        assert has_scheme(location), location
+
+    # RFC 3986 requires an ASCII letter first, and only ASCII letters, digits, "+", "-" and "." after it
+    for location in [
+        "",
+        ":",
+        "://host",
+        "data/file.parquet",
+        "/tmp/table",
+        "3com://host",
+        "+ssh://host",
+        "αscheme://host",
+        "a b:",
+    ]:
+        assert not has_scheme(location), location
+
+
+def test_resolve_location() -> None:
+    table_location = "s3://bucket/db/table"
+
+    assert resolve_location(table_location, "data/00000-0.parquet") == "s3://bucket/db/table/data/00000-0.parquet"
+    assert resolve_location(table_location, "s3://other/data/00000-0.parquet") == "s3://other/data/00000-0.parquet"
+    assert resolve_location(table_location, "git+ssh://host/repo") == "git+ssh://host/repo"
+    # invalid schemes are relative
+    assert resolve_location(table_location, "3com://host") == "s3://bucket/db/table/3com://host"
+    assert resolve_location(table_location, "αscheme://host/path") == "s3://bucket/db/table/αscheme://host/path"
+    # the spec's duplicate separator examples
+    assert resolve_location(f"{table_location}/", "data/00000-0.parquet") == "s3://bucket/db/table//data/00000-0.parquet"
+    assert resolve_location(table_location, "/data/00000-0.parquet") == "s3://bucket/db/table//data/00000-0.parquet"
+
+
+def test_relativize_location() -> None:
+    table_location = "s3://bucket/db/table"
+
+    assert relativize_location(table_location, "s3://bucket/db/table/data/00000-0.parquet") == "data/00000-0.parquet"
+    assert relativize_location(table_location, "s3://bucket/db/table/") == ""
+    # only one separator is stripped
+    assert relativize_location(table_location, "s3://bucket/db/table//data/00000-0.parquet") == "/data/00000-0.parquet"
+    for location in [
+        table_location,
+        "s3://bucket/db/table_other/data/00000-0.parquet",
+        "s3://other/db/table/data/00000-0.parquet",
+        "data/00000-0.parquet",
+    ]:
+        assert relativize_location(table_location, location) == location
+
+    # a trailing separator on the table location prevents the match
+    location = "s3://bucket/db/table/data/00000-0.parquet"
+    assert relativize_location(f"{table_location}/", location) == location
+    # mixed file scheme forms are not relativized
+    assert relativize_location("file:/tmp/table", "file:///tmp/table/data/file.parquet") == "file:///tmp/table/data/file.parquet"
+    assert relativize_location("file:///tmp/table", "file:/tmp/table/data/file.parquet") == "file:/tmp/table/data/file.parquet"
+
+
+def test_relativize_resolve_round_trip() -> None:
+    for table_location in ["s3://bucket/db/table", "file:///tmp/warehouse/table", "hdfs://namenode/warehouse/table"]:
+        location = f"{table_location}/metadata/root-manifest.parquet"
+        relative = relativize_location(table_location, location)
+        assert relative == "metadata/root-manifest.parquet"
+        assert resolve_location(table_location, relative) == location
 
 
 def test_new_table_metadata_file_location_compression_codec() -> None:

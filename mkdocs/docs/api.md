@@ -178,9 +178,14 @@ With a PyArrow schema, a column's description is read only from the `doc` key in
 Another API to create a table is using the `create_table_transaction`. This follows the same APIs when making updates to a table. This is a friendly API for both setting the partition specification and sort-order, because you don't have to deal with field-IDs.
 
 ```python
-with catalog.create_table_transaction(identifier="docs_example.bids", schema=schema) as txn:
+from pyiceberg.schema import Schema
+from pyiceberg.types import NestedField, StringType
+
+transaction_schema = Schema(NestedField(1, "symbol", StringType(), required=True))
+
+with catalog.create_table_transaction(identifier="docs_example.bids_txn", schema=transaction_schema) as txn:
     with txn.update_schema() as update_schema:
-        update_schema.add_column(path="new_column", field_type='string')
+        update_schema.add_column(path="new_column", field_type=StringType())
 
     with txn.update_spec() as update_spec:
         update_spec.add_identity("symbol")
@@ -238,7 +243,7 @@ static_table = StaticTable.from_metadata(
 )
 ```
 
-The static-table does not allow for write operations. If your table metadata directory contains a `version-hint.text` file, you can just specify  the table root path, and the latest `metadata.json` file will be resolved automatically:
+The static-table does not allow for write operations. If the table has a `metadata/version-hint.text` file, pass the table root path to load the metadata file selected by that hint:
 
 ```python
 from pyiceberg.table import StaticTable
@@ -436,7 +441,7 @@ To avoid any type inconsistencies during writing, you can convert the Iceberg ta
 
 ```python
 df = pa.Table.from_pylist(
-    [{"city": "Groningen", "lat": 53.21917, "long": 6.56667}], schema=table.schema().as_arrow()
+    [{"city": "Groningen", "lat": 53.21917, "long": 6.56667}], schema=tbl.schema().as_arrow()
 )
 
 tbl.append(df)
@@ -535,10 +540,12 @@ long: [[-74.006],[4.896029,-122.431297,6.0989]]
 ```
 
 If the PyIceberg table is partitioned, you can use `tbl.dynamic_partition_overwrite(df)` to replace the existing partitions with new ones provided in the dataframe. The partitions to be replaced are detected automatically from the provided arrow table.
-For example, with an iceberg table with a partition specified on `"city"` field:
+For example, create a table partitioned by the `city` field:
 
 ```python
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import DoubleType, NestedField, StringType
 
 schema = Schema(
@@ -548,7 +555,7 @@ schema = Schema(
 )
 
 tbl = catalog.create_table(
-    "default.cities",
+    "default.partitioned_cities",
     schema=schema,
     partition_spec=PartitionSpec(PartitionField(source_id=1, field_id=1001, transform=IdentityTransform(), name="city_identity"))
 )
@@ -594,7 +601,7 @@ long: [[2.349014],[4.896029],[6.0989],[-122.431297]]
 
 ### Upsert
 
-PyIceberg supports upsert operations, meaning that it is able to merge an Arrow table into an Iceberg table. Rows are considered the same based on the [identifier field](https://iceberg.apache.org/spec/?column-projection#identifier-field-ids). If a row is already in the table, it will update that row. If a row cannot be found, it will insert that new row.
+PyIceberg supports upsert operations, meaning that it is able to merge an Arrow table into an Iceberg table. Rows match on the columns supplied in `join_cols`. When `join_cols` is omitted, PyIceberg uses the table schema's identifier fields. If a row is already in the table, it will update that row. If a row cannot be found, it will insert that new row.
 
 Consider the following table, with some data:
 
@@ -607,7 +614,7 @@ import pyarrow as pa
 schema = Schema(
     NestedField(1, "city", StringType(), required=True),
     NestedField(2, "inhabitants", IntegerType(), required=True),
-    # Mark City as the identifier field, also known as the primary-key
+    # Use city as the default matching column for upserts
     identifier_field_ids=[1]
 )
 
@@ -664,8 +671,7 @@ To explore the table metadata, tables can be inspected.
 <!-- prettier-ignore-start -->
 
 !!! tip "Time Travel"
-    To inspect a tables's metadata with the time travel feature, call the inspect table method with the `snapshot_id` argument.
-    Time travel is supported on all metadata tables except `snapshots` and `refs`.
+    Pass `snapshot_id` to `entries()`, `partitions()`, `manifests()`, `files()`, `data_files()`, or `delete_files()` to inspect metadata for a specific snapshot.
     ```python
     table.inspect.entries(snapshot_id=805611270568163028)
     ```

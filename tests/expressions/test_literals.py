@@ -494,6 +494,16 @@ def test_timestamp_with_zone_without_zone_in_literal() -> None:
     assert "Missing zone offset: 2017-08-18T14:21:01.919234 (must be ISO-8601)" in str(e.value)
 
 
+def test_timestamp_literal_json_fractional_seconds() -> None:
+    for micros, expected in [
+        (1_500_000, "1970-01-01T00:00:01.5"),
+        (-1_000, "1969-12-31T23:59:59.999"),
+        (1, "1970-01-01T00:00:00.000001"),
+    ]:
+        assert TimestampLiteral(micros).model_dump_json() == f'"{expected}"'
+        assert TimestamptzLiteral(micros).model_dump_json() == f'"{expected}+00:00"'
+
+
 def test_timestamptz_literal() -> None:
     micros = 1503066061919234
     utc = datetime.datetime(2017, 8, 18, 14, 21, 1, 919234, tzinfo=datetime.UTC)

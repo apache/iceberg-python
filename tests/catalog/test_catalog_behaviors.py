@@ -2566,6 +2566,94 @@ def test_add_files_after_removing_partition_field(catalog: Catalog, tmp_path: Pa
     assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_add_files_fills_required_partition_column_from_path(catalog: Catalog, format_version: int) -> None:
+    catalog.create_namespace("default")
+    iceberg_schema = Schema(
+        NestedField(1, "id", IntegerType(), required=False),
+        NestedField(2, "dt", DateType(), required=True),
+        NestedField(3, "source", StringType(), required=True),
+    )
+    partition_spec = PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="dt"))
+    tbl = catalog.create_table(
+        f"default.add_files_required_path_v{format_version}_{catalog.name}",
+        schema=iceberg_schema,
+        partition_spec=partition_spec,
+        properties={TableProperties.FORMAT_VERSION: str(format_version)},
+    )
+    data = pa.table(
+        {"id": [1, 2], "source": ["web", "app"]},
+        schema=pa.schema([pa.field("id", pa.int32()), pa.field("source", pa.string(), nullable=False)]),
+    )
+
+    def write_file(directory: str, table: pa.Table = data) -> str:
+        file_path = f"{tbl.location()}/data/{directory}/data.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(table, fos)
+        return file_path
+
+    # The file leaves out the required partition column, so add_files takes its value from the path
+    tbl.add_files([write_file("dt=2024-03-07")])
+    assert tbl.inspect.files()["partition"].to_pylist() == [{"dt": date(2024, 3, 7)}]
+    assert tbl.scan().to_arrow().to_pylist() == [
+        {"id": 1, "dt": date(2024, 3, 7), "source": "web"},
+        {"id": 2, "dt": date(2024, 3, 7), "source": "app"},
+    ]
+
+    # A null partition value, or none at all, cannot fill a required column
+    for directory in ("dt=__HIVE_DEFAULT_PARTITION__", "no_partition"):
+        with pytest.raises(ValueError, match=r"2: dt: required date\W+Missing"):
+            tbl.add_files([write_file(directory)])
+    # A required column that the file lacks and that is not an identity partition source is still refused
+    with pytest.raises(ValueError, match=r"3: source: required string\W+Missing"):
+        tbl.add_files([write_file("dt=2024-03-08", data.drop_columns(["source"]))])
+
+    # On v1 a removed field on the same column stays in the spec as void(dt), after the identity field
+    tbl.update_spec().add_field("dt", BucketTransform(4), "dt_bucket").commit()
+    tbl.update_spec().remove_field("dt_bucket").commit()
+    tbl.add_files([write_file("dt=2024-03-09")])
+    assert len(tbl.inspect.files()) == 2
+
+
+def test_add_files_fills_required_partition_column_in_struct_from_path(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+
+    def add_file(name: str, parent_required: bool, parents: list[dict[str, Any] | None], inner_struct: bool = False) -> Table:
+        table_type = pa.struct([pa.field("n", pa.int32(), nullable=False), pa.field("x", pa.string())])
+        # The file leaves out n, so its value can only come from the path
+        file_type = pa.struct([pa.field("x", pa.string())])
+        if inner_struct:
+            # s holds a required struct t, which holds n
+            table_type = pa.struct([pa.field("t", table_type, nullable=False)])
+            file_type = pa.struct([pa.field("t", file_type, nullable=False)])
+        source = "s.t.n" if inner_struct else "s.n"
+        schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", table_type, nullable=not parent_required)])
+        tbl = catalog.create_table(f"default.{name}_{catalog.name}", schema=schema)
+        with tbl.update_spec() as update:
+            update.add_identity(source)
+        file_schema = pa.schema([pa.field("id", pa.int32()), pa.field("s", file_type, nullable=not parent_required)])
+        file_path = f"{tbl.location()}/data/{source}=0/data.parquet"
+        with tbl.io.new_output(file_path).create(overwrite=True) as fos:
+            pq.write_table(pa.table({"id": [1, 2], "s": parents}, schema=file_schema), fos)
+        tbl.add_files([file_path])
+        return tbl
+
+    # A required struct is set in every row, so the path value, 0 here, fills the required column in it
+    tbl = add_file("add_files_required_struct", True, [{"x": "a"}, {"x": "b"}])
+    assert tbl.scan().to_arrow()["s"].to_pylist() == [{"n": 0, "x": "a"}, {"n": 0, "x": "b"}]
+    tbl = add_file("add_files_required_structs", True, [{"t": {"x": "a"}}, {"t": {"x": "b"}}], inner_struct=True)
+    assert tbl.scan().to_arrow()["s"].to_pylist() == [{"t": {"n": 0, "x": "a"}}, {"t": {"n": 0, "x": "b"}}]
+
+    # The column is null where an optional struct around it is null, so the path value does not hold for every row
+    for name, parents, inner_struct in (
+        ("add_files_optional_struct", [None, {"x": "b"}], False),
+        ("add_files_struct_in_optional_struct", [None, {"t": {"x": "b"}}], True),
+    ):
+        with pytest.raises(ValueError, match=r"n: required int\W+Missing"):
+            add_file(name, False, parents, inner_struct)
+        assert catalog.load_table(f"default.{name}_{catalog.name}").current_snapshot() is None
+
+
 def test_add_files_refuses_partition_value_with_nulls(catalog: Catalog) -> None:
     import pyarrow.parquet as pq
 

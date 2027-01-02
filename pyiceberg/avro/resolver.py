@@ -16,6 +16,7 @@
 # under the License.
 import builtins
 from collections.abc import Callable
+from datetime import date, time
 from enum import Enum
 
 from pyiceberg.avro.decoder import BinaryDecoder
@@ -293,13 +294,15 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         for writer, file_field in zip(file_writers, file_schema.fields, strict=True):
             if file_field.field_id in record_struct_positions:
                 results.append((record_struct_positions[file_field.field_id], writer))
+            elif file_field.write_default is not None:
+                default = file_field.write_default
+                if isinstance(default, (date, time)):
+                    from pyiceberg.expressions.literals import literal
+
+                    default = literal(default).value
+                results.append((None, DefaultWriter(writer=writer, value=default)))
             elif file_field.required:
-                # There is a default value
-                if file_field.write_default is not None:
-                    # The field is not in the record, but there is a write default value
-                    results.append((None, DefaultWriter(writer=writer, value=file_field.write_default)))
-                elif file_field.required:
-                    raise ValueError(f"Field is required, and there is no write default: {file_field}")
+                raise ValueError(f"Field is required, and there is no write default: {file_field}")
             else:
                 results.append((None, writer))
 

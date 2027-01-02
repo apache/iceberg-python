@@ -135,6 +135,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             AlreadyExistsError: If a table with the name already exists.
+            NoSuchNamespaceError: If the namespace does not exist.
             ValueError: If the identifier is invalid, or no path is given to store metadata.
 
         """
@@ -169,6 +170,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.create_table(table)
         except Conflict as e:
             raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
+        except NotFound as e:
+            raise NoSuchNamespaceError(f"Namespace does not exist: {dataset_name}") from e
 
         return self.load_table(identifier=identifier)
 
@@ -328,6 +331,7 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
 
         Raises:
             TableAlreadyExistsError: If the table already exists
+            NoSuchNamespaceError: If the namespace does not exist
         """
         if overwrite:
             raise NotImplementedError("`overwrite` isn't supported")
@@ -347,6 +351,8 @@ class BigQueryMetastoreCatalog(MetastoreCatalog):
             self.client.create_table(table)
         except Conflict as e:
             raise TableAlreadyExistsError(f"Table {table_name} already exists") from e
+        except NotFound as e:
+            raise NoSuchNamespaceError(f"Namespace does not exist: {dataset_name}") from e
 
         return self.load_table(identifier=identifier)
 
