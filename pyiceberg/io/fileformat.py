@@ -171,6 +171,7 @@ class FileFormatModel(Protocol):
         key_metadata: StandardKeyMetadata | None = None,
         sort_order: SortOrder | None = None,
         partition_spec: PartitionSpec | None = None,
+        stats_disabled_field_ids: set[int] | None = None,
     ) -> FileFormatWriter:
         """Create a writer for one file, encrypting it with `key_metadata` when it is set."""
         ...

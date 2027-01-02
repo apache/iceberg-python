@@ -56,6 +56,7 @@ def test_duplicate_registration_raises() -> None:
             key_metadata: Any = None,
             sort_order: Any = None,
             partition_spec: Any = None,
+            stats_disabled_field_ids: Any = None,
         ) -> Any:
             raise NotImplementedError
 
@@ -105,6 +106,7 @@ class _StructuralModel:
         key_metadata: Any = None,
         sort_order: Any = None,
         partition_spec: Any = None,
+        stats_disabled_field_ids: Any = None,
     ) -> Any:
         raise NotImplementedError
 
