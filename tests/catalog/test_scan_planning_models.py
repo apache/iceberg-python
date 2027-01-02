@@ -14,6 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -676,6 +677,66 @@ def test_rest_task_preserves_whole_delete_file_reference(file_format: str) -> No
     assert dv.referenced_data_file is None
     assert dv.content_offset is None
     assert dv.content_size_in_bytes is None
+
+
+def test_plan_files_preserves_hex_bounds_and_key_metadata(
+    rest_scan_catalog: RestCatalog, requests_mock: Mocker, example_table_metadata_v2: dict[str, Any]
+) -> None:
+    _mock_load_table(requests_mock, example_table_metadata_v2, {})
+    uuid_hex = "00112233445566778899AABBCCDDEEFF"
+    key_metadata_bytes = b"secret-encryption-key-data"
+    delete_key_metadata_bytes = b"delete-encryption-key-data"
+
+    rest_data_file = {
+        **_rest_data_file(),
+        "lower-bounds": {"keys": [1, 2], "values": ["01000000", uuid_hex]},
+        "upper-bounds": {"keys": [1, 2], "values": ["02000000", uuid_hex]},
+        "key-metadata": key_metadata_bytes.hex().upper(),
+    }
+    rest_delete_file = {
+        "spec-id": 0,
+        "content": "position-deletes",
+        "file-path": "s3://bucket/tbl/deletes.parquet",
+        "file-format": "parquet",
+        "file-size-in-bytes": 1,
+        "record-count": 1,
+        "key-metadata": delete_key_metadata_bytes.hex().upper(),
+    }
+
+    requests_mock.post(
+        f"{TEST_URI}v1/namespaces/db/tables/tbl/plan",
+        json={
+            "status": "completed",
+            "plan-id": "plan-123",
+            "delete-files": [rest_delete_file],
+            "file-scan-tasks": [{"data-file": rest_data_file, "delete-file-references": [0]}],
+            "plan-tasks": [],
+        },
+        status_code=200,
+    )
+
+    table = rest_scan_catalog.load_table(("db", "tbl"))
+    tasks = list(table.scan().plan_files())
+
+    assert len(tasks) == 1
+    assert tasks[0].file.lower_bounds == {1: b"\x01\x00\x00\x00", 2: bytes.fromhex(uuid_hex)}
+    assert tasks[0].file.upper_bounds == {1: b"\x02\x00\x00\x00", 2: bytes.fromhex(uuid_hex)}
+    assert tasks[0].file.key_metadata == key_metadata_bytes
+    assert [d.key_metadata for d in tasks[0].delete_files] == [delete_key_metadata_bytes]
+
+
+def test_rest_data_file_model_validate_json_hex_bounds() -> None:
+    payload = {
+        **_rest_data_file(),
+        "lower-bounds": {"keys": [1, 2], "values": ["01000000", "00112233445566778899AABBCCDDEEFF"]},
+        "upper-bounds": {"keys": [1, 2], "values": ["02000000", "00112233445566778899AABBCCDDEEFF"]},
+    }
+    data_file = RESTDataFile.model_validate_json(json.dumps(payload))
+
+    assert data_file.lower_bounds is not None
+    assert data_file.upper_bounds is not None
+    assert data_file.lower_bounds.to_dict() == {1: "01000000", 2: "00112233445566778899AABBCCDDEEFF"}
+    assert data_file.upper_bounds.to_dict() == {1: "02000000", 2: "00112233445566778899AABBCCDDEEFF"}
 
 
 def test_plan_scan_async_poll_completes(
