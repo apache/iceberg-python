@@ -46,12 +46,18 @@ def _match_key(col: str, value: Any) -> BooleanExpression:
 
 
 def _select_keys(df: pa.Table, join_cols: list[str]) -> pa.Table:
-    """Select the join columns, with extension types such as ``arrow.uuid`` replaced by their storage types."""
+    """Select the join columns, with extension types replaced by their storage types and one bit pattern for all NaNs."""
     from pyiceberg.io.pyarrow import _ConvertToStorageTypes, visit_pyarrow
 
     keys = df.select(join_cols)
     # PyArrow has no group by or dictionary encode kernels for extension types
-    return keys.cast(visit_pyarrow(keys.schema, _ConvertToStorageTypes()))
+    keys = keys.cast(visit_pyarrow(keys.schema, _ConvertToStorageTypes()))
+    for pos, field in enumerate(keys.schema):
+        if pa.types.is_float32(field.type) or pa.types.is_float64(field.type):
+            # The kernels compare floats by their bits, but IsNaN matches every NaN
+            values = cast(Any, keys.column(pos))
+            keys = keys.set_column(pos, field, pc.if_else(pc.is_nan(values), pa.scalar(math.nan, field.type), values))
+    return keys
 
 
 def create_match_filter(df: pa.Table, join_cols: list[str]) -> BooleanExpression:
