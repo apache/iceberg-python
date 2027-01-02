@@ -54,6 +54,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    VectorType,
     _check_fields_required_present,
 )
 
@@ -374,6 +375,9 @@ class Schema(IcebergBaseModel):
 
         if isinstance(field.field_type, (DoubleType, FloatType)):
             raise ValueError(f"Identifier field {field_id} invalid: must not be float or double field")
+
+        if isinstance(field.field_type, VectorType):
+            raise ValueError(f"Identifier field {field_id} invalid: must not be a vector field")
 
         # Check whether the nested field is in a chain of required struct fields
         # Exploring from root for better error message for list and map types

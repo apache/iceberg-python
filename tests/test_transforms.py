@@ -115,6 +115,7 @@ from pyiceberg.types import (
     TimeType,
     UnknownType,
     UUIDType,
+    VectorType,
 )
 from pyiceberg.utils.datetime import (
     date_str_to_days,
@@ -258,7 +259,7 @@ def test_identity_transform_unknown_type() -> None:
     assert IdentityTransform().to_human_string(UnknownType(), None) == "null"
 
 
-@pytest.mark.parametrize("type_var", [GeometryType(), GeographyType()])
+@pytest.mark.parametrize("type_var", [GeometryType(), GeographyType(), VectorType("float32", 768)])
 def test_identity_can_transform_unsupported_type(type_var: PrimitiveType) -> None:
     assert not IdentityTransform().can_transform(type_var)
 
