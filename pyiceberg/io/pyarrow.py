@@ -4111,7 +4111,18 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
             partition_array = pc.if_else(pc.is_nan(partition_array), nan, partition_array)
         arrow_table = arrow_table.append_column(name, partition_array)
 
-    unique_partition_fields = arrow_table.select(partition_fields).group_by(partition_fields).aggregate([])
+    # Filtering a table takes time for each of its batches, also for those without matching rows. Find the batches that
+    # each partition has rows in, so a table with many small batches is not filtered as a whole for every partition.
+    batches = arrow_table.to_batches()
+    batch_index = pa.chunked_array(
+        [pa.repeat(pa.scalar(index, pa.int32()), len(batch)) for index, batch in enumerate(batches)], type=pa.int32()
+    )
+    unique_partition_fields = (
+        arrow_table.select(partition_fields)
+        .append_column("batch_index", batch_index)
+        .group_by(partition_fields)
+        .aggregate([("batch_index", "distinct")])
+    )
 
     for unique_partition in unique_partition_fields.to_pylist():
         partition_key = PartitionKey(
@@ -4122,7 +4133,8 @@ def _determine_partitions(spec: PartitionSpec, schema: Schema, arrow_table: pa.T
             partition_spec=spec,
             schema=schema,
         )
-        filtered_table = arrow_table.filter(
+        partition_batches = [batches[index] for index in sorted(unique_partition["batch_index_distinct"])]
+        filtered_table = pa.Table.from_batches(partition_batches).filter(
             functools.reduce(
                 operator.and_,
                 [

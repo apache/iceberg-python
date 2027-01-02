@@ -5160,6 +5160,39 @@ def test_determine_partitions_with_view_types(transform: Transform[Any, Any]) ->
     assert sorted(written.to_pylist(), key=str) == sorted(rows, key=str)
 
 
+def test_determine_partitions_with_many_batches() -> None:
+    schema = Schema(
+        NestedField(id=1, name="id", field_type=LongType(), required=False),
+        NestedField(id=2, name="region", field_type=StringType(), required=False),
+        NestedField(id=3, name="value", field_type=DoubleType(), required=False),
+    )
+    spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region"),
+        PartitionField(source_id=3, field_id=1001, transform=IdentityTransform(), name="value"),
+    )
+    # The columns have different chunks, one of them empty, and the partitions are spread over them
+    arrow_table = pa.table(
+        {
+            "id": pa.chunked_array([[0, 1, 2], [3, 4, 5, 6, 7]], type=pa.int64()),
+            "region": pa.chunked_array([["eu"], [], ["us", "eu", None], ["eu", "us", None, "eu"]], type=pa.string()),
+            "value": pa.chunked_array([[1.0, 1.0, math.nan, 1.0], [math.nan, 1.0, 1.0, 1.0]], type=pa.float64()),
+        }
+    )
+
+    partitions = list(_determine_partitions(spec, schema, arrow_table))
+
+    # Each row is in one partition, in the order of the table
+    rows_by_partition = {repr(p.partition_key.partition): p.arrow_table_partition["id"].to_pylist() for p in partitions}
+    assert rows_by_partition == {
+        "Record[eu, 1.0]": [0, 7],
+        "Record[us, 1.0]": [1, 5],
+        "Record[eu, nan]": [2, 4],
+        "Record[None, 1.0]": [3, 6],
+    }
+    assert all(p.arrow_table_partition.schema == arrow_table.schema for p in partitions)
+    assert list(_determine_partitions(spec, schema, arrow_table.slice(0, 0))) == []
+
+
 def test_determine_partitions_with_uuid_column() -> None:
     schema = Schema(
         NestedField(id=1, name="id", field_type=LongType(), required=False),
