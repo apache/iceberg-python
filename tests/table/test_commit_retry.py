@@ -27,6 +27,7 @@ from pytest_mock import MockerFixture
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import EqualTo
+from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
@@ -64,6 +65,111 @@ def _test_schema() -> Schema:
 
 def _data_file_paths(table: Table) -> set[str]:
     return {task.file.file_path for task in table.scan().plan_files()}
+
+
+def _assert_only_live_manifests(table: Table) -> None:
+    """Check that the manifests and manifest lists on disk are exactly those that the snapshots reference."""
+    live = {snapshot.manifest_list for snapshot in table.snapshots()}
+    live |= {manifest.manifest_path for snapshot in table.snapshots() for manifest in snapshot.manifests(table.io)}
+    _, _, table_path = PyArrowFileIO.parse_location(table.location())
+    metadata_path = Path(table_path) / "metadata"
+    assert {path.name for path in metadata_path.glob("*.avro")} == {Path(path).name for path in live}
+
+
+def test_stale_append_cannot_replace_newer_snapshot(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.t", schema=_test_schema())
+    table.append(pa.table({"x": [1]}))
+    tx = table.transaction()
+    append = tx.update_snapshot().fast_append()
+    append.append_data_file(next(iter(table.scan().plan_files())).file)
+    table.append(pa.table({"x": [2]}))
+
+    with pytest.raises(CommitFailedException, match="main has changed"):
+        append.commit()
+
+    # Force a retry of a later write. The rejected append must not be replayed.
+    tx.append(pa.table({"x": [3]}))
+    catalog.load_table("default.t").append(pa.table({"x": [4]}))
+    tx.commit_transaction()
+    assert sorted(table.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4]
+
+
+def _table_with_one_manifest_for_two_files(catalog: Catalog) -> Table:
+    import pyarrow as pa
+
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    catalog.create_namespace("default")
+    spec = PartitionSpec(PartitionField(source_id=1, field_id=1000, transform=IdentityTransform(), name="x"))
+    table = catalog.create_table("default.t", schema=_test_schema(), partition_spec=spec)
+    table.append(pa.table({"x": [1, 2]}))
+    return table
+
+
+def test_stale_partial_delete_removes_its_rewritten_manifest(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    table = _table_with_one_manifest_for_two_files(catalog)
+    tx = table.transaction()
+    delete = tx.update_snapshot().delete()
+    delete.delete_by_predicate(EqualTo("x", 1))
+    table.append(pa.table({"x": [3]}))
+
+    with (
+        patch.object(delete, "new_manifest_output", wraps=delete.new_manifest_output) as rewrite,
+        pytest.raises(CommitFailedException, match="main has changed"),
+    ):
+        delete.commit()
+    rewrite.assert_called_once()
+    _assert_only_live_manifests(table)
+
+    # Force a retry of a later write. The rejected delete must not be replayed.
+    tx.append(pa.table({"x": [4]}))
+    catalog.load_table("default.t").append(pa.table({"x": [5]}))
+    tx.commit_transaction()
+    assert sorted(table.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3, 4, 5]
+    _assert_only_live_manifests(table)
+
+
+def test_rejected_delete_rewrites_its_manifest_when_committed_again(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    table = _table_with_one_manifest_for_two_files(catalog)
+    first_snapshot = table.current_snapshot()
+    assert first_snapshot is not None
+    tx = table.transaction()
+    delete = tx.update_snapshot().delete()
+    delete.delete_by_predicate(EqualTo("x", 1))
+    table.append(pa.table({"x": [3]}))
+    with pytest.raises(CommitFailedException, match="main has changed"):
+        delete.commit()
+
+    # The parent is valid again, but the manifest rewritten for the rejected commit is gone
+    table.manage_snapshots().rollback_to_snapshot(first_snapshot.snapshot_id).commit()
+    delete.commit()
+    tx.commit_transaction()
+    assert table.scan().to_arrow()["x"].to_pylist() == [2]
+    _assert_only_live_manifests(table)
+
+
+@pytest.mark.parametrize("autocommit", [False, True])
+def test_second_commit_keeps_manifests_of_first_commit(catalog: Catalog, autocommit: bool) -> None:
+    table = _table_with_one_manifest_for_two_files(catalog)
+    tx = Transaction(table, autocommit=autocommit)
+    delete = tx.update_snapshot().delete()
+    delete.delete_by_predicate(EqualTo("x", 1))
+    delete.commit()
+
+    with pytest.raises(CommitFailedException, match="main has changed"):
+        delete.commit()
+
+    tx.commit_transaction()
+    assert table.scan().to_arrow()["x"].to_pylist() == [2]
+    _assert_only_live_manifests(table)
 
 
 def test_commit_retry_on_commit_failed(catalog: Catalog) -> None:

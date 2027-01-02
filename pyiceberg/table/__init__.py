@@ -369,17 +369,18 @@ class Transaction:
 
         return self
 
-    def _register_snapshot_producer(self, producer: _SnapshotProducer[Any]) -> None:
-        """Register a snapshot producer for retry support."""
-        self._snapshot_producers.append(producer)
-
     def _apply(
         self,
         updates: tuple[TableUpdate, ...],
         requirements: tuple[TableRequirement, ...] = (),
+        *,
+        snapshot_producer: _SnapshotProducer[Any] | None = None,
     ) -> Transaction:
         """Check if the requirements are met, and applies the updates to the metadata."""
         self._stage(updates, requirements)
+        if snapshot_producer is not None:
+            snapshot_producer._staged = True
+            self._snapshot_producers.append(snapshot_producer)
 
         if self._autocommit:
             self.commit_transaction()
