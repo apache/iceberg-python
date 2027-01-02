@@ -1291,11 +1291,12 @@ class RestCatalog(Catalog):
         """
         Encode a namespace for use as a path parameter in a URL.
 
-        Each part of the namespace is URL-encoded using `urllib.parse.quote`
-        (ensuring characters like '/' are encoded) and then joined by the
-        configured namespace separator.
+        Each part of the namespace and the configured namespace separator are
+        URL-encoded using `urllib.parse.quote` (ensuring characters like '/',
+        '?', and '#' are encoded) before joining.
         """
-        return self._namespace_separator.join(quote(part, safe="") for part in namespace)
+        separator = quote(self._namespace_separator, safe="")
+        return separator.join(quote(part, safe="") for part in namespace)
 
     def _fetch_config(self) -> None:
         params = {}
