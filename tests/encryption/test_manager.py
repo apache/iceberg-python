@@ -286,6 +286,28 @@ def test_from_table_metadata(kms: CountingKeyManagementClient, example_table_met
     assert manager.encryption_keys[-1].encrypted_by_id == "kek"
 
 
+def test_from_table_metadata_v4(kms: CountingKeyManagementClient, example_table_metadata_v3: dict[str, Any]) -> None:
+    kek = kek_created_at(kms, "kek", now_ms())
+    metadata = {
+        key: value
+        for key, value in example_table_metadata_v3.items()
+        if key not in ("current-snapshot-id", "snapshots", "snapshot-log", "refs")
+    }
+    table_metadata = TableMetadataUtil.parse_obj(
+        {
+            **metadata,
+            "format-version": 4,
+            "properties": {"encryption.key-id": MASTER_KEY_ID},
+            "encryption-keys": [kek.model_dump(by_alias=True, mode="json")],
+        }
+    )
+
+    manager = EncryptionManager.from_table_metadata(kms, table_metadata)
+
+    assert manager is not None
+    assert manager.encryption_keys == [kek]
+
+
 def test_from_table_metadata_defaults_to_128_bit_keys(
     kms: CountingKeyManagementClient, example_table_metadata_v3: dict[str, Any]
 ) -> None:
