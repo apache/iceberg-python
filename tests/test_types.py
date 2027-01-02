@@ -713,6 +713,12 @@ def test_nested_field_timestamptz_default_rejects_non_utc_offset(key: str, type_
         NestedField.model_validate_json(json.dumps({"id": 1, "name": "f", "type": type_str, key: "2007-12-03T10:15:30+01:00"}))
 
 
+@pytest.mark.parametrize("doc", ["", "owner's name", "first line\nsecond line"])
+def test_repr_nested_field_preserves_doc(doc: str) -> None:
+    field = NestedField(1, "name", StringType(), doc=doc)
+    assert eval(repr(field)) == field
+
+
 def test_repr_nested_field_default_nones_should_not_appear() -> None:
     assert (
         repr(NestedField(1, "required_field", StringType(), required=False, initial_default=None, write_default=None))
@@ -877,7 +883,8 @@ def test_str_struct(simple_struct: StructType) -> None:
 
 def test_repr_struct(simple_struct: StructType) -> None:
     assert repr(simple_struct) == (
-        "StructType(fields=(NestedField(field_id=1, name='required_field', field_type=StringType(), required=True), "
+        "StructType(fields=(NestedField(field_id=1, name='required_field', field_type=StringType(), required=True, "
+        "doc='this is a doc'), "
         "NestedField(field_id=2, name='optional_field', field_type=IntegerType(), required=False),))"
     )
 
