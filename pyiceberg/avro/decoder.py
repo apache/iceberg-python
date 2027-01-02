@@ -47,7 +47,10 @@ class BinaryDecoder(ABC):
         A boolean is written as a single byte
         whose value is either 0 (false) or 1 (true).
         """
-        return ord(self.read(1)) == 1
+        value = ord(self.read(1))
+        if value > 1:
+            raise ValueError(f"Invalid boolean byte: {value}")
+        return value == 1
 
     def read_int(self) -> int:
         """Read an int/long value.
