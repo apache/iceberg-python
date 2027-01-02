@@ -28,7 +28,7 @@ cdef extern from "decoder_basic.c":
   int decode_zigzag_ints(const unsigned char **buffer, const unsigned char *end, const uint64_t count, uint64_t *result);
   int skip_zigzag_int(const unsigned char **buffer, const unsigned char *end);
 
-unsigned_long_long_array_template = cython.declare(array.array, array.array('Q', []))
+signed_long_long_array_template = cython.declare(array.array, array.array('q', []))
 
 @cython.final
 cdef class CythonBinaryDecoder:
@@ -104,8 +104,8 @@ cdef class CythonBinaryDecoder:
 
     def read_ints(self, count: int) -> array.array[int]:
         """Reads a list of integers."""
-        newarray = array.clone(unsigned_long_long_array_template, count, zero=False)
-        self._decode_zigzag_ints(count, <uint64_t *>newarray.data.as_ulonglongs)
+        newarray = array.clone(signed_long_long_array_template, count, zero=False)
+        self._decode_zigzag_ints(count, <uint64_t *>newarray.data.as_longlongs)
         return newarray
 
     cpdef void read_int_bytes_dict(self, count: int, dest: Dict[int, bytes]):

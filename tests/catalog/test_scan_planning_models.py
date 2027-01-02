@@ -381,6 +381,39 @@ def test_snapshot_id_conflicts_with_start_snapshot() -> None:
     assert "Cannot specify both" in str(exc_info.value)
 
 
+def test_end_snapshot_requires_start_snapshot() -> None:
+    for end_snapshot_id in (0, 200):
+        with pytest.raises(ValidationError, match="start-snapshot-id is required"):
+            PlanTableScanRequest(end_snapshot_id=end_snapshot_id)
+    with pytest.raises(ValidationError, match="start-snapshot-id is required"):
+        PlanTableScanRequest.model_validate_json('{"end-snapshot-id": 200}')
+
+
+def test_snapshot_id_conflicts_with_end_snapshot() -> None:
+    for kwargs in (
+        {"snapshot_id": 50, "end_snapshot_id": 200},
+        {"snapshot_id": 0, "end_snapshot_id": 200},
+        {"snapshot_id": 50, "start_snapshot_id": 100},
+    ):
+        with pytest.raises(ValidationError, match="Cannot specify both"):
+            PlanTableScanRequest(**kwargs)
+    with pytest.raises(ValidationError, match="Cannot specify both"):
+        PlanTableScanRequest.model_validate_json('{"snapshot-id": 50, "end-snapshot-id": 200}')
+
+
+def test_min_rows_requested_validation() -> None:
+    assert PlanTableScanRequest(snapshot_id=0, min_rows_requested=0).model_dump(by_alias=True, exclude_none=True) == {
+        "snapshot-id": 0,
+        "case-sensitive": True,
+        "use-snapshot-schema": False,
+        "min-rows-requested": 0,
+    }
+    with pytest.raises(ValidationError, match="min-rows-requested must not be negative"):
+        PlanTableScanRequest(min_rows_requested=-1)
+    with pytest.raises(ValidationError, match="min-rows-requested must not be negative"):
+        PlanTableScanRequest.model_validate_json('{"min-rows-requested": -1}')
+
+
 def test_fetch_scan_tasks_request() -> None:
     request = FetchScanTasksRequest(plan_task="token-abc-123")
     dumped = request.model_dump(by_alias=True)

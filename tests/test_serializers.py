@@ -29,6 +29,7 @@ from pyiceberg.table import StaticTable
 from pyiceberg.table.metadata import TableMetadataV1, TableMetadataV2
 from pyiceberg.table.update import AssertRefSnapshotId, TableRequirement
 from pyiceberg.typedef import IcebergBaseModel
+from pyiceberg.view.metadata import ViewMetadata
 
 
 def test_legacy_current_snapshot_id(
@@ -81,3 +82,20 @@ def test_read_legacy_gz_metadata_name(
         f.write(metadata.model_dump_json().encode("utf-8"))
 
     assert FromInputFile.table_metadata(PyArrowFileIO().new_input(location=metadata_location)) == metadata
+
+
+def test_view_metadata_round_trip(tmp_path_factory: pytest.TempPathFactory, example_view_metadata_v1: dict[str, Any]) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    io = PyArrowFileIO()
+    metadata = ViewMetadata(**example_view_metadata_v1)
+    for file_name in [f"00000-{uuid.uuid4()}.metadata.json", f"00000-{uuid.uuid4()}.gz.metadata.json"]:
+        metadata_location = str(tmp_path_factory.mktemp("metadata") / file_name)
+        ToOutputFile.view_metadata(metadata, io.new_output(metadata_location))
+
+        with open(metadata_location, "rb") as f:
+            raw = f.read()
+        if file_name.endswith(".gz.metadata.json"):
+            raw = gzip.decompress(raw)
+        assert json.loads(raw) == metadata.model_dump(mode="json")
+        assert FromInputFile.view_metadata(io.new_input(metadata_location)) == metadata

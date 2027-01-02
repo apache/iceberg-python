@@ -57,8 +57,9 @@ def memory_catalog(tmp_path_factory: pytest.TempPathFactory) -> Generator[InMemo
 def _wide_schema(num_columns: int = 30) -> tuple[Schema, pa.Schema]:
     """Build a wide-ish schema so per-column stats decoding has work to do."""
     iceberg_fields = [NestedField(field_id=1, name="id", field_type=IntegerType(), required=True)]
-    for i in range(2, num_columns + 1):
-        iceberg_fields.append(NestedField(field_id=i, name=f"col_{i}", field_type=StringType(), required=False))
+    iceberg_fields.extend(
+        NestedField(field_id=i, name=f"col_{i}", field_type=StringType(), required=False) for i in range(2, num_columns + 1)
+    )
     iceberg_schema = Schema(*iceberg_fields)
     arrow_schema = pa.schema(
         [pa.field("id", pa.int32(), nullable=False)]

@@ -16,14 +16,17 @@
 # under the License.
 
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
+from io import BytesIO
 from tempfile import TemporaryDirectory
+from uuid import UUID
 
 import pytest
 from pydantic import Field
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
+from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.file import AvroFile
 from pyiceberg.avro.reader import (
     DecimalReader,
@@ -59,6 +62,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FixedType,
     FloatType,
     IntegerType,
     ListType,
@@ -67,6 +71,11 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampNanoType,
+    TimestampType,
+    TimestamptzNanoType,
+    TimestamptzType,
+    UUIDType,
 )
 
 AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
@@ -161,30 +170,6 @@ def test_resolver_invalid_evolution() -> None:
     assert "Cannot promote long to double" in str(exc_info.value)
 
 
-def test_resolver_promotion_string_to_binary() -> None:
-    write_schema = Schema(
-        NestedField(1, "id", StringType()),
-        schema_id=1,
-    )
-    read_schema = Schema(
-        NestedField(1, "id", BinaryType()),
-        schema_id=1,
-    )
-    resolve_reader(write_schema, read_schema)
-
-
-def test_resolver_promotion_binary_to_string() -> None:
-    write_schema = Schema(
-        NestedField(1, "id", BinaryType()),
-        schema_id=1,
-    )
-    read_schema = Schema(
-        NestedField(1, "id", StringType()),
-        schema_id=1,
-    )
-    resolve_reader(write_schema, read_schema)
-
-
 def test_resolver_change_type() -> None:
     write_schema = Schema(
         NestedField(1, "properties", ListType(2, StringType())),
@@ -203,6 +188,15 @@ def test_resolver_change_type() -> None:
 
 def test_resolve_int_to_long() -> None:
     assert resolve_reader(IntegerType(), LongType()) == IntegerReader()
+
+
+def test_fixed_as_uuid() -> None:
+    value = UUID("12345678-1234-5678-9abc-def012345678")
+    for decoder in AVAILABLE_DECODERS:
+        assert resolve_reader(FixedType(16), UUIDType()).read(decoder(value.bytes)) == value
+        assert resolve_reader(FixedType(16), FixedType(16)).read(decoder(value.bytes)) == value.bytes
+    with pytest.raises(ResolveError):
+        resolve_reader(FixedType(15), UUIDType())
 
 
 def test_resolve_float_to_double() -> None:
@@ -426,6 +420,44 @@ def test_writer_one_more_field() -> None:
     expected = StructWriter(((2, DoubleWriter()), (1, StringWriter())))
 
     assert actual == expected
+
+
+def test_optional_write_default() -> None:
+    schema = Schema(NestedField(1, "count", IntegerType(), required=False, write_default=0))
+    output = BytesIO()
+    encoder = BinaryEncoder(output)
+    resolve_writer(Schema(), schema).write(encoder, Record())
+    resolve_writer(schema, schema).write(encoder, Record(None))
+
+    decoder = StreamingBinaryDecoder(output.getvalue())
+    reader = resolve_reader(schema, schema)
+    assert reader.read(decoder)[0] == 0
+    assert reader.read(decoder)[0] is None
+
+
+def test_optional_date_write_default() -> None:
+    schema = Schema(NestedField(1, "day", DateType(), required=False, write_default=date(1970, 1, 2)))
+    output = BytesIO()
+    resolve_writer(Schema(), schema).write(BinaryEncoder(output), Record())
+    assert resolve_reader(schema, schema).read(StreamingBinaryDecoder(output.getvalue()))[0] == 1
+
+
+def test_optional_timestamp_write_defaults() -> None:
+    local = datetime(1970, 1, 1, 0, 0, 1)
+    utc = local.replace(tzinfo=UTC)
+    schema = Schema(
+        NestedField(1, "ts", TimestampType(), write_default=local),
+        NestedField(2, "tz", TimestamptzType(), write_default=utc),
+        NestedField(3, "ts_ns", TimestampNanoType(), write_default=local),
+        NestedField(4, "tz_ns", TimestamptzNanoType(), write_default=utc),
+        NestedField(5, "precise_ns", TimestampNanoType(), write_default=1_000_000_123),
+    )
+    output = BytesIO()
+    resolve_writer(Schema(), schema).write(BinaryEncoder(output), Record())
+    reader = resolve_reader(schema, schema)
+    for decoder in AVAILABLE_DECODERS:
+        row = reader.read(decoder(output.getvalue()))
+        assert row == Record(1_000_000, 1_000_000, 1_000_000_000, 1_000_000_000, 1_000_000_123)
 
 
 def test_writer_missing_optional_in_read_schema() -> None:

@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
+import contextlib
 from collections.abc import Generator
 from datetime import datetime
 
@@ -41,7 +41,7 @@ def run_spark_commands(spark: SparkSession, sqls: list[str]) -> None:
         spark.sql(sql)
 
 
-@pytest.fixture()
+@pytest.fixture
 def test_table(session_catalog: RestCatalog) -> Generator[Table, None, None]:
     identifier = "default.__test_table"
     arrow_table = pa.Table.from_arrays([pa.array([1, 2, 3, 4, 5]), pa.array(["a", "b", "c", "d", "e"])], names=["idx", "value"])
@@ -503,10 +503,8 @@ def test_delete_no_match(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_no_match"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -533,10 +531,8 @@ def test_delete_overwrite(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -575,10 +571,8 @@ def test_delete_truncate(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -607,10 +601,8 @@ def test_delete_overwrite_table_with_null(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite_with_null"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -650,10 +642,8 @@ def test_delete_overwrite_table_with_nan(session_catalog: RestCatalog) -> None:
 
     tbl_identifier = "default.test_delete_overwrite_with_nan"
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(tbl_identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(tbl_identifier, iceberg_schema)
     tbl.append(arrow_tbl)
@@ -667,20 +657,7 @@ def test_delete_overwrite_table_with_nan(session_catalog: RestCatalog) -> None:
         ],
         schema=arrow_schema,
     )
-    """
-    We want to test the _expression_to_complementary_pyarrow function can generate a correct complimentary filter
-    for selecting records to remain in the new overwritten file.
-    Compared with test_delete_overwrite_table_with_null which tests rows with null cells,
-    nan testing is faced with a more tricky issue:
-    A filter of (field == value) will not include cells of nan but col != val will.
-    (Interestingly, neither == or != will include null)
-
-    This means if we set the test case as floats == 2.0 (equal predicate as in test_delete_overwrite_table_with_null),
-    test will pass even without the logic under test
-    in _NaNUnmentionedTermsCollector (a helper of _expression_to_complementary_pyarrow
-    to handle revert of iceberg expression of is_null/not_null/is_nan/not_nan).
-    Instead, we test the filter of !=, so that the revert is == which exposes the issue.
-    """
+    # NaN != 2.0 is true, so the NaN row matches the filter and is overwritten, as a scan with the same filter returns it
     tbl.overwrite(arrow_tbl_overwrite, "floats != 2.0")  # Should rewrite one file
 
     assert [snapshot.summary.operation for snapshot in tbl.snapshots()] == [
@@ -691,12 +668,7 @@ def test_delete_overwrite_table_with_nan(session_catalog: RestCatalog) -> None:
 
     result = tbl.scan().to_arrow()["floats"].to_pylist()
 
-    from math import isnan
-
-    assert any(isnan(e) for e in result)
-    assert 2.0 in result
-    assert 3.0 in result
-    assert 4.0 in result
+    assert sorted(result) == [2.0, 3.0, 4.0]
 
 
 @pytest.mark.integration
@@ -710,10 +682,8 @@ def test_delete_after_partition_evolution_from_unpartitioned(session_catalog: Re
         names=["idx"],
     )
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier,
@@ -759,10 +729,8 @@ def test_delete_after_partition_evolution_from_partitioned(session_catalog: Rest
         names=["idx", "ts"],
     )
 
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     tbl = session_catalog.create_table(
         identifier,
@@ -930,10 +898,8 @@ def test_delete_on_empty_table(spark: SparkSession, session_catalog: RestCatalog
 @pytest.mark.integration
 def test_manifest_entry_after_deletes(session_catalog: RestCatalog) -> None:
     identifier = "default.test_manifest_entry_after_deletes"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     schema = pa.schema(
         [
@@ -982,10 +948,8 @@ def test_manifest_entry_after_deletes(session_catalog: RestCatalog) -> None:
 @pytest.mark.integration
 def test_manifest_entry_snapshot_id_after_partial_deletes(session_catalog: RestCatalog) -> None:
     identifier = "default.test_manifest_entry_snapshot_id_after_partial_deletes"
-    try:
+    with contextlib.suppress(NoSuchTableError):
         session_catalog.drop_table(identifier)
-    except NoSuchTableError:
-        pass
 
     schema = pa.schema(
         [

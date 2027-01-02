@@ -79,21 +79,22 @@ Iceberg tables support table properties to configure table behavior.
 
 | Key                                      | Options                            | Default                    | Description                                                                                                                                          |
 |------------------------------------------|------------------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy}`  | zstd                       | Sets the Parquet compression codec.                                                                                                                  |
-| `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg                                                                           |
+| `write.parquet.compression-codec`        | `{uncompressed,zstd,gzip,snappy,lz4,brotli}` | zstd                       | Sets the Parquet compression codec. PyArrow writes `LZ4_RAW` when `lz4` is selected.                                                                 |
+| `write.parquet.compression-level`        | Integer                            | null                       | Parquet compression level for the codec. If not set, it is up to PyIceberg. Only used for `gzip`, `brotli` and `zstd`                                |
 | `write.parquet.row-group-limit`          | Number of rows                     | 1048576                    | The upper bound of the number of entries within a single row group                                                                                   |
 | `write.parquet.page-size-bytes`          | Size in bytes                      | 1MB                        | Set a target threshold for the approximate encoded size of data pages within a column chunk                                                          |
-| `write.parquet.page-row-limit`           | Number of rows                     | 20000                      | Set a target threshold for the maximum number of rows within a column chunk                                                                          |
+| `write.parquet.page-row-limit`           | Number of rows                     | 20000                      | Maximum number of rows per Parquet data page. Requires PyArrow 23.0 or later.                                                                          |
 | `write.parquet.page-index-enabled`       | Boolean                            | True                       | Write Parquet column and offset indexes so readers can skip non-matching pages during predicate evaluation. Set to false to disable                     |
 | `write.parquet.dict-size-bytes`          | Size in bytes                      | 2MB                        | Set the dictionary page size limit per row group                                                                                                     |
 | `write.target-file-size-bytes`           | Size in bytes                      | 536870912 (512MB)          | Target size of generated data files. Measured in uncompressed in-memory Arrow bytes, so files on disk are typically smaller after compression         |
 | `write.format.default`                   | `{parquet}`                        | parquet                    | File format for data files written by PyIceberg. Only Parquet is supported                                                                           |
-| `write.manifest.compression-codec`       | `{gzip,zstd,snappy}`               | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
-| `write.avro.compression-codec`           | `{gzip,zstd,snappy}`               |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
-| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well |
-| `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields |
-| `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Sort-order and order-preserving partition source columns are not promoted past this limit yet |
-| `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. The default of 0 disables them          |
+| `write.delete.mode`                      | `{copy-on-write,merge-on-read}`    | copy-on-write              | PyIceberg uses copy-on-write. Setting `merge-on-read` emits a warning when `delete()`, `overwrite()`, or `dynamic_partition_overwrite()` performs a delete. |
+| `write.manifest.compression-codec`       | `{uncompressed,gzip,zstd,snappy}`  | gzip                       | Compression codec for manifest files and manifest lists. For `snappy`, install with `pip install pyiceberg[snappy]`                                  |
+| `write.avro.compression-codec`           | `{uncompressed,gzip,zstd,snappy}`  |                            | Compression codec for Avro data files (not written by PyIceberg). Falling back to it for manifests when `write.manifest.compression-codec` is unset is deprecated |
+| `write.metadata.metrics.default`         | `{none,counts,truncate(N),full}`   | truncate(16)               | Default column metrics for data files: `none` records only column sizes, `counts` adds value and null counts, `full` adds lower/upper bounds, and `truncate(N)` truncates string and binary bounds to N characters or bytes. Applies to nested fields as well. Source columns of order-preserving sort fields collect bounds even with `none` or `counts`, unless they have a `write.metadata.metrics.column` override |
+| `write.metadata.metrics.column.{column-name}` | `{none,counts,truncate(N),full}` | (value of `write.metadata.metrics.default`) | Overrides `write.metadata.metrics.default` for a single column. Use the dot-separated name for nested fields. Source columns of order-preserving partition fields always use `full` |
+| `write.metadata.metrics.max-inferred-column-defaults` | Integer                 | 100                        | Maximum number of columns that get `write.metadata.metrics.default` when it is not configured explicitly. Further columns use `none` unless they have a `write.metadata.metrics.column` override. Source columns of order-preserving partition fields, and of order-preserving sort fields without such an override, collect bounds even past this limit |
+| `write.summary.partition-limit`          | Integer                            | 0                          | Maximum number of changed partitions for which per-partition summaries are included in the snapshot summary. Above the limit, all per-partition summaries are omitted. Whenever partitions change, `changed-partition-count` is recorded regardless of this limit. The default of `0` disables per-partition summaries. |
 | `write.metadata.previous-versions-max`   | Integer                            | 100                        | The max number of previous version metadata files to keep before deleting after commit.                                                              |
 | `write.metadata.delete-after-commit.enabled` | Boolean                        | False                      | Whether to automatically delete old *tracked* metadata files after each table commit. It will retain a number of the most recent metadata files, which can be set using property `write.metadata.previous-versions-max`. |
 | `write.metadata.compression-codec`       | `{none,gzip}`                      | none                       | Compression for the table metadata files that PyIceberg writes. `gzip` names new metadata files `*.gz.metadata.json` and gzips them. |
@@ -155,7 +156,7 @@ You can also set the FileIO explicitly:
 
 | Key        | Example                          | Description                                                                                     |
 | ---------- | -------------------------------- | ----------------------------------------------------------------------------------------------- |
-| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-io-impl | pyiceberg.io.fsspec.FsspecFileIO | Sets the FileIO explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `FileIO` |
 
 For the FileIO there are several configuration options available:
 
@@ -189,7 +190,7 @@ For the FileIO there are several configuration options available:
 | http-client.urlconnection.connection-timeout-ms  | 60000 | Java-compatible alias for `s3.connect-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
 | http-client.urlconnection.socket-timeout-ms      | 60000 | Java-compatible alias for `s3.request-timeout`, in milliseconds. Applied when `http-client.type` is `urlconnection`. |
 | s3.force-virtual-addressing | False                      | Whether to use virtual addressing of buckets. If true, then virtual addressing is always enabled. If false, then virtual addressing is only enabled if endpoint_override is empty. This can be used for non-AWS backends that only support virtual hosted-style access. |
-| s3.path-style-access        | False                      | Java-compatible inverse of `s3.force-virtual-addressing`. When true, virtual addressing is not forced, so path-style access is used with a custom `s3.endpoint`.                                                                                                       |
+| s3.path-style-access        | False                      | When true, `FsspecFileIO` uses path-style access unless `s3.force-virtual-addressing` is true, and `PyArrowFileIO` uses it only with a custom `s3.endpoint`.                                                                                                         |
 | s3.retry-strategy-impl      | None                       | Ability to set a custom S3 retry strategy. A full path to a class needs to be given that extends the [S3RetryStrategy](https://github.com/apache/arrow/blob/639201bfa412db26ce45e73851432018af6c945e/python/pyarrow/_s3fs.pyx#L110) base class.                         |
 | s3.anonymous                | True                       | Configure whether to use anonymous connection. If False (default), uses key/secret if configured or boto's credential resolver.                                                                                                                                         |
 | s3.server-side-encryption   | aws:kms                    | Configure server-side encryption (e.g. `AES256` or `aws:kms`). Only supported by `FsspecFileIO`.                                                                                                                                     |
@@ -201,7 +202,7 @@ For the FileIO there are several configuration options available:
 
 <!-- markdown-link-check-enable-->
 
-The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. `http-client.type` selects which timeout keys are applied, matching Java.
+The `http-client.proxy-endpoint`, `http-client.type`, `http-client.*.connection-timeout-ms`, `http-client.*.socket-timeout-ms`, `s3.path-style-access`, and `s3.sse.*` keys are accepted for compatibility with Java configurations. When both a Java key and its native equivalent are set, the native key takes precedence. One exception: with `FsspecFileIO`, `s3.force-virtual-addressing=false` does not turn off the path-style access set by `s3.path-style-access=true`, since false only means virtual addressing is not forced. `http-client.type` selects which timeout keys are applied, matching Java.
 
 Recent AWS SDKs, including botocore 1.36+ (used by `FsspecFileIO` through s3fs) and the AWS SDK for C++ bundled with recent PyArrow releases, add CRC-based integrity checksums to requests by default. Some S3-compatible object stores do not support these and reject writes, for example with `MissingContentLength` or `XAmzContentSHA256Mismatch`. In that case, set the following environment variables before creating the catalog, so that checksums are only sent and validated when an operation requires them:
 
@@ -224,7 +225,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 
 | Key                  | Example             | Description                                      |
 | -------------------- | ------------------- | ------------------------------------------------ |
-| hdfs.host            | <https://10.0.19.25/> | Configure the HDFS host to connect to            |
+| hdfs.host            | namenode.example.com | HDFS hostname. Set the port with `hdfs.port`.     |
 | hdfs.port            | 9000                | Configure the HDFS port to connect to.           |
 | hdfs.user            | user                | Configure the HDFS username used for connection. |
 | hdfs.kerberos_ticket | kerberos_ticket     | Configure the path to the Kerberos ticket cache. |
@@ -235,23 +236,24 @@ If COS rejects the default integrity checksums, set the environment variables de
 
 <!-- markdown-link-check-disable -->
 
-| Key                          | Example                                                                                     | Description                                                                                                                                                                                                                                                                           |
-|------------------------------|---------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| adls.connection-string       | AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqF...;BlobEndpoint=<http://localhost/> | A [connection string](https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string). This could be used to use FileIO with any adls-compatible object storage service that has a different endpoint (like [azurite](https://github.com/azure/azurite)). |
-| adls.account-name            | devstoreaccount1                                                                            | The account that you want to connect to                                                                                                                                                                                                                                               |
-| adls.account-key             | Eby8vdM02xNOcqF...                                                                          | The key to authentication against the account.                                                                                                                                                                                                                                        |
-| adls.auth.shared-key.account.name | devstoreaccount1                                                                       | Java-compatible alias for `adls.account-name`, used when `adls.account-name` is not set.                                                                                                                                                                                               |
-| adls.auth.shared-key.account.key  | Eby8vdM02xNOcqF...                                                                     | Java-compatible alias for `adls.account-key`, used when `adls.account-key` is not set.                                                                                                                                                                                                 |
-| adls.sas-token               | NuHOuuzdQN7VRM%2FOpOeqBlawRCA845IY05h9eu1Yte4%3D                                            | The shared access signature                                                                                                                                                                                                                                                           |
-| adls.tenant-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The tenant-id                                                                                                                                                                                                                                                                         |
-| adls.client-id               | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The client-id                                                                                                                                                                                                                                                                         |
-| adls.client-secret           | oCA3R6P\*ka#oa1Sms2J74z...                                                                  | The client-secret                                                                                                                                                                                                                                                                     |
-| adls.account-host            | accountname1.blob.core.windows.net                                                          | The storage account host. See [AzureBlobFileSystem](https://github.com/fsspec/adlfs/blob/adb9c53b74a0d420625b86dd00fbe615b43201d2/adlfs/spec.py#L125) for reference                                                                                                                   |
-| adls.blob-storage-authority  | .blob.core.windows.net                                                                      | The hostname[:port] of the Blob Service. Defaults to `.blob.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                          |
-| adls.dfs-storage-authority   | .dfs.core.windows.net                                                                       | The hostname[:port] of the Data Lake Gen 2 Service. Defaults to `.dfs.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                |
-| adls.blob-storage-scheme     | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                                      |
-| adls.dfs-storage-scheme      | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                                          |
-| adls.token                   | eyJ0eXAiOiJKV1QiLCJhbGci...                                                                 | Static access token for authenticating with ADLS. Used for OAuth2 flows.                                                                                                                                                                       |
+| Key                               | Example                                                                                     | Description                                                                                                                                                                                                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| adls.connection-string            | AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqF...;BlobEndpoint=<http://localhost/> | A [connection string](https://learn.microsoft.com/en-us/azure/storage/common/storage-configure-connection-string). This could be used to use FileIO with any adls-compatible object storage service that has a different endpoint (like [azurite](https://github.com/azure/azurite)).                      |
+| `adls.connection-string.<host>`   | <https://account.dfs.core.windows.net>                                                      | The endpoint for the given host, matching Java. The key is the location host, for example `account.dfs.core.windows.net`. Only `https` endpoints without a path are supported, and `adls.connection-string` takes precedence when both are set.                                                            |
+| adls.account-name                 | devstoreaccount1                                                                            | The account that you want to connect to                                                                                                                                                                                                                                                                    |
+| adls.account-key                  | Eby8vdM02xNOcqF...                                                                          | The key to authentication against the account.                                                                                                                                                                                                                                                             |
+| adls.auth.shared-key.account.name | devstoreaccount1                                                                            | Java-compatible alias for `adls.account-name`, used when `adls.account-name` is not set.                                                                                                                                                                                                                   |
+| adls.auth.shared-key.account.key  | Eby8vdM02xNOcqF...                                                                          | Java-compatible alias for `adls.account-key`, used when `adls.account-key` is not set.                                                                                                                                                                                                                     |
+| adls.sas-token                    | NuHOuuzdQN7VRM%2FOpOeqBlawRCA845IY05h9eu1Yte4%3D                                            | The shared access signature                                                                                                                                                                                                                                                                                |
+| adls.tenant-id                    | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The tenant-id                                                                                                                                                                                                                                                                                              |
+| adls.client-id                    | ad667be4-b811-11ed-afa1-0242ac120002                                                        | The client-id                                                                                                                                                                                                                                                                                              |
+| adls.client-secret                | oCA3R6P\*ka#oa1Sms2J74z...                                                                  | The client-secret                                                                                                                                                                                                                                                                                          |
+| adls.account-host                 | accountname1.blob.core.windows.net                                                          | The storage account host. See [AzureBlobFileSystem](https://github.com/fsspec/adlfs/blob/adb9c53b74a0d420625b86dd00fbe615b43201d2/adlfs/spec.py#L125) for reference                                                                                                                                        |
+| adls.blob-storage-authority       | .blob.core.windows.net                                                                      | The hostname[:port] of the Blob Service. Defaults to `.blob.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference           |
+| adls.dfs-storage-authority        | .dfs.core.windows.net                                                                       | The hostname[:port] of the Data Lake Gen 2 Service. Defaults to `.dfs.core.windows.net`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference |
+| adls.blob-storage-scheme          | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                           |
+| adls.dfs-storage-scheme           | https                                                                                       | Either `http` or `https`. Defaults to `https`. Useful for connecting to a local emulator, like [azurite](https://github.com/azure/azurite). See [AzureFileSystem](https://arrow.apache.org/docs/python/filesystems.html#azure-storage-file-system) for reference                                           |
+| adls.token                        | eyJ0eXAiOiJKV1QiLCJhbGci...                                                                 | Static access token for authenticating with ADLS. Used for OAuth2 flows.                                                                                                                                                                                                                                   |
 
 <!-- markdown-link-check-enable-->
 
@@ -268,6 +270,7 @@ If COS rejects the default integrity checksums, set the environment variables de
 | gcs.consistency             | md5                 | Configure the check method when writing files. Must be one of 'none', 'size', or 'md5'                                                                                                                                                              |
 | gcs.cache-timeout           | 60                  | Configure the cache expiration time in seconds for object metadata cache                                                                                                                                                                            |
 | gcs.requester-pays          | False               | Configure whether to use requester-pays requests                                                                                                                                                                                                    |
+| gcs.user-project            | my-billing-project  | Configure the user project billed for requester-pays requests, used when `gcs.requester-pays` is not set explicitly.                                                                                                                                |
 | gcs.session-kwargs          | {}                  | Configure a dict of parameters to pass on to aiohttp.ClientSession; can contain, for example, proxy settings.                                                                                                                                       |
 | gcs.service.host            | <http://0.0.0.0:4443> | Configure an alternative endpoint for the GCS FileIO to access (format protocol://host:port) If not given, defaults to the value of environment variable "STORAGE_EMULATOR_HOST"; if that is not set either, will use the standard Google endpoint. |
 | gcs.default-bucket-location | US                  | Configure the default location where buckets are created, like 'US' or 'EUROPE-WEST3'.                                                                                                                                                              |
@@ -395,10 +398,22 @@ instead be written to: (note the absence of `category=orders`)
 s3://bucket/ns/table/data/1101/0100/1011/00111010-00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
 ```
 
+#### Data Path Outside the Table Location
+
+When `write.data.path` is outside the table location, for example a bucket shared by several tables, the names of the
+table location's parent directory and of the table location follow the hash, as in the Java implementation, so that
+the files of each table stay under their own prefix. For example, a table located at `s3://bucket/ns/table`, partitioned
+over a string column `category`, with `write.data.path` set to `s3://data-bucket`, might have a data file with location:
+(note `ns/table` after the binary directories)
+
+```txt
+s3://data-bucket/0101/0110/1001/10110010/ns/table/category=orders/00000-0-5affc076-96a4-48f2-9cd2-d5efbc9f0c94-00001.parquet
+```
+
 ### Loading a Custom Location Provider
 
 Similar to FileIO, a custom `LocationProvider` may be provided for a table by concretely subclassing the abstract base
-class [`LocationProvider`](../reference/pyiceberg/table/locations/#pyiceberg.table.locations.LocationProvider).
+class [`LocationProvider`](reference/pyiceberg/table/locations.md#pyiceberg.table.locations.LocationProvider).
 
 The table property `write.py-location-provider.impl` should be set to the fully-qualified name of the custom
 `LocationProvider` (i.e. `mymodule.MyLocationProvider`). Recall that a `LocationProvider` is configured per-table,
@@ -428,7 +443,21 @@ Alternatively, you can also directly set the catalog implementation:
 | Key             | Example                      | Description                                                                                      |
 | --------------- | ---------------------------- | ------------------------------------------------------------------------------------------------ |
 | type            | rest                         | Type of catalog, one of `rest`, `sql`, `hive`, `glue`, `dymamodb`. Default to `rest`             |
-| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded |
+| py-catalog-impl | mypackage.mymodule.MyCatalog | Sets the catalog explicitly to an implementation, and will fail explicitly if it can't be loaded or isn't a subclass of `Catalog` |
+
+### Metrics reporting
+
+PyIceberg logs table commit reports by default. To use a custom reporter, set `py-metrics-reporter-impl` to the fully qualified Python class name in the catalog configuration.
+
+```yaml
+catalog:
+  default:
+    type: rest
+    uri: http://rest-catalog/ws/
+    py-metrics-reporter-impl: my_package.metrics.MyMetricsReporter
+```
+
+The class must subclass `pyiceberg.metrics.MetricsReporter`, provide a no-argument constructor, and implement `report(report)`. It can implement `initialize(properties)` to receive the catalog properties and `close()` to release resources when the catalog is closed.
 
 ### REST Catalog
 
@@ -446,6 +475,8 @@ catalog:
         key: /absolute/path/to/client.key
       cabundle: /absolute/path/to/cabundle.pem
 ```
+
+`ssl.cabundle` takes precedence over the `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` environment variables, which apply when it is not set.
 
 <!-- markdown-link-check-disable -->
 
@@ -473,26 +504,32 @@ The property names mirror the Java REST client so a single catalog configuration
 catalog:
   default:
     uri: http://rest-catalog/ws/
-    rest.client.connection-timeout-ms: 5000  # milliseconds, time allowed to establish a connection
-    rest.client.socket-timeout-ms: 60000     # milliseconds, time allowed between bytes once connected
+    rest.client.connection-timeout-ms: 5000  # connection timeout component in milliseconds
+    rest.client.socket-timeout-ms: 60000     # read timeout component in milliseconds
     rest.client.max-retries: 5               # number of retry attempts on transient failures
     rest.client.retry-backoff-factor: 1.0    # exponential backoff between retries
 ```
 
 | Key                                     | Example  | Description                                                                                                        |
 | --------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------ |
-| rest.client.connection-timeout-ms       | 5000     | Time to establish a connection, in milliseconds. Must be a positive number.                                        |
-| rest.client.socket-timeout-ms           | 60000    | Time allowed between bytes once a connection is established, in milliseconds. Must be a positive number.            |
+| rest.client.connection-timeout-ms       | 5000     | Connection timeout component in milliseconds. Must be positive.                                        |
+| rest.client.socket-timeout-ms           | 60000    | Read timeout component in milliseconds. Must be positive.            |
 | rest.client.max-retries                 | 5        | Number of retry attempts for transient failures. Must be non-negative.                                             |
 | rest.client.retry-backoff-factor        | 1.0      | Backoff factor between retry attempts. Must be non-negative. See [`urllib3` Retry docs](https://urllib3.readthedocs.io/en/latest/reference/urllib3.util.html#urllib3.util.Retry) for the formula. |
 
-`requests` cannot split the connection and socket timeouts, so the two values are summed and applied
-as a single request timeout (floored to whole seconds). Retries are applied to idempotent methods
+PyIceberg adds the configured connection and socket timeout values and passes the sum to `requests`.
+Requests uses that value for both the connection timeout and the time allowed between reads.
+For example, the configuration above sets both timeouts to 65 seconds.
+
+Retries are applied to idempotent methods
 only (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) and to the transient HTTP status codes `429`, `500`,
 `502`, `503`, `504`. Other failures are not retried.
 
 When the server advertises `idempotency-key-lifetime` in its config response, mutating requests carry an
-`Idempotency-Key` header and `POST` is retried as well, reusing the same key for each retry.
+`Idempotency-Key` header and a `POST` that carries the key is retried as well, reusing the same key for
+each retry. A `POST` without the key is not retried, except on `429`, or on `503` with a `Retry-After` header.
+Retries of a keyed request stop once the next attempt would land after the advertised lifetime, since the
+server may no longer recognize the key.
 
 #### Headers in REST Catalog
 
@@ -762,7 +799,7 @@ catalog:
 
 ### SQL Catalog
 
-The SQL catalog requires a database for its backend. PyIceberg supports PostgreSQL and SQLite through psycopg2. The database connection has to be configured using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
+The SQL catalog requires a database for its backend. Install `pyiceberg[sql-postgres]` to use PostgreSQL with psycopg2, or `pyiceberg[sql-sqlite]` to use SQLite with Python's built-in `sqlite3` driver. Set the database connection using the `uri` property. The init_catalog_tables is optional and defaults to True. If it is set to False, the catalog tables will not be created when the SQLCatalog is initialized. The `strict_mode` (or `jdbc.strict-mode`) property is optional and defaults to False, matching Java's `JdbcCatalog`. If it is set to True, creating or registering a table or view fails when its namespace does not exist. See SQLAlchemy's [documentation for URL format](https://docs.sqlalchemy.org/en/20/core/engines.html#backend-specific-urls):
 
 For PostgreSQL:
 
@@ -831,7 +868,7 @@ catalog:
 | hive.kerberos-authentication | true    | Using authentication via Kerberos    |
 | hive.kerberos-service-name   | hive    | Kerberos service name (default hive) |
 | hive.kerberos-service-host   | hive-host | Kerberos service host (default URI host) |
-| ugi                 | t-1234:secret                    | Hadoop UGI for Hive client.                                                                        |
+| ugi                 | alice:staff                      | Hive user followed by optional colon-separated group names.                                        |
 
 Hive 3 and newer need no extra configuration. When using a Hive 2.x metastore, set the compatibility flag:
 

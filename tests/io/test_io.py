@@ -34,6 +34,7 @@ from pyiceberg.io import (
 )
 from pyiceberg.io.fsspec import FsspecFileIO
 from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.typedef import Properties
 
 
 def test_custom_local_input_file() -> None:
@@ -179,7 +180,7 @@ def test_output_file_to_input_file() -> None:
     [
         "foo/bar/baz.parquet",
         "file:/foo/bar/baz.parquet",
-        "file:/foo/bar/baz.parquet",
+        "file:///foo/bar/baz.parquet",
     ],
 )
 def test_custom_file_io_locations(string_uri: str) -> None:
@@ -309,6 +310,17 @@ def test_load_file_io_does_not_exist() -> None:
     assert "Could not initialize FileIO: pyiceberg.does.not.exist.FileIO" in str(exc_info.value)
 
 
+class NotAFileIO:
+    def __init__(self, properties: Properties) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_load_file_io_not_a_file_io() -> None:
+    for impl in (f"{__name__}.NotAFileIO", "os.path.join"):
+        with pytest.raises(ValueError, match=f"py-io-impl should be a subclass of FileIO, got: {impl}"):
+            load_file_io({PY_IO_IMPL: impl})
+
+
 def test_load_file_io_warehouse() -> None:
     assert isinstance(load_file_io({"warehouse": "s3://some-path/"}), PyArrowFileIO)
 
@@ -348,10 +360,8 @@ def test_infer_file_io_from_scheme_tencent_cos(scheme: str) -> None:
 
 def test_infer_file_io_from_schema_unknown() -> None:
     # When we have an unknown scheme, we would like to know
-    with pytest.warns(UserWarning) as w:
+    with pytest.warns(UserWarning, match=r"^No preferred file implementation for scheme: unknown$"):
         _infer_file_io_from_scheme("unknown://bucket/path/", {})
-
-    assert str(w[0].message) == "No preferred file implementation for scheme: unknown"
 
 
 @pytest.mark.parametrize(

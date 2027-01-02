@@ -117,13 +117,13 @@ def test_from_environment_variables_keeps_catalogs_that_differ_in_dash_and_under
     assert config.get_catalog_config("my_catalog") is None
 
 
-def test_from_configuration_files(tmp_path_factory: pytest.TempPathFactory) -> None:
+def test_from_configuration_files(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
         yaml_str = yaml.safe_dump({"catalog": {"production": {"uri": "https://service.io/api"}}})
         file.write(yaml_str)
 
-    os.environ["PYICEBERG_HOME"] = config_path
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
     assert Config().get_catalog_config("production") == {"uri": "https://service.io/api"}
 
 
@@ -162,13 +162,15 @@ def test_merge_config_lhs_wins_when_rhs_is_none() -> None:
     assert result["uri"] == "https://example.com"
 
 
-def test_from_configuration_files_get_typed_value(tmp_path_factory: pytest.TempPathFactory) -> None:
+def test_from_configuration_files_get_typed_value(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
     config_path = str(tmp_path_factory.mktemp("config"))
     with open(f"{config_path}/.pyiceberg.yaml", "w", encoding=UTF8) as file:
         yaml_str = yaml.safe_dump({"max-workers": "4", "legacy-current-snapshot-id": "True"})
         file.write(yaml_str)
 
-    os.environ["PYICEBERG_HOME"] = config_path
+    monkeypatch.setenv("PYICEBERG_HOME", config_path)
     with pytest.raises(ValueError):
         Config().get_bool("max-workers")
 

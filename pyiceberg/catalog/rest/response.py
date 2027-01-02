@@ -62,6 +62,16 @@ class OAuthErrorResponse(IcebergBaseModel):
     error_uri: str | None = None
 
 
+def _error_type(exc: HTTPError) -> str | None:
+    """Return the error type from the response body, or None if the body is not a valid error response."""
+    if exc.response is None:
+        return None
+    try:
+        return ErrorResponse.model_validate_json(exc.response.text).error.type
+    except ValidationError:
+        return None
+
+
 def _handle_non_200_response(exc: HTTPError, error_handler: dict[int, type[Exception]]) -> None:
     exception: type[Exception]
 

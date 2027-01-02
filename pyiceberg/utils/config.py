@@ -18,13 +18,14 @@ import logging
 import os
 import threading
 from functools import lru_cache
+from typing import cast
 
 import yaml
 
 try:
     from yaml import CBaseLoader as _YamlLoader
 except ImportError:
-    from yaml import BaseLoader as _YamlLoader  # type: ignore[assignment]
+    from yaml import BaseLoader as _YamlLoader
 
 from pyiceberg.typedef import UTF8, FrozenDict, RecursiveDict
 from pyiceberg.types import strtobool
@@ -122,8 +123,7 @@ class Config:
                     if not isinstance(file_config, dict):
                         # An empty or comment-only document parses as None
                         return None
-                    file_config_lowercase = _lowercase_dictionary_keys(file_config)
-                    return file_config_lowercase
+                    return _lowercase_dictionary_keys(file_config)
             return None
 
         # Directories to search for the configuration file
@@ -158,8 +158,8 @@ class Config:
                     # We have to go deeper
                     if element not in _config:
                         _config[element] = {}
-                    if isinstance(_config[element], dict):
-                        _config = _config[element]  # type: ignore
+                    if isinstance(nested_config := _config[element], dict):
+                        _config = nested_config
                     else:
                         raise ValueError(
                             f"Incompatible configurations, merging dict with a value: {'.'.join(path)}, value: {config_value}"
@@ -219,7 +219,7 @@ class Config:
     def get_int(self, key: str) -> int | None:
         if (val := self.config.get(key)) is not None:
             try:
-                return int(val)  # type: ignore
+                return int(cast(str, val))
             except ValueError as err:
                 raise ValueError(f"{key} should be an integer or left unset. Current value: {val}") from err
         return None
@@ -227,7 +227,7 @@ class Config:
     def get_bool(self, key: str) -> bool | None:
         if (val := self.config.get(key)) is not None:
             try:
-                return strtobool(val)  # type: ignore
+                return strtobool(cast(str, val))
             except ValueError as err:
                 raise ValueError(f"{key} should be a boolean or left unset. Current value: {val}") from err
         return None

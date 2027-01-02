@@ -21,9 +21,15 @@ import pytest
 from pyiceberg.partitioning import PartitionField, PartitionFieldValue, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import TableProperties
-from pyiceberg.table.locations import LocationProvider, load_location_provider
+from pyiceberg.table.locations import (
+    LocationProvider,
+    has_scheme,
+    load_location_provider,
+    relativize_location,
+    resolve_location,
+)
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.typedef import EMPTY_DICT
+from pyiceberg.typedef import EMPTY_DICT, Properties
 from pyiceberg.types import NestedField, StringType
 
 PARTITION_FIELD = PartitionField(source_id=1, field_id=1002, transform=IdentityTransform(), name="string_field")
@@ -75,6 +81,19 @@ def test_custom_location_provider_not_found(caplog: Any) -> None:
         )
     assert "Could not initialize LocationProvider: module.not_found" in caplog.text
     assert "ModuleNotFoundError: No module named 'module'" in caplog.text
+
+
+class NotALocationProvider:
+    def __init__(self, table_location: str, table_properties: Properties) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_custom_location_provider_not_a_location_provider() -> None:
+    for impl in (f"{__name__}.NotALocationProvider", "os.path.join"):
+        with pytest.raises(
+            ValueError, match=rf"write\.py-location-provider\.impl should be a subclass of LocationProvider, got: {impl}"
+        ):
+            load_location_provider(table_location="table_location", table_properties={"write.py-location-provider.impl": impl})
 
 
 def test_object_storage_no_partition() -> None:
@@ -151,8 +170,94 @@ def test_object_location_provider_write_data_path() -> None:
     )
 
     assert (
-        provider.new_data_location("file.parquet") == "s3://table-location/custom/data/path/0010/1111/0101/11011101/file.parquet"
+        provider.new_data_location("file.parquet")
+        == "s3://table-location/custom/data/path/0010/1111/0101/11011101/table/file.parquet"
     )
+
+
+@pytest.mark.parametrize(
+    ["properties", "partition_key", "expected"],
+    [
+        ({}, None, "s3://shared/data/0010/1111/0101/11011101/db/tbl/file.parquet"),
+        ({}, PARTITION_KEY, "s3://shared/data/0101/1100/1101/01001011/db/tbl/string_field=example_string/file.parquet"),
+        # With partitioned paths disabled, the table context still separates the hash and the file name with "/"
+        (
+            {"write.object-storage.partitioned-paths": "false"},
+            PARTITION_KEY,
+            "s3://shared/data/0010/1111/0101/11011101/db/tbl/file.parquet",
+        ),
+    ],
+)
+def test_object_location_provider_shared_write_data_path(
+    properties: dict[str, str], partition_key: PartitionKey | None, expected: str
+) -> None:
+    provider = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://shared/data/",
+            **properties,
+        },
+    )
+
+    assert provider.new_data_location("file.parquet", partition_key) == expected
+
+
+@pytest.mark.parametrize(
+    ["table_location", "context"],
+    [
+        ("s3://warehouse/db/tbl", "db/tbl"),
+        # A table at the root of a bucket has no parent directory
+        ("s3://warehouse/tbl", "tbl"),
+        ("file:///warehouse/db/tbl", "db/tbl"),
+        ("file:///tbl", "tbl"),
+        ("file:/warehouse/db/tbl", "db/tbl"),
+        ("hdfs://namenode:8020/warehouse/db/tbl/", "db/tbl"),
+        # "#" and "?" are part of the path, not the start of a fragment or a query
+        ("s3://warehouse/db/tbl#a", "db/tbl#a"),
+        ("s3://warehouse/db#x/tbl", "db#x/tbl"),
+        ("s3://warehouse/db/tbl?a", "db/tbl?a"),
+        ("file:/warehouse/db?x/tbl", "db?x/tbl"),
+    ],
+)
+def test_object_location_provider_path_context(table_location: str, context: str) -> None:
+    provider = load_location_provider(
+        table_location=table_location,
+        table_properties={"write.object-storage.enabled": "true", TableProperties.WRITE_DATA_PATH: "s3://shared/data"},
+    )
+
+    assert provider.new_data_location("file.parquet") == f"s3://shared/data/0010/1111/0101/11011101/{context}/file.parquet"
+
+
+def test_object_location_provider_write_data_path_within_table_location() -> None:
+    provider = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl/custom",
+        },
+    )
+
+    assert provider.new_data_location("file.parquet") == "s3://warehouse/db/tbl/custom/0010/1111/0101/11011101/file.parquet"
+
+
+def test_object_location_provider_sibling_prefix_keeps_path_context() -> None:
+    from pyiceberg.table.locations import ObjectStoreLocationProvider
+
+    sibling = load_location_provider(
+        table_location="s3://warehouse/db/tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl_shared",
+        },
+    )
+    assert sibling.new_data_location("file.parquet") == "s3://warehouse/db/tbl_shared/0010/1111/0101/11011101/db/tbl/file.parquet"
+
+    exact = ObjectStoreLocationProvider(
+        table_location="s3://warehouse/db/tbl/",
+        table_properties={TableProperties.WRITE_DATA_PATH: "s3://warehouse/db/tbl"},
+    )
+    assert exact.new_data_location("file.parquet") == "s3://warehouse/db/tbl/0010/1111/0101/11011101/file.parquet"
 
 
 def test_simple_location_provider_write_data_path() -> None:
@@ -180,6 +285,70 @@ def test_location_provider_metadata_location_with_custom_path() -> None:
     )
 
     assert provider.new_metadata_location("metadata.json") == "s3://table-location/custom/path/metadata.json"
+
+
+def test_has_scheme() -> None:
+    for location in ["s3://bucket/path", "file:/tmp/table", "file:///tmp/table", "git+ssh://host/repo", "a1.b-c:x", "S3:"]:
+        assert has_scheme(location), location
+
+    # RFC 3986 requires an ASCII letter first, and only ASCII letters, digits, "+", "-" and "." after it
+    for location in [
+        "",
+        ":",
+        "://host",
+        "data/file.parquet",
+        "/tmp/table",
+        "3com://host",
+        "+ssh://host",
+        "αscheme://host",
+        "a b:",
+    ]:
+        assert not has_scheme(location), location
+
+
+def test_resolve_location() -> None:
+    table_location = "s3://bucket/db/table"
+
+    assert resolve_location(table_location, "data/00000-0.parquet") == "s3://bucket/db/table/data/00000-0.parquet"
+    assert resolve_location(table_location, "s3://other/data/00000-0.parquet") == "s3://other/data/00000-0.parquet"
+    assert resolve_location(table_location, "git+ssh://host/repo") == "git+ssh://host/repo"
+    # invalid schemes are relative
+    assert resolve_location(table_location, "3com://host") == "s3://bucket/db/table/3com://host"
+    assert resolve_location(table_location, "αscheme://host/path") == "s3://bucket/db/table/αscheme://host/path"
+    # the spec's duplicate separator examples
+    assert resolve_location(f"{table_location}/", "data/00000-0.parquet") == "s3://bucket/db/table//data/00000-0.parquet"
+    assert resolve_location(table_location, "/data/00000-0.parquet") == "s3://bucket/db/table//data/00000-0.parquet"
+
+
+def test_relativize_location() -> None:
+    table_location = "s3://bucket/db/table"
+
+    assert relativize_location(table_location, "s3://bucket/db/table/data/00000-0.parquet") == "data/00000-0.parquet"
+    assert relativize_location(table_location, "s3://bucket/db/table/") == ""
+    # only one separator is stripped
+    assert relativize_location(table_location, "s3://bucket/db/table//data/00000-0.parquet") == "/data/00000-0.parquet"
+    for location in [
+        table_location,
+        "s3://bucket/db/table_other/data/00000-0.parquet",
+        "s3://other/db/table/data/00000-0.parquet",
+        "data/00000-0.parquet",
+    ]:
+        assert relativize_location(table_location, location) == location
+
+    # a trailing separator on the table location prevents the match
+    location = "s3://bucket/db/table/data/00000-0.parquet"
+    assert relativize_location(f"{table_location}/", location) == location
+    # mixed file scheme forms are not relativized
+    assert relativize_location("file:/tmp/table", "file:///tmp/table/data/file.parquet") == "file:///tmp/table/data/file.parquet"
+    assert relativize_location("file:///tmp/table", "file:/tmp/table/data/file.parquet") == "file:/tmp/table/data/file.parquet"
+
+
+def test_relativize_resolve_round_trip() -> None:
+    for table_location in ["s3://bucket/db/table", "file:///tmp/warehouse/table", "hdfs://namenode/warehouse/table"]:
+        location = f"{table_location}/metadata/root-manifest.parquet"
+        relative = relativize_location(table_location, location)
+        assert relative == "metadata/root-manifest.parquet"
+        assert resolve_location(table_location, relative) == location
 
 
 def test_new_table_metadata_file_location_compression_codec() -> None:

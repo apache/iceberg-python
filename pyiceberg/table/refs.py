@@ -42,13 +42,10 @@ class SnapshotRef(IcebergBaseModel):
     max_ref_age_ms: Annotated[int | None, Field(alias="max-ref-age-ms", default=None, gt=0)]
 
     @model_validator(mode="after")
-    def check_min_snapshots_to_keep(self) -> "SnapshotRef":
-        if self.min_snapshots_to_keep is not None and self.snapshot_ref_type == SnapshotRefType.TAG:
-            raise ValidationError("Tags do not support setting minSnapshotsToKeep")
-        return self
-
-    @model_validator(mode="after")
-    def check_max_snapshot_age_ms(self) -> "SnapshotRef":
-        if self.max_snapshot_age_ms is not None and self.snapshot_ref_type == SnapshotRefType.TAG:
-            raise ValidationError("Tags do not support setting maxSnapshotAgeMs")
+    def check_tag_retention_properties(self) -> "SnapshotRef":
+        if self.snapshot_ref_type == SnapshotRefType.TAG:
+            if self.min_snapshots_to_keep is not None:
+                raise ValidationError("Tags do not support setting minSnapshotsToKeep")
+            if self.max_snapshot_age_ms is not None:
+                raise ValidationError("Tags do not support setting maxSnapshotAgeMs")
         return self

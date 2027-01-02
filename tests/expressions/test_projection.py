@@ -14,7 +14,6 @@
 #  KIND, either express or implied.  See the License for the
 #  specific language governing permissions and limitations
 #  under the License.
-# pylint:disable=redefined-outer-name
 
 from datetime import date
 
@@ -51,8 +50,11 @@ from pyiceberg.types import (
     DateType,
     LongType,
     NestedField,
+    PrimitiveType,
     StringType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
 )
 
 
@@ -174,6 +176,22 @@ def test_bucket_projection(schema: Schema, bucket_spec: PartitionSpec) -> None:
         assert expected[index] == expr
 
 
+@pytest.mark.parametrize(
+    ("field_type", "timestamp"),
+    [
+        pytest.param(TimestampNanoType(), "2017-11-16T22:31:08.000001001", id="timestamp_ns"),
+        pytest.param(TimestamptzNanoType(), "2017-11-16T22:31:08.000001001+00:00", id="timestamptz_ns"),
+    ],
+)
+def test_nanosecond_timestamp_bucket_projection(field_type: PrimitiveType, timestamp: str) -> None:
+    schema = Schema(NestedField(1, "ts", field_type, required=False))
+    spec = PartitionSpec(PartitionField(1, 1000, BucketTransform(16), "ts_bucket"))
+    project = inclusive_projection(schema, spec)
+
+    # The Iceberg bucket hash uses the timestamp truncated to microseconds.
+    assert project(EqualTo("ts", timestamp)) == EqualTo("ts_bucket", 6)
+
+
 def test_hour_projection(schema: Schema, hour_spec: PartitionSpec) -> None:
     predicates = [
         NotNull("event_ts"),
@@ -248,7 +266,8 @@ def test_year_projection_at_date_limits(schema: Schema) -> None:
     project = inclusive_projection(schema, year_spec)
     assert project(LessThanOrEqual("event_date", max_date)) == LessThanOrEqual("event_year", 8029)
     assert project(GreaterThan("event_date", max_date)) == GreaterThanOrEqual("event_year", 8030)
-    assert project(LessThan("event_date", min_date)) == LessThanOrEqual("event_year", -1970)
+    # Like Java, also match the next year, to which Iceberg Java 0.10.0 and earlier wrote dates before 1970
+    assert project(LessThan("event_date", min_date)) == LessThanOrEqual("event_year", -1969)
     assert project(GreaterThanOrEqual("event_date", min_date)) == GreaterThanOrEqual("event_year", -1969)
 
 

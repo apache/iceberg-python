@@ -15,17 +15,28 @@
 #  specific language governing permissions and limitations
 #  under the License.
 import os
+from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
-from google.api_core.exceptions import Conflict, NotFound
+from google.api_core.exceptions import BadRequest, Conflict, NotFound
 from google.cloud.bigquery import Dataset, DatasetReference, Table, TableReference
 from google.cloud.bigquery.external_config import ExternalCatalogDatasetOptions, ExternalCatalogTableOptions
 from pytest_mock import MockFixture
 
 from pyiceberg.catalog.bigquery_metastore import ICEBERG_TABLE_TYPE_VALUE, TABLE_TYPE_PROP, BigQueryMetastoreCatalog
-from pyiceberg.exceptions import NamespaceAlreadyExistsError, NoSuchNamespaceError, NoSuchTableError
+from pyiceberg.exceptions import (
+    NamespaceAlreadyExistsError,
+    NamespaceNotEmptyError,
+    NoSuchIcebergTableError,
+    NoSuchNamespaceError,
+    NoSuchTableError,
+    TableAlreadyExistsError,
+)
 from pyiceberg.schema import Schema
+from pyiceberg.types import TimestampNanoType
 
 
 def dataset_mock() -> Dataset:
@@ -53,7 +64,7 @@ def test_create_table_with_database_location(
     # Setup mocks for GCP.
     client_mock = MagicMock()
     client_mock.get_dataset.return_value = dataset_mock()
-    client_mock.get_table.return_value = table_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock()]
 
     # Setup mocks for GCS.
     file_mock = MagicMock()
@@ -73,13 +84,69 @@ def test_create_table_with_database_location(
     assert table.name() == identifier
 
 
+def test_create_table_already_exists(
+    mocker: MockFixture, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str, tmp_path: Path
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = native_table_mock()
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(TableAlreadyExistsError, match=f"^Table {gcp_dataset_name}.{table_name} already exists$"):
+        catalog.create_table((gcp_dataset_name, table_name), table_schema_nested, location=f"file://{tmp_path}")
+
+    assert not list(tmp_path.iterdir())
+
+
+def test_create_and_register_table_in_missing_namespace(
+    mocker: MockFixture, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str, tmp_path: Path
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.side_effect = NotFound("Not found: Dataset")
+    client_mock.create_table.side_effect = NotFound("Not found: Dataset")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+    identifier = (gcp_dataset_name, table_name)
+
+    with pytest.raises(NoSuchNamespaceError, match=f"^Namespace does not exist: {gcp_dataset_name}$"):
+        catalog.create_table(identifier, table_schema_nested, location=tmp_path.as_uri())
+
+    # Register the metadata file that the failed create_table has written
+    metadata_location = next((tmp_path / "metadata").iterdir()).as_uri()
+    with pytest.raises(NoSuchNamespaceError, match=f"^Namespace does not exist: {gcp_dataset_name}$"):
+        catalog.register_table(identifier, metadata_location)
+
+
+def test_create_v3_table_from_pyarrow_schema(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.get_dataset.return_value = dataset_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock()]
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.FromInputFile.table_metadata")
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    write_metadata = mocker.patch("pyiceberg.catalog.ToOutputFile.table_metadata")
+    catalog = BigQueryMetastoreCatalog("test", **{"gcp.bigquery.project-id": "my-project", "warehouse": "gs://bucket/"})
+
+    catalog.create_table(
+        (gcp_dataset_name, table_name),
+        pa.schema([pa.field("ts", pa.timestamp("ns"))]),
+        properties={"format-version": "3"},
+    )
+
+    metadata = write_metadata.call_args.args[0]
+    assert metadata.format_version == 3
+    assert metadata.schema().find_type("ts") == TimestampNanoType()
+
+
 def test_drop_table_with_database_location(
     mocker: MockFixture, _bucket_initialize: None, table_schema_nested: Schema, gcp_dataset_name: str, table_name: str
 ) -> None:
     # Setup mocks for GCP.
     client_mock = MagicMock()
     client_mock.get_dataset.return_value = dataset_mock()
-    client_mock.get_table.return_value = table_mock()
+    client_mock.get_table.side_effect = [NotFound("Not found: Table"), table_mock(), table_mock()]
 
     # Setup mocks for GCS.
     file_mock = MagicMock()
@@ -104,9 +171,125 @@ def test_drop_table_with_database_location(
     # Expect that the table no longer exists.
     try:
         test_catalog.load_table(identifier)
-        raise AssertionError()
+        raise AssertionError
     except NoSuchTableError:
         assert True
+
+
+def test_drop_table_that_does_not_exist(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.side_effect = NotFound("Not found: Table")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchTableError, match=f"^Table does not exist: {gcp_dataset_name}.{table_name}$"):
+        catalog.drop_table((gcp_dataset_name, table_name))
+
+    client_mock.delete_table.assert_not_called()
+
+
+def test_drop_table_deleted_after_get(mocker: MockFixture, gcp_dataset_name: str, table_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = table_mock()
+    client_mock.delete_table.side_effect = NotFound("Not found: Table")
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchTableError, match=f"^Table does not exist: {gcp_dataset_name}.{table_name}$"):
+        catalog.drop_table((gcp_dataset_name, table_name))
+
+
+@pytest.mark.parametrize("table_type", [ICEBERG_TABLE_TYPE_VALUE, "iceberg"])
+def test_drop_table_deletes_iceberg_table(mocker: MockFixture, gcp_dataset_name: str, table_name: str, table_type: str) -> None:
+    bq_table = table_mock()
+    bq_table.external_catalog_table_options = ExternalCatalogTableOptions(
+        parameters={"metadata_location": "gs://bucket/metadata.json", TABLE_TYPE_PROP: table_type}
+    )
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = bq_table
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    catalog.drop_table((gcp_dataset_name, table_name))
+
+    expected_ref = TableReference(
+        dataset_ref=DatasetReference(project="my-project", dataset_id=gcp_dataset_name), table_id=table_name
+    )
+    client_mock.get_table.assert_called_once_with(expected_ref)
+    client_mock.delete_table.assert_called_once_with(expected_ref)
+
+
+def view_mock() -> Table:
+    view = Table(TableReference(dataset_ref=DatasetReference(dataset_id="my-dataset", project="my-project"), table_id="my-view"))
+    view.view_query = "SELECT 1"
+    return view
+
+
+def native_table_mock() -> Table:
+    return Table(TableReference(dataset_ref=DatasetReference(dataset_id="my-dataset", project="my-project"), table_id="my-table"))
+
+
+def external_table_mock(parameters: dict[str, str] | None) -> Table:
+    t = native_table_mock()
+    t.external_catalog_table_options = ExternalCatalogTableOptions(parameters=parameters)
+    return t
+
+
+@pytest.mark.parametrize(
+    "bq_table_factory",
+    [
+        view_mock,
+        native_table_mock,
+        lambda: external_table_mock(None),
+        lambda: external_table_mock({"metadata_location": "gs://bucket/metadata.json", TABLE_TYPE_PROP: "HIVE"}),
+        lambda: external_table_mock({TABLE_TYPE_PROP: ICEBERG_TABLE_TYPE_VALUE}),
+    ],
+    ids=["view", "native-table", "no-parameters", "non-iceberg-external-table", "missing-metadata-location"],
+)
+def test_drop_table_does_not_delete_non_iceberg_table(
+    mocker: MockFixture, gcp_dataset_name: str, table_name: str, bq_table_factory: Callable[[], Table]
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = bq_table_factory()
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchIcebergTableError, match=f"^Table is not a valid Iceberg table: {gcp_dataset_name}.{table_name}$"):
+        catalog.drop_table((gcp_dataset_name, table_name))
+
+    client_mock.delete_table.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bq_table_factory",
+    [
+        view_mock,
+        native_table_mock,
+        lambda: external_table_mock(None),
+        lambda: external_table_mock({"metadata_location": "gs://bucket/metadata.json", TABLE_TYPE_PROP: "HIVE"}),
+        lambda: external_table_mock({TABLE_TYPE_PROP: ICEBERG_TABLE_TYPE_VALUE}),
+    ],
+    ids=["view", "native-table", "no-parameters", "non-iceberg-external-table", "missing-metadata-location"],
+)
+def test_load_table_rejects_non_iceberg_table(
+    mocker: MockFixture, gcp_dataset_name: str, table_name: str, bq_table_factory: Callable[[], Table]
+) -> None:
+    client_mock = MagicMock()
+    client_mock.get_table.return_value = bq_table_factory()
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    load_file_io_mock = mocker.patch("pyiceberg.catalog.bigquery_metastore.load_file_io")
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NoSuchIcebergTableError, match=f"^Table is not a valid Iceberg table: {gcp_dataset_name}.{table_name}$"):
+        catalog.load_table((gcp_dataset_name, table_name))
+
+    assert not catalog.table_exists((gcp_dataset_name, table_name))
+    load_file_io_mock.assert_not_called()
 
 
 def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
@@ -122,6 +305,30 @@ def test_drop_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
     args, _ = client_mock.delete_dataset.call_args
     assert isinstance(args[0], Dataset)
     assert args[0].dataset_id == gcp_dataset_name
+
+
+def test_drop_non_empty_namespace(mocker: MockFixture, gcp_dataset_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_dataset.side_effect = BadRequest(
+        f"Dataset my-project:{gcp_dataset_name} is still in use", errors=[{"reason": "resourceInUse"}]
+    )
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(NamespaceNotEmptyError, match=f"^Namespace {gcp_dataset_name} is not empty$"):
+        catalog.drop_namespace(gcp_dataset_name)
+
+
+def test_drop_namespace_other_bad_request(mocker: MockFixture, gcp_dataset_name: str) -> None:
+    client_mock = MagicMock()
+    client_mock.delete_dataset.side_effect = BadRequest("Invalid dataset ID", errors=[{"reason": "invalid"}])
+    mocker.patch("pyiceberg.catalog.bigquery_metastore.Client", return_value=client_mock)
+    mocker.patch.dict(os.environ, values={"PYICEBERG_LEGACY_CURRENT_SNAPSHOT_ID": "True"})
+    catalog = BigQueryMetastoreCatalog("test_catalog", **{"gcp.bigquery.project-id": "my-project"})
+
+    with pytest.raises(BadRequest, match="Invalid dataset ID"):
+        catalog.drop_namespace(gcp_dataset_name)
 
 
 def test_create_namespace_already_exists(mocker: MockFixture, gcp_dataset_name: str) -> None:

@@ -185,5 +185,5 @@ def test_plan_files_rejects_non_positive_residual_cache_size(table_v2: Table, ca
         options={TableProperties.RESIDUAL_CACHE_MAX_SIZE: cache_size},
     )
 
-    with pytest.raises(ValueError, match="read.residual-cache.max-size must be a positive integer"):
+    with pytest.raises(ValueError, match=r"read.residual-cache.max-size must be a positive integer"):
         list(planner.plan_files([]))

@@ -32,5 +32,5 @@ def test_try_import_missing_module_with_extras() -> None:
 
 
 def test_try_import_missing_module_without_extras() -> None:
-    with pytest.raises(NotInstalledError, match="nonexistent needs to be installed."):
+    with pytest.raises(NotInstalledError, match=r"nonexistent needs to be installed."):
         try_import("nonexistent")

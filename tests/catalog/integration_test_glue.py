@@ -46,7 +46,7 @@ CATALOG_NAME = "glue"
 
 @pytest.fixture(name="glue", scope="module")
 def fixture_glue_client() -> boto3.client:
-    yield boto3.client("glue")
+    return boto3.client("glue")
 
 
 @pytest.fixture(name="test_catalog", scope="module")
@@ -320,7 +320,7 @@ def test_list_namespaces(test_catalog: Catalog, database_list: list[str]) -> Non
     db_list = test_catalog.list_namespaces()
     for database_name in database_list:
         assert (database_name,) in db_list
-    assert len(test_catalog.list_namespaces(list(database_list)[0])) == 0
+    assert len(test_catalog.list_namespaces(next(iter(database_list)))) == 0
 
 
 def test_drop_namespace(test_catalog: Catalog, table_schema_nested: Schema, database_name: str, table_name: str) -> None:
@@ -377,14 +377,14 @@ def test_update_namespace_properties(test_catalog: Catalog, glue: boto3.client, 
     updates = {"test_property4": "4", "test_property5": "5", "comment": "updated test description"}
     test_catalog.create_namespace(database_name, test_properties)
     update_report = test_catalog.update_namespace_properties(database_name, removals, updates)
-    for k in updates.keys():
+    for k in updates:
         assert k in update_report.updated
     for k in removals:
         if k == "should_not_removed":
             assert k in update_report.missing
         else:
             assert k in update_report.removed
-    assert "updated test description" == test_catalog.load_namespace_properties(database_name)["comment"]
+    assert test_catalog.load_namespace_properties(database_name)["comment"] == "updated test description"
     assert glue.get_database(Name=database_name)["Database"]["Description"] == "updated test description"
 
 

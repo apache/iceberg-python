@@ -132,8 +132,7 @@ literal_set = Group(
 def _(result: ParseResults) -> Literal[bool]:
     if strtobool(result[0]):
         return BooleanLiteral(True)
-    else:
-        return BooleanLiteral(False)
+    return BooleanLiteral(False)
 
 
 @string.set_parse_action
@@ -174,11 +173,11 @@ def _(result: ParseResults) -> BooleanExpression:
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
         return LessThan(result.column, result[2])
-    elif result.op == "<=":
+    if result.op == "<=":
         return LessThanOrEqual(result.column, result[2])
-    elif result.op == ">":
+    if result.op == ">":
         return GreaterThan(result.column, result[2])
-    elif result.op == ">=":
+    if result.op == ">=":
         return GreaterThanOrEqual(result.column, result[2])
     if result.op in ("=", "=="):
         return EqualTo(result.column, result[2])
@@ -191,15 +190,15 @@ def _(result: ParseResults) -> BooleanExpression:
 def _(result: ParseResults) -> BooleanExpression:
     if result.op == "<":
         return GreaterThan(result.column, result[0])
-    elif result.op == "<=":
+    if result.op == "<=":
         return GreaterThanOrEqual(result.column, result[0])
-    elif result.op == ">":
+    if result.op == ">":
         return LessThan(result.column, result[0])
-    elif result.op == ">=":
+    if result.op == ">=":
         return LessThanOrEqual(result.column, result[0])
-    elif result.op in ("=", "=="):
+    if result.op in ("=", "=="):
         return EqualTo(result.column, result[0])
-    elif result.op in ("!=", "<>"):
+    if result.op in ("!=", "<>"):
         return NotEqualTo(result.column, result[0])
     raise ValueError(f"Unsupported operation type: {result.op}")
 
@@ -247,10 +246,9 @@ def _evaluate_like_statement(result: ParseResults) -> BooleanExpression:
 
     if match and match.groupdict()["invalid_wildcard"]:
         raise ValueError("LIKE expressions only supports wildcard, '%', at the end of a string")
-    elif match and match.groupdict()["valid_wildcard"]:
+    if match and match.groupdict()["valid_wildcard"]:
         return StartsWith(result.column, StringLiteral(literal_like.value[:-1].replace("\\%", "%")))
-    else:
-        return EqualTo(result.column, StringLiteral(literal_like.value.replace("\\%", "%")))
+    return EqualTo(result.column, StringLiteral(literal_like.value.replace("\\%", "%")))
 
 
 predicate = (between | comparison | in_check | null_check | nan_check | starts_check | boolean).set_name("a predicate")

@@ -24,9 +24,8 @@ from pyiceberg.avro.codecs.codec import Codec
 class DeflateCodec(Codec):
     @staticmethod
     def compress(data: bytes) -> tuple[bytes, int]:
-        # The first two characters and last character are zlib
-        # wrappers around deflate data.
-        compressed_data = zlib.compress(data)[2:-1]
+        # Avro uses raw DEFLATE without a zlib header or checksum.
+        compressed_data = zlib.compress(data, wbits=-zlib.MAX_WBITS)
         return compressed_data, len(compressed_data)
 
     @staticmethod

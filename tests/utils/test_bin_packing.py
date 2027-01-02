@@ -24,6 +24,15 @@ from pyiceberg.utils.bin_packing import ListPacker, PackingIterator
 INT_MAX = 2147483647
 
 
+def test_bin_packing_missing_weight() -> None:
+    weights = iter([1, 2])
+    packer = ListPacker[int](target_weight=10, lookback=1, largest_bin_first=False)
+
+    with pytest.raises(RuntimeError, match="weight_func") as exc:
+        packer.pack([1, 2, 3], lambda _: next(weights))
+    assert isinstance(exc.value.__cause__, StopIteration)
+
+
 @pytest.mark.parametrize(
     "splits, lookback, split_size, open_cost",
     [

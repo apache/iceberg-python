@@ -93,7 +93,7 @@ class Reader(Singleton):
 
 
 class NoneReader(Reader):
-    def read(self, _: BinaryDecoder) -> None:
+    def read(self, decoder: BinaryDecoder) -> None:
         return None
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -107,7 +107,7 @@ class DefaultReader(Reader):
     def __init__(self, default_value: Any) -> None:
         self.default_value = default_value
 
-    def read(self, _: BinaryDecoder) -> Any:
+    def read(self, decoder: BinaryDecoder) -> Any:
         return self.default_value
 
     def skip(self, decoder: BinaryDecoder) -> None:
@@ -304,17 +304,17 @@ class OptionReader(Reader):
 
     def skip(self, decoder: BinaryDecoder) -> None:
         if decoder.read_int() > 0:
-            return self.option.skip(decoder)
+            self.option.skip(decoder)
 
 
 class StructReader(Reader):
     __slots__ = (
-        "field_readers",
-        "create_struct",
-        "struct",
         "_field_reader_functions",
         "_hash",
         "_max_pos",
+        "create_struct",
+        "field_readers",
+        "struct",
     )
     field_readers: tuple[tuple[int | None, Reader], ...]
     create_struct: Callable[..., StructProtocol]
@@ -363,7 +363,7 @@ class StructReader(Reader):
         for _, field in self.field_readers:
             field.skip(decoder)
 
-    def __eq__(self, other: Any) -> bool:
+    def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the StructReader class."""
         return (
             self.field_readers == other.field_readers and self.create_struct == other.create_struct
@@ -373,7 +373,7 @@ class StructReader(Reader):
 
     def __repr__(self) -> str:
         """Return the string representation of the StructReader class."""
-        return f"StructReader(({','.join(repr(field) for field in self.field_readers)}), {repr(self.create_struct)})"
+        return f"StructReader(({','.join(repr(field) for field in self.field_readers)}), {self.create_struct!r})"
 
     def __hash__(self) -> int:
         """Return a hashed representation of the StructReader class."""
@@ -400,8 +400,7 @@ class ListReader(Reader):
             if self._is_int_list:
                 read_items.extend(decoder.read_ints(block_count))
             else:
-                for _ in range(block_count):
-                    read_items.append(self.element.read(decoder))
+                read_items.extend(self.element.read(decoder) for _ in range(block_count))
             block_count = decoder.read_int()
         return read_items
 
@@ -411,10 +410,6 @@ class ListReader(Reader):
     def __hash__(self) -> int:
         """Return a hashed representation of the ListReader class."""
         return self._hash
-
-
-# Represent an empty dict as a singleton
-EMPTY_DICT: dict[Any, Any] = {}
 
 
 @dataclass(frozen=False, init=False, slots=True)
@@ -455,7 +450,7 @@ class MapReader(Reader):
         # Often times the map is empty, so we can just return an empty dict without
         # instancing the LazyDict
         if block_count == 0:
-            return EMPTY_DICT
+            return {}
 
         contents_array: list[tuple[int, ...]] = []
 
@@ -473,12 +468,12 @@ class MapReader(Reader):
         return LazyDict(contents_array)
 
     def read(self, decoder: BinaryDecoder) -> Mapping[Any, Any]:
+        if self._is_int_int:
+            return self._read_int_int(decoder)
+
         read_items: dict[Any, Any] = {}
 
-        if self._is_int_int or self._is_int_bytes:
-            if self._is_int_int:
-                return self._read_int_int(decoder)
-
+        if self._is_int_bytes:
             block_count = decoder.read_int()
             while block_count != 0:
                 if block_count < 0:

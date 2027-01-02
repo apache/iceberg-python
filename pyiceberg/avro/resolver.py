@@ -14,8 +14,9 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=arguments-renamed,unused-argument
+import builtins
 from collections.abc import Callable
+from datetime import date, time
 from enum import Enum
 
 from pyiceberg.avro.decoder import BinaryDecoder
@@ -143,7 +144,7 @@ class ConstructWriter(SchemaVisitorPerPrimitiveType[Writer]):
     def schema(self, schema: Schema, struct_result: Writer) -> Writer:
         return struct_result
 
-    def struct(self, struct: StructType, field_results: list[Writer]) -> Writer:
+    def struct(self, struct: StructType, field_results: builtins.list[Writer]) -> Writer:
         return StructWriter(tuple((pos, result) for pos, result in enumerate(field_results)))
 
     def field(self, field: NestedField, field_result: Writer) -> Writer:
@@ -233,7 +234,7 @@ def resolve_writer(
     """
     if record_schema == file_schema:
         return construct_writer(file_schema)
-    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())  # type: ignore
+    return visit_with_partner(file_schema, record_schema, WriteSchemaResolver(), SchemaPartnerAccessor())
 
 
 def resolve_reader(
@@ -241,6 +242,8 @@ def resolve_reader(
     read_schema: Schema | IcebergType,
     read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT,
     read_enums: dict[int, Callable[..., Enum]] = EMPTY_DICT,
+    *,
+    null_field_ids: frozenset[int] = frozenset(),
 ) -> Reader:
     """Resolve the file and read schema to produce a reader.
 
@@ -249,11 +252,13 @@ def resolve_reader(
         read_schema (Schema | IcebergType): The requested read schema which is equal, subset or superset of the file schema.
         read_types (Dict[int, Callable[..., StructProtocol]]): A dict of types to use for struct data.
         read_enums (Dict[int, Callable[..., Enum]]): A dict of fields that have to be converted to an enum.
+        null_field_ids (FrozenSet[int]): Fields written as a plain null (AvroSchemaConversion.null_field_ids).
 
     Raises:
         NotImplementedError: If attempting to resolve an unrecognized object type.
     """
-    return visit_with_partner(file_schema, read_schema, ReadSchemaResolver(read_types, read_enums), SchemaPartnerAccessor())  # type: ignore
+    resolver = ReadSchemaResolver(read_types, read_enums, null_field_ids)
+    return visit_with_partner(file_schema, read_schema, resolver, SchemaPartnerAccessor())
 
 
 class EnumReader(Reader):
@@ -279,7 +284,7 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
     def schema(self, file_schema: Schema, record_schema: IcebergType | None, result: Writer) -> Writer:
         return result
 
-    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: list[Writer]) -> Writer:
+    def struct(self, file_schema: StructType, record_struct: IcebergType | None, file_writers: builtins.list[Writer]) -> Writer:
         if not isinstance(record_struct, StructType):
             raise ResolveError(f"File/write schema are not aligned for struct, got {record_struct}")
 
@@ -289,13 +294,15 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         for writer, file_field in zip(file_writers, file_schema.fields, strict=True):
             if file_field.field_id in record_struct_positions:
                 results.append((record_struct_positions[file_field.field_id], writer))
+            elif file_field.write_default is not None:
+                default = file_field.write_default
+                if isinstance(default, (date, time)):
+                    from pyiceberg.expressions.literals import literal
+
+                    default = literal(default).value
+                results.append((None, DefaultWriter(writer=writer, value=default)))
             elif file_field.required:
-                # There is a default value
-                if file_field.write_default is not None:
-                    # The field is not in the record, but there is a write default value
-                    results.append((None, DefaultWriter(writer=writer, value=file_field.write_default)))
-                elif file_field.required:
-                    raise ValueError(f"Field is required, and there is no write default: {file_field}")
+                raise ValueError(f"Field is required, and there is no write default: {file_field}")
             else:
                 results.append((None, writer))
 
@@ -311,10 +318,9 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
         return MapWriter(key_writer, value_writer if file_map_type.value_required else OptionWriter(value_writer))
 
     def primitive(self, file_primitive: PrimitiveType, record_primitive: IcebergType | None) -> Writer:
-        if record_primitive is not None:
-            # ensure that the type can be projected to the expected
-            if file_primitive != record_primitive:
-                promote(record_primitive, file_primitive)
+        # ensure that the type can be projected to the expected
+        if record_primitive is not None and file_primitive != record_primitive:
+            promote(record_primitive, file_primitive)
 
         return super().primitive(file_primitive, file_primitive)
 
@@ -379,18 +385,21 @@ class WriteSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Writer]):
 
 
 class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
-    __slots__ = ("read_types", "read_enums", "context")
+    __slots__ = ("context", "null_field_ids", "read_enums", "read_types")
     read_types: dict[int, Callable[..., StructProtocol]]
     read_enums: dict[int, Callable[..., Enum]]
-    context: list[int]
+    null_field_ids: frozenset[int]
+    context: builtins.list[int]
 
     def __init__(
         self,
         read_types: dict[int, Callable[..., StructProtocol]] = EMPTY_DICT,
         read_enums: dict[int, Callable[..., Enum]] = EMPTY_DICT,
+        null_field_ids: frozenset[int] = frozenset(),
     ) -> None:
         self.read_types = read_types
         self.read_enums = read_enums
+        self.null_field_ids = null_field_ids
         self.context = []
 
     def schema(self, schema: Schema, expected_schema: IcebergType | None, result: Reader) -> Reader:
@@ -402,11 +411,12 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
     def after_field(self, field: NestedField, field_partner: IcebergType | None) -> None:
         self.context.pop()
 
-    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: list[Reader]) -> Reader:
+    def struct(self, struct: StructType, expected_struct: IcebergType | None, field_readers: builtins.list[Reader]) -> Reader:
         read_struct_id = self.context[STRUCT_ROOT] if len(self.context) > 0 else STRUCT_ROOT
         struct_callable = self.read_types.get(read_struct_id, Record)
 
-        if not expected_struct:
+        # Empty nested structs can stand in for unknown partition fields.
+        if expected_struct is None or (self.context and not expected_struct):
             return StructReader(tuple(enumerate(field_readers)), struct_callable, struct)
 
         if not isinstance(expected_struct, StructType):
@@ -440,7 +450,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         return StructReader(tuple(results), struct_callable, expected_struct)
 
     def field(self, field: NestedField, expected_field: IcebergType | None, field_reader: Reader) -> Reader:
-        return field_reader if field.required else OptionReader(field_reader)
+        # A plain null is optional, but has no union branch to read
+        return field_reader if field.required or field.field_id in self.null_field_ids else OptionReader(field_reader)
 
     def list(self, list_type: ListType, expected_list: IcebergType | None, element_reader: Reader) -> Reader:
         if expected_list and not isinstance(expected_list, ListType):
@@ -452,7 +463,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         if expected_map and not isinstance(expected_map, MapType):
             raise ResolveError(f"File/read schema are not aligned for map, got {expected_map}")
 
-        return MapReader(key_reader, value_reader if map_type.value_required else OptionReader(value_reader))
+        plain_value = map_type.value_required or map_type.value_id in self.null_field_ids
+        return MapReader(key_reader, value_reader if plain_value else OptionReader(value_reader))
 
     def primitive(self, primitive: PrimitiveType, expected_primitive: IcebergType | None) -> Reader:
         if expected_primitive is not None:
@@ -523,6 +535,8 @@ class ReadSchemaResolver(PrimitiveWithPartnerVisitor[IcebergType, Reader]):
         return UUIDReader()
 
     def visit_fixed(self, fixed_type: FixedType, partner: IcebergType | None) -> Reader:
+        if isinstance(partner, UUIDType):
+            return UUIDReader()
         return FixedReader(len(fixed_type))
 
     def visit_binary(self, binary_type: BinaryType, partner: IcebergType | None) -> Reader:

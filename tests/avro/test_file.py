@@ -16,9 +16,11 @@
 #  under the License.
 import importlib
 import inspect
+import zlib
 from _decimal import Decimal
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
@@ -33,13 +35,20 @@ from pyiceberg.avro.codecs.zstandard_codec import ZStandardCodec
 from pyiceberg.avro.file import DEFAULT_SYNC_INTERVAL, AvroFileHeader
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
+    DATA_FILE_TYPE,
     DEFAULT_BLOCK_SIZE,
+    DEFAULT_READ_VERSION,
     MANIFEST_ENTRY_SCHEMAS,
     DataFile,
     DataFileContent,
     FileFormat,
+    ManifestContent,
     ManifestEntry,
     ManifestEntryStatus,
+    ManifestFile,
+    PartitionFieldSummary,
+    data_file_with_partition,
+    manifest_entry_schema_with_data_file,
 )
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import Record, TableVersion
@@ -63,10 +72,22 @@ from pyiceberg.types import (
     TimestamptzNanoType,
     TimestamptzType,
     TimeType,
+    UnknownType,
     UUIDType,
 )
 from pyiceberg.utils import _zstd
 from pyiceberg.utils.schema_conversion import AvroSchemaConversion
+
+
+def test_deflate_block_has_no_trailing_bytes() -> None:
+    data = b"iceberg"
+    block, size = DeflateCodec.compress(data)
+    assert size == len(block)
+
+    decoder = zlib.decompressobj(wbits=-zlib.MAX_WBITS)
+    assert decoder.decompress(block) == data
+    assert decoder.eof
+    assert decoder.unused_data == b""
 
 
 def get_deflate_compressor() -> None:
@@ -92,6 +113,22 @@ def test_unknown_codec() -> None:
         header.compression_codec()
 
     assert "Unsupported codec: unknown" in str(exc_info.value)
+
+
+def test_reopen_avro_file(tmp_path: Path) -> None:
+    path = str(tmp_path / "reopen.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    io = PyArrowFileIO()
+    records = [Record(1), Record(2)]
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        out.write_block(records)
+    rows = avro.AvroFile[Record](io.new_input(path))
+    with rows:
+        assert next(rows) == records[0]
+    with rows:
+        assert list(rows) == records
+    with rows:
+        assert list(rows) == records
 
 
 def test_missing_schema() -> None:
@@ -125,6 +162,18 @@ def test_get_schema_reuses_conversion_for_identical_schema_strings() -> None:
     assert other_schema_header.get_schema() is not header.get_schema()
 
 
+def test_empty_read_schema(tmp_path: Path) -> None:
+    path = str(tmp_path / "projection.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True))
+    io = PyArrowFileIO()
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        out.write_block([Record(1), Record(2)])
+    with avro.AvroFile[Record](io.new_input(path), read_schema=Schema()) as rows:
+        assert list(rows) == [Record(), Record()]
+    with avro.AvroFile[Record](io.new_input(path)) as rows:
+        assert list(rows) == [Record(1), Record(2)]
+
+
 def test_read_avro_file_with_object_form_null_union() -> None:
     avro_schema = {
         "type": "record",
@@ -145,6 +194,117 @@ def test_read_avro_file_with_object_form_null_union() -> None:
             assert list(avro_reader) == [Record(None), Record(7)]
 
 
+def test_read_avro_file_with_plain_null_fields() -> None:
+    # Java writes an optional field of the unknown type as a plain null, without a union branch
+    avro_schema = {
+        "type": "record",
+        "name": "plain_null_record",
+        "fields": [
+            {"name": "unknown", "type": "null", "default": None, "field-id": 1},
+            {"name": "unknown_obj", "type": {"type": "null"}, "default": None, "field-id": 2},
+            {
+                "name": "unknown_map",
+                "type": {
+                    "type": "array",
+                    "logicalType": "map",
+                    "items": {
+                        "type": "record",
+                        "name": "k4_v5",
+                        "fields": [
+                            {"name": "key", "type": "int", "field-id": 4},
+                            {"name": "value", "type": "null", "field-id": 5},
+                        ],
+                    },
+                },
+                "field-id": 3,
+            },
+            {"name": "string_map", "type": {"type": "map", "values": "null", "key-id": 7, "value-id": 8}, "field-id": 6},
+            {
+                "name": "string_map_obj",
+                "type": {"type": "map", "values": {"type": "null"}, "key-id": 10, "value-id": 11},
+                "field-id": 9,
+            },
+            {"name": "opt_string", "type": ["null", "string"], "default": None, "field-id": 12},
+            {"name": "req_long", "type": "long", "field-id": 13},
+        ],
+    }
+    rows = [
+        {
+            "unknown": None,
+            "unknown_obj": None,
+            "unknown_map": [{"key": 1, "value": None}],
+            "string_map": {"a": None},
+            "string_map_obj": {"b": None},
+            "opt_string": "a",
+            "req_long": 1,
+        },
+        {
+            "unknown": None,
+            "unknown_obj": None,
+            "unknown_map": [],
+            "string_map": {},
+            "string_map_obj": {},
+            "opt_string": None,
+            "req_long": 2,
+        },
+    ]
+
+    with TemporaryDirectory() as tmpdir:
+        tmp_avro_file = tmpdir + "/plain_null.avro"
+        with open(tmp_avro_file, "wb") as out:
+            writer(out, avro_schema, rows)
+
+        with avro.AvroFile[Record](
+            input_file=PyArrowFileIO().new_input(tmp_avro_file),
+            read_types={-1: Record},
+        ) as avro_reader:
+            assert avro_reader.schema == Schema(
+                NestedField(field_id=1, name="unknown", field_type=UnknownType(), required=False),
+                NestedField(field_id=2, name="unknown_obj", field_type=UnknownType(), required=False),
+                NestedField(
+                    field_id=3,
+                    name="unknown_map",
+                    field_type=MapType(4, IntegerType(), 5, UnknownType(), value_required=False),
+                    required=True,
+                ),
+                NestedField(
+                    field_id=6,
+                    name="string_map",
+                    field_type=MapType(7, StringType(), 8, UnknownType(), value_required=False),
+                    required=True,
+                ),
+                NestedField(
+                    field_id=9,
+                    name="string_map_obj",
+                    field_type=MapType(10, StringType(), 11, UnknownType(), value_required=False),
+                    required=True,
+                ),
+                NestedField(field_id=12, name="opt_string", field_type=StringType(), required=False),
+                NestedField(field_id=13, name="req_long", field_type=LongType(), required=True),
+            )
+            # The fields after a plain null are read in place
+            assert list(avro_reader) == [
+                Record(None, None, {1: None}, {"a": None}, {"b": None}, "a", 1),
+                Record(None, None, {}, {}, {}, None, 2),
+            ]
+
+        # PyIceberg writes an optional unknown field as ["null", "null"], which has a union branch
+        null_union_file = tmpdir + "/null_union.avro"
+        schema = Schema(
+            NestedField(field_id=1, name="unknown", field_type=UnknownType(), required=False),
+            NestedField(field_id=6, name="opt_string", field_type=StringType(), required=False),
+        )
+        with avro.AvroOutputFile[Record](PyArrowFileIO().new_output(null_union_file), schema, "null_union") as out_file:
+            out_file.write_block([Record(None, "a"), Record(None, None)])
+
+        with avro.AvroFile[Record](
+            input_file=PyArrowFileIO().new_input(null_union_file),
+            read_types={-1: Record},
+        ) as avro_reader:
+            assert avro_reader.schema == schema
+            assert list(avro_reader) == [Record(None, "a"), Record(None, None)]
+
+
 # helper function to serialize our objects to dicts to enable
 # direct comparison with the dicts returned by fastavro
 def todict(obj: Any) -> Any:
@@ -153,14 +313,13 @@ def todict(obj: Any) -> Any:
         for k, v in obj.items():
             data.append({"key": k, "value": v})
         return data
-    elif isinstance(obj, Enum):
+    if isinstance(obj, Enum):
         return obj.value
-    elif hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
+    if hasattr(obj, "__iter__") and not isinstance(obj, str) and not isinstance(obj, bytes):
         return [todict(v) for v in obj]
-    elif isinstance(obj, Record):
+    if isinstance(obj, Record):
         return {key: todict(value) for key, value in inspect.getmembers(obj) if not callable(value) and not key.startswith("_")}
-    else:
-        return obj
+    return obj
 
 
 def test_write_manifest_entry_with_iceberg_read_with_fastavro_v1() -> None:
@@ -369,32 +528,16 @@ def test_write_manifest_entry_with_fastavro_read_with_iceberg(format_version: Ta
 
             assert entry == avro_entry
 
-        # Read as the original version
+        # Read with the v3 schema, matching fetch_manifest_entry
         with avro.AvroFile[ManifestEntry](
             input_file=PyArrowFileIO().new_input(tmp_avro_file),
-            read_schema=MANIFEST_ENTRY_SCHEMAS[format_version],
+            read_schema=MANIFEST_ENTRY_SCHEMAS[DEFAULT_READ_VERSION],
             read_types={-1: ManifestEntry, 2: DataFile},
         ) as avro_reader:
             it = iter(avro_reader)
             avro_entry = next(it)
 
-            if format_version == 1:
-                data_file_v1 = DataFile.from_args(
-                    _table_format_version=format_version,
-                    block_size_in_bytes=DEFAULT_BLOCK_SIZE,
-                    **common_data_file_args,  # type: ignore
-                )
-
-                assert avro_entry == ManifestEntry.from_args(
-                    status=1,
-                    snapshot_id=8638475580105682862,
-                    data_file=data_file_v1,
-                    _table_format_version=format_version,
-                )
-            elif format_version == 2:
-                assert entry == avro_entry
-            else:
-                raise ValueError(f"Unsupported version: {format_version}")
+            assert entry == avro_entry
 
 
 def test_read_manifest_entry_with_unknown_nested_fields() -> None:
@@ -452,6 +595,55 @@ def test_read_manifest_entry_with_unknown_nested_fields() -> None:
             read_types={-1: ManifestEntry, 2: DataFile},
         ) as avro_reader:
             assert list(avro_reader) == [entry]
+
+
+def test_read_manifest_entry_with_plain_null_partition_field() -> None:
+    # Java gives a partition field of a dropped source column the unknown type and writes it as a plain null
+    partition_type = StructType(
+        NestedField(field_id=1000, name="category", field_type=UnknownType(), required=False),
+        NestedField(field_id=1001, name="region", field_type=StringType(), required=False),
+    )
+    avro_schema = AvroSchemaConversion().iceberg_to_avro(
+        manifest_entry_schema_with_data_file(2, data_file_with_partition(partition_type, 2)), schema_name="manifest_entry"
+    )
+    assert isinstance(avro_schema, dict)
+    avro_data_file = next(field for field in avro_schema["fields"] if field["name"] == "data_file")["type"]
+    avro_partition = next(field for field in avro_data_file["fields"] if field["name"] == "partition")["type"]
+    avro_partition["fields"][0]["type"] = "null"
+
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path="s3://some-path/some-file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(None, "eu"),
+        record_count=131327,
+        file_size_in_bytes=220669226,
+        lower_bounds={1: b"aaaaaaaaaaaaaaaa"},
+        upper_bounds={1: b"zzzzzzzzzzzzzzzz"},
+        sort_order_id=4,
+        spec_id=0,
+    )
+    entry = ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=8638475580105682862, data_file=data_file)
+    record = todict(entry)
+    record["data_file"]["partition"] = {"category": None, "region": "eu"}
+
+    with TemporaryDirectory() as tmpdir:
+        tmp_avro_file = tmpdir + "/manifest_entry.avro"
+        with open(tmp_avro_file, "wb") as out:
+            writer(out, avro_schema, [record])
+
+        manifest = ManifestFile.from_args(
+            manifest_path=tmp_avro_file,
+            manifest_length=0,
+            partition_spec_id=0,
+            added_snapshot_id=8638475580105682862,
+            sequence_number=1,
+            min_sequence_number=1,
+        )
+        [read_data_file] = [manifest_entry.data_file for manifest_entry in manifest.fetch_manifest_entry(PyArrowFileIO())]
+        # The partition field after the plain null and the data file fields after the partition are read in place
+        assert read_data_file.partition == Record(None, "eu")
+        assert todict(read_data_file) == todict(data_file)
 
 
 @pytest.mark.parametrize("is_required", [True, False])
@@ -626,6 +818,52 @@ def test_compression_codec_interop_with_fastavro(codec: str) -> None:
             assert list(fastavro_reader) == rows
 
 
+@pytest.mark.parametrize(
+    "codec, avro_codec",
+    [
+        ("gzip", "deflate"),
+        ("GZIP", "deflate"),
+        ("zstd", "zstandard"),
+        ("Zstd", "zstandard"),
+        ("snappy", "snappy"),
+        ("SNAPPY", "snappy"),
+        ("uncompressed", "null"),
+        ("UNCOMPRESSED", "null"),
+    ],
+)
+def test_iceberg_codec_names(codec: str, avro_codec: str) -> None:
+    """Like Java, the Iceberg codec names are matched case-insensitively."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+    records = [Record(idx) for idx in range(10)]
+
+    with TemporaryDirectory() as tmpdir:
+        iceberg_file = tmpdir + "/iceberg.avro"
+        with avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(iceberg_file), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out:
+            out.write_block(records)
+
+        with open(iceberg_file, "rb") as fo:
+            assert reader(fo).codec == avro_codec
+
+        with avro.AvroFile[Record](PyArrowFileIO().new_input(iceberg_file), schema, {-1: Record}) as avro_reader:
+            assert list(avro_reader) == records
+
+
+@pytest.mark.parametrize("codec", ["DEFLATE", "Null", "BZIP2", "ZStandard"])
+def test_avro_codec_names_stay_case_sensitive(tmp_path: Path, codec: str) -> None:
+    """Like Java, only the Iceberg codec names are matched case-insensitively, not the Avro names."""
+    schema = Schema(NestedField(field_id=1, name="id", field_type=LongType(), required=True), schema_id=1)
+
+    with (
+        pytest.raises(ValueError, match=f"Unsupported codec: {codec}"),
+        avro.AvroOutputFile[Record](
+            PyArrowFileIO().new_output(str(tmp_path / "iceberg.avro")), schema, "compressed", metadata={"avro.codec": codec}
+        ) as out,
+    ):
+        out.write_block([Record(1)])
+
+
 def manifest_entry(index: int) -> ManifestEntry:
     return ManifestEntry.from_args(
         status=ManifestEntryStatus.ADDED,
@@ -645,14 +883,13 @@ def manifest_entry(index: int) -> ManifestEntry:
 
 @pytest.mark.parametrize("sync_interval", [0, -1])
 def test_avro_output_file_rejects_non_positive_sync_interval(sync_interval: int) -> None:
-    with TemporaryDirectory() as tmpdir:
-        with pytest.raises(ValueError, match="Sync interval must be positive"):
-            avro.AvroOutputFile[ManifestEntry](
-                output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
-                file_schema=MANIFEST_ENTRY_SCHEMAS[2],
-                schema_name="manifest_entry",
-                sync_interval=sync_interval,
-            )
+    with TemporaryDirectory() as tmpdir, pytest.raises(ValueError, match="Sync interval must be positive"):
+        avro.AvroOutputFile[ManifestEntry](
+            output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
+            file_schema=MANIFEST_ENTRY_SCHEMAS[2],
+            schema_name="manifest_entry",
+            sync_interval=sync_interval,
+        )
 
 
 def test_avro_output_file_writes_no_block_without_records() -> None:
@@ -704,17 +941,31 @@ def test_avro_output_file_round_trips_across_blocks(sync_interval: int) -> None:
     assert [entry.data_file.file_path for entry in read_entries] == [entry.data_file.file_path for entry in entries]
 
 
+def test_failed_record_write(tmp_path: Path) -> None:
+    path = str(tmp_path / "records.avro")
+    schema = Schema(NestedField(1, "id", IntegerType(), required=True), NestedField(2, "v", FixedType(1), required=True))
+    io = PyArrowFileIO()
+    with avro.AvroOutputFile[Record](io.new_output(path), schema, "t") as out:
+        with pytest.raises(ValueError, match="Expected 1 bytes"):
+            out.write_block([Record(1, b"a"), Record(2, b"bad")])
+        out.write_block([Record(3, b"c")])
+    with avro.AvroFile[Record](io.new_input(path)) as rows:
+        assert list(rows) == [Record(1, b"a"), Record(3, b"c")]
+
+
 def test_avro_output_file_tell_includes_buffered_records() -> None:
-    with TemporaryDirectory() as tmpdir:
-        with avro.AvroOutputFile[ManifestEntry](
+    with (
+        TemporaryDirectory() as tmpdir,
+        avro.AvroOutputFile[ManifestEntry](
             output_file=PyArrowFileIO().new_output(tmpdir + "/manifest_entry.avro"),
             file_schema=MANIFEST_ENTRY_SCHEMAS[2],
             schema_name="manifest_entry",
-        ) as out:
-            after_header = out.tell()
-            out.write_block([manifest_entry(0)])
+        ) as out,
+    ):
+        after_header = out.tell()
+        out.write_block([manifest_entry(0)])
 
-            assert out.tell() > after_header
+        assert out.tell() > after_header
 
 
 def test_zstd_fallback_when_stdlib_missing() -> None:
@@ -758,3 +1009,121 @@ def test_zstd_decompress_concatenated_frames() -> None:
     assert ZStandardCodec.decompress(first + second) == b"firstsecond"
     with pytest.raises(_zstd.ZstdError):
         ZStandardCodec.decompress(first + second[:-1])
+
+
+def test_manifest_records_from_args_v3_layout_across_versions() -> None:
+    ref = "s3://bucket/data.parquet"
+    base_df: dict[str, Any] = {
+        "file_path": "s3://bucket/deletes.parquet",
+        "file_format": FileFormat.PARQUET,
+        "partition": Record(),
+        "record_count": 10,
+        "file_size_in_bytes": 1024,
+    }
+
+    df_v1 = DataFile.from_args(_table_format_version=1, **base_df)
+    assert (df_v1.content, df_v1.file_path, df_v1.referenced_data_file, df_v1.first_row_id) == (
+        DataFileContent.DATA,
+        "s3://bucket/deletes.parquet",
+        None,
+        None,
+    )
+    df_v2 = DataFile.from_args(
+        _table_format_version=2,
+        content=DataFileContent.POSITION_DELETES,
+        referenced_data_file=ref,
+        **base_df,
+    )
+    assert (df_v2.content, df_v2.referenced_data_file, df_v2.first_row_id) == (DataFileContent.POSITION_DELETES, ref, None)
+
+    entry_v1 = ManifestEntry.from_args(
+        _table_format_version=1,
+        status=ManifestEntryStatus.ADDED,
+        snapshot_id=1,
+        data_file=df_v1,
+    )
+    assert (entry_v1.status, entry_v1.snapshot_id, entry_v1.sequence_number, entry_v1.data_file) == (
+        ManifestEntryStatus.ADDED,
+        1,
+        None,
+        df_v1,
+    )
+
+    summary = PartitionFieldSummary.from_args(contains_null=False, contains_nan=False, lower_bound=b"a", upper_bound=b"z")
+    base_mf: dict[str, Any] = {
+        "manifest_path": "s3://bucket/manifest.avro",
+        "manifest_length": 512,
+        "partition_spec_id": 0,
+        "added_snapshot_id": 1,
+        "added_files_count": 1,
+        "existing_files_count": 0,
+        "deleted_files_count": 0,
+        "added_rows_count": 10,
+        "existing_rows_count": 0,
+        "deleted_rows_count": 0,
+        "partitions": [summary],
+    }
+    mf_v1 = ManifestFile.from_args(_table_format_version=1, **base_mf)
+    assert (mf_v1.content, mf_v1.sequence_number, mf_v1.min_sequence_number, mf_v1.first_row_id, mf_v1.partitions) == (
+        ManifestContent.DATA,
+        0,
+        0,
+        None,
+        [summary],
+    )
+    mf_v2 = ManifestFile.from_args(
+        _table_format_version=2, content=ManifestContent.DELETES, sequence_number=3, min_sequence_number=2, **base_mf
+    )
+    assert (mf_v2.content, mf_v2.sequence_number, mf_v2.min_sequence_number, mf_v2.first_row_id) == (
+        ManifestContent.DELETES,
+        3,
+        2,
+        None,
+    )
+
+
+def test_write_v2_data_file_referenced_data_file_via_resolver() -> None:
+    io = PyArrowFileIO()
+    ref = "s3://bucket/data.parquet"
+    df_v2 = DataFile.from_args(
+        _table_format_version=2,
+        content=DataFileContent.POSITION_DELETES,
+        file_path="s3://bucket/deletes-v2.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=1,
+        file_size_in_bytes=128,
+        referenced_data_file=ref,
+    )
+    df_v3 = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path="s3://bucket/deletes-v3.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=1,
+        file_size_in_bytes=128,
+        first_row_id=99,
+        referenced_data_file=ref,
+    )
+
+    with TemporaryDirectory() as tmpdir:
+        out_path = f"{tmpdir}/v2_data_files.avro"
+        with avro.AvroOutputFile[DataFile](
+            io.new_output(out_path),
+            file_schema=Schema(*DATA_FILE_TYPE[2].fields),
+            record_schema=Schema(*DATA_FILE_TYPE[3].fields),
+            schema_name="data_file",
+        ) as out:
+            out.write_block([df_v2, df_v3])
+
+        with avro.AvroFile[DataFile](
+            io.new_input(out_path),
+            read_schema=Schema(*DATA_FILE_TYPE[3].fields),
+            read_types={-1: DataFile},
+            read_enums={101: FileFormat, 134: DataFileContent},
+        ) as reader_obj:
+            got = list(reader_obj)
+        assert [(d.file_path, d.referenced_data_file, d.first_row_id) for d in got] == [
+            ("s3://bucket/deletes-v2.parquet", ref, None),
+            ("s3://bucket/deletes-v3.parquet", ref, None),
+        ]

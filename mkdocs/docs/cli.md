@@ -50,7 +50,7 @@ Commands:
   describe          Describe a namespace, a table, or a view.
   drop              Operations to drop a namespace or table.
   expire-snapshots  Expire snapshots on a table.
-  files             List all the files of the table.
+  files             Show file paths in the current snapshot's manifests.
   list              List tables or namespaces.
   list-refs         List all the refs in the provided table.
   list-views        List all views in a namespace.
@@ -63,7 +63,7 @@ Commands:
   version           Print the installed pyiceberg package version.
 ```
 
-This example assumes that you have a default catalog set. If you want to load another catalog, for example, the rest example above. Then you need to set `--catalog rest`.
+The examples below use the default catalog. To use the named REST catalog from the [Python API configuration example](api.md#python-api), pass `--catalog rest` before the command.
 
 ```sh
 ➜  pyiceberg list
@@ -282,6 +282,20 @@ Properties           comment  Taxi trip distances
 ➜  pyiceberg drop view nyc.taxi_trips
 Dropped view: nyc.taxi_trips
 ```
+
+## Inspect snapshot files
+
+By default, `files` shows the current snapshot, its manifests, and the file paths in each manifest.
+Use `--history` to include every snapshot still in the table metadata. The same path can appear in multiple snapshots.
+
+```sh
+pyiceberg files nyc.taxis
+pyiceberg --output json files --history nyc.taxis
+```
+
+Both text and JSON output include paths from manifest entries marked as deleted.
+For example, after deleting all rows, you may still see the old file path in the current snapshot.
+To list only live data files, use `table.inspect.data_files()` in the [Python API](api.md#files).
 
 ## Expire snapshots
 

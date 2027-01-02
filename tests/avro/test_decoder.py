@@ -21,6 +21,7 @@ import struct
 from collections.abc import Callable
 from io import SEEK_SET
 from types import TracebackType
+from typing import Self
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -124,6 +125,15 @@ def test_read_int_custom_encode(decoder_class: Callable[[bytes], BinaryDecoder],
 
 
 @pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_ints_signed_values(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    values = [0, 1, -1, 42, -42, 2**31 - 1, -(2**31), 2**32, -(2**32), 2**63 - 1, -(2**63)]
+    encoded = b"".join(zigzag_encode(v) for v in values)
+
+    assert list(decoder_class(encoded).read_ints(len(values))) == values
+    assert list(decoder_class(b"").read_ints(0)) == []
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
 def test_skip_int(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
     decoder = decoder_class(b"\x18")
     assert decoder.tell() == 0
@@ -162,7 +172,7 @@ class OneByteAtATimeInputStream(InputStream):
     def close(self) -> None:
         pass
 
-    def __enter__(self) -> OneByteAtATimeInputStream:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
@@ -298,4 +308,4 @@ def test_fallback_to_pure_python_decoder(cython_decoder: MagicMock) -> None:
 
     with pytest.warns(UserWarning, match="Falling back to pure Python Avro decoder, missing Cython implementation"):
         dec = new_decoder(b"")
-        assert isinstance(dec, StreamingBinaryDecoder)
+    assert isinstance(dec, StreamingBinaryDecoder)

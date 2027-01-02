@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=W0123,W0613
 import json
 import pickle
 import re
@@ -237,6 +236,11 @@ def test_list_type() -> None:
         True,
     )
     assert type_var == pickle.loads(pickle.dumps(type_var))
+    assert hash(type_var) == hash(eval(repr(type_var)))
+    assert len({ListType(1, StringType(), True), ListType(1, StringType(), True)}) == 1
+    assert hash(StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))) == hash(
+        StructType(NestedField(1, "a", ListType(2, StringType(), True), required=False))
+    )
 
 
 def test_map_type() -> None:
@@ -301,7 +305,31 @@ def test_nested_field_rejects_required_unknown(field_type: IcebergType | str) ->
 )
 def test_schema_rejects_required_unknown_nested_fields(field_type: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Cannot create required field with unknown type:"):
-        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": field_type}]})
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]})
+
+
+def test_schema_rejects_missing_required_keys() -> None:
+    for key, field_type in [
+        ("required", {"type": "struct", "fields": [{"id": 2, "name": "child", "type": "int"}]}),
+        ("element-required", {"type": "list", "element-id": 2, "element": "int"}),
+        ("value-required", {"type": "map", "key-id": 2, "key": "string", "value-id": 3, "value": "int"}),
+        ("fields", {"type": "struct"}),
+    ]:
+        with pytest.raises(ValueError, match=f"Cannot parse missing field: {key}"):
+            Schema.model_validate(
+                {"type": "struct", "fields": [{"id": 1, "name": "field", "required": False, "type": field_type}]}
+            )
+
+    with pytest.raises(ValueError, match="Cannot parse missing field: required"):
+        Schema.model_validate({"type": "struct", "fields": [{"id": 1, "name": "field", "type": "int"}]})
+
+
+def test_schema_roundtrip_by_name() -> None:
+    schema = Schema(
+        NestedField(1, "list", ListType(2, IntegerType(), element_required=True), required=False),
+        NestedField(3, "map", MapType(4, StringType(), 5, IntegerType(), value_required=False), required=True),
+    )
+    assert Schema.model_validate(schema.model_dump(by_alias=False)) == schema
 
 
 def test_nested_field_complex_type_as_str_unsupported() -> None:
@@ -527,12 +555,24 @@ def test_deserialization_fixed() -> None:
     assert fixed == FixedType(22)
     assert len(fixed) == 22
 
+    for type_str in ["fixed[ 22 ]", "fixed[22 ]", "fixed[ 22]", "fixed[\t22\n]"]:
+        assert FixedType.model_validate(type_str) == FixedType(22)
+
 
 def test_deserialization_fixed_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _ = FixedType.model_validate_json('"fixed[abc]"')
 
     assert "Could not match fixed[abc], expected format fixed[22]" in str(exc_info.value)
+
+
+def test_fixed_length_must_not_be_negative() -> None:
+    for length in [-1, -22]:
+        with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+            FixedType(length)
+
+    with pytest.raises(ValidationError, match="Fixed length must not be negative"):
+        FixedType.model_validate({"length": -1})
 
 
 def test_str_fixed() -> None:
@@ -570,11 +610,20 @@ def test_deserialization_decimal() -> None:
     assert decimal.scale == 19
 
 
+def test_deserialization_decimal_optional_whitespace() -> None:
+    # Readers accept optional whitespace around parameters and the separator.
+    for decimal_str in ["decimal(9,2)", "decimal(9, 2)", "decimal( 9, 2 )", "decimal( 9 , 2 )", "decimal(9 ,2)"]:
+        assert DecimalType.model_validate_json(f'"{decimal_str}"') == DecimalType(9, 2)
+
+
 def test_deserialization_decimal_failure() -> None:
     with pytest.raises(ValidationError) as exc_info:
         _ = DecimalType.model_validate_json('"decimal(abc, def)"')
 
     assert "Could not parse decimal(abc, def) into a DecimalType" in str(exc_info.value)
+
+    with pytest.raises(ValidationError, match="Could not parse decimal\\(9, 2\\)foo into a DecimalType"):
+        DecimalType.model_validate_json('"decimal(9, 2)foo"')
 
 
 def test_str_decimal() -> None:
@@ -1073,6 +1122,10 @@ def test_geography_type_deserialization() -> None:
         assert GeographyType.model_validate_json(json.dumps(f"geography(EPSG:4326, {algorithm})")) == GeographyType(
             "EPSG:4326", algorithm
         )
+    for raw in (["EPSG:4326", "KARNEY"], {"crs": "EPSG:4326", "algorithm": "Karney"}):
+        geography = GeographyType.model_validate(raw)
+        assert geography == GeographyType("EPSG:4326", "karney")
+        assert str(geography) == "geography(EPSG:4326, karney)"
 
 
 def test_geography_type_deserialization_failure() -> None:
@@ -1089,6 +1142,17 @@ def test_geography_type_deserialization_failure() -> None:
     ):
         with pytest.raises(ValidationError, match="Could not parse"):
             GeographyType.model_validate_json(json.dumps(value))
+
+
+def test_geography_type_deserialization_invalid_algorithm() -> None:
+    for value in ("geography(OGC:CRS84, bogus)", "geography(OGC:CRS84, planar)"):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate_json(json.dumps(value))
+    for raw in (["OGC:CRS84", "bogus"], {"crs": "OGC:CRS84", "algorithm": "planar"}):
+        with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+            GeographyType.model_validate(raw)
+    with pytest.raises(ValidationError, match="Invalid edge interpolation algorithm"):
+        GeographyType("OGC:CRS84", "bogus")
 
 
 def test_geography_type_singleton() -> None:

@@ -66,25 +66,25 @@ class PackingIterator(Generic[T]):
 
     def __next__(self) -> list[T]:
         """Return the next item when iterating over the PackingIterator class."""
-        while True:
+        for item in self.items:
             try:
-                item = next(self.items)
                 weight = self.weight_func(item)
-                bin_ = self.find_bin(weight)
-                if bin_ is not None:
-                    bin_.add(item, weight)
-                else:
-                    bin_ = Bin(self.target_weight)
-                    bin_.add(item, weight)
-                    self.bins.append(bin_)
+            except StopIteration as exc:
+                raise RuntimeError("weight_func raised StopIteration") from exc
 
-                    if len(self.bins) > self.lookback:
-                        return self.remove_bin().items
-            except StopIteration:
-                break
+            bin_ = self.find_bin(weight)
+            if bin_ is not None:
+                bin_.add(item, weight)
+            else:
+                bin_ = Bin(self.target_weight)
+                bin_.add(item, weight)
+                self.bins.append(bin_)
+
+                if len(self.bins) > self.lookback:
+                    return self.remove_bin().items
 
         if len(self.bins) == 0:
-            raise StopIteration()
+            raise StopIteration
 
         return self.remove_bin().items
 
@@ -99,8 +99,7 @@ class PackingIterator(Generic[T]):
             bin_ = max(self.bins, key=lambda b: b.weight())
             self.bins.remove(bin_)
             return bin_
-        else:
-            return self.bins.pop(0)
+        return self.bins.pop(0)
 
 
 class ListPacker(Generic[T]):

@@ -32,10 +32,10 @@ Before installing PyIceberg, make sure that you're on an up-to-date version of `
 pip install --upgrade pip
 ```
 
-You can install the latest release version from pypi:
+Install the latest release with the SQLite and PyArrow extras for the local walkthrough:
 
 ```sh
-pip install "pyiceberg[s3fs,hive]"
+pip install "pyiceberg[sql-sqlite,pyarrow]"
 ```
 
 You can mix and match optional dependencies depending on your needs:
@@ -66,6 +66,7 @@ You can mix and match optional dependencies depending on your needs:
 | gcp-auth      | Support for Google Cloud authentication                                   |
 | entra-auth    | Support for Azure Entra authentication                                    |
 | encryption    | Support for table encryption                                              |
+| datasketches  | Support for reading Theta sketches from Puffin files                      |
 
 You either need to install `s3fs`, `adlfs`, `gcsfs`, or `pyarrow` to be able to fetch files from an object store.
 

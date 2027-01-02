@@ -14,11 +14,13 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=protected-access
 
 import io
 import struct
+import uuid
 from _decimal import Decimal
+
+import pytest
 
 from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.resolver import construct_writer
@@ -64,6 +66,7 @@ from pyiceberg.types import (
     UnknownType,
     UUIDType,
 )
+from pyiceberg.utils.lazydict import LazyDict
 
 
 def zigzag_encode(datum: int) -> bytes:
@@ -144,6 +147,21 @@ def test_uuid_writer() -> None:
     assert construct_writer(UUIDType()) == UUIDWriter()
 
 
+def test_uuid_writer_byte_length() -> None:
+    output = io.BytesIO()
+    encoder = BinaryEncoder(output)
+    writer = UUIDWriter()
+    for size in (0, 15, 17):
+        with pytest.raises(ValueError, match="Expected 16 bytes"):
+            writer.write(encoder, bytes(size))
+    assert output.getvalue() == b""
+
+    value = uuid.UUID(int=42)
+    writer.write(encoder, value)
+    writer.write(encoder, value.bytes)
+    assert output.getvalue() == value.bytes * 2
+
+
 def test_write_simple_struct() -> None:
     output = io.BytesIO()
     encoder = BinaryEncoder(output)
@@ -185,6 +203,48 @@ def test_write_struct_with_dict() -> None:
     )
 
 
+def test_write_struct_with_int_bytes_and_empty_maps() -> None:
+    schema = StructType(
+        NestedField(1, "counts", MapType(2, IntegerType(), 3, LongType()), required=True),
+        NestedField(4, "bounds", MapType(5, IntegerType(), 6, BinaryType()), required=True),
+        NestedField(7, "empty_counts", MapType(8, IntegerType(), 9, LongType()), required=True),
+        NestedField(10, "empty_bounds", MapType(11, IntegerType(), 12, BinaryType()), required=True),
+        NestedField(13, "labels", MapType(14, StringType(), 15, StringType()), required=True),
+    )
+    lazy_counts: LazyDict[int, int] = LazyDict([(1, 100, 2, 200)])
+    bounds = {1: b"\x01\x02", 2: b""}
+    labels = {"k": "v"}
+
+    output = io.BytesIO()
+    construct_writer(schema).write(BinaryEncoder(output), Record(lazy_counts, bounds, {}, {}, labels))
+
+    assert output.getvalue() == b"".join(
+        [
+            zigzag_encode(2),
+            zigzag_encode(1),
+            zigzag_encode(100),
+            zigzag_encode(2),
+            zigzag_encode(200),
+            b"\x00",
+            zigzag_encode(2),
+            zigzag_encode(1),
+            zigzag_encode(2),
+            b"\x01\x02",
+            zigzag_encode(2),
+            zigzag_encode(0),
+            b"\x00",
+            b"\x00",
+            b"\x00",
+            zigzag_encode(1),
+            zigzag_encode(1),
+            b"k",
+            zigzag_encode(1),
+            b"v",
+            b"\x00",
+        ]
+    )
+
+
 def test_write_struct_with_list() -> None:
     output = io.BytesIO()
     encoder = BinaryEncoder(output)
@@ -209,6 +269,19 @@ def test_write_struct_with_list() -> None:
             b"\x00",
         ]
     )
+
+
+def test_decimal_writer_validation() -> None:
+    output = io.BytesIO()
+    encoder = BinaryEncoder(output)
+    writer = DecimalWriter(5, 2)
+    for value in ("1.2", "1.234", "1000.00", "1E+2", "NaN", "Infinity"):
+        with pytest.raises(ValueError):
+            writer.write(encoder, Decimal(value))
+    assert output.getvalue() == b""
+
+    writer.write(encoder, Decimal("-1.20"))
+    assert output.getvalue() == (-120).to_bytes(3, "big", signed=True)
 
 
 def test_write_decimal() -> None:
