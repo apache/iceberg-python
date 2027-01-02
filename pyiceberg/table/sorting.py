@@ -58,7 +58,7 @@ def _default_null_order(direction: Any) -> NullOrder:
 
 
 def _coerce_null_order(v: Any, info: ValidationInfo) -> Any:
-    return v or _default_null_order(info.data.get("direction"))
+    return _default_null_order(info.data.get("direction")) if v is None or v == "" else v
 
 
 class SortField(SingleSourceField):
@@ -92,7 +92,9 @@ class SortField(SingleSourceField):
         super().__init__(**data)
 
     transform: SerializedTransform = Field(default=IdentityTransform())
-    direction: Annotated[SortDirection, BeforeValidator(lambda v: v or SortDirection.ASC)] = Field(default=SortDirection.ASC)
+    direction: Annotated[SortDirection, BeforeValidator(lambda v: SortDirection.ASC if v is None or v == "" else v)] = Field(
+        default=SortDirection.ASC
+    )
     null_order: Annotated[NullOrder, BeforeValidator(_coerce_null_order)] = Field(
         alias="null-order",
         default_factory=lambda data: _default_null_order(data.get("direction")),

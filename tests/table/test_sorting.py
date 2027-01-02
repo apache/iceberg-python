@@ -145,6 +145,13 @@ def test_deserialize_sort_field_str_direction() -> None:
         assert SortField.model_validate(payload) == expected
 
 
+@pytest.mark.parametrize("key", ["direction", "null-order"])
+@pytest.mark.parametrize("value", [False, 0, [], {}])
+def test_invalid_sort_settings(key: str, value: Any) -> None:
+    with pytest.raises(ValueError, match=key):
+        SortField.model_validate({"source-id": 19, key: value})
+
+
 def test_deserialize_sort_field_null_or_empty_defaults() -> None:
     cases: tuple[tuple[dict[str, Any], SortDirection, NullOrder], ...] = (
         ({"source-id": 19, "direction": "asc", "null-order": None}, SortDirection.ASC, NullOrder.NULLS_FIRST),
