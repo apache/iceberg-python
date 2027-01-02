@@ -35,11 +35,11 @@ def test_decimal_required_bytes() -> None:
 
     with pytest.raises(ValueError) as exc_info:
         decimal_required_bytes(precision=40)
-    assert "(0, 40]" in str(exc_info.value)
+    assert "(0, 40)" in str(exc_info.value)
 
     with pytest.raises(ValueError) as exc_info:
         decimal_required_bytes(precision=-1)
-    assert "(0, 40]" in str(exc_info.value)
+    assert "(0, 40)" in str(exc_info.value)
 
 
 def test_bytes_required() -> None:
@@ -78,3 +78,9 @@ def test_truncate_decimal_negative_scale() -> None:
     # positive scale would return a value on the wrong order of magnitude
     assert truncate_decimal(Decimal("1.5E+3"), 4) == Decimal("1.2E+3")
     assert truncate_decimal(Decimal("1.5E+3"), 4).as_tuple() == Decimal("1.2E+3").as_tuple()
+
+
+def test_truncate_decimal_rejects_non_finite() -> None:
+    for value in (Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity")):
+        with pytest.raises(ValueError, match="Cannot truncate non-finite Decimal value"):
+            truncate_decimal(value, 10)
