@@ -16,17 +16,20 @@
 # under the License.
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import (
     Any,
 )
 from uuid import UUID
 
+from cachetools import cached
 from rich.console import Console
 from rich.table import Column
 from rich.table import Table as RichTable
 from rich.text import Text
 from rich.tree import Tree
 
+from pyiceberg.manifest import ManifestFile
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -34,6 +37,17 @@ from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.table.refs import SnapshotRefType
 from pyiceberg.typedef import IcebergBaseModel, Identifier, Properties
 from pyiceberg.view import View
+
+
+def _file_path_reader(table: Table, history: bool) -> Callable[[ManifestFile], list[str]]:
+    def paths(manifest: ManifestFile) -> list[str]:
+        return [entry.data_file.file_path for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)]
+
+    if not history:
+        return paths
+
+    # A manifest can appear in many snapshots, and their manifest lists can assign it a different first_row_id
+    return cached({}, key=lambda manifest: (manifest.manifest_path, manifest.first_row_id))(paths)
 
 
 class Output(ABC):
@@ -164,6 +178,7 @@ class ConsoleOutput(Output):
         else:
             snapshots = []
 
+        file_paths = _file_path_reader(table, history)
         snapshot_tree = Tree(f"Snapshots: {'.'.join(table.name())}")
         io = table.io
         encryption_manager = table.encryption_manager
@@ -176,8 +191,8 @@ class ConsoleOutput(Output):
             manifest_list = snapshot.manifests(io, encryption_manager)
             for manifest in manifest_list:
                 manifest_tree = list_tree.add(f"Manifest: {manifest.manifest_path}")
-                for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False):
-                    manifest_tree.add(f"Datafile: {manifest_entry.data_file.file_path}")
+                for path in file_paths(manifest):
+                    manifest_tree.add(f"Datafile: {path}")
         self._console().print(snapshot_tree)
 
     def describe_properties(self, properties: Properties) -> None:
@@ -266,6 +281,7 @@ class JsonOutput(Output):
 
         io = table.io
         encryption_manager = table.encryption_manager
+        file_paths = _file_path_reader(table, history)
         self._out(
             [
                 {
@@ -275,10 +291,7 @@ class JsonOutput(Output):
                     "manifests": [
                         {
                             "manifest_path": manifest.manifest_path,
-                            "data_files": [
-                                manifest_entry.data_file.file_path
-                                for manifest_entry in manifest.fetch_manifest_entry(io, discard_deleted=False)
-                            ],
+                            "data_files": file_paths(manifest),
                         }
                         for manifest in snapshot.manifests(io, encryption_manager)
                     ],
