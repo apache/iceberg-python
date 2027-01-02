@@ -562,6 +562,10 @@ class BoundUnaryPredicate(BoundPredicate, ABC):
     @abstractmethod
     def as_unbound(self) -> type[UnaryPredicate]: ...
 
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Return a deep copy of the bound unary predicate."""
+        return type(self)(term=copy.deepcopy(self.term, memo))
+
     def __getnewargs__(self) -> tuple[BoundTerm]:
         """Pickle the BoundUnaryPredicate class."""
         return (self.term,)
@@ -776,6 +780,10 @@ class BoundSetPredicate(BoundPredicate, ABC):
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the BoundSetPredicate class."""
         return self.term == other.term and self.literals == other.literals if isinstance(other, self.__class__) else False
+
+    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+        """Return a deep copy of the bound set predicate."""
+        return type(self)(copy.deepcopy(self.term, memo), copy.deepcopy(self.literals, memo))
 
     def __getnewargs__(self) -> tuple[BoundTerm, set[LiteralValue]]:
         """Pickle the BoundSetPredicate class."""

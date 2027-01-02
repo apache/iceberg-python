@@ -43,6 +43,7 @@ from pyiceberg.expressions import (
     BoundNotIn,
     BoundNotNaN,
     BoundNotNull,
+    BoundPredicate,
     BoundReference,
     EqualTo,
     GreaterThan,
@@ -1479,6 +1480,18 @@ def test_bind_ambiguous_name() -> None:
             schema_id=1,
         )
     assert "Invalid schema, multiple fields for name foo.bar: 2 and 3" in str(exc_info)
+
+
+def test_deepcopy_bound_predicates() -> None:
+    schema = Schema(NestedField(1, "x", FloatType()))
+    for predicate in (In("x", [1, 2]), NotIn("x", [1, 2]), IsNull("x"), NotNull("x"), IsNaN("x"), NotNaN("x")):
+        assert isinstance(predicate, UnboundPredicate)
+        bound = predicate.bind(schema)
+        assert isinstance(bound, BoundPredicate)
+        for cloned in (copy.deepcopy(bound), bound.model_copy(deep=True)):
+            assert cloned == bound
+            assert cloned is not bound
+            assert cloned.term is not bound.term
 
 
 def test_deepcopy_and() -> None:
