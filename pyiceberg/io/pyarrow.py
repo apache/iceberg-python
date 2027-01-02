@@ -224,6 +224,9 @@ PYARROW_PARQUET_FIELD_ID_KEY = b"PARQUET:field_id"
 # ORC field ID key for Iceberg field IDs in ORC metadata
 ORC_FIELD_ID_KEY = b"iceberg.id"
 ORC_FIELD_REQUIRED_KEY = b"iceberg.required"
+ORC_LONG_TYPE_KEY = b"iceberg.long-type"
+ORC_BINARY_TYPE_KEY = b"iceberg.binary-type"
+ORC_LENGTH_KEY = b"iceberg.length"
 PYARROW_FIELD_DOC_KEY = b"doc"
 LIST_ELEMENT_NAME = "element"
 MAP_KEY_NAME = "key"
@@ -1869,6 +1872,41 @@ class _ConvertToStorageTypes(_ConvertPrimitiveTypes):
         return primitive
 
 
+class _ConvertOrcLogicalTypes(_ConvertPrimitiveTypes):
+    """Replace the long and binary columns of an ORC file that hold a time, uuid or fixed with the matching Arrow type.
+
+    ORC has no such types, so the type attributes tell them apart: https://iceberg.apache.org/spec/#orc
+    """
+
+    _attributes: dict[bytes, bytes]
+
+    def before_field(self, field: pa.Field) -> None:
+        self._attributes = field.metadata or {}
+
+    def before_list_element(self, element: pa.Field) -> None:
+        self.before_field(element)
+
+    def before_map_key(self, key: pa.Field) -> None:
+        self.before_field(key)
+
+    def before_map_value(self, value: pa.Field) -> None:
+        self.before_field(value)
+
+    def primitive(self, primitive: pa.DataType) -> pa.DataType:
+        if pa.types.is_int64(primitive) and self._attributes.get(ORC_LONG_TYPE_KEY) == b"TIME":
+            return pa.time64("us")
+        if pa.types.is_binary(primitive):
+            binary_type = self._attributes.get(ORC_BINARY_TYPE_KEY)
+            if binary_type == b"UUID":
+                # Read as fixed 16-byte binary, which promote() allows to read as uuid
+                return _UUID_STORAGE_TYPE
+            if binary_type == b"FIXED":
+                if (length := self._attributes.get(ORC_LENGTH_KEY)) is None:
+                    raise ValueError("ORC column with iceberg.binary-type=FIXED has no iceberg.length attribute")
+                return pa.binary(int(length))
+        return primitive
+
+
 class _ConvertToIcebergWithoutIDs(_ConvertToIceberg):
     """
     Converts PyArrowSchema to Iceberg Schema with all -1 ids.
@@ -1955,6 +1993,9 @@ def _task_to_record_batches(
     with io.new_input(task.file.file_path).open() as fin:
         fragment = arrow_format.make_fragment(cast(IO[Any], fin))
         physical_schema = fragment.physical_schema
+        if task.file.file_format == FileFormat.ORC:
+            # The scanner casts the columns of the file to the types of this schema
+            physical_schema = visit_pyarrow(physical_schema, _ConvertOrcLogicalTypes())
 
         # For V1 and V2, we only support Timestamp 'us' in Iceberg Schema,
         # therefore it is reasonable to always cast 'ns' timestamp to 'us' on read.

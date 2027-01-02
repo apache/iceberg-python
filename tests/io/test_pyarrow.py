@@ -104,6 +104,7 @@ from pyiceberg.io.pyarrow import (
     StatsAggregator,
     _check_pyarrow_schema_compatible,
     _combine_positional_deletes,
+    _ConvertOrcLogicalTypes,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -7386,6 +7387,78 @@ def test_iceberg_read_orc(tmp_path: Path) -> None:
     # Compare actual column data values
     for col_name in data.column_names:
         assert table_read.column(col_name).to_pylist() == data.column(col_name).to_pylist()
+
+
+def test_read_orc_time_uuid_and_fixed(tmp_path: Path) -> None:
+    """ORC stores time as long, and uuid and fixed as binary, and tells them apart by the type attributes."""
+    attributes: dict[str, dict[bytes | str, bytes | str]] = {
+        "time": {"iceberg.long-type": "TIME"},
+        "uuid": {"iceberg.binary-type": "UUID"},
+        "fixed": {"iceberg.binary-type": "FIXED", "iceberg.length": "3"},
+    }
+
+    def orc_field(field_id: int, name: str, arrow_type: pa.DataType, iceberg_type: str) -> pa.Field:
+        return pa.field(name, arrow_type, metadata={"iceberg.id": str(field_id), **attributes[iceberg_type]})
+
+    schema = Schema(
+        NestedField(1, "t", TimeType()),
+        NestedField(2, "u", UUIDType()),
+        NestedField(3, "f", FixedType(3)),
+        NestedField(4, "s", StructType(NestedField(5, "t", TimeType()))),
+        NestedField(6, "l", ListType(7, UUIDType(), element_required=False)),
+    )
+    uuids = [uuid.UUID(int=1), uuid.UUID(int=2)]
+    orc_path = tmp_path / "data.orc"
+    orc.write_table(
+        pa.Table.from_pylist(
+            [
+                {"t": 1, "u": uuids[0].bytes, "f": b"abc", "s": {"t": 1}, "l": [uuids[0].bytes, None]},
+                {"t": 2, "u": uuids[1].bytes, "f": b"xyz", "s": {"t": 2}, "l": []},
+                {"t": None, "u": None, "f": None, "s": None, "l": None},
+            ],
+            schema=pa.schema(
+                [
+                    orc_field(1, "t", pa.int64(), "time"),
+                    orc_field(2, "u", pa.binary(), "uuid"),
+                    orc_field(3, "f", pa.binary(), "fixed"),
+                    pa.field("s", pa.struct([orc_field(5, "t", pa.int64(), "time")]), metadata={"iceberg.id": "4"}),
+                    pa.field("l", pa.list_(orc_field(7, "item", pa.binary(), "uuid")), metadata={"iceberg.id": "6"}),
+                ]
+            ),
+        ),
+        str(orc_path),
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=str(orc_path),
+        file_format=FileFormat.ORC,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=orc_path.stat().st_size,
+    )
+    data_file.spec_id = 0
+    table_metadata = TableMetadataV2(
+        location=str(tmp_path), last_column_id=7, schemas=[schema], partition_specs=[PartitionSpec()]
+    )
+
+    def read(row_filter: BooleanExpression) -> list[dict[str, Any]]:
+        return ArrowScan(table_metadata, PyArrowFileIO(), schema, row_filter).to_table([FileScanTask(data_file)]).to_pylist()
+
+    first, second = time(0, 0, 0, 1), time(0, 0, 0, 2)
+    rows = [
+        {"t": first, "u": uuids[0], "f": b"abc", "s": {"t": first}, "l": [uuids[0], None]},
+        {"t": second, "u": uuids[1], "f": b"xyz", "s": {"t": second}, "l": []},
+        {"t": None, "u": None, "f": None, "s": None, "l": None},
+    ]
+    assert read(AlwaysTrue()) == rows
+    for row_filter in (EqualTo("t", second), EqualTo("u", uuids[1]), EqualTo("f", b"xyz"), EqualTo("s.t", second)):
+        assert read(row_filter) == rows[1:2], str(row_filter)
+
+
+def test_orc_fixed_without_length() -> None:
+    schema = pa.schema([pa.field("f", pa.binary(), metadata={"iceberg.id": "1", "iceberg.binary-type": "FIXED"})])
+    with pytest.raises(ValueError, match=r"iceberg\.binary-type=FIXED has no iceberg\.length attribute"):
+        visit_pyarrow(schema, _ConvertOrcLogicalTypes())
 
 
 def test_orc_row_filtering_predicate_pushdown(tmp_path: Path) -> None:
