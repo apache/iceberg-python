@@ -297,7 +297,12 @@ class OptionReader(Reader):
         return index == 1
 
     def read(self, decoder: BinaryDecoder) -> Any | None:
-        return self.option.read(decoder) if self._has_value(decoder) else None
+        index = decoder.read_int()
+        if index == 1:
+            return self.option.read(decoder)
+        if index == 0:
+            return None
+        raise ValueError(f"Invalid union index for optional field: {index}")
 
     def skip(self, decoder: BinaryDecoder) -> None:
         if self._has_value(decoder):
