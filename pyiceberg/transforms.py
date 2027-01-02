@@ -467,17 +467,24 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
             projected = _set_apply_transform(name, pred, transformer)
         else:
             return None
-        # Like Java, do not adjust day(date): the day of a date is the date itself, so it was never one too large
+        # Like Java, do not adjust day(date): the day of a date is the date itself, so it was never one too large or low
         if self.granularity == TimeResolution.DAY and isinstance(source, DateType):
             return projected
-        # Java's ProjectionUtil.fixInclusiveTimeProjection: also match values one too large. Iceberg Java 0.10.0 and
-        # earlier wrote such values before 1970, and pyiceberg-core wrote some days that way (apache/iceberg-rust#3315)
+        # Iceberg Java 1.12 DateTimeUtil.convertMicros/convertNanos adds 1 micro/nano only to the sub-second part
+        # of pre-1970 timestamps, putting .999999/.999999999 of a unit's first second one partition too low (#5233).
+        # DateType has no sub-second part, so it can only ever be one too large (#5194), never one too low.
+        include_prev = not isinstance(source, DateType)
+        # Java's ProjectionUtil.fixInclusiveTimeProjection: also match values one too large (#5194) or low (#5233).
         if isinstance(projected, LessThanOrEqual) and projected.literal.value < 0:
             return LessThanOrEqual(projected.term, projected.literal.value + 1)
+        if include_prev and isinstance(projected, GreaterThanOrEqual) and projected.literal.value < 0:
+            return GreaterThanOrEqual(projected.term, projected.literal.value - 1)
         if isinstance(projected, EqualTo) and projected.literal.value < 0:
-            return _with_next_of_negatives(In, projected.term, {projected.literal.value})
+            return _with_adjacent_negatives(In, projected.term, {projected.literal.value}, include_prev=include_prev)
         if isinstance(projected, In) and any(lit.value < 0 for lit in projected.literals):
-            return _with_next_of_negatives(In, projected.term, {lit.value for lit in projected.literals})
+            return _with_adjacent_negatives(
+                In, projected.term, {lit.value for lit in projected.literals}, include_prev=include_prev
+            )
         return projected
 
     def strict_project(self, name: str, pred: BoundPredicate) -> UnboundPredicate | None:
@@ -495,14 +502,19 @@ class TimeTransform(Transform[S, int], Singleton, Generic[S]):
             return None
         if self.granularity == TimeResolution.DAY and isinstance(source, DateType):
             return projected
+        include_prev = not isinstance(source, DateType)
         # Java's ProjectionUtil.fixStrictTimeProjection: be true only for partitions whose rows all match, also when
-        # some rows were written one partition value too large (see project)
+        # some pre-1970 rows were written one partition value too large (#5194) or one partition too low (#5233).
+        if include_prev and isinstance(projected, LessThan) and projected.literal.value < 0:
+            return LessThan(projected.term, projected.literal.value - 1)
         if isinstance(projected, GreaterThan) and projected.literal.value <= 0:
             return GreaterThan(projected.term, projected.literal.value + 1)
         if isinstance(projected, NotEqualTo) and projected.literal.value < 0:
-            return _with_next_of_negatives(NotIn, projected.term, {projected.literal.value})
+            return _with_adjacent_negatives(NotIn, projected.term, {projected.literal.value}, include_prev=include_prev)
         if isinstance(projected, NotIn) and any(lit.value < 0 for lit in projected.literals):
-            return _with_next_of_negatives(NotIn, projected.term, {lit.value for lit in projected.literals})
+            return _with_adjacent_negatives(
+                NotIn, projected.term, {lit.value for lit in projected.literals}, include_prev=include_prev
+            )
         return projected
 
     @property
@@ -1326,9 +1338,14 @@ def _set_apply_transform(name: str, pred: BoundSetPredicate, transform: Callable
     raise ValueError(f"Unknown BoundSetPredicate: {pred}")
 
 
-def _with_next_of_negatives(set_type: type[SetPredicate], term: UnboundTerm, values: set[int]) -> SetPredicate:
-    """Build an In or NotIn on the values, plus the value one larger than each negative value."""
-    return set_type(term, values | {value + 1 for value in values if value < 0})
+def _with_adjacent_negatives(
+    set_type: type[SetPredicate], term: UnboundTerm, values: set[int], *, include_prev: bool
+) -> SetPredicate:
+    """Build an In or NotIn on the values, plus adjacent partition values for negative entries."""
+    extra = {value + 1 for value in values if value < 0}
+    if include_prev:
+        extra |= {value - 1 for value in values if value < 0}
+    return set_type(term, values | extra)
 
 
 class BoundTransform(BoundTerm):
