@@ -3438,7 +3438,7 @@ def test_complementary_pyarrow_keeps_null_and_false_rows() -> None:
     assert result["y"] == [1.0, None, None]
 
 
-def test_complementary_pyarrow_keeps_nan_rows() -> None:
+def test_complementary_pyarrow_deletes_matching_nan_rows() -> None:
     from pyiceberg.expressions.visitors import bind
 
     schema = Schema(NestedField(1, "floats", DoubleType(), required=False))
@@ -3447,9 +3447,7 @@ def test_complementary_pyarrow_keeps_nan_rows() -> None:
     expr = bind(schema, parser.parse("floats != 2.0"), True)
     result = table.filter(_expression_to_complementary_pyarrow(expr)).to_pydict()["floats"]
 
-    assert len(result) == 3
-    assert math.isnan(result[0])
-    assert result[1:] == [2.0, None]
+    assert result == [2.0, None]
 
 
 def test_pyarrow_wrap_fsspec(example_task: FileScanTask, table_schema_simple: Schema) -> None:
