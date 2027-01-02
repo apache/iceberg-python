@@ -1137,19 +1137,14 @@ class Transaction:
 
         return UpsertResult(rows_updated=update_row_cnt, rows_inserted=insert_row_cnt)
 
-    def _find_data_files(self, file_paths: list[str], branch: str | None = None) -> list[DataFile]:
-        """Return the live data files in a branch whose paths are in `file_paths`."""
+    def _find_data_files(self, path_filter: Callable[[DataFile], bool], branch: str | None = None) -> list[DataFile]:
+        """Return the live data files in a branch that match `path_filter`."""
         snapshot = self.table_metadata.snapshot_by_name(branch)
         if snapshot is None:
             return []
 
-        candidates = set(file_paths)
         io = self._table.io
         data_manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
-
-        def path_filter(data_file: DataFile) -> bool:
-            return data_file.file_path in candidates
-
         executor = ExecutorFactory.get_or_create()
         entries = chain.from_iterable(
             executor.map(
@@ -1180,11 +1175,16 @@ class Transaction:
                 with the table schema
             ValidationException: Raises a ValidationException if a file becomes referenced during a commit retry
         """
-        if len(file_paths) != len(set(file_paths)):
+        io = self._table.io
+        canonical_paths = {_canonical_file_path(file_path, io) for file_path in file_paths}
+        if len(canonical_paths) != len(file_paths):
             raise ValueError("File paths must be unique")
 
+        def matches_referenced(data_file: DataFile) -> bool:
+            return _canonical_file_path(data_file.file_path, io) in canonical_paths
+
         if check_duplicate_files:
-            referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
+            referenced_files = [data_file.file_path for data_file in self._find_data_files(matches_referenced, branch)]
             if referenced_files:
                 raise ValueError(f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}")
 
@@ -1196,7 +1196,7 @@ class Transaction:
             if check_duplicate_files:
 
                 def validate_duplicate_files() -> None:
-                    referenced_files = [data_file.file_path for data_file in self._find_data_files(file_paths, branch)]
+                    referenced_files = [data_file.file_path for data_file in self._find_data_files(matches_referenced, branch)]
                     if referenced_files:
                         raise ValidationException(
                             f"Cannot add files that are already referenced by table, files: {', '.join(referenced_files)}"
@@ -1235,7 +1235,11 @@ class Transaction:
         if branch is not None and branch not in self.table_metadata.refs:
             raise ValueError(f"Branch does not exist: {branch}")
 
-        data_files = {data_file.file_path: data_file for data_file in self._find_data_files(file_paths, branch)}
+        requested_paths = set(file_paths)
+        data_files = {
+            data_file.file_path: data_file
+            for data_file in self._find_data_files(lambda data_file: data_file.file_path in requested_paths, branch)
+        }
 
         missing = set(file_paths) - data_files.keys()
         if missing:
@@ -3372,6 +3376,11 @@ class WriteTask:
         # Mimics the behavior in the Java API:
         # https://github.com/apache/iceberg/blob/a582968975dd30ff4917fbbe999f1be903efac02/core/src/main/java/org/apache/iceberg/io/OutputFileFactory.java#L92-L101
         return f"00000-{self.task_id}-{self.write_uuid}.{extension}"
+
+
+def _canonical_file_path(file_path: str, io: FileIO) -> str:
+    """Return a normalized key for the file the active FileIO opens at ``file_path``."""
+    return io.canonical_file_path(file_path)
 
 
 def _parquet_files_to_data_files(table_metadata: TableMetadata, file_paths: list[str], io: FileIO) -> Iterable[DataFile]:

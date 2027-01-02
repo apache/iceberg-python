@@ -54,6 +54,12 @@ def test_fsspec_infer_local_fs_from_path(fsspec_fileio: FsspecFileIO) -> None:
     assert isinstance(fsspec_fileio.new_output("/tmp/warehouse")._fs, LocalFileSystem)
 
 
+def test_fsspec_canonical_file_path_keeps_fragment_distinct(fsspec_fileio: FsspecFileIO) -> None:
+    base = "file:///tmp/source.parquet"
+    assert fsspec_fileio.canonical_file_path(base) == fsspec_fileio.canonical_file_path("/tmp/source.parquet")
+    assert fsspec_fileio.canonical_file_path(base + "#v2") != fsspec_fileio.canonical_file_path(base)
+
+
 def test_fsspec_local_fs_can_create_path_without_parent_dir(fsspec_fileio: FsspecFileIO) -> None:
     """Test LocalFileSystem can create path without first creating the parent directories"""
     with tempfile.TemporaryDirectory() as tmpdirname:

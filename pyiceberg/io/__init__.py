@@ -408,6 +408,26 @@ class FileIO(_TransientStateMixin, ABC):
         """Return the function that reads files through the manifest cache, or None when the cache is disabled."""
         return self._read_cached
 
+    def canonical_file_path(self, location: str) -> str:
+        """Return a normalized key for the file this FileIO opens at ``location``.
+
+        Only local path and file-URI spellings are normalized. Implementations
+        whose path handling differs, such as different default schemes, should
+        override this.
+        """
+        parsed = urlparse(location)
+        if parsed.scheme == "file":
+            local_path = parsed.path
+            if parsed.netloc and parsed.netloc != "localhost":
+                local_path = f"//{parsed.netloc}{local_path}"
+            elif os.name == "nt" and len(local_path) >= 3 and local_path[0] == "/" and local_path[2] == ":":
+                local_path = local_path[1:]
+        elif parsed.scheme == "" or (len(location) >= 2 and location[1] == ":" and os.path.splitdrive(location)[0]):
+            local_path = location
+        else:
+            return location
+        return os.path.normcase(os.path.abspath(local_path))
+
     @abstractmethod
     def new_input(self, location: str) -> InputFile:
         """Get an InputFile instance to read bytes from the file at the given location.

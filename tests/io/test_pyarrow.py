@@ -7271,6 +7271,20 @@ def test_parse_location_defaults() -> None:
     assert path == os.path.abspath("/foo/bar")
 
 
+def test_canonical_file_path_local_and_fragment() -> None:
+    io = PyArrowFileIO()
+    assert io.canonical_file_path("file:///tmp/source.parquet") == io.canonical_file_path("/tmp/source.parquet")
+    assert io.canonical_file_path("file:///tmp/source.parquet#v2") == io.canonical_file_path("/tmp/source.parquet")
+    assert io.canonical_file_path("/tmp/link/../f.parquet") == io.canonical_file_path("/tmp/f.parquet")
+    assert io.canonical_file_path("/tmp/link/../f.parquet") != io.canonical_file_path("/tmp/other/f.parquet")
+
+
+def test_canonical_file_path_respects_default_scheme() -> None:
+    io = PyArrowFileIO({"DEFAULT_SCHEME": "hdfs"})
+    assert io.canonical_file_path("/data/part.parquet") == "/data/part.parquet"
+    assert io.canonical_file_path("file:///data/part.parquet") != "/data/part.parquet"
+
+
 def test_write_and_read_orc(tmp_path: Path) -> None:
     """Test basic ORC write and read functionality."""
     # Create a simple Arrow table
