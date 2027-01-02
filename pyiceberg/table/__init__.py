@@ -753,7 +753,13 @@ class Transaction:
 
         # data_file.partition is positional over spec.fields, including void fields, so project to the active ones
         partitions_to_overwrite = {Record(*(data_file.partition[pos] for pos, _ in non_void_fields)) for data_file in data_files}
-        partitions_fields = [self.table_metadata.schema().find_field(field.source_id).name for _, field in non_void_fields]
+        schema = self.table_metadata.schema()
+        partitions_fields: list[str] = []
+        for _, field in non_void_fields:
+            column_name = schema.find_column_name(field.source_id)
+            if column_name is None:
+                raise ValueError(f"Could not find column name for field ID: {field.source_id}")
+            partitions_fields.append(column_name)
         delete_filter = self._build_partition_predicate(
             partition_records=partitions_to_overwrite, partition_fields=partitions_fields
         )

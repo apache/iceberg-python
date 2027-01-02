@@ -4400,6 +4400,27 @@ def test_dynamic_partition_overwrite_with_leading_void_partition_field(catalog: 
     assert rows == [("A", "us", 1), ("C", "eu", 200)]
 
 
+def test_dynamic_partition_overwrite_by_nested_source_column(catalog: Catalog) -> None:
+    import pyarrow as pa
+
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "x", LongType(), required=False),
+        NestedField(2, "s", StructType(NestedField(3, "x", LongType(), required=False)), required=False),
+    )
+    spec = PartitionSpec(PartitionField(source_id=3, field_id=1000, transform=IdentityTransform(), name="s_x"))
+    table = catalog.create_table("default.nested_partition_overwrite", schema=schema, partition_spec=spec)
+
+    def to_arrow(*rows: tuple[int, int]) -> pa.Table:
+        return pa.Table.from_pylist([{"x": x, "s": {"x": s_x}} for x, s_x in rows], schema=schema.as_arrow())
+
+    table.append(to_arrow((1, 5), (5, 1)))
+    table.dynamic_partition_overwrite(to_arrow((9, 5)))
+
+    result = sorted((row["x"], row["s"]["x"]) for row in table.scan().to_arrow().to_pylist())
+    assert result == [(5, 1), (9, 5)]
+
+
 def test_dynamic_partition_overwrite_all_void_partition_fields_raises(catalog: Catalog) -> None:
     import pyarrow as pa
 
