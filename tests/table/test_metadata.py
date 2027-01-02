@@ -160,7 +160,7 @@ def test_updating_metadata(example_table_metadata_v2: dict[str, Any]) -> None:
 
     new_schema = {
         "type": "struct",
-        "schema-id": 1,
+        "schema-id": 2,
         "fields": [
             {"id": 1, "name": "foo", "required": True, "type": "string"},
             {"id": 2, "name": "bar", "required": True, "type": "string"},
@@ -1336,3 +1336,21 @@ def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_meta
 
     with pytest.raises(PydanticValidationError, match="bogus_type"):
         TableMetadataUtil.parse_obj(metadata)
+
+
+@pytest.mark.parametrize("example_fixture", ["example_table_metadata_v2", "example_table_metadata_v3"])
+@pytest.mark.parametrize(
+    ("collection", "label"),
+    [
+        ("schemas", "schema-id"),
+        ("partition-specs", "spec-id"),
+        ("sort-orders", "order-id"),
+        ("snapshots", "snapshot-id"),
+    ],
+)
+def test_duplicate_ids_rejected(example_fixture: str, collection: str, label: str, request: pytest.FixtureRequest) -> None:
+    metadata = deepcopy(request.getfixturevalue(example_fixture))
+    metadata[collection].append(deepcopy(metadata[collection][0]))
+
+    with pytest.raises(ValidationError, match=f"Duplicate {label} {metadata[collection][0][label]}"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))

@@ -558,6 +558,23 @@ class TableMetadataV2Base(TableMetadataCommonFields):
     writers, but is not used when reading because reads use the specs stored
      in manifest files."""
 
+    @model_validator(mode="after")
+    def _check_unique_ids(self) -> TableMetadataV2Base:
+        """Reject metadata in which two entries of the same kind share an id."""
+        for collection, attr, label in (
+            ("schemas", "schema_id", "schema-id"),
+            ("partition_specs", "spec_id", "spec-id"),
+            ("sort_orders", "order_id", "order-id"),
+            ("snapshots", "snapshot_id", "snapshot-id"),
+        ):
+            seen: set[int] = set()
+            for item in getattr(self, collection):
+                item_id = getattr(item, attr)
+                if item_id in seen:
+                    raise ValidationError(f"Duplicate {label} {item_id} in table metadata {collection}")
+                seen.add(item_id)
+        return self
+
 
 class TableMetadataV2(TableMetadataV2Base):
     """Represents version 2 of the Table Metadata.
