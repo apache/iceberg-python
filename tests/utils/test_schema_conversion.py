@@ -444,3 +444,84 @@ def test_iceberg_to_avro_manifest(avro_schema_manifest_entry: dict[str, Any]) ->
     iceberg_schema = AvroSchemaConversion().avro_to_iceberg(avro_schema_manifest_entry)
     avro_result = AvroSchemaConversion().iceberg_to_avro(iceberg_schema, schema_name="manifest_entry")
     assert avro_schema_manifest_entry == avro_result
+
+
+def test_avro_to_iceberg_named_type_references() -> None:
+    """Read Avro schemas that reuse named decimal, fixed, and uuid types by reference."""
+    dec = {"type": "fixed", "name": "decimal_10_2", "size": 5, "logicalType": "decimal", "precision": 10, "scale": 2}
+    fixed = {"type": "fixed", "name": "fixed_8", "size": 8}
+    uuid = {"type": "fixed", "name": "uuid_fixed", "size": 16, "logicalType": "uuid"}
+    avro_schema = {
+        "type": "record",
+        "name": "r102",
+        "fields": [
+            {"name": "dec_a", "type": ["null", dec], "field-id": 1000, "default": None},
+            {"name": "dec_b", "type": ["null", "decimal_10_2"], "field-id": 1001, "default": None},
+            {"name": "fix_a", "type": fixed, "field-id": 1002},
+            {"name": "fix_b", "type": "fixed_8", "field-id": 1003},
+            {"name": "uuid_a", "type": ["null", uuid], "field-id": 1004, "default": None},
+            {"name": "uuid_b", "type": ["null", "uuid_fixed"], "field-id": 1005, "default": None},
+        ],
+    }
+
+    iceberg_schema = AvroSchemaConversion().avro_to_iceberg(avro_schema)
+    expected = Schema(
+        NestedField(field_id=1000, name="dec_a", field_type=DecimalType(10, 2), required=False),
+        NestedField(field_id=1001, name="dec_b", field_type=DecimalType(10, 2), required=False),
+        NestedField(field_id=1002, name="fix_a", field_type=FixedType(8), required=True),
+        NestedField(field_id=1003, name="fix_b", field_type=FixedType(8), required=True),
+        NestedField(field_id=1004, name="uuid_a", field_type=UUIDType(), required=False),
+        NestedField(field_id=1005, name="uuid_b", field_type=UUIDType(), required=False),
+        schema_id=1,
+    )
+    assert iceberg_schema == expected
+
+
+def test_avro_to_iceberg_lenient_repeated_named_definitions() -> None:
+    """Continue reading legacy Avro schemas that repeat named type definitions."""
+    dec = {"type": "fixed", "name": "decimal_10_2", "size": 5, "logicalType": "decimal", "precision": 10, "scale": 2}
+    avro_schema = {
+        "type": "record",
+        "name": "r102",
+        "fields": [
+            {"name": "a", "type": ["null", dec], "field-id": 1000, "default": None},
+            {"name": "b", "type": ["null", dict(dec)], "field-id": 1001, "default": None},
+        ],
+    }
+
+    iceberg_schema = AvroSchemaConversion().avro_to_iceberg(avro_schema)
+    assert iceberg_schema.find_field("a").field_type == DecimalType(10, 2)
+    assert iceberg_schema.find_field("b").field_type == DecimalType(10, 2)
+
+
+def test_iceberg_to_avro_emits_named_type_references_on_repeat() -> None:
+    """Define named fixed/decimal/uuid types once and reference them by name thereafter."""
+    schema = Schema(
+        NestedField(field_id=1000, name="dec_a", field_type=DecimalType(10, 2), required=False),
+        NestedField(field_id=1001, name="dec_b", field_type=DecimalType(10, 2), required=False),
+        NestedField(field_id=1002, name="dec_other", field_type=DecimalType(12, 4), required=False),
+        NestedField(field_id=1003, name="fix_a", field_type=FixedType(8), required=True),
+        NestedField(field_id=1004, name="fix_b", field_type=FixedType(8), required=False),
+        NestedField(field_id=1005, name="uuid_a", field_type=UUIDType(), required=True),
+        NestedField(field_id=1006, name="uuid_b", field_type=UUIDType(), required=False),
+        schema_id=1,
+    )
+
+    avro_schema = AvroSchemaConversion().iceberg_to_avro(schema, schema_name="r102")
+    fields = {f["name"]: f["type"] for f in avro_schema["fields"]}
+
+    assert isinstance(fields["dec_a"][1], dict)
+    assert fields["dec_a"][1]["name"] == "decimal_10_2"
+    assert fields["dec_b"] == ["null", "decimal_10_2"]
+    assert isinstance(fields["dec_other"][1], dict)
+    assert fields["dec_other"][1]["name"] == "decimal_12_4"
+
+    assert isinstance(fields["fix_a"], dict)
+    assert fields["fix_a"]["name"] == "fixed_8"
+    assert fields["fix_b"] == ["null", "fixed_8"]
+
+    assert isinstance(fields["uuid_a"], dict)
+    assert fields["uuid_a"]["name"] == "uuid_fixed"
+    assert fields["uuid_b"] == ["null", "uuid_fixed"]
+
+    assert AvroSchemaConversion().avro_to_iceberg(avro_schema) == schema
