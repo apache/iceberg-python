@@ -676,6 +676,14 @@ def test_json_single_deserialization_with_nano_precision(
     assert conversions.from_json(primitive_type, json_val) == expected
 
 
+def test_decimal_default_precision() -> None:
+    decimal_type = DecimalType(4, 2)
+    for value in ("123.45", Decimal("-100.00")):
+        with pytest.raises(ValueError, match="precision"):
+            conversions.from_json(decimal_type, value)
+    assert conversions.from_json(decimal_type, "99.99") == Decimal("99.99")
+
+
 def test_json_float_is_read_as_float32() -> None:
     assert conversions.from_json(FloatType(), 22.27) == 22.270000457763672
     assert conversions.from_json(DoubleType(), 22.27) == 22.27
