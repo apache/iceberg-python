@@ -33,6 +33,7 @@ from dataclasses import field as dataclassfield
 from decimal import Decimal
 from typing import (
     Any,
+    Self,
 )
 from uuid import UUID
 
@@ -104,8 +105,16 @@ class DefaultReader(Reader):
     __slots__ = ("default_value",)
     default_value: Any
 
+    def __new__(cls, default_value: Any) -> Self:
+        """Keep equal values of different types in separate singleton cache entries."""
+        return super().__new__(cls, type(default_value), default_value)
+
     def __init__(self, default_value: Any) -> None:
         self.default_value = default_value
+
+    def __getnewargs__(self) -> tuple[Any]:
+        """Supply the default value when copying or unpickling the reader."""
+        return (self.default_value,)
 
     def read(self, decoder: BinaryDecoder) -> Any:
         return self.default_value
