@@ -172,6 +172,10 @@ def test_add_files_skip_without_remaining_files_does_not_commit(catalog: Catalog
     a = _write_parquet(tmp_path, "a.parquet", [1])
     b = _write_parquet(tmp_path, "b.parquet", [2])
 
+    metadata_location = table.metadata_location
+    assert table.add_files([], skip_duplicate_files=True) == table_module.AddFilesResult([], [])
+    assert catalog.load_table(identifier).metadata_location == metadata_location
+
     table.add_files([a, b])
     metadata_location = table.metadata_location
 
@@ -219,7 +223,7 @@ def _create_seeded_table(catalog: Catalog, identifier: str, tmp_path: Path) -> s
 
 def test_add_files_skip_drops_files_referenced_during_retry(catalog: Catalog, tmp_path: Path) -> None:
     identifier = "default.add_files_skip_retry"
-    _create_seeded_table(catalog, identifier, tmp_path)
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
     a = _write_parquet(tmp_path, "a.parquet", [1])
     b = _write_parquet(tmp_path, "b.parquet", [2])
     c = _write_parquet(tmp_path, "c.parquet", [3])
@@ -227,14 +231,34 @@ def test_add_files_skip_drops_files_referenced_during_retry(catalog: Catalog, tm
     tbl2 = catalog.load_table(identifier)
 
     tbl1.add_files([b])
-    result = tbl2.add_files([a, b, c], skip_duplicate_files=True)
+    result = tbl2.add_files([seed, a, b, c], skip_duplicate_files=True)
 
-    assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[b])
+    assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[seed, b])
     refreshed = catalog.load_table(identifier)
     assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [0, 1, 2, 3]
     snapshot = refreshed.current_snapshot()
     assert snapshot is not None and snapshot.summary is not None
     assert snapshot.summary["added-data-files"] == "2"
+
+
+def test_add_files_skip_checks_the_target_branch_during_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_branch_retry"
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    tbl1 = catalog.load_table(identifier)
+    snapshot = tbl1.current_snapshot()
+    assert snapshot is not None
+    tbl1.manage_snapshots().create_branch(snapshot.snapshot_id, "b1").commit()
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a], branch="b1")
+    result = tbl2.add_files([a, b], branch="b1", skip_duplicate_files=True)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[b], skipped_file_paths=[a])
+    refreshed = catalog.load_table(identifier)
+    assert sorted(refreshed.scan().use_ref("b1").to_arrow()["x"].to_pylist()) == [0, 1, 2]
+    assert _data_file_paths(refreshed) == {seed}
 
 
 def test_add_files_skip_without_remaining_files_during_retry(catalog: Catalog, tmp_path: Path) -> None:
@@ -268,6 +292,36 @@ def test_add_files_skip_without_remaining_files_during_retry(catalog: Catalog, t
     # The manifest list and the manifest of the failed attempt
     assert len([p for p in deleted_paths if "snap-" in p]) == 1
     assert len([p for p in deleted_paths if "snap-" not in p]) == 1
+
+
+def test_add_files_skip_without_remaining_files_during_retry_with_other_updates(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_all_retry_other_updates"
+    catalog.create_namespace("default")
+    catalog.create_table(identifier, schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a])
+
+    deleted_paths: list[str] = []
+    original_delete = tbl2.io.delete
+
+    def tracking_delete(path: str) -> None:
+        deleted_paths.append(path)
+        original_delete(path)
+
+    # The name mapping staged by tbl2 keeps the retry from being empty
+    with (
+        patch.object(tbl2.io, "delete", side_effect=tracking_delete),
+        patch.object(catalog, "commit_table", side_effect=catalog.commit_table) as commit,
+    ):
+        result = tbl2.add_files([a], skip_duplicate_files=True)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
+    assert commit.call_count == 2
+    assert len(catalog.load_table(identifier).snapshots()) == 1
+    assert len([p for p in deleted_paths if "snap-" in p]) == 1
 
 
 def test_add_files_skip_updates_transaction_result_on_retry(catalog: Catalog, tmp_path: Path) -> None:
