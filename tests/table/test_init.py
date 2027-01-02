@@ -137,6 +137,7 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
     TimestamptzType,
     TimeType,
@@ -2265,6 +2266,31 @@ def test_apply_add_schema_update_with_an_existing_schema_is_a_no_op(table_v2: Ta
     assert new_metadata.last_column_id == table_v2.metadata.last_column_id
     # Recorded, so that a following SetCurrentSchemaUpdate(-1) resolves to the schema
     assert test_context.is_added_schema(1)
+
+
+@pytest.mark.parametrize("table", [lf("table_v1"), lf("table_v2")])
+def test_set_current_schema_rejects_v3_fields_before_v3(table: Table) -> None:
+    # A table repaired by dropping a v3-only column still has the old schema in its history.
+    for field, error in [
+        (NestedField(4, "ts", TimestampNanoType(), required=False), "timestamp_ns is only supported in 3 or higher"),
+        (NestedField(4, "count", LongType(), required=False, initial_default=0), "Non-null initial-default for count"),
+    ]:
+        schema = Schema(*table.schema().fields, field, schema_id=2, identifier_field_ids=table.schema().identifier_field_ids)
+        metadata = table.metadata.model_copy(update={"schemas": [*table.metadata.schemas, schema], "last_column_id": 4})
+
+        with pytest.raises(ValueError, match=error):
+            update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=2),))
+
+
+def test_set_current_schema_allows_v3_fields_on_v3(table_v3: Table) -> None:
+    original = table_v3.schema()
+    previous = Schema(*original.fields[:3], schema_id=2, identifier_field_ids=original.identifier_field_ids)
+    metadata = table_v3.metadata.model_copy(update={"schemas": [*table_v3.metadata.schemas, previous], "current_schema_id": 2})
+
+    updated = update_table_metadata(metadata, (SetCurrentSchemaUpdate(schema_id=original.schema_id),))
+
+    assert updated.current_schema_id == original.schema_id
+    assert updated.schema() == original
 
 
 def test_update_metadata_table_schema(table_v2: Table) -> None:

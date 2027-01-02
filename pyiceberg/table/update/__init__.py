@@ -438,6 +438,10 @@ def _(update: SetCurrentSchemaUpdate, base_metadata: TableMetadata, context: _Ta
     if schema is None:
         raise ValueError(f"Schema with id {new_schema_id} does not exist")
 
+    # Historical schemas may predate format version checks. Newly added schemas were checked on add.
+    if not context.is_added_schema(new_schema_id):
+        schema.check_format_version_compatibility(base_metadata.format_version)
+
     # As in Java, the partition specs are bound to the new schema, which checks their field names against it
     for spec in base_metadata.partition_specs:
         _check_partition_names(spec, schema)
