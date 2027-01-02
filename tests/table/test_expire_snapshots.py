@@ -16,6 +16,7 @@
 # under the License.
 import threading
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -29,6 +30,7 @@ from pyiceberg.io import load_file_io
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.metadata import TableMetadataV2
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
+from pyiceberg.table.snapshots import Snapshot
 from pyiceberg.table.statistics import PartitionStatisticsFile
 from pyiceberg.table.update import RemoveSnapshotsUpdate, SetPartitionStatisticsUpdate, update_table_metadata
 from pyiceberg.table.update.snapshot import ExpireSnapshots
@@ -353,6 +355,38 @@ def test_expire_snapshots_by_ids(table_v2: Table) -> None:
     assert expire_snapshot_1 not in remaining_snapshots
     assert expire_snapshot_2 not in remaining_snapshots
     assert len(table_v2.metadata.snapshots) == 1
+
+
+def test_expire_snapshots_by_ids_scans_snapshots_once(table_v2_with_extensive_snapshots: Table) -> None:
+    class CountingList(list[Snapshot]):
+        scans = 0
+
+        def __iter__(self) -> Iterator[Snapshot]:
+            CountingList.scans += 1
+            return super().__iter__()
+
+    metadata = table_v2_with_extensive_snapshots.metadata
+    snapshots = CountingList(metadata.snapshots)
+    expire = ExpireSnapshots(Mock(table_metadata=metadata.model_copy(update={"snapshots": snapshots, "refs": {}})))
+    snapshot_ids = [snapshot.snapshot_id for snapshot in metadata.snapshots]
+
+    expire.by_ids(snapshot_ids)
+
+    assert len(snapshot_ids) > 1
+    assert expire._snapshot_ids_to_expire == set(snapshot_ids)
+    assert CountingList.scans == 1
+
+
+def test_expire_snapshots_by_ids_rejects_missing_and_protected_snapshots(table_v2: Table) -> None:
+    expired_snapshot, head_snapshot = 3051729675574597004, 3055729675574597004
+    # Without the tag on the first snapshot
+    table_v2.metadata = table_v2.metadata.model_copy(update={"refs": {"main": table_v2.metadata.refs["main"]}})
+    expire = table_v2.maintenance.expire_snapshots()
+
+    with pytest.raises(ValueError, match=r"Snapshot with ID 1 does not exist\."):
+        expire.by_ids([expired_snapshot, 1])
+    with pytest.raises(ValueError, match=f"Snapshot with ID {head_snapshot} is protected and cannot be expired."):
+        expire.by_ids([expired_snapshot, head_snapshot])
 
 
 def test_thread_safety_fix() -> None:
