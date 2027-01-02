@@ -29,7 +29,7 @@ from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import EqualTo
 from pyiceberg.schema import Schema
-from pyiceberg.table import DuplicateFileMode, Table, TableProperties, Transaction
+from pyiceberg.table import Table, TableProperties, Transaction
 from pyiceberg.table.snapshots import IsolationLevel, Operation
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType, LongType, NestedField, StringType
@@ -129,8 +129,9 @@ def test_concurrent_add_files_retry_rechecks_duplicate_paths(catalog: Catalog, t
     assert refreshed.scan().to_arrow()["x"].to_pylist() == [1, 2]
 
 
-# The add_files tests use table_module.AddFilesResult, since tests/expressions/test_pyparsing_warning.py reloads
-# pyiceberg.table and a dataclass only equals an instance of the same class.
+# The add_files tests use table_module.AddFilesResult and table_module.DuplicateFileMode, since
+# tests/expressions/test_pyparsing_warning.py reloads pyiceberg.table, and instances of the old classes do not
+# equal those of the new ones.
 def _write_parquet(tmp_path: Path, name: str, values: list[int]) -> str:
     import pyarrow as pa
 
@@ -144,7 +145,7 @@ def test_add_files_returns_added_paths(catalog: Catalog, tmp_path: Path) -> None
     a = _write_parquet(tmp_path, "a.parquet", [1])
     b = _write_parquet(tmp_path, "b.parquet", [2])
 
-    for mode in DuplicateFileMode:
+    for mode in table_module.DuplicateFileMode:
         table = catalog.create_table(f"default.add_files_result_{mode.value}", schema=_test_schema())
         result = table.add_files([a, b], duplicate_file_mode=mode)
         assert result == table_module.AddFilesResult(added_file_paths=[a, b], skipped_file_paths=[])
@@ -159,7 +160,7 @@ def test_add_files_skips_referenced_files(catalog: Catalog, tmp_path: Path) -> N
     c = _write_parquet(tmp_path, "c.parquet", [3])
 
     table.add_files([b])
-    result = table.add_files([a, b, c], duplicate_file_mode=DuplicateFileMode.SKIP)
+    result = table.add_files([a, b, c], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[b])
     assert sorted(table.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
@@ -173,14 +174,16 @@ def test_add_files_skip_without_remaining_files_does_not_commit(catalog: Catalog
     b = _write_parquet(tmp_path, "b.parquet", [2])
 
     metadata_location = table.metadata_location
-    assert table.add_files([], duplicate_file_mode=DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
+    assert table.add_files([], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
     assert catalog.load_table(identifier).metadata_location == metadata_location
 
     table.add_files([a, b])
     metadata_location = table.metadata_location
 
-    assert table.add_files([b, a], duplicate_file_mode=DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [b, a])
-    assert table.add_files([], duplicate_file_mode=DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
+    assert table.add_files([b, a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult(
+        [], [b, a]
+    )
+    assert table.add_files([], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
 
     refreshed = catalog.load_table(identifier)
     assert refreshed.metadata_location == metadata_location
@@ -193,7 +196,7 @@ def test_add_files_skip_rejects_repeated_paths(catalog: Catalog, tmp_path: Path)
     a = _write_parquet(tmp_path, "a.parquet", [1])
 
     with pytest.raises(ValueError, match="File paths must be unique"):
-        table.add_files([a, a], duplicate_file_mode=DuplicateFileMode.SKIP)
+        table.add_files([a, a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert len(table.snapshots()) == 0
 
@@ -204,7 +207,7 @@ def test_add_files_ignore_adds_referenced_files_again(catalog: Catalog, tmp_path
     a = _write_parquet(tmp_path, "a.parquet", [1])
 
     table.add_files([a])
-    result = table.add_files([a], duplicate_file_mode=DuplicateFileMode.IGNORE)
+    result = table.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.IGNORE)
 
     assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
     assert table.scan().to_arrow()["x"].to_pylist() == [1, 1]
@@ -218,7 +221,7 @@ def test_add_files_ignore_adds_files_referenced_during_retry(catalog: Catalog, t
     tbl2 = catalog.load_table(identifier)
 
     tbl1.add_files([a])
-    result = tbl2.add_files([a], duplicate_file_mode=DuplicateFileMode.IGNORE)
+    result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.IGNORE)
 
     assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
     assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [0, 1, 1]
@@ -244,16 +247,14 @@ def test_add_files_check_duplicate_files_is_deprecated(catalog: Catalog, tmp_pat
 
 
 @pytest.mark.parametrize("check", [True, False])
-@pytest.mark.parametrize("mode", list(DuplicateFileMode))
-def test_add_files_rejects_both_duplicate_parameters(
-    catalog: Catalog, tmp_path: Path, check: bool, mode: DuplicateFileMode
-) -> None:
+def test_add_files_rejects_both_duplicate_parameters(catalog: Catalog, tmp_path: Path, check: bool) -> None:
     catalog.create_namespace("default")
     table = catalog.create_table("default.add_files_both", schema=_test_schema())
     a = _write_parquet(tmp_path, "a.parquet", [1])
 
-    with pytest.raises(ValueError, match="Cannot set both check_duplicate_files and duplicate_file_mode"):
-        table.add_files([a], check_duplicate_files=check, duplicate_file_mode=mode)
+    for mode in table_module.DuplicateFileMode:
+        with pytest.raises(ValueError, match="Cannot set both check_duplicate_files and duplicate_file_mode"):
+            table.add_files([a], check_duplicate_files=check, duplicate_file_mode=mode)
 
     assert len(table.snapshots()) == 0
 
@@ -289,7 +290,7 @@ def test_add_files_skip_drops_files_referenced_during_retry(catalog: Catalog, tm
     tbl2 = catalog.load_table(identifier)
 
     tbl1.add_files([b])
-    result = tbl2.add_files([seed, a, b, c], duplicate_file_mode=DuplicateFileMode.SKIP)
+    result = tbl2.add_files([seed, a, b, c], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[seed, b])
     refreshed = catalog.load_table(identifier)
@@ -311,7 +312,7 @@ def test_add_files_skip_checks_the_target_branch_during_retry(catalog: Catalog, 
     tbl2 = catalog.load_table(identifier)
 
     tbl1.add_files([a], branch="b1")
-    result = tbl2.add_files([a, b], branch="b1", duplicate_file_mode=DuplicateFileMode.SKIP)
+    result = tbl2.add_files([a, b], branch="b1", duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[b], skipped_file_paths=[a])
     refreshed = catalog.load_table(identifier)
@@ -340,7 +341,7 @@ def test_add_files_skip_without_remaining_files_during_retry(catalog: Catalog, t
         patch.object(tbl2.io, "delete", side_effect=tracking_delete),
         patch.object(catalog, "commit_table", side_effect=catalog.commit_table) as commit,
     ):
-        result = tbl2.add_files([a], duplicate_file_mode=DuplicateFileMode.SKIP)
+        result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
     assert commit.call_count == 1
@@ -374,7 +375,7 @@ def test_add_files_skip_without_remaining_files_during_retry_with_other_updates(
         patch.object(tbl2.io, "delete", side_effect=tracking_delete),
         patch.object(catalog, "commit_table", side_effect=catalog.commit_table) as commit,
     ):
-        result = tbl2.add_files([a], duplicate_file_mode=DuplicateFileMode.SKIP)
+        result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
     assert commit.call_count == 2
@@ -391,7 +392,7 @@ def test_add_files_skip_updates_transaction_result_on_retry(catalog: Catalog, tm
     tbl2 = catalog.load_table(identifier)
 
     tx = tbl2.transaction()
-    result = tx.add_files([a, b], duplicate_file_mode=DuplicateFileMode.SKIP)
+    result = tx.add_files([a, b], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
     assert result == table_module.AddFilesResult(added_file_paths=[a, b], skipped_file_paths=[])
 
     tbl1.add_files([b])
@@ -408,7 +409,7 @@ def test_add_files_skip_reconsiders_files_on_every_retry(catalog: Catalog, tmp_p
     tbl2 = catalog.load_table(identifier)
 
     tx = tbl2.transaction()
-    result = tx.add_files([a], duplicate_file_mode=DuplicateFileMode.SKIP)
+    result = tx.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     tbl1.add_files([a])
     tbl2.refresh()
@@ -431,7 +432,7 @@ def test_add_files_skip_reports_landed_files_as_added(catalog: Catalog, tmp_path
     tbl1 = catalog.load_table(identifier)
 
     with _commit_outcomes(catalog, "lost"):
-        result = tbl1.add_files([a], duplicate_file_mode=DuplicateFileMode.SKIP)
+        result = tbl1.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
     assert len(catalog.load_table(identifier).snapshots()) == 2  # seed and a
@@ -446,7 +447,7 @@ def test_add_files_skip_sees_files_staged_in_the_same_transaction(catalog: Catal
 
     with tbl1.transaction() as tx:
         tx.add_files([a])
-        result = tx.add_files([a, b], duplicate_file_mode=DuplicateFileMode.SKIP)
+        result = tx.add_files([a, b], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
 
     assert result == table_module.AddFilesResult(added_file_paths=[b], skipped_file_paths=[a])
     assert _data_file_paths(tbl1) == {seed, a, b}
