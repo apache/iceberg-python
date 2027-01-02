@@ -94,6 +94,7 @@ from pyiceberg.io import (
     S3_SIGNER_ENDPOINT_DEFAULT,
     S3_SIGNER_URI,
     S3_SSE_KMS_KEY_ID,
+    S3_SSL_CA_CERT,
     SIGNER_ENDPOINT,
     SIGNER_URI,
     FileIO,
@@ -280,6 +281,9 @@ def _s3(properties: Properties) -> AbstractFileSystem:
 
     if request_timeout := properties.get(S3_REQUEST_TIMEOUT):
         config_kwargs["read_timeout"] = float(request_timeout)
+
+    if ca_cert := properties.get(S3_SSL_CA_CERT):
+        client_kwargs["verify"] = ca_cert
 
     if property_as_bool(properties, S3_FORCE_VIRTUAL_ADDRESSING, False):
         config_kwargs["s3"] = {"addressing_style": "virtual"}
