@@ -1618,6 +1618,8 @@ class RestCatalog(Catalog):
     ) -> View:
         self._check_endpoint(Capability.V1_UPDATE_VIEW)
         iceberg_schema = self._convert_schema_if_needed(schema)
+        if not isinstance(schema, Schema):
+            iceberg_schema = assign_fresh_schema_ids(iceberg_schema)
 
         namespace_and_view = self._split_identifier_for_path(identifier, IdentifierKind.VIEW)
         if self.table_exists(identifier):
@@ -1631,7 +1633,8 @@ class RestCatalog(Catalog):
         # Check if schema already exists in view metadata by comparing structure
         schema_id = None
         for existing_schema in current_view.metadata.schemas:
-            if existing_schema == iceberg_schema:
+            comparable_schema = existing_schema if isinstance(schema, Schema) else assign_fresh_schema_ids(existing_schema)
+            if comparable_schema == iceberg_schema:
                 schema_id = existing_schema.schema_id
                 break
 
