@@ -4196,6 +4196,47 @@ def test_custom_namespace_separator(rest_mock: Mocker) -> None:
     assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_url_path_segment}"
 
 
+@pytest.mark.parametrize(
+    "config_separator,expected_encoded_separator",
+    [
+        ("%23", "%23"),
+        ("#", "%23"),
+        ("%2F", "%2F"),
+        ("/", "%2F"),
+        ("%3F", "%3F"),
+        ("?", "%3F"),
+        ("%1F", "%1F"),
+    ],
+)
+def test_namespace_separator_url_encoded_in_path(
+    rest_mock: Mocker, config_separator: str, expected_encoded_separator: str
+) -> None:
+    expected_ns_path = f"some{expected_encoded_separator}namespace"
+    rest_mock.get(
+        f"{TEST_URI}v1/config",
+        json={"defaults": {"namespace-separator": config_separator}, "overrides": {}},
+        status_code=200,
+    )
+    rest_mock.get(
+        f"{TEST_URI}v1/namespaces/{expected_ns_path}",
+        json={"namespace": ["some", "namespace"], "properties": {"prop": "yes"}},
+        status_code=200,
+        request_headers=TEST_HEADERS,
+    )
+    rest_mock.delete(
+        f"{TEST_URI}v1/namespaces/{expected_ns_path}/tables/tbl",
+        status_code=204,
+        request_headers=TEST_HEADERS,
+    )
+
+    catalog = RestCatalog("rest", uri=TEST_URI, token=TEST_TOKEN)
+    assert catalog.load_namespace_properties(("some", "namespace")) == {"prop": "yes"}
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_ns_path}"
+
+    catalog.drop_table(("some", "namespace", "tbl"))
+    assert rest_mock.last_request.url == f"{TEST_URI}v1/namespaces/{expected_ns_path}/tables/tbl?purgeRequested=false"
+
+
 @pytest.mark.filterwarnings(
     "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
     "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
