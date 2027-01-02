@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections import ChainMap
 from collections.abc import Iterator
 from functools import cached_property, singledispatch
 from typing import Any, Generic, TypeVar
@@ -101,7 +100,10 @@ class _IndexByName(NameMappingVisitor[dict[str, MappedField], dict[str, MappedFi
         return field_results
 
     def fields(self, struct: list[MappedField], field_results: list[dict[str, MappedField]]) -> dict[str, MappedField]:
-        return dict(ChainMap(*field_results))
+        result: dict[str, MappedField] = {}
+        for field_result in reversed(field_results):
+            result.update(field_result)
+        return result
 
     def field(self, field: MappedField, field_result: dict[str, MappedField]) -> dict[str, MappedField]:
         result: dict[str, MappedField] = {
@@ -232,19 +234,39 @@ def update_mapping(mapping: NameMapping, updates: dict[int, NestedField], adds: 
 
 
 class NameMappingAccessor(PartnerAccessor[MappedField]):
+    _field_indexes: dict[int, tuple[object, dict[str, MappedField]]]
+
+    def __init__(self) -> None:
+        self._field_indexes = {}
+
+    def _field_index(self, partner_struct: NameMapping | list[MappedField] | MappedField) -> dict[str, MappedField]:
+        if isinstance(partner_struct, MappedField):
+            fields = partner_struct.fields
+        elif isinstance(partner_struct, NameMapping):
+            fields = partner_struct.root
+        else:
+            fields = partner_struct
+
+        cache_key = id(fields)
+        cached = self._field_indexes.get(cache_key)
+        if cached is not None:
+            return cached[1]
+
+        index: dict[str, MappedField] = {}
+        for field in fields:
+            for name in field.names:
+                index.setdefault(name, field)
+        self._field_indexes[cache_key] = (fields, index)
+        return index
+
     def schema_partner(self, partner: MappedField | None) -> MappedField | None:
         return partner
 
     def field_partner(
-        self, partner_struct: list[MappedField] | MappedField | None, _: int, field_name: str
+        self, partner_struct: NameMapping | list[MappedField] | MappedField | None, _: int, field_name: str
     ) -> MappedField | None:
         if partner_struct is not None:
-            if isinstance(partner_struct, MappedField):
-                partner_struct = partner_struct.fields
-
-            for field in partner_struct:
-                if field_name in field.names:
-                    return field
+            return self._field_index(partner_struct).get(field_name)
 
         return None
 

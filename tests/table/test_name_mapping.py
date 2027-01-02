@@ -14,12 +14,17 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+from collections import ChainMap
+from collections.abc import Iterator
+
 import pytest
 
-from pyiceberg.schema import Schema
+from pyiceberg.schema import Schema, visit_with_partner
 from pyiceberg.table.name_mapping import (
     MappedField,
     NameMapping,
+    NameMappingAccessor,
+    NameMappingProjectionVisitor,
     apply_name_mapping,
     create_mapping_from_schema,
     parse_mapping_from_json,
@@ -481,3 +486,74 @@ def test_update_mapping_reassigns_name_to_field_id_zero() -> None:
 
     from_zero = update_mapping(mapping, {1: NestedField(1, "status", StringType(), False)}, {})
     assert from_zero == NameMapping([MappedField(field_id=1, names=["foo", "status"])])
+
+
+def test_index_by_name_preserves_first_field_precedence_and_key_order() -> None:
+    nested_collision = MappedField(field_id=1, names=["a"], fields=[MappedField(field_id=2, names=["b"])])
+    flat_collision = MappedField(field_id=3, names=["a.b"])
+    duplicate_first = MappedField(field_id=4, names=["dup", "alias"])
+    duplicate_second = MappedField(field_id=5, names=["dup", "second"])
+    nameless_parent = MappedField(field_id=6, names=[], fields=[MappedField(field_id=7, names=["hidden"])])
+    name_mapping = NameMapping([nested_collision, flat_collision, duplicate_first, duplicate_second, nameless_parent])
+
+    index = name_mapping._field_by_name
+    expected = dict(
+        ChainMap(
+            {"a.b": MappedField(field_id=2, names=["b"]), "a": nested_collision},
+            {"a.b": flat_collision},
+            {"dup": duplicate_first, "alias": duplicate_first},
+            {"dup": duplicate_second, "second": duplicate_second},
+            {},
+        )
+    )
+
+    assert index == expected, "Indexed fields must match first-field precedence"
+    assert list(index.keys()) == list(expected.keys()), "Indexed field key order must match ChainMap order"
+    assert NameMapping([])._field_by_name == {}, "Empty NameMapping must produce an empty index"
+
+
+def test_name_mapping_accessor_preserves_first_match_across_partner_forms() -> None:
+    first = MappedField(field_id=1, names=["dup", "primary"])
+    second = MappedField(field_id=2, names=["dup", "secondary"])
+    nameless = MappedField(field_id=3, names=[])
+    parent = MappedField(field_id=10, names=["parent"], fields=[first, second, nameless])
+    name_mapping = NameMapping([first, second, nameless])
+    accessor = NameMappingAccessor()
+
+    from_mapping = accessor.field_partner(name_mapping, -1, "dup")
+    from_alias = accessor.field_partner(name_mapping.root, -1, "secondary")
+    from_mapped_field = accessor.field_partner(parent, -1, "dup")
+    missing = accessor.field_partner(parent, -1, "absent")
+    from_none = accessor.field_partner(None, -1, "dup")
+
+    assert from_mapping == first, "Duplicate names must resolve to the first MappedField"
+    assert from_alias == second, "Secondary alias must resolve to its MappedField"
+    assert from_mapped_field == first, "Nested MappedField partner must resolve to the first matching child"
+    assert missing is None, "Unknown field name must return None"
+    assert from_none is None, "None partner must return None"
+
+
+def test_apply_name_mapping_indexes_sibling_fields_once() -> None:
+    class CountingFieldList(list[MappedField]):
+        def __init__(self, items: list[MappedField]) -> None:
+            super().__init__(items)
+            self.iterations = 0
+
+        def __iter__(self) -> Iterator[MappedField]:
+            self.iterations += 1
+            return super().__iter__()
+
+    field_count = 64
+    schema_without_ids = Schema(
+        *[NestedField(field_id=-1, name=f"col_{idx}", field_type=IntegerType()) for idx in range(field_count)]
+    )
+    counting_fields = CountingFieldList([MappedField(field_id=idx + 1, names=[f"col_{idx}"]) for idx in range(field_count)])
+    accessor = NameMappingAccessor()
+
+    mapped_schema = visit_with_partner(schema_without_ids, counting_fields, NameMappingProjectionVisitor(), accessor)
+
+    assert len(mapped_schema.fields) == field_count, "Mapped schema must contain all fields"
+    assert [field.field_id for field in mapped_schema.fields] == list(range(1, field_count + 1)), (
+        "Mapped schema must assign every field ID from the partner list"
+    )
+    assert counting_fields.iterations == 1, f"Expected a single sibling-list scan, got {counting_fields.iterations}"
