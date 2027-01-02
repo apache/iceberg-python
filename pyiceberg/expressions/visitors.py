@@ -1685,10 +1685,11 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_nan(self, term: BoundTerm) -> bool:
         field_id = term.ref().field.field_id
 
-        if (nan_count := self.nan_counts.get(field_id)) is not None and nan_count == 0:
-            return ROWS_MUST_MATCH
+        # if the column has any null values, the expression does not match
+        if self._can_contain_nulls(term):
+            return ROWS_MIGHT_NOT_MATCH
 
-        if self._contains_nulls_only(field_id):
+        if (nan_count := self.nan_counts.get(field_id)) is not None and nan_count == 0:
             return ROWS_MUST_MATCH
 
         return ROWS_MIGHT_NOT_MATCH
@@ -1698,7 +1699,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         upper = self._upper_bound(term.ref().field)
@@ -1712,7 +1713,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         upper = self._upper_bound(term.ref().field)
@@ -1726,7 +1727,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         lower = self._lower_bound(term.ref().field)
@@ -1745,7 +1746,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when: <-------X---Min----Max---------->
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         lower = self._lower_bound(term.ref().field)
@@ -1767,7 +1768,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # is tracked in https://github.com/apache/iceberg-python/issues/4763.
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         field = term.ref().field
@@ -1784,11 +1785,15 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
         # Rows must match when X < Min or Max < X because it is not in the range
         field_id = term.ref().field.field_id
 
-        # If metrics prove the column contains only nulls or only NaNs, no row can have
+        # Null does not match != (unlike Java), keeping delete consistent with scan
+        if self._can_contain_nulls(term):
+            return ROWS_MIGHT_NOT_MATCH
+
+        # If metrics prove the column contains only NaNs, no row can have
         # a value equal to the literal, so every row satisfies NotEqualTo. Partial
-        # null/NaN counts are not enough: a remaining non-null/non-NaN value may still
+        # NaN counts are not enough: a remaining non-NaN value may still
         # equal the literal, so fall through to the bounds checks.
-        if self._contains_nulls_only(field_id) or self._contains_nans_only(field_id):
+        if self._contains_nans_only(field_id):
             return ROWS_MUST_MATCH
 
         field = term.ref().field
@@ -1812,7 +1817,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
         field_id = term.ref().field.field_id
 
-        if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
+        if self._can_contain_nulls(term) or self._can_contain_nans(field_id, term.ref().field.field_type):
             return ROWS_MIGHT_NOT_MATCH
 
         field = term.ref().field
@@ -1881,8 +1886,13 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_starts_with(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_NOT_MATCH
 
-    def _can_contain_nulls(self, field_id: int) -> bool:
-        return (null_count := self.null_counts.get(field_id)) is not None and null_count > 0
+    def _can_contain_nulls(self, term: BoundTerm) -> bool:
+        # A recorded count wins, even for fields that are now required.
+        if (null_count := self.null_counts.get(term.ref().field.field_id)) is not None:
+            return null_count > 0
+        # A missing count is unknown. Only a required top-level field cannot be null, since a
+        # required field in an optional struct is null when the struct is null.
+        return not (term.ref().field.required and term.ref().accessor.inner is None)
 
     def _can_contain_nans(self, field_id: int, field_type: IcebergType) -> bool:
         # A missing NaN count means the count is unknown, so a float or double column may contain NaN.

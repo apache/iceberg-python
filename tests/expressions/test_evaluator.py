@@ -1482,7 +1482,7 @@ def strict_data_file_1() -> DataFile:
             13: 50,
             14: 50,
         },
-        null_value_counts={4: 50, 5: 10, 6: 0, 11: 50, 12: 0, 13: 1},
+        null_value_counts={4: 50, 5: 10, 6: 0, 7: 0, 11: 50, 12: 0, 13: 1},
         nan_value_counts={
             8: 50,
             9: 10,
@@ -1563,7 +1563,7 @@ def test_strict_all_nulls(strict_data_file_schema: Schema, strict_data_file_1: D
     assert should_read, "Should match: non-null column contains no null values"
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotEqualTo("all_nulls", "a")).eval(strict_data_file_1)
-    assert should_read, "Should match: notEqual on all nulls column"
+    assert not should_read, "Should not match: notEqual on all nulls column"
 
 
 def test_strict_no_nulls(strict_data_file_schema: Schema, strict_data_file_1: DataFile) -> None:
@@ -1728,10 +1728,32 @@ def test_strict_not_equal_and_not_in_with_all_nulls() -> None:
     )
 
     should_read = _StrictMetricsEvaluator(schema, NotEqualTo("x", 5)).eval(data_file)
-    assert should_read == ROWS_MUST_MATCH, "Should match: notEqual on all-null column"
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: notEqual on all-null column"
 
     should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5, 6})).eval(data_file)
     assert should_read == ROWS_MUST_MATCH, "Should match: notIn on all-null column"
+
+
+def test_strict_not_equal_and_not_in_with_mixed_nulls_and_non_matching_bounds() -> None:
+    schema = Schema(NestedField(1, "x", IntegerType(), required=False))
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=3,
+        file_size_in_bytes=1,
+        value_counts={1: 3},
+        null_value_counts={1: 1},
+        nan_value_counts=None,
+        lower_bounds={1: to_bytes(IntegerType(), 7)},
+        upper_bounds={1: to_bytes(IntegerType(), 8)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, NotEqualTo("x", 5)).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: notEqual on some nulls column"
+
+    should_read = _StrictMetricsEvaluator(schema, NotIn("x", {5, 6})).eval(data_file)
+    assert should_read == ROWS_MUST_MATCH, "Should match: bounds prove the non-null values are not in the set"
 
 
 def test_strict_is_nan(strict_data_file_schema: Schema, strict_data_file_1: DataFile) -> None:
@@ -1765,10 +1787,10 @@ def test_strict_not_nan(strict_data_file_schema: Schema, strict_data_file_1: Dat
     assert not should_read, "Should not match: at least one nan value in some nan column"
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotNaN("no_nans")).eval(strict_data_file_1)
-    assert should_read, "Should match: no value is nan"
+    assert not should_read, "Should not match: null count is unknown, so the column may contain nulls"
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotNaN("all_nulls_double")).eval(strict_data_file_1)
-    assert should_read, "Should match: no nan value in all null column"
+    assert not should_read, "Should not match: notNaN on all nulls column"
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotNaN("no_nan_stats")).eval(strict_data_file_1)
     assert not should_read, "Should not match: cannot determine without nan stats"
@@ -1778,6 +1800,53 @@ def test_strict_not_nan(strict_data_file_schema: Schema, strict_data_file_1: Dat
 
     should_read = _StrictMetricsEvaluator(strict_data_file_schema, NotNaN("nan_and_null_only")).eval(strict_data_file_1)
     assert not should_read, "Should not match: null values are not nan"
+
+
+def test_strict_not_nan_with_mixed_nulls_and_no_nans() -> None:
+    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
+    data_file = DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=3,
+        file_size_in_bytes=1,
+        value_counts={1: 3},
+        null_value_counts={1: 1},
+        nan_value_counts={1: 0},
+        lower_bounds={1: to_bytes(DoubleType(), 1.0)},
+        upper_bounds={1: to_bytes(DoubleType(), 2.0)},
+    )
+
+    should_read = _StrictMetricsEvaluator(schema, NotNaN("x")).eval(data_file)
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: notNaN on some nulls column"
+
+
+@pytest.mark.parametrize("predicate", [NotEqualTo("x", 5.0), NotNaN("x")])
+def test_strict_not_equal_and_not_nan_without_null_count(predicate: BooleanExpression) -> None:
+    def data_file(null_value_counts: dict[int, int] | None) -> DataFile:
+        return DataFile.from_args(
+            file_path="file.parquet",
+            file_format=FileFormat.PARQUET,
+            partition={},
+            record_count=2,
+            file_size_in_bytes=1,
+            value_counts={1: 2},
+            null_value_counts=null_value_counts,
+            nan_value_counts={1: 0},
+            lower_bounds={1: to_bytes(DoubleType(), 7.0)},
+            upper_bounds={1: to_bytes(DoubleType(), 7.0)},
+        )
+
+    schema = Schema(NestedField(1, "x", DoubleType(), required=False))
+    should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file(None))
+    assert should_read == ROWS_MIGHT_NOT_MATCH, "Should not match: the column may contain nulls"
+
+    should_read = _StrictMetricsEvaluator(schema, predicate).eval(data_file({1: 0}))
+    assert should_read == ROWS_MUST_MATCH, "Should match: the null count is explicitly zero"
+
+    required_schema = Schema(NestedField(1, "x", DoubleType(), required=True))
+    should_read = _StrictMetricsEvaluator(required_schema, predicate).eval(data_file(None))
+    assert should_read == ROWS_MUST_MATCH, "Should match: a required column cannot contain nulls"
 
 
 @pytest.mark.parametrize("field_type", [FloatType(), DoubleType()])
