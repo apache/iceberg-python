@@ -1447,6 +1447,8 @@ def test_list_namespaces_token_expired_success_on_retries(rest_mock: Mocker, sta
     ]
     assert namespaces.call_count == 2
     assert tokens.call_count == 3
+    assert namespaces.request_history[1].headers["Authorization"] == f"Bearer {new_token}"
+    assert ["Authorization" in request.headers for request in tokens.request_history] == [False, False, False]
 
     assert catalog.list_namespaces() == [
         ("default",),
@@ -1456,6 +1458,34 @@ def test_list_namespaces_token_expired_success_on_retries(rest_mock: Mocker, sta
     ]
     assert namespaces.call_count == 3
     assert tokens.call_count == 3
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Deprecated in 0.8.0, will be removed in 1.0.0. "
+    "Iceberg REST client is missing the OAuth2 server URI:DeprecationWarning"
+)
+def test_token_request_sends_configured_headers(rest_mock: Mocker) -> None:
+    tokens = rest_mock.post(
+        f"{TEST_URI}v1/oauth/tokens",
+        json={
+            "access_token": TEST_TOKEN,
+            "token_type": "Bearer",
+            "expires_in": 86400,
+            "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        },
+        status_code=200,
+    )
+    catalog = RestCatalog(
+        "rest",
+        uri=TEST_URI,
+        credential=TEST_CREDENTIALS,
+        **{"header.Authorization": "Bearer stale", "header.X-Custom": "custom"},
+    )
+    catalog._refresh_token()
+
+    assert tokens.call_count == 3
+    assert [request.headers["Authorization"] for request in tokens.request_history] == ["Bearer stale"] * 3
+    assert tokens.last_request.headers["X-Custom"] == "custom"
 
 
 def test_create_namespace_200(rest_mock: Mocker) -> None:
