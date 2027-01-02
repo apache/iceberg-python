@@ -96,6 +96,21 @@ LegacySnapshotId = Annotated[
 ]
 """Snapshot ID that normalizes legacy `-1` to `None` and optionally serializes `None` back to `-1`."""
 
+# Depend on `schemas`, `partition_specs`, and `sort_orders` being declared before them.
+_CurrentSchemaId = Annotated[
+    int, IdIn("schemas", attr="schema_id", error_message="current-schema-id {value} can't be found in the schemas")
+]
+_DefaultSpecId = Annotated[int, IdIn("partition_specs", attr="spec_id", error_message="default-spec-id {value} can't be found")]
+_DefaultSortOrderId = Annotated[
+    int,
+    IdIn(
+        "sort_orders",
+        attr="order_id",
+        allow=frozenset({UNSORTED_SORT_ORDER_ID}),
+        error_message="default-sort-order-id {value} can't be found in {items}",
+    ),
+]
+
 
 def _ensure_main_ref(refs: dict[str, SnapshotRef], info: ValidationInfo) -> dict[str, SnapshotRef]:
     """Set the main branch if missing and verify it matches the current snapshot."""
@@ -533,27 +548,15 @@ class TableMetadataV2Base(TableMetadataCommonFields):
     """Shared referential integrity checks for format version 2 and newer."""
 
     # Depends on `schemas`, `partition_specs`, and `sort_orders` declared on TableMetadataCommonFields.
-    current_schema_id: Annotated[
-        int,
-        IdIn("schemas", attr="schema_id", error_message="current-schema-id {value} can't be found in the schemas"),
-    ] = Field(alias="current-schema-id", default=DEFAULT_SCHEMA_ID, validate_default=True)
+    current_schema_id: _CurrentSchemaId = Field(alias="current-schema-id", default=DEFAULT_SCHEMA_ID, validate_default=True)
     """ID of the table’s current schema."""
 
-    default_spec_id: Annotated[
-        int,
-        IdIn("partition_specs", attr="spec_id", error_message="default-spec-id {value} can't be found"),
-    ] = Field(alias="default-spec-id", default=INITIAL_SPEC_ID, validate_default=True)
+    default_spec_id: _DefaultSpecId = Field(alias="default-spec-id", default=INITIAL_SPEC_ID, validate_default=True)
     """ID of the “current” spec that writers should use by default."""
 
-    default_sort_order_id: Annotated[
-        int,
-        IdIn(
-            "sort_orders",
-            attr="order_id",
-            allow=frozenset({UNSORTED_SORT_ORDER_ID}),
-            error_message="default-sort-order-id {value} can't be found in {items}",
-        ),
-    ] = Field(alias="default-sort-order-id", default=UNSORTED_SORT_ORDER_ID, validate_default=True)
+    default_sort_order_id: _DefaultSortOrderId = Field(
+        alias="default-sort-order-id", default=UNSORTED_SORT_ORDER_ID, validate_default=True
+    )
     """Default sort order id of the table. Note that this could be used by
     writers, but is not used when reading because reads use the specs stored
      in manifest files."""
@@ -623,6 +626,22 @@ class TableMetadataV4(TableMetadataV2Base):
     """An integer version number for the format. Implementations must throw
     an exception if a table’s version is higher than the supported version."""
 
+    current_schema_id: _CurrentSchemaId = Field(alias="current-schema-id")
+    """ID of the table’s current schema."""
+
+    default_spec_id: _DefaultSpecId = Field(alias="default-spec-id")
+    """ID of the “current” spec that writers should use by default."""
+
+    last_partition_id: int = Field(alias="last-partition-id")
+    """An integer; the highest assigned partition field ID across all
+    partition specs for the table."""
+
+    sort_orders: list[SortOrder] = Field(alias="sort-orders")
+    """A list of sort orders, stored as full sort order objects."""
+
+    default_sort_order_id: _DefaultSortOrderId = Field(alias="default-sort-order-id")
+    """Default sort order id of the table."""
+
     last_sequence_number: LastSequenceNumber = Field(alias="last-sequence-number")
     """The table’s highest assigned sequence number, a monotonically
     increasing long that tracks the order of snapshots in a table."""
@@ -635,19 +654,24 @@ class TableMetadataV4(TableMetadataV2Base):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_missing_location(cls, data: Any) -> Any:
+    def reject_unsupported_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
         # v4 location is optional and must then be provided by the catalog
-        if isinstance(data, dict) and data.get("location") is None:
+        if data.get("location") is None:
             raise NotImplementedError("Reading format version 4 tables without a location is not supported")
+        for key in ("stats-fields", "last-constraint-id", "constraints"):
+            if data.get(key):
+                raise NotImplementedError(f"Reading format version 4 tables with {key} is not supported")
         return data
 
-    @field_validator("snapshots", mode="before")
+    @field_validator("current_snapshot_id", "snapshots", "refs", mode="before")
     @classmethod
-    def reject_snapshots(cls, snapshots: Any) -> Any:
+    def reject_snapshots(cls, value: Any) -> Any:
         # v4 snapshots point to a root manifest instead of a manifest list
-        if snapshots:
+        if value not in (None, -1, [], {}):
             raise NotImplementedError("Reading snapshots of format version 4 tables is not supported")
-        return snapshots
+        return value
 
 
 TableMetadata = Annotated[

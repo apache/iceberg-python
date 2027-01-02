@@ -1367,7 +1367,15 @@ def test_parse_v4(example_table_metadata_v3: dict[str, Any]) -> None:
 
 
 def test_parse_v4_missing_required_fields(example_table_metadata_v3: dict[str, Any]) -> None:
-    for field in ("last-sequence-number", "next-row-id"):
+    for field in (
+        "last-sequence-number",
+        "next-row-id",
+        "last-partition-id",
+        "current-schema-id",
+        "default-spec-id",
+        "sort-orders",
+        "default-sort-order-id",
+    ):
         metadata = _example_table_metadata_v4(example_table_metadata_v3)
         metadata.pop(field)
 
@@ -1386,11 +1394,28 @@ def test_parse_v4_without_location(example_table_metadata_v3: dict[str, Any]) ->
 
 
 def test_parse_v4_with_snapshots(example_table_metadata_v3: dict[str, Any]) -> None:
-    metadata = _example_table_metadata_v4(example_table_metadata_v3)
-    metadata["snapshots"] = example_table_metadata_v3["snapshots"]
+    snapshot_id = example_table_metadata_v3["current-snapshot-id"]
+    for snapshot_state in (
+        {"snapshots": example_table_metadata_v3["snapshots"]},
+        {"current-snapshot-id": snapshot_id},
+        {"refs": {"branch": {"snapshot-id": snapshot_id, "type": "branch"}}},
+    ):
+        metadata = {**_example_table_metadata_v4(example_table_metadata_v3), **snapshot_state}
 
-    with pytest.raises(NotImplementedError, match="Reading snapshots of format version 4 tables is not supported"):
-        TableMetadataUtil.parse_raw(json.dumps(metadata))
+        with pytest.raises(NotImplementedError, match="Reading snapshots of format version 4 tables is not supported"):
+            TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_parse_v4_with_unsupported_fields(example_table_metadata_v3: dict[str, Any]) -> None:
+    for key, value in (
+        ("stats-fields", [{"field-id": 102, "type": "partition-value", "partition-field-id": 1000}]),
+        ("last-constraint-id", 1),
+        ("constraints", [{"constraint-id": 1, "type": "primary-key", "name": "pk", "enforced": False, "timestamp-ms": 1}]),
+    ):
+        metadata = {**_example_table_metadata_v4(example_table_metadata_v3), key: value}
+
+        with pytest.raises(NotImplementedError, match=f"Reading format version 4 tables with {key} is not supported"):
+            TableMetadataUtil.parse_raw(json.dumps(metadata))
 
 
 def test_update_v4(example_table_metadata_v3: dict[str, Any]) -> None:
