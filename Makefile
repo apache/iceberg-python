@@ -30,7 +30,7 @@ PYTEST_ARGS ?= -v -x  # Override with e.g. PYTEST_ARGS="-vv --tb=short"
 COVERAGE ?= 0      # Set COVERAGE=1 to enable coverage: make test COVERAGE=1
 COVERAGE_FAIL_UNDER ?= 85  # Minimum coverage % to pass: make coverage-report COVERAGE_FAIL_UNDER=70
 KEEP_COMPOSE ?= 0  # Set KEEP_COMPOSE=1 to keep containers after integration tests
-ICEBERG_VERIFICATION_REF ?= 92e62c0a598741372a258c7b0c03f7960ea33c43  # apache/iceberg-verification commit
+ICEBERG_VERIFICATION_REF ?= 3f83b79df5a93e046cc40dbbbe8955c4965de0f7  # apache/iceberg-verification commit
 ICEBERG_VERIFICATION_DIR ?= .iceberg-verification
 
 # Set Python argument for uv commands if PYTHON is specified
