@@ -283,6 +283,12 @@ def test_map_struct_names() -> None:
     assert [field["type"]["name"] for field in fields] == ["r2", "r3"]
     assert conversion.avro_to_iceberg(result) == schema
 
+    schema = Schema(NestedField(1, "items", MapType(2, StringType(), 3, value), required=True))
+    result = conversion.iceberg_to_avro(schema, "t")
+    assert isinstance(result, dict)
+    assert result["fields"][0]["type"]["values"]["name"] == "r3"
+    assert conversion.avro_to_iceberg(result) == schema
+
 
 def test_fixed_type() -> None:
     avro_type = {"type": "fixed", "size": 22}
