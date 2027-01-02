@@ -3834,6 +3834,33 @@ def test_add_snapshot_update_fails_with_stale_sequence_number(table: Table) -> N
         update_table_metadata(table.metadata, (AddSnapshotUpdate(snapshot=new_snapshot),))
 
 
+def test_add_snapshot_update_without_parent_keeps_last_sequence_number(table_v2: Table) -> None:
+    last_sequence_number = table_v2.metadata.last_sequence_number
+    snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=None,
+        sequence_number=last_sequence_number,
+        timestamp_ms=1602638593590,
+        manifest_list="s3:/a/b/c.avro",
+        summary=Summary(Operation.APPEND),
+        schema_id=1,
+    )
+
+    # Like Java, a snapshot that starts a new history can reuse the last sequence number, but not an older one
+    new_metadata = update_table_metadata(table_v2.metadata, (AddSnapshotUpdate(snapshot=snapshot),))
+    assert new_metadata.last_sequence_number == last_sequence_number
+
+    stale_snapshot = snapshot.model_copy(update={"sequence_number": last_sequence_number - 1})
+    with pytest.raises(
+        CommitFailedException,
+        match=(
+            f"Cannot add snapshot with sequence number {last_sequence_number - 1} "
+            f"older than last sequence number {last_sequence_number}"
+        ),
+    ):
+        update_table_metadata(table_v2.metadata, (AddSnapshotUpdate(snapshot=stale_snapshot),))
+
+
 def test_add_snapshot_update_updates_next_row_id(table_v3: Table) -> None:
     new_snapshot = Snapshot(
         snapshot_id=25,
