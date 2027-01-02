@@ -27,6 +27,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    Never,
     Protocol,
     Self,
     TypeAlias,
@@ -59,6 +60,11 @@ class FrozenDict(dict[Any, Any]):
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         raise AttributeError("FrozenDict does not support .update()")
+
+    def _immutable(self, *args: Any, **kwargs: Any) -> Never:
+        raise AttributeError("FrozenDict does not support mutation")
+
+    __delitem__ = __ior__ = clear = pop = popitem = setdefault = _immutable
 
 
 UTF8 = "utf-8"

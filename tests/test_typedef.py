@@ -38,6 +38,24 @@ def test_update_frozendict() -> None:
         d.update({"yes": 2})
 
 
+def test_frozendict_mutators() -> None:
+    d = FrozenDict(foo=1)
+    with pytest.raises(AttributeError):
+        del d["foo"]
+    with pytest.raises(AttributeError):
+        d.clear()
+    with pytest.raises(AttributeError):
+        d.pop("foo")
+    with pytest.raises(AttributeError):
+        d.popitem()
+    with pytest.raises(AttributeError):
+        d.setdefault("bar", 2)
+    with pytest.raises(AttributeError):
+        d |= {"bar": 2}
+    assert d == {"foo": 1}
+    assert d | {"bar": 2} == {"foo": 1, "bar": 2}
+
+
 def test_keydefaultdict() -> None:
     def one(_: int) -> int:
         return 1
