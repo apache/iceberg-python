@@ -41,7 +41,7 @@ from requests_mock import ANY, Mocker
 from pyiceberg.catalog.rest import RemoteSigningConfig, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
-from pyiceberg.io import fsspec
+from pyiceberg.io import S3_SSL_CA_CERT, fsspec
 from pyiceberg.io.fsspec import FsspecFileIO, S3V4RestSigner
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.typedef import Properties
@@ -414,6 +414,22 @@ def test_fsspec_s3_accepts_java_client_properties(http_client: str) -> None:
         assert config_kwargs["proxies"] == {"http": "http://proxy:8080", "https": "http://proxy:8080"}
         assert config_kwargs["connect_timeout"] == 1.5
         assert config_kwargs["read_timeout"] == 2.5
+
+
+@pytest.mark.parametrize(
+    ("ca_cert", "expected"),
+    [("/path/to/ca.pem", "/path/to/ca.pem"), ("", None), (None, None)],
+)
+def test_fsspec_s3_ssl_ca_cert(ca_cert: str | None, expected: str | None) -> None:
+    session_properties: Properties = {"s3.region": "us-east-1"}
+    if ca_cert is not None:
+        session_properties[S3_SSL_CA_CERT] = ca_cert
+
+    with mock.patch("s3fs.S3FileSystem") as mock_s3fs:
+        FsspecFileIO(properties=session_properties).new_input(location=f"s3://warehouse/{uuid.uuid4()}")
+
+        client_kwargs = mock_s3fs.call_args.kwargs["client_kwargs"]
+        assert client_kwargs.get("verify") == expected
 
 
 @pytest.mark.parametrize(
