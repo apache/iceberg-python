@@ -33,11 +33,6 @@ from pyiceberg.types import ListType, LongType, MapType, NestedField, PrimitiveT
 
 pytestmark = pytest.mark.skipif("ICEBERG_VERIFICATION_DIR" not in os.environ, reason="ICEBERG_VERIFICATION_DIR is not set")
 
-# Tables with types that PyIceberg does not model
-UNSUPPORTED = {
-    "v3/variant-parquet-data",
-}
-
 
 class _ReferenceTableFileIO(PyArrowFileIO):
     def __init__(self, table_dir: Path, table_location: str) -> None:
@@ -126,5 +121,4 @@ def test_reference_tables() -> None:
         if error:
             errors[entry["name"]] = error
 
-    assert {name: error for name, error in errors.items() if name not in UNSUPPORTED} == {}
-    assert UNSUPPORTED - errors.keys() == set(), "Remove passing tables from UNSUPPORTED"
+    assert errors == {}
