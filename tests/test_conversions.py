@@ -714,6 +714,13 @@ def test_json_deserialization_rejects_non_utc_timestamptz_nano_offset() -> None:
         conversions.from_json(TimestamptzNanoType(), "2007-12-03T10:15:30+01:00")
 
 
+def test_time_default_offset() -> None:
+    for value in (time(12, tzinfo=UTC), "12:00:00+00:00"):
+        with pytest.raises(ValueError, match="Zone offset provided, but not expected"):
+            conversions.from_json(TimeType(), value)
+    assert conversions.from_json(TimeType(), time(12)) == time(12)
+
+
 def test_unknown_type_conversions() -> None:
     """Unknown values are always null, so they have no binary or partition representation."""
     unknown = UnknownType()

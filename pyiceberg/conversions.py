@@ -644,6 +644,8 @@ def _(primitive_type: TimeType, val: Any) -> time:
     if isinstance(val, int) and not isinstance(val, bool):
         return micros_to_time(val)
     if isinstance(val, time):
+        if val.tzinfo is not None:
+            raise ValueError(f"Zone offset provided, but not expected: {val}")
         return val
     raise ValueError(f"Cannot deserialize value, value is not a valid {primitive_type}: {val!r}")
 
