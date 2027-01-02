@@ -25,6 +25,7 @@ from typing import (
 )
 
 import pytest
+from pydantic import ValidationError
 
 from pyiceberg.expressions.literals import (
     BinaryLiteral,
@@ -1327,6 +1328,29 @@ def test_uuid_to_binary() -> None:
     binary_literal = uuid_literal.to(BinaryType())
     assert test_uuid.bytes == binary_literal.value
     assert isinstance(binary_literal, BinaryLiteral)
+
+
+def test_literal_from_submicrosecond_timestamp() -> None:
+    pd = pytest.importorskip("pandas")
+    instants = (pd.Timestamp.min.value, -1, 1735689600123456789, pd.Timestamp.max.value)
+    for zone, nano_type, micro_type, micro_literal in [
+        (None, TimestampNanoType(), TimestampType(), TimestampLiteral),
+        ("UTC", TimestamptzNanoType(), TimestamptzType(), TimestamptzLiteral),
+        ("America/New_York", TimestamptzNanoType(), TimestamptzType(), TimestamptzLiteral),
+    ]:
+        for nanos in instants if zone in (None, "UTC") else instants[1:-1]:
+            value = pd.Timestamp(nanos, unit="ns", tz=zone)
+            assert literal(value).to(nano_type).value == nanos
+            assert literal(value).to(micro_type).value == nanos // 1000
+        aligned = pd.Timestamp(-1000, unit="ns", tz=zone)
+        assert type(literal(aligned)) is micro_literal
+        assert literal(aligned).to(nano_type).value == -1000
+
+
+def test_literal_rejects_nat() -> None:
+    pd = pytest.importorskip("pandas")
+    with pytest.raises(ValidationError):
+        literal(pd.NaT)
 
 
 def test_literal_from_datetime() -> None:

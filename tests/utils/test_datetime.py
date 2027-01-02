@@ -148,6 +148,13 @@ def test_datetime_to_nanos(datetime_: datetime, nanos: int) -> None:
     assert nanos == datetime_to_nanos(datetime_)
 
 
+def test_datetime_to_nanos_with_submicrosecond_precision() -> None:
+    pd = pytest.importorskip("pandas")
+    for nanos in (-1, 1, 1735689600123456789):
+        for zone in (None, "UTC", "America/New_York"):
+            assert datetime_to_nanos(pd.Timestamp(nanos, unit="ns", tz=zone)) == nanos
+
+
 @pytest.mark.parametrize(
     "timestamp, nanos",
     [

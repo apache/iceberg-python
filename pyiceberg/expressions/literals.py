@@ -56,6 +56,7 @@ from pyiceberg.utils.datetime import (
     date_str_to_days,
     date_to_days,
     datetime_to_micros,
+    datetime_to_nanos,
     days_to_date,
     micros_to_days,
     micros_to_nanos,
@@ -138,7 +139,8 @@ class Literal(IcebergRootModel[L], ABC, Generic[L]):  # ty: ignore[invalid-gener
         """Return the equality of two instances of the Literal class."""
         if not isinstance(other, Literal):
             return False
-        return self.value == other.value
+        # A nanosecond count can match a microsecond count before predicate binding.
+        return self.value == other.value and isinstance(self, TimestampNanoLiteral) == isinstance(other, TimestampNanoLiteral)
 
     def __ne__(self, other: object) -> bool:
         """Return the inequality of two instances of the Literal class."""
@@ -189,10 +191,13 @@ def literal(value: L) -> Literal[L]:
     elif isinstance(value, Decimal):
         result = DecimalLiteral(value)
     elif isinstance(value, datetime):
-        if value.tzinfo is not None:
-            result = TimestamptzLiteral(datetime_to_micros(value))
+        if getattr(value, "nanosecond", 0) > 0:
+            nanos = datetime_to_nanos(value)
+            nanos = _check_nanos_range(nanos, nanos)
+            result = TimestampNanoLiteral(nanos) if value.tzinfo is None else TimestamptzNanoLiteral(nanos)
         else:
-            result = TimestampLiteral(datetime_to_micros(value))
+            micros = datetime_to_micros(value)
+            result = TimestampLiteral(micros) if value.tzinfo is None else TimestamptzLiteral(micros)
     elif isinstance(value, date):
         result = DateLiteral(date_to_days(value))
     elif isinstance(value, time):

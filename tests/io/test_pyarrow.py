@@ -125,10 +125,18 @@ from pyiceberg.io.pyarrow import (
     visit_pyarrow,
     write_file,
 )
-from pyiceberg.manifest import DataFile, DataFileContent, FileFormat, ManifestEntry, ManifestEntryStatus
+from pyiceberg.manifest import (
+    DataFile,
+    DataFileContent,
+    FileFormat,
+    ManifestEntry,
+    ManifestEntryStatus,
+    write_manifest,
+    write_manifest_list,
+)
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema, make_compatible_name, visit
-from pyiceberg.table import FileScanTask, TableProperties, WriteTask
+from pyiceberg.table import FileScanTask, Table, TableProperties, WriteTask
 from pyiceberg.table.delete_file_index import DeleteFileIndex
 from pyiceberg.table.deletion_vector import (
     _DV_BLOB_MAGIC_NUMBER,
@@ -139,6 +147,9 @@ from pyiceberg.table.metadata import TableMetadataV2, TableMetadataV3
 from pyiceberg.table.metadata_columns import LAST_UPDATED_SEQUENCE_NUMBER, ROW_ID
 from pyiceberg.table.name_mapping import create_mapping_from_schema
 from pyiceberg.table.puffin import MAGIC_BYTES, PuffinFile
+from pyiceberg.table.refs import SnapshotRefType
+from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+from pyiceberg.table.update import AddSnapshotUpdate, SetSnapshotRefUpdate
 from pyiceberg.transforms import (
     BucketTransform,
     HourTransform,
@@ -1663,6 +1674,85 @@ def _write_table_to_data_file(filepath: str, schema: pa.Schema, table: pa.Table)
         record_count=len(table),
         file_size_in_bytes=22,  # This is not relevant for now
     )
+
+
+@pytest.fixture
+def nanosecond_timestamp_table(catalog: InMemoryCatalog, tmp_path: Path) -> Table:
+    pytest.importorskip("pandas")
+    schema = Schema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "ts", TimestampNanoType()),
+        NestedField(3, "ts_utc", TimestamptzNanoType()),
+    )
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.nano", schema, location=tmp_path.as_uri(), properties={"format-version": "3"})
+    nanos = [-1000, -1, 1735689600123456000, 1735689600123456789, 1735689600123456790]
+    arrow_table = pa.Table.from_arrays(
+        [pa.array(range(len(nanos))), pa.array(nanos, pa.timestamp("ns")), pa.array(nanos, pa.timestamp("ns", "UTC"))],
+        schema=schema_to_pyarrow(table.schema()),
+    )
+    data_file = _write_table_to_data_file(str(tmp_path / "timestamps.parquet"), arrow_table.schema, arrow_table)
+    data_file.spec_id = table.spec().spec_id
+    with write_manifest(
+        3, table.spec(), table.schema(), table.io.new_output(str(tmp_path / "manifest.avro")), 1, "null"
+    ) as writer:
+        writer.add(ManifestEntry.from_args(sequence_number=None, data_file=data_file))
+    manifest_list = str(tmp_path / "manifest-list.avro")
+    with write_manifest_list(3, table.io.new_output(manifest_list), 1, None, 1, "null", first_row_id=0) as manifest_writer:
+        manifest_writer.add_manifests([writer.to_manifest_file()])
+    snapshot = Snapshot(
+        snapshot_id=1,
+        manifest_list=manifest_list,
+        sequence_number=1,
+        summary=Summary(Operation.APPEND),
+        schema_id=table.schema().schema_id,
+        first_row_id=0,
+        added_rows=len(nanos),
+    )
+    catalog.commit_table(
+        table,
+        (),
+        (AddSnapshotUpdate(snapshot=snapshot), SetSnapshotRefUpdate(snapshot_id=1, ref_name="main", type=SnapshotRefType.BRANCH)),
+    )
+    return catalog.load_table("default.nano")
+
+
+def test_scan_filters_on_round_tripped_nanosecond_timestamps(nanosecond_timestamp_table: Table) -> None:
+    table = nanosecond_timestamp_table
+    arrow_table = table.scan().to_arrow()
+    for column in ("ts", "ts_utc"):
+        value = arrow_table[column][3].as_py()
+        for predicate, expected in [
+            (EqualTo(column, value), [3]),
+            (GreaterThan(column, value), [4]),
+        ]:
+            assert table.scan(row_filter=predicate).to_arrow()["id"].to_pylist() == expected
+
+
+def test_scan_filters_on_mixed_precision_timestamp_sets(nanosecond_timestamp_table: Table) -> None:
+    table = nanosecond_timestamp_table
+    timestamps = table.scan().to_arrow()["ts"]
+    values = [timestamps[i].as_py() for i in (0, 1)]
+    for ordered_values in (values, values[::-1]):
+        assert table.scan(row_filter=In("ts", ordered_values)).to_arrow()["id"].to_pylist() == [0, 1]
+        assert table.scan(row_filter=NotIn("ts", ordered_values)).to_arrow()["id"].to_pylist() == [2, 3, 4]
+
+
+def test_schema_update_persists_nanosecond_timestamp_defaults(
+    nanosecond_timestamp_table: Table, catalog: InMemoryCatalog
+) -> None:
+    table = nanosecond_timestamp_table
+    arrow_table = table.scan().to_arrow()
+    with table.update_schema() as update:
+        update.add_column("added", TimestampNanoType(), default_value=arrow_table["ts"][3].as_py())
+    with table.update_schema() as update:
+        update.set_default_value("added", arrow_table["ts"][4].as_py())
+        update.set_default_value("ts_utc", arrow_table["ts_utc"][1].as_py())
+
+    schema = catalog.load_table("default.nano").schema()
+    assert schema.find_field("added").initial_default == 1735689600123456789
+    assert schema.find_field("added").write_default == 1735689600123456790
+    assert schema.find_field("ts_utc").write_default == -1
 
 
 @pytest.fixture

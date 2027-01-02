@@ -116,10 +116,8 @@ def time_to_nanos(t: time) -> int:
 
 def datetime_to_nanos(dt: datetime) -> int:
     """Convert a datetime to nanoseconds from 1970-01-01T00:00:00.000000000."""
-    # python datetime and time doesn't have nanoseconds support yet
-    # https://github.com/python/cpython/issues/59648
-    delta = dt - EPOCH_TIMESTAMPTZ if dt.tzinfo else dt - EPOCH_TIMESTAMP
-    return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    # pandas.Timestamp exposes the remainder below one microsecond.
+    return micros_to_nanos(datetime_to_micros(dt)) + int(getattr(dt, "nanosecond", 0))
 
 
 def timestamp_to_nanos(timestamp_str: str) -> int:
