@@ -3832,19 +3832,28 @@ def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_
         yield data_file
 
 
-def parquet_file_to_data_file(
-    io: FileIO, table_metadata: TableMetadata, file_path: str, file_schemas: dict[tuple[bytes, frozenset[int]], Schema] | None = None
-) -> DataFile:
-    """Describe a Parquet file as a DataFile of the table.
+def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
+    return _parquet_file_to_data_file(io, table_metadata, file_path, _LastCheckedSchema())
 
-    Args:
-        io: The FileIO to read the Parquet footer with.
-        table_metadata: The metadata of the table the file is added to.
-        file_path: The location of the Parquet file.
-        file_schemas: The checked schemas of other files added to the same table metadata, by serialized Arrow schema
-            and the columns that the path has a value for.
-            Files that share a schema are then converted and checked once.
-    """
+
+class _LastCheckedSchema:
+    """The last file schema checked in one `add_files` call, for the next file with the same schema to reuse."""
+
+    def __init__(self) -> None:
+        # The key and the schema are replaced together, as the files are read by several threads
+        self._last: tuple[tuple[bytes, frozenset[int]], Schema] | None = None
+
+    def get(self, key: tuple[bytes, frozenset[int]]) -> Schema | None:
+        last = self._last
+        return last[1] if last is not None and last[0] == key else None
+
+    def set(self, key: tuple[bytes, frozenset[int]], file_schema: Schema) -> None:
+        self._last = (key, file_schema)
+
+
+def _parquet_file_to_data_file(
+    io: FileIO, table_metadata: TableMetadata, file_path: str, last_checked_schema: _LastCheckedSchema
+) -> DataFile:
     input_file = io.new_input(file_path)
     with input_file.open() as input_stream:
         parquet_metadata = pq.read_metadata(cast(IO[Any], input_stream))
@@ -3877,7 +3886,7 @@ def parquet_file_to_data_file(
     )
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     try:
-        if file_schemas is None or (file_schema := file_schemas.get(schema_key)) is None:
+        if (file_schema := last_checked_schema.get(schema_key)) is None:
             file_schema = _check_pyarrow_schema_compatible(
                 schema,
                 arrow_schema,
@@ -3885,8 +3894,7 @@ def parquet_file_to_data_file(
                 name_mapping=table_metadata.name_mapping(),
                 projected_field_values=path_values,
             )
-            if file_schemas is not None:
-                file_schemas[schema_key] = file_schema
+            last_checked_schema.set(schema_key, file_schema)
     except _DuplicateFieldIdError as e:
         # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.

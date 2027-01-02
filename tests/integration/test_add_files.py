@@ -253,9 +253,9 @@ def test_add_files_to_unpartitioned_table_with_field_ids(
 
 @pytest.mark.integration
 def test_add_files_parallelized(spark: SparkSession, session_catalog: Catalog, format_version: int) -> None:
-    from pyiceberg.io.pyarrow import parquet_file_to_data_file
+    from pyiceberg.io.pyarrow import _LastCheckedSchema, _parquet_file_to_data_file
 
-    real_parquet_file_to_data_file = parquet_file_to_data_file
+    real_parquet_file_to_data_file = _parquet_file_to_data_file
 
     lock = threading.Lock()
     unique_threads_seen = set()
@@ -263,18 +263,16 @@ def test_add_files_parallelized(spark: SparkSession, session_catalog: Catalog, f
 
     # patch the function _parquet_file_to_data_file to we can track how many unique thread IDs
     # it was executed from
-    with mock.patch("pyiceberg.io.pyarrow.parquet_file_to_data_file") as patch_func:
+    with mock.patch("pyiceberg.io.pyarrow._parquet_file_to_data_file") as patch_func:
 
         def mock_parquet_file_to_data_file(
-            io: FileIO, table_metadata: TableMetadata, file_path: str, file_schemas: dict[tuple[bytes, frozenset[int]], Schema] | None = None
+            io: FileIO, table_metadata: TableMetadata, file_path: str, last_checked_schema: _LastCheckedSchema
         ) -> DataFile:
             lock.acquire()
             thread_id = threading.get_ident()  # the current thread ID
             unique_threads_seen.add(thread_id)
             lock.release()
-            return real_parquet_file_to_data_file(
-                io=io, table_metadata=table_metadata, file_path=file_path, file_schemas=file_schemas
-            )
+            return real_parquet_file_to_data_file(io, table_metadata, file_path, last_checked_schema)
 
         patch_func.side_effect = mock_parquet_file_to_data_file
 
