@@ -38,7 +38,7 @@ import re
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -1046,13 +1046,13 @@ class _ConvertToArrowExpression(BoundBooleanExpressionVisitor[pc.Expression]):
                 return field_ref.cast(visit(table_type, _ConvertToArrowSchema()))
         return field_ref
 
-    def visit_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
+    def visit_in(self, term: BoundTerm, literals: Collection[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )
         return self._get_field(term).isin(pyarrow_literals)
 
-    def visit_not_in(self, term: BoundTerm, literals: set[Any]) -> pc.Expression:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[Any]) -> pc.Expression:
         pyarrow_literals = pa.array(
             [_to_arrow_value(literal) for literal in literals], type=_literal_arrow_type(term.ref().field.field_type, literals)
         )

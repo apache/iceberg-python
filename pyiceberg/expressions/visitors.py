@@ -17,7 +17,7 @@
 import math
 from abc import ABC, abstractmethod
 from bisect import bisect_left
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import singledispatch
 from typing import (
     Any,
@@ -258,11 +258,11 @@ class BindVisitor(BooleanExpressionVisitor[BooleanExpression]):
 
 class BoundBooleanExpressionVisitor(BooleanExpressionVisitor[T], ABC):
     @abstractmethod
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> T:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> T:
         """Visit a bound In predicate."""
 
     @abstractmethod
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> T:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> T:
         """Visit a bound NotIn predicate."""
 
     @abstractmethod
@@ -358,14 +358,21 @@ def visit_bound_predicate(expr: BoundPredicate, _: BooleanExpressionVisitor[T]) 
     raise TypeError(f"Unknown predicate: {expr}")
 
 
+def _predicate_values(expr: BoundSetPredicate) -> Collection[Any]:
+    # Preserve both 0.0 and -0.0 because a Python set[float] collapses them into one entry.
+    if len(expr.value_set) < len(expr.literals):
+        return [lit.value for lit in expr.literals]
+    return expr.value_set
+
+
 @visit_bound_predicate.register(BoundIn)
 def _(expr: BoundIn, visitor: BoundBooleanExpressionVisitor[T]) -> T:
-    return visitor.visit_in(term=expr.term, literals=expr.value_set)
+    return visitor.visit_in(term=expr.term, literals=_predicate_values(expr))
 
 
 @visit_bound_predicate.register(BoundNotIn)
 def _(expr: BoundNotIn, visitor: BoundBooleanExpressionVisitor[T]) -> T:
-    return visitor.visit_not_in(term=expr.term, literals=expr.value_set)
+    return visitor.visit_not_in(term=expr.term, literals=_predicate_values(expr))
 
 
 @visit_bound_predicate.register(BoundIsNaN)
@@ -482,11 +489,11 @@ class _ExpressionEvaluationVisitor(BoundBooleanExpressionVisitor[bool]):
     def __init__(self, struct: StructProtocol):
         self.struct = struct
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
-        return term.eval(self.struct) in literals
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
+        return _in_literal_set(term.eval(self.struct), literals)
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
-        return term.eval(self.struct) not in literals
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
+        return not _in_literal_set(term.eval(self.struct), literals)
 
     def visit_is_nan(self, term: BoundTerm) -> bool:
         val = term.eval(self.struct)
@@ -576,7 +583,7 @@ def _from_byte_buffer(field_type: IcebergType, val: bytes) -> Any:
     return from_bytes(field_type, val)
 
 
-def _in_literal_set(value: Any, literals: set[Any]) -> bool:
+def _in_literal_set(value: Any, literals: Collection[Any]) -> bool:
     """Check set membership, treating -0.0 and 0.0 as different values like PyArrow's is_in does."""
     if isinstance(value, float) and value == 0.0:
         return any(lit == 0.0 and math.copysign(1.0, lit) == math.copysign(1.0, value) for lit in literals)
@@ -600,7 +607,7 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
         # No partition information
         return ROWS_MIGHT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         pos = term.ref().accessor.position
         field = self.partition_fields[pos]
 
@@ -626,7 +633,7 @@ class _ManifestEvalVisitor(BoundBooleanExpressionVisitor[bool]):
 
         return ROWS_MIGHT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         # because the bounds are not necessarily a min or max value, this cannot be answered using
         # them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
         return ROWS_MIGHT_MATCH
@@ -1119,7 +1126,7 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
     def __init__(self, cast_int_to_date: bool = False) -> None:
         self.cast_int_to_date = cast_int_to_date
 
-    def _cast_if_necessary(self, iceberg_type: IcebergType, literal: L | set[L]) -> L | set[L]:
+    def _cast_if_necessary(self, iceberg_type: IcebergType, literal: L | Collection[L]) -> L | Collection[L]:
         if self.cast_int_to_date:
             iceberg_type_class = type(iceberg_type)
             conversions: dict[type[IcebergType], Callable[[Any], Any]] = {
@@ -1133,11 +1140,11 @@ class ExpressionToPlainFormat(BoundBooleanExpressionVisitor[list[tuple[str, str,
                 return conversion_function(literal)
         return literal
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> list[tuple[str, str, Any]]:
         field = term.ref().field
         return [(term.ref().field.name, "in", self._cast_if_necessary(field.field_type, literals))]
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> list[tuple[str, str, Any]]:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> list[tuple[str, str, Any]]:
         field = term.ref().field
         return [(field.name, "not in", self._cast_if_necessary(field.field_type, literals))]
 
@@ -1496,7 +1503,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
     def visit_not_equal(self, term: BoundTerm, literal: LiteralValue) -> bool:
         return ROWS_MIGHT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field = term.ref().field
         field_id = field.field_id
 
@@ -1535,7 +1542,7 @@ class _InclusiveMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         # because the bounds are not necessarily a min or max value, this cannot be answered using
         # them. notIn(col, {X, ...}) with (X, Y) doesn't guarantee that X is a value in col.
         return ROWS_MIGHT_MATCH
@@ -1809,7 +1816,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_NOT_MATCH
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field_id = term.ref().field.field_id
 
         if self._can_contain_nulls(field_id) or self._can_contain_nans(field_id, term.ref().field.field_type):
@@ -1838,7 +1845,7 @@ class _StrictMetricsEvaluationVisitor(_MetricsEvaluationVisitor):
 
         return ROWS_MIGHT_NOT_MATCH
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> bool:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> bool:
         field_id = term.ref().field.field_id
 
         # If metrics prove the column contains only nulls or only NaNs, no row can have
@@ -1991,13 +1998,13 @@ class ResidualVisitor(BoundBooleanExpressionVisitor[BooleanExpression], ABC):
             return self.visit_true()
         return self.visit_false()
 
-    def visit_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
-        if term.eval(self.struct) in literals:
+    def visit_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
+        if _in_literal_set(term.eval(self.struct), literals):
             return self.visit_true()
         return self.visit_false()
 
-    def visit_not_in(self, term: BoundTerm, literals: set[L]) -> BooleanExpression:
-        if term.eval(self.struct) not in literals:
+    def visit_not_in(self, term: BoundTerm, literals: Collection[L]) -> BooleanExpression:
+        if not _in_literal_set(term.eval(self.struct), literals):
             return self.visit_true()
         return self.visit_false()
 
