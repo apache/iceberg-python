@@ -569,6 +569,7 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
 
     def map(self, map_type: MapType, key_result: AvroType, value_result: AvroType) -> AvroType:
         if isinstance(map_type.key_type, StringType):
+            # Avro maps only support string keys
             return {
                 "type": "map",
                 "values": value_result,
