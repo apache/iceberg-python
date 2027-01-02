@@ -3833,6 +3833,27 @@ def parquet_files_to_data_files(io: FileIO, table_metadata: TableMetadata, file_
 
 
 def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_path: str) -> DataFile:
+    return _parquet_file_to_data_file(io, table_metadata, file_path, _LastCheckedSchema())
+
+
+class _LastCheckedSchema:
+    """The last file schema checked in one `add_files` call, for the next file with the same schema to reuse."""
+
+    def __init__(self) -> None:
+        # The key and the schema are replaced together, as the files are read by several threads
+        self._last: tuple[tuple[bytes, frozenset[int]], Schema] | None = None
+
+    def get(self, key: tuple[bytes, frozenset[int]]) -> Schema | None:
+        last = self._last
+        return last[1] if last is not None and last[0] == key else None
+
+    def set(self, key: tuple[bytes, frozenset[int]], file_schema: Schema) -> None:
+        self._last = (key, file_schema)
+
+
+def _parquet_file_to_data_file(
+    io: FileIO, table_metadata: TableMetadata, file_path: str, last_checked_schema: _LastCheckedSchema
+) -> DataFile:
     input_file = io.new_input(file_path)
     with input_file.open() as input_stream:
         parquet_metadata = pq.read_metadata(cast(IO[Any], input_stream))
@@ -3856,15 +3877,24 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         if path_partition is not None
         else EMPTY_DICT
     )
+    # Arrow schemas that only differ in their field IDs are equal, so the key has the serialized schema. The metadata
+    # of the schema itself is left out: it is not used, and can differ for every file, as in files written by pandas.
+    # The check also depends on which columns the path has a value for, but not on the values.
+    schema_key = (
+        arrow_schema.remove_metadata().serialize().to_pybytes(),
+        frozenset(field_id for field_id, value in path_values.items() if value is not None),
+    )
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     try:
-        file_schema = _check_pyarrow_schema_compatible(
-            schema,
-            arrow_schema,
-            format_version=table_metadata.format_version,
-            name_mapping=table_metadata.name_mapping(),
-            projected_field_values=path_values,
-        )
+        if (file_schema := last_checked_schema.get(schema_key)) is None:
+            file_schema = _check_pyarrow_schema_compatible(
+                schema,
+                arrow_schema,
+                format_version=table_metadata.format_version,
+                name_mapping=table_metadata.name_mapping(),
+                projected_field_values=path_values,
+            )
+            last_checked_schema.set(schema_key, file_schema)
     except _DuplicateFieldIdError as e:
         # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
         # Schema construction rejects the duplicate, so no file schema exists to inspect here.
