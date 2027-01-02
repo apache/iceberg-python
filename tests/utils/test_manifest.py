@@ -29,6 +29,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import EncryptionManager
 from pyiceberg.encryption.stream import _encrypt_ags1
+from pyiceberg.exceptions import ValidationError
 from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
@@ -1660,6 +1661,178 @@ def test_negative_manifest_cache_size_raises_value_error(monkeypatch: pytest.Mon
 
     with pytest.raises(ValueError, match="manifest-cache-size should be a non-negative integer or left unset"):
         manifest_module._ManifestCache()
+
+
+@pytest.mark.parametrize("content", [ManifestContent.DATA, ManifestContent.DELETES])
+def test_write_manifest_content(
+    generated_manifest_file_file_v2: str,
+    test_schema: Schema,
+    test_partition_spec: PartitionSpec,
+    content: ManifestContent,
+) -> None:
+    """A v2 manifest must record the content it was asked to write.
+
+    Without this the writer always claims `data`, so a delete manifest written by
+    PyIceberg would be read back as a data manifest and its entries applied as
+    live data files.
+    """
+    io = load_file_io()
+    snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        timestamp_ms=1602638573590,
+        manifest_list=generated_manifest_file_file_v2,
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+    )
+    manifest_entries = snapshot.manifests(io)[0].fetch_manifest_entry(io)
+
+    with TemporaryDirectory() as tmpdir:
+        tmp_avro_file = tmpdir + "/test_write_manifest_content.avro"
+        with write_manifest(
+            format_version=2,
+            spec=test_partition_spec,
+            schema=test_schema,
+            output_file=io.new_output(tmp_avro_file),
+            snapshot_id=8744736658442914487,
+            avro_compression="deflate",
+            content=content,
+        ) as writer:
+            for entry in manifest_entries:
+                writer.add_entry(entry)
+            new_manifest = writer.to_manifest_file()
+
+        assert new_manifest.content == content
+        _verify_metadata_with_fastavro(
+            tmp_avro_file,
+            {"content": "data" if content == ManifestContent.DATA else "deletes"},
+        )
+
+
+def test_write_manifest_defaults_to_data_content(
+    generated_manifest_file_file_v2: str,
+    test_schema: Schema,
+    test_partition_spec: PartitionSpec,
+) -> None:
+    """Callers that do not ask for a content type still get a data manifest."""
+    io = load_file_io()
+    snapshot = Snapshot(
+        snapshot_id=25,
+        parent_snapshot_id=19,
+        timestamp_ms=1602638573590,
+        manifest_list=generated_manifest_file_file_v2,
+        summary=Summary(Operation.APPEND),
+        schema_id=3,
+    )
+    manifest_entries = snapshot.manifests(io)[0].fetch_manifest_entry(io)
+
+    with TemporaryDirectory() as tmpdir:
+        tmp_avro_file = tmpdir + "/test_write_manifest_default_content.avro"
+        with write_manifest(
+            format_version=2,
+            spec=test_partition_spec,
+            schema=test_schema,
+            output_file=io.new_output(tmp_avro_file),
+            snapshot_id=8744736658442914487,
+            avro_compression="deflate",
+        ) as writer:
+            for entry in manifest_entries:
+                writer.add_entry(entry)
+            assert writer.to_manifest_file().content == ManifestContent.DATA
+
+
+def test_write_manifest_v1_rejects_delete_content(
+    test_schema: Schema,
+    test_partition_spec: PartitionSpec,
+) -> None:
+    """v1 has no delete files, so asking for a delete manifest must fail loudly.
+
+    `ManifestListWriterV1` already refuses to store one; rejecting it at the
+    writer keeps a v1 table from producing a manifest it could never reference.
+    """
+    io = load_file_io()
+    with TemporaryDirectory() as tmpdir, pytest.raises(ValidationError, match="Cannot write delete manifests in a v1 table"):
+        write_manifest(
+            format_version=1,
+            spec=test_partition_spec,
+            schema=test_schema,
+            output_file=io.new_output(tmpdir + "/test_write_manifest_v1_deletes.avro"),
+            snapshot_id=8744736658442914487,
+            avro_compression="deflate",
+            content=ManifestContent.DELETES,
+        )
+
+
+def test_write_manifest_rejects_unknown_content(test_schema: Schema, test_partition_spec: PartitionSpec) -> None:
+    """An unknown content value must fail at construction.
+
+    Otherwise the Avro metadata would say `deletes` while the manifest list stores the raw value,
+    and the two disagree at read time.
+    """
+    io = load_file_io()
+    with TemporaryDirectory() as tmpdir, pytest.raises(ValueError, match="5 is not a valid ManifestContent"):
+        write_manifest(
+            format_version=2,
+            spec=test_partition_spec,
+            schema=test_schema,
+            output_file=io.new_output(tmpdir + "/test_write_manifest_unknown_content.avro"),
+            snapshot_id=8744736658442914487,
+            avro_compression="deflate",
+            content=5,  # type: ignore[arg-type]
+        )
+
+
+def test_write_delete_manifest_round_trips_through_manifest_list() -> None:
+    """A delete manifest must be read back as one, from both the manifest list and its own entries.
+
+    The manifest list stores the content in field 517; a reader that sees `data` there would apply
+    the position delete files as live data files.
+    """
+    io = load_file_io()
+    test_schema = Schema(NestedField(1, "foo", IntegerType(), False))
+    position_delete_file = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path="/data/pos-deletes.parquet",
+        file_format=FileFormat.PARQUET,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=128,
+    )
+
+    for format_version in (2, 3):
+        with TemporaryDirectory() as tmp_dir:
+            with write_manifest(
+                format_version=format_version,
+                spec=UNPARTITIONED_PARTITION_SPEC,
+                schema=test_schema,
+                output_file=io.new_output(tmp_dir + "/delete-manifest.avro"),
+                snapshot_id=25,
+                avro_compression="null",
+                content=ManifestContent.DELETES,
+            ) as writer:
+                writer.add(
+                    ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=25, data_file=position_delete_file)
+                )
+            delete_manifest = writer.to_manifest_file()
+
+            list_path = tmp_dir + "/manifest-list.avro"
+            with write_manifest_list(
+                format_version=format_version,
+                output_file=io.new_output(list_path),
+                snapshot_id=25,
+                parent_snapshot_id=19,
+                sequence_number=2,
+                avro_compression="null",
+                first_row_id=1000 if format_version == 3 else None,
+            ) as list_writer:
+                list_writer.add_manifests([delete_manifest])
+
+            read_back = list(read_manifest_list(io.new_input(list_path)))
+            assert [m.content for m in read_back] == [ManifestContent.DELETES]
+
+            entries = read_back[0].fetch_manifest_entry(io)
+            assert [e.data_file.content for e in entries] == [DataFileContent.POSITION_DELETES]
+            assert [e.data_file.file_path for e in entries] == ["/data/pos-deletes.parquet"]
 
 
 @pytest.mark.parametrize("compression", ["null", "deflate"])
