@@ -70,7 +70,7 @@ class _SigV4Adapter(HTTPAdapter):
 
         url = str(request.url).split("?")[0]
         query = str(parse.urlsplit(request.url).query)
-        params = dict(parse.parse_qsl(query, keep_blank_values=True))
+        params = parse.parse_qsl(query, keep_blank_values=True)
 
         # remove the connection header as it will be updated after signing
         if "connection" in request.headers:
