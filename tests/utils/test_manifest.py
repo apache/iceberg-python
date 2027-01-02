@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1968,25 +1967,6 @@ def test_write_manifest_list_v2_does_not_mutate_input_manifests() -> None:
             assert manifest.min_sequence_number == UNASSIGNED_SEQ
             read_back = list(read_manifest_list(io.new_input(path)))
             assert [(m.sequence_number, m.min_sequence_number) for m in read_back] == [(seq_num, seq_num)]
-
-
-def test_copy_data_file_preserves_spec_id_and_isolates_data() -> None:
-    data_file = DataFile.from_args(
-        content=DataFileContent.DATA,
-        file_path="/data/f1.parquet",
-        file_format=FileFormat.PARQUET,
-        partition=Record(),
-        record_count=10,
-        file_size_in_bytes=128,
-        spec_id=3,
-    )
-    copied = copy(data_file)
-    assert copied is not data_file
-    assert copied._data is not data_file._data
-    assert copied.spec_id == 3
-    copied[4] = 99
-    assert data_file.record_count == 10
-    assert copied.record_count == 99
 
 
 def test_write_manifest_list_v3_requires_first_row_id() -> None:

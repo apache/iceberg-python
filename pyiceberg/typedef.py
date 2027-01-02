@@ -291,28 +291,6 @@ class Record(StructProtocol):
         """Return hash value of the Record class."""
         return hash(str(self))
 
-    def __copy__(self) -> Self:
-        """Return a shallow copy with an independent backing `_data` list."""
-        reduced = self.__reduce_ex__(4)
-        if isinstance(reduced, str):
-            return self
-        reconstructor, args, *rest = reduced
-        copied = reconstructor(*args)
-        state = rest[0] if rest else None
-        if state is not None:
-            setstate = getattr(copied, "__setstate__", None)
-            if setstate is not None:
-                setstate(state)
-            else:
-                dict_state, slot_state = state if isinstance(state, tuple) else (state, None)
-                if dict_state:
-                    copied.__dict__.update(dict_state)
-                if slot_state:
-                    for key, value in slot_state.items():
-                        setattr(copied, key, value)
-        copied._data = self._data.copy()
-        return copied
-
 
 TableVersion: TypeAlias = Literal[1, 2, 3]
 ViewVersion: TypeAlias = Literal[1]
