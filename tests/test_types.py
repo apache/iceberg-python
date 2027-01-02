@@ -17,8 +17,10 @@
 import json
 import pickle
 import re
+from collections import UserDict
 from datetime import date, datetime
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any
 
 import pydantic_core
@@ -971,6 +973,13 @@ def test_transform_dict_value_to_str() -> None:
     input_dict["key6"] = None
     with pytest.raises(ValueError, match="None type is not a supported value in properties: key6"):
         transform_dict_value_to_str(input_dict)
+    # A mapping that is not a dict still holds properties
+    assert transform_dict_value_to_str(UserDict({"key1": 1})) == {"key1": "1"}
+    assert transform_dict_value_to_str(MappingProxyType({"key1": 1})) == {"key1": "1"}
+    # A value that is not a mapping is not a set of properties
+    for not_a_map in (None, [], "owner=etl", 3):
+        with pytest.raises(ValueError, match=f"Properties must be a map, got {type(not_a_map).__name__}"):
+            transform_dict_value_to_str(not_a_map)  # type: ignore[arg-type]
 
 
 # Geometry Type Tests
