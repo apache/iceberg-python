@@ -999,7 +999,7 @@ class ManifestFile(Record):
 
 
 class _ManifestCache:
-    """Process-wide ManifestFile cache keyed by manifest_path.
+    """Process-wide ManifestFile cache keyed by FileIO scope and manifest path.
 
     Consecutive snapshots often reference the same manifests after append
     operations, so reusing ManifestFile instances avoids retaining duplicate
@@ -1008,7 +1008,7 @@ class _ManifestCache:
 
     DEFAULT_SIZE = 128
 
-    _cache: LRUCache[str, ManifestFile] | None
+    _cache: LRUCache[tuple[object, str], ManifestFile] | None
 
     def __init__(self) -> None:
         self.maxsize = self._load_configured_size()
@@ -1031,16 +1031,16 @@ class _ManifestCache:
             if self._cache is not None:
                 self._cache.clear()
 
-    def get_or_cache(self, manifest_file: ManifestFile) -> ManifestFile:
+    def get_or_cache(self, scope: object, manifest_file: ManifestFile) -> ManifestFile:
         if self._cache is None:
             return manifest_file
 
         with self._lock:
-            manifest_path = manifest_file.manifest_path
-            if manifest_path in self._cache:
-                return self._cache[manifest_path]
+            key = (scope, manifest_file.manifest_path)
+            if key in self._cache:
+                return self._cache[key]
 
-            self._cache[manifest_path] = manifest_file
+            self._cache[key] = manifest_file
             return manifest_file
 
     def __len__(self) -> int:
@@ -1063,7 +1063,7 @@ def clear_manifest_cache() -> None:
 def _manifests(io: FileIO, manifest_list: str, key_metadata: StandardKeyMetadata | None = None) -> tuple[ManifestFile, ...]:
     """Read manifests from a manifest list, reusing cached ManifestFile objects.
 
-    Caches individual ManifestFile objects by manifest_path. This is memory-efficient
+    Caches manifest paths within each FileIO instance. This is memory-efficient
     because consecutive manifest lists typically share most of their manifests:
 
         ManifestList1: [ManifestFile1]
@@ -1090,7 +1090,15 @@ def _manifests(io: FileIO, manifest_list: str, key_metadata: StandardKeyMetadata
         file = EncryptedInputFile(file, key_metadata)
     manifest_files = list(read_manifest_list(file))
 
-    return tuple(_manifest_cache.get_or_cache(manifest_file) for manifest_file in manifest_files)
+    # A wrapper may forward private attributes to a delegate but read from a different store.
+    # Only reuse manifests when this instance owns the scope, even for slotted wrappers.
+    try:
+        scope = object.__getattribute__(io, "__dict__").get("_manifest_cache_scope")
+    except AttributeError:
+        scope = None
+    if scope is None:
+        return tuple(manifest_files)
+    return tuple(_manifest_cache.get_or_cache(scope, manifest_file) for manifest_file in manifest_files)
 
 
 def read_manifest_list(input_file: InputFile) -> Iterator[ManifestFile]:

@@ -17,7 +17,7 @@
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, cast
 
 import fastavro
 import pytest
@@ -29,7 +29,7 @@ from pyiceberg.conversions import to_bytes
 from pyiceberg.encryption.key_metadata import StandardKeyMetadata
 from pyiceberg.encryption.manager import EncryptionManager
 from pyiceberg.encryption.stream import _encrypt_ags1
-from pyiceberg.io import load_file_io
+from pyiceberg.io import FileIO, InputFile, load_file_io
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.manifest import (
     DATA_FILE_TYPE,
@@ -1966,3 +1966,49 @@ def test_write_manifest_list_v3_rejects_unknown_row_counts() -> None:
         ) as writer,
     ):
         writer.add_manifests([manifest])
+
+
+def test_manifest_cache_same_uri_in_independent_stores(tmp_path: Path) -> None:
+    """The same URI can refer to distinct manifests on different storage endpoints."""
+    stores = [PyArrowFileIO({"s3.endpoint": f"https://store-{n}.example"}) for n in (1, 2)]
+    paths: list[str] = []
+    for snapshot_id, io in enumerate(stores, start=1):
+        root = tmp_path / str(snapshot_id)
+        root.mkdir()
+        source = _create_test_manifest_list(manifest_module, io, str(root), "events", snapshot_id)
+        (manifest,) = read_manifest_list(io.new_input(source))
+        manifest[0] = "s3://warehouse/events/metadata/m.avro"
+        path = str(root / "list.avro")
+        with write_manifest_list(
+            format_version=2,
+            output_file=io.new_output(path),
+            snapshot_id=snapshot_id,
+            parent_snapshot_id=None,
+            sequence_number=snapshot_id,
+            avro_compression="zstandard",
+        ) as writer:
+            writer.add_manifests([manifest])
+        paths.append(path)
+
+    first = _manifests(stores[0], paths[0])[0]
+    second = _manifests(stores[1], paths[1])[0]
+    assert first.manifest_path == second.manifest_path
+    assert first.sequence_number == 1
+    assert second.sequence_number == 2
+    assert second.added_snapshot_id == 2
+    assert _manifests(stores[1], paths[1])[0] is second
+    assert _manifests(stores[0], paths[0])[0] is first
+
+    class ForwardingFileIO:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(stores[0], name)
+
+        def new_input(self, location: str) -> InputFile:
+            return stores[0].new_input(self.path)
+
+    # Both wrappers forward missing attributes to the same delegate, but read different lists.
+    wrapped = [cast(FileIO, ForwardingFileIO(path)) for path in paths]
+    assert [_manifests(io, "list.avro")[0].sequence_number for io in wrapped] == [1, 2]
