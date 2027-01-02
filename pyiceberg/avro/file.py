@@ -137,6 +137,7 @@ class Block(Generic[D]):
 
 class AvroFile(Generic[D]):
     __slots__ = (
+        "_infer_schema",
         "block",
         "decoder",
         "header",
@@ -166,6 +167,7 @@ class AvroFile(Generic[D]):
         read_enums: dict[int, Callable[..., Enum]] = EMPTY_DICT,
     ) -> None:
         self.input_file = input_file
+        self._infer_schema = read_schema is None
         self.read_schema = read_schema
         self.read_types = read_types
         self.read_enums = read_enums
@@ -194,6 +196,8 @@ class AvroFile(Generic[D]):
 
     def __exit__(self, exctype: type[BaseException] | None, excinst: BaseException | None, exctb: TracebackType | None) -> None:
         """Perform cleanup when exiting the scope of a 'with' statement."""
+        if self._infer_schema:
+            self.read_schema = None
 
     def __iter__(self) -> AvroFile[D]:
         """Return an iterator for the AvroFile class."""
