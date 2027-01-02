@@ -659,7 +659,7 @@ class ListType(IcebergType):
         self, element_id: int | None = None, element: IcebergType | None = None, element_required: bool = True, **data: Any
     ):
         data["element-id"] = data.get("element-id", element_id)
-        data["element"] = element or data["element_type"]
+        data["element"] = element if element is not None else data["element_type"]
         data["element-required"] = data.get("element-required", element_required)
         super().__init__(**data)
         self._hash = hash(self.__getnewargs__())
