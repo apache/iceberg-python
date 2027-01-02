@@ -1797,6 +1797,11 @@ table.maintenance.expire_snapshots().older_than(
     datetime.now() - timedelta(days=3)
 ).commit()
 
+# Expire snapshots older than three days, but keep the 10 most recent ancestors of each branch
+table.maintenance.expire_snapshots().older_than(
+    datetime.now() - timedelta(days=3)
+).retain_last(10).commit()
+
 # Expire a specific snapshot by ID
 table.maintenance.expire_snapshots().by_id(12345).commit()
 
@@ -1809,7 +1814,7 @@ with table.maintenance.expire_snapshots() as expire:
 
 `older_than` keeps the snapshots that the retention policy of each branch keeps:
 
-- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
+- its `min-snapshots-to-keep` most recent ancestors, set with `manage_snapshots().set_min_snapshots_to_keep()`. A branch without it uses `retain_last()`, or the table property `history.expire.min-snapshots-to-keep`, which defaults to 1.
 - its ancestors newer than its `max-snapshot-age-ms`, set with `manage_snapshots().set_max_snapshot_age_ms()`.
 
 `by_id` expires a snapshot even if a retention policy would keep it, but not the head of a branch or tag.
