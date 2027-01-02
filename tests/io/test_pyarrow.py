@@ -15,15 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 import base64
+import gc
 import json
 import logging
 import math
 import os
+import pickle
 import struct
 import sys
 import tempfile
 import uuid
 import warnings
+import weakref
 import zlib
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -4754,6 +4757,224 @@ def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, 
         NestedField(1, "a", LongType(), required=False),
         NestedField(2, "b", StringType(), required=False),
     )
+
+    try:
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+    except Exception:
+        pytest.fail("Unexpected Exception raised when calling `_check_pyarrow_schema_compatible`")
+
+
+def test_schema_compatible_with_name_mapping(table_schema_simple: Schema) -> None:
+    # The table renamed "foo" (field ID 1) to "qux", and the columns have no field IDs.
+    renamed_schema = Schema(NestedField(1, "qux", StringType(), required=False), *table_schema_simple.fields[1:])
+    other_schema = pa.schema(
+        (
+            pa.field("foo", pa.string(), nullable=True),
+            pa.field("bar", pa.int32(), nullable=False),
+            pa.field("baz", pa.bool_(), nullable=True),
+        )
+    )
+
+    file_schema = _check_pyarrow_schema_compatible(
+        renamed_schema, other_schema, name_mapping=create_mapping_from_schema(table_schema_simple)
+    )
+    assert file_schema.find_field("foo").field_id == 1
+
+    # Without a name mapping, the columns are matched by the names of the requested schema.
+    file_schema = _check_pyarrow_schema_compatible(renamed_schema, other_schema.set(0, pa.field("qux", pa.string())))
+    assert file_schema.find_field("qux").field_id == 1
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: foo"):
+        _check_pyarrow_schema_compatible(renamed_schema, other_schema)
+
+
+def test_add_files_matches_columns_by_field_id(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # Each file is valid for its table, but its column paths differ from the table's names.
+    nested_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(
+            2,
+            "address",
+            StructType(
+                NestedField(3, "street", StringType(), required=False),
+                NestedField(4, "zip", LongType(), required=False),
+            ),
+            required=False,
+        ),
+    )
+    list_schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "tags", ListType(3, StringType(), element_required=False), required=False),
+    )
+    nested_file = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field(
+                "address",
+                pa.struct(
+                    [
+                        pa.field("street", pa.string(), metadata={"PARQUET:field_id": "3"}),
+                        pa.field("zip", pa.int64(), metadata={"PARQUET:field_id": "4"}),
+                    ]
+                ),
+                metadata={"PARQUET:field_id": "2"},
+            ),
+        ]
+    )
+    item_with_ids = pa.schema(
+        [
+            pa.field("id", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+            pa.field(
+                "tags",
+                pa.list_(pa.field("item", pa.string(), metadata={"PARQUET:field_id": "3"})),
+                metadata={"PARQUET:field_id": "2"},
+            ),
+        ]
+    )
+    item_without_ids = pa.schema([pa.field("id", pa.int64()), pa.field("tags", pa.list_(pa.field("item", pa.string())))])
+    nested_data = {"id": [7, 8], "address": [{"street": "x", "zip": 98101}, {"street": "y", "zip": 10001}]}
+    list_data = {"id": [1, 2], "tags": [["a", "b"], ["c"]]}
+    nested_rows = [
+        {"id": 7, "address": {"street": "x", "postal_code": 98101}},
+        {"id": 8, "address": {"street": "y", "postal_code": 10001}},
+    ]
+    list_rows = [{"id": 1, "tags": ["a", "b"]}, {"id": 2, "tags": ["c"]}]
+
+    catalog.create_namespace("default")
+    shapes = [
+        # The table renames address.zip (field ID 4) after the file was written.
+        (
+            "renamed_nested",
+            nested_schema,
+            ("address.zip", "postal_code"),
+            nested_file,
+            nested_data,
+            True,
+            nested_rows,
+            {1: 2, 3: 2, 4: 2},
+        ),
+        # Legacy writers name the list element "item"; the table calls it "element" (field ID 3).
+        ("item_with_ids", list_schema, None, item_with_ids, list_data, False, list_rows, {1: 2, 3: 3}),
+        ("item_without_ids", list_schema, None, item_without_ids, list_data, False, list_rows, {1: 2, 3: 3}),
+    ]
+    for name, table_schema, rename, file_schema, data, compliant, rows, value_counts in shapes:
+        identifier = f"default.add_files_{name}"
+        catalog.create_table(identifier, schema=table_schema)
+        if rename is not None:
+            with catalog.load_table(identifier).update_schema() as update:
+                update.rename_column(*rename)
+        file_loc = f"{tmp_path}/{name}.parquet"
+        pq.write_table(pa.table(data, schema=file_schema), file_loc, use_compliant_nested_type=compliant)
+
+        catalog.load_table(identifier).add_files([file_loc])
+
+        table = catalog.load_table(identifier)
+        assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == rows
+        assert dict(table.inspect.files().to_pylist()[0]["value_counts"]) == value_counts
+
+
+def test_add_files_matches_columns_by_table_name_mapping(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # The files have no field IDs. The first add_files stores the table's name mapping, and the renames
+    # keep the old names in it, so a file that still uses them is matched the way the scan reads it.
+    # The short names of the list of structs, like address.zip, must not count as a second column.
+    catalog.create_namespace("default")
+    identifier = "default.add_files_table_name_mapping"
+    catalog.create_table(
+        identifier,
+        schema=Schema(
+            NestedField(1, "id", LongType(), required=False),
+            NestedField(2, "name", StringType(), required=False),
+            NestedField(3, "address", ListType(4, StructType(NestedField(5, "zip", LongType())), element_required=False)),
+        ),
+    )
+    file_schema = pa.schema([("id", pa.int64()), ("name", pa.string()), ("address", pa.list_(pa.struct([("zip", pa.int64())])))])
+    file_locs = []
+    for row_id, name, zip_code in [(1, "a", 98101), (2, "b", 10001), (3, "c", 94105)]:
+        file_loc = f"{tmp_path}/{row_id}.parquet"
+        pq.write_table(pa.table({"id": [row_id], "name": [name], "address": [[{"zip": zip_code}]]}, schema=file_schema), file_loc)
+        file_locs.append(file_loc)
+
+    catalog.load_table(identifier).add_files(file_locs[:1])
+    with catalog.load_table(identifier).update_schema() as update:
+        update.rename_column("name", "full_name")
+        update.rename_column("address.element.zip", "postal_code")
+    catalog.load_table(identifier).add_files(file_locs[1:2])
+
+    table = catalog.load_table(identifier)
+    assert sorted(table.scan().to_arrow().to_pylist(), key=lambda row: row["id"]) == [
+        {"id": 1, "full_name": "a", "address": [{"postal_code": 98101}]},
+        {"id": 2, "full_name": "b", "address": [{"postal_code": 10001}]},
+    ]
+    assert [dict(file["value_counts"]) for file in table.inspect.files().to_pylist()] == [{1: 1, 2: 1, 5: 1}] * 2
+
+    # Both the old and the new name of a column in one file, in either order, resolve to one field ID, like a field ID
+    # that a file has twice. Such files are rejected.
+    old_name, new_name = pa.field("name", pa.string()), pa.field("full_name", pa.string())
+    both_zips = pa.field("address", pa.list_(pa.struct([("zip", pa.int64()), ("postal_code", pa.int64())])))
+    id_2 = {"PARQUET:field_id": "2"}
+    for i, (columns, error) in enumerate(
+        [
+            ([old_name, new_name], "2: full_name, name"),
+            ([new_name, old_name], "2: full_name, name"),
+            ([both_zips], "5: address.element.postal_code, address.element.zip"),
+            ([old_name.with_metadata(id_2), new_name.with_metadata(id_2)], "2: full_name, name"),
+        ]
+    ):
+        file_loc = f"{tmp_path}/duplicate_{i}.parquet"
+        pq.write_table(pa.Table.from_pylist([{}], schema=pa.schema(columns)), file_loc)
+        with pytest.raises(ValueError, match=f"Multiple file columns resolve to field ID {error}"):
+            catalog.load_table(identifier).add_files([file_loc])
+    assert catalog.load_table(identifier).current_snapshot() == table.current_snapshot()
+
+    # The mapping keeps the names of a dropped column too, but they no longer match a column of the table.
+    with table.update_schema() as update:
+        update.delete_column("full_name")
+    with pytest.raises(ValueError, match="PyArrow table contains more columns: name"):
+        catalog.load_table(identifier).add_files(file_locs[2:])
+
+    # A stored mapping that lacks a column of the table cannot resolve that column, so the file is rejected.
+    incomplete = catalog.create_table(
+        "default.add_files_incomplete_name_mapping",
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "name", StringType(), required=False)),
+        properties={TableProperties.DEFAULT_NAME_MAPPING: '[{"field-id": 1, "names": ["id"]}]'},
+    )
+    file_loc = f"{tmp_path}/incomplete.parquet"
+    pq.write_table(pa.table({"id": [1], "name": ["a"]}), file_loc)
+    metadata = incomplete.metadata
+    with pytest.raises(ValueError, match="Could not find field with name: name"):
+        incomplete.add_files([file_loc])
+    assert catalog.load_table("default.add_files_incomplete_name_mapping").metadata == metadata
+
+
+def test_add_files_with_field_ids_swapped_relative_to_names(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    # The file's "a" is field ID 2 and its "b" is field ID 1, the reverse of the table, as after renames.
+    # Its bounds have to be recorded by field ID, or both filters below prune the file.
+    catalog.create_namespace("default")
+    identifier = "default.add_files_swapped_field_ids"
+    catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "a", LongType(), required=False), NestedField(2, "b", LongType(), required=False)),
+    )
+    file_schema = pa.schema(
+        [
+            pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "2"}),
+            pa.field("b", pa.int64(), metadata={"PARQUET:field_id": "1"}),
+        ]
+    )
+    file_loc = f"{tmp_path}/swapped.parquet"
+    pq.write_table(pa.table({"a": [1], "b": [2]}, schema=file_schema), file_loc)
+
+    catalog.load_table(identifier).add_files([file_loc])
+
+    table = catalog.load_table(identifier)
+    for row_filter in ("a = 2", "b = 1"):
+        assert table.scan(row_filter=row_filter).to_arrow().to_pylist() == [{"a": 2, "b": 1}]
+
+
+def test_add_files_rejects_columns_missing_from_table(catalog: InMemoryCatalog, tmp_path: str) -> None:
+    table_schema = Schema(
+        NestedField(1, "a", LongType(), required=False),
+        NestedField(2, "b", StringType(), required=False),
+    )
     field_a = pa.field("a", pa.int64(), metadata={"PARQUET:field_id": "1"})
     field_b = pa.field("b", pa.string(), metadata={"PARQUET:field_id": "2"})
     field_extra = pa.field("extra", pa.int64(), metadata={"PARQUET:field_id": "3"})
@@ -6556,6 +6777,42 @@ def test_pyarrow_file_io_fs_by_scheme_cache() -> None:
         filesystem_ap_southeast_2_cached = pyarrow_file_io.fs_by_scheme("s3", "ap-southeast-2-bucket")
         assert filesystem_ap_southeast_2_cached.region == ap_southeast_2_region
         assert pyarrow_file_io.fs_by_scheme.cache_info().hits == 2  # type: ignore
+
+
+@contextmanager
+def _cycle_collector_disabled() -> Iterator[None]:
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_pyarrow_file_io_freed_by_refcounting() -> None:
+    with _cycle_collector_disabled():
+        file_io = PyArrowFileIO()
+        file_io.fs_by_scheme("file", None)
+        file_io_ref = weakref.ref(file_io)
+        del file_io
+
+        assert file_io_ref() is None
+
+
+def test_pyarrow_file_io_pickle_round_trip_keeps_cache_and_refcounting() -> None:
+    file_io = PyArrowFileIO()
+    file_io.fs_by_scheme("file", None)
+
+    restored = pickle.loads(pickle.dumps(file_io))
+    assert isinstance(restored.fs_by_scheme("file", None), LocalFileSystem)
+    assert restored.fs_by_scheme.cache_info().currsize == 1
+
+    with _cycle_collector_disabled():
+        restored_ref = weakref.ref(restored)
+        del restored
+
+        assert restored_ref() is None
 
 
 def test_pyarrow_io_new_input_multi_region(caplog: Any) -> None:

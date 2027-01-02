@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections.abc import Callable
 
 import pytest
@@ -92,3 +94,18 @@ def test_metrics_evaluator_prepares_once_per_plan(table_v2: Table, monkeypatch: 
     assert metrics_evaluator(first_file)
     assert metrics_evaluator(second_file)
     assert instances[0].calls == [first_file, second_file]
+
+
+def test_manifest_group_planner_freed_by_refcounting(table_v2: Table) -> None:
+    planner = ManifestGroupPlanner(table_metadata=table_v2.metadata, io=table_v2.io, row_filter=GreaterThan("x", 5))
+    assert planner.partition_filters[0] is not None  # caches the partition filters on the planner
+    planner_ref = weakref.ref(planner)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del planner
+        assert planner_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()

@@ -37,6 +37,7 @@ import os
 import re
 import uuid
 import warnings
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -421,6 +422,31 @@ class PyArrowFile(InputFile, OutputFile):
         return self
 
 
+def _fs_by_scheme_cache(file_io: PyArrowFileIO) -> Callable[[str, str | None], FileSystem]:
+    """Return a cached FileSystem factory that does not keep ``file_io`` alive.
+
+    Caching the bound method ``file_io._initialize_fs`` directly would make the cache hold
+    ``file_io`` while ``file_io`` holds the cache. That reference cycle keeps the FileIO and
+    its cached filesystems (and their connection pools) alive until the cycle collector runs.
+
+    The cache holds a weak reference to ``file_io`` and a reference to its properties. While the
+    FileIO is alive, filesystems are built from its current properties. If the FileIO is already
+    gone when a filesystem is needed, a new FileIO with the captured properties builds it, so
+    callers that use a temporary FileIO keep working.
+    """
+    file_io_ref = weakref.ref(file_io)
+    properties = file_io.properties
+
+    @lru_cache
+    def fs_by_scheme(scheme: str, netloc: str | None = None) -> FileSystem:
+        io = file_io_ref()
+        if io is None:
+            io = PyArrowFileIO(properties)
+        return io._initialize_fs(scheme, netloc)
+
+    return fs_by_scheme
+
+
 class PyArrowFileIO(FileIO):
     fs_by_scheme: Callable[[str, str | None], FileSystem]
     _transient_attrs = (*FileIO._transient_attrs, "fs_by_scheme")
@@ -435,7 +461,7 @@ class PyArrowFileIO(FileIO):
 
     def _init_transient(self) -> None:
         super()._init_transient()
-        self.fs_by_scheme = lru_cache(self._initialize_fs)
+        self.fs_by_scheme = _fs_by_scheme_cache(self)
 
     @staticmethod
     def parse_location(location: str, properties: Properties = EMPTY_DICT) -> tuple[str, str, str]:
