@@ -7388,6 +7388,81 @@ def test_iceberg_read_orc(tmp_path: Path) -> None:
         assert table_read.column(col_name).to_pylist() == data.column(col_name).to_pylist()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="PyArrow needs an IANA time zone database to write ORC timestamps on Windows")
+def test_read_orc_timestamps_in_v3_table(tmp_path: Path) -> None:
+    """PyArrow reads every ORC timestamp as nanoseconds, so iceberg.timestamp-unit decides between timestamp and timestamp_ns."""
+
+    def orc_field(field_id: int, name: str, tz: str | None, unit: str | None) -> pa.Field:
+        metadata: dict[bytes | str, bytes | str] = {"iceberg.id": str(field_id)}
+        if unit is not None:
+            metadata["iceberg.timestamp-unit"] = unit
+        return pa.field(name, pa.timestamp("ns", tz=tz), metadata=metadata)
+
+    schema = Schema(
+        NestedField(1, "ts", TimestampType()),
+        NestedField(2, "tz", TimestamptzType()),
+        NestedField(3, "no_unit", TimestampType()),
+        NestedField(4, "ts_ns", TimestampNanoType()),
+        NestedField(5, "l", ListType(6, TimestamptzNanoType(), element_required=False)),
+    )
+    arrow_schema = pa.schema(
+        [
+            orc_field(1, "ts", None, "MICROS"),
+            orc_field(2, "tz", "UTC", "MICROS"),
+            orc_field(3, "no_unit", None, None),
+            orc_field(4, "ts_ns", None, "NANOS"),
+            pa.field("l", pa.list_(orc_field(6, "item", "UTC", "NANOS")), metadata={"iceberg.id": "5"}),
+        ]
+    )
+    orc_path = tmp_path / "data.orc"
+    nanos = [-1_000, 2_000, None]
+    nanos_ns = [-1, 2_001, None]
+    columns = [nanos, nanos, nanos, nanos_ns, [[-1], [2_001, None], None]]
+    orc.write_table(
+        pa.Table.from_arrays([pa.array(c, f.type) for c, f in zip(columns, arrow_schema, strict=True)], schema=arrow_schema),
+        str(orc_path),
+    )
+    data_file = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=str(orc_path),
+        file_format=FileFormat.ORC,
+        partition=Record(),
+        record_count=3,
+        file_size_in_bytes=orc_path.stat().st_size,
+    )
+    data_file.spec_id = 0
+    table_metadata = TableMetadataV3(
+        location=str(tmp_path), last_column_id=6, schemas=[schema], partition_specs=[PartitionSpec()]
+    )
+
+    def read(row_filter: BooleanExpression) -> pa.Table:
+        return ArrowScan(table_metadata, PyArrowFileIO(), schema, row_filter).to_table([FileScanTask(data_file)])
+
+    result = read(AlwaysTrue())
+    for name in ("ts", "tz", "no_unit"):
+        assert result[name].cast(pa.int64()).to_pylist() == [-1, 2, None], name
+    assert result["ts_ns"].cast(pa.int64()).to_pylist() == nanos_ns
+    assert result["l"].combine_chunks().values.cast(pa.int64()).to_pylist() == [-1, 2_001, None]
+
+    after_epoch = "1970-01-01T00:00:00.000001"
+    for row_filter in (
+        GreaterThan("ts", after_epoch),
+        GreaterThan("tz", f"{after_epoch}+00:00"),
+        GreaterThan("ts_ns", after_epoch),
+    ):
+        assert read(row_filter)["ts_ns"].cast(pa.int64()).to_pylist() == [2_001], str(row_filter)
+    # This literal does not fit in a nanosecond timestamp
+    assert len(read(LessThan("ts", "9999-12-31T00:00:00"))) == 2
+
+
+def test_orc_invalid_timestamp_unit() -> None:
+    from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+    schema = pa.schema([pa.field("ts", pa.timestamp("ns"), metadata={"iceberg.id": "1", "iceberg.timestamp-unit": "SECONDS"})])
+    with pytest.raises(ValueError, match=r"Invalid iceberg\.timestamp-unit: SECONDS"):
+        pyarrow_to_schema(schema, format_version=3)
+
+
 def test_orc_row_filtering_predicate_pushdown(tmp_path: Path) -> None:
     """
     Test ORC row filtering and predicate pushdown functionality.

@@ -224,6 +224,7 @@ PYARROW_PARQUET_FIELD_ID_KEY = b"PARQUET:field_id"
 # ORC field ID key for Iceberg field IDs in ORC metadata
 ORC_FIELD_ID_KEY = b"iceberg.id"
 ORC_FIELD_REQUIRED_KEY = b"iceberg.required"
+ORC_TIMESTAMP_UNIT_KEY = b"iceberg.timestamp-unit"
 PYARROW_FIELD_DOC_KEY = b"doc"
 LIST_ELEMENT_NAME = "element"
 MAP_KEY_NAME = "key"
@@ -1597,13 +1598,19 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
     """Converts PyArrowSchema to Iceberg Schema."""
 
     _field_names: builtins.list[str]
+    _orc_timestamp_unit: bytes
 
     def __init__(
         self, downcast_ns_timestamp_to_us: bool = False, format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION
     ) -> None:
         self._field_names = []
+        self._orc_timestamp_unit = b"MICROS"
         self._downcast_ns_timestamp_to_us = downcast_ns_timestamp_to_us
         self._format_version = format_version
+
+    def _enter_field(self, name: str, field: pa.Field) -> None:
+        self._field_names.append(name)
+        self._orc_timestamp_unit = (field.metadata or {}).get(ORC_TIMESTAMP_UNIT_KEY, b"MICROS").upper()
 
     def _field_id(self, field: pa.Field) -> int:
         if (field_id := _get_field_id(field)) is not None:
@@ -1674,11 +1681,14 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
                 )
         elif pa.types.is_timestamp(primitive):
             primitive = cast(pa.TimestampType, primitive)
+            if self._orc_timestamp_unit not in (b"MICROS", b"NANOS"):
+                raise ValueError(f"Invalid {ORC_TIMESTAMP_UNIT_KEY.decode()}: {self._orc_timestamp_unit.decode()}")
+            keep_orc_nanos = self._format_version >= 3 and self._orc_timestamp_unit == b"NANOS"
             if primitive.unit in ("s", "ms", "us"):
                 # Supported types, will be upcast automatically to 'us'
                 pass
             elif primitive.unit == "ns":
-                if self._downcast_ns_timestamp_to_us:
+                if self._downcast_ns_timestamp_to_us and not keep_orc_nanos:
                     logger.warning("Iceberg does not yet support 'ns' timestamp precision. Downcasting to 'us'.")
                 elif self._format_version >= 3:
                     if primitive.tz in UTC_ALIASES:
@@ -1728,25 +1738,25 @@ class _ConvertToIceberg(PyArrowSchemaVisitor[Any]):
         raise TypeError(f"Unsupported type: {primitive}")
 
     def before_field(self, field: pa.Field) -> None:
-        self._field_names.append(field.name)
+        self._enter_field(field.name, field)
 
     def after_field(self, field: pa.Field) -> None:
         self._field_names.pop()
 
     def before_list_element(self, element: pa.Field) -> None:
-        self._field_names.append(LIST_ELEMENT_NAME)
+        self._enter_field(LIST_ELEMENT_NAME, element)
 
     def after_list_element(self, element: pa.Field) -> None:
         self._field_names.pop()
 
     def before_map_key(self, key: pa.Field) -> None:
-        self._field_names.append(MAP_KEY_NAME)
+        self._enter_field(MAP_KEY_NAME, key)
 
     def after_map_key(self, key: pa.Field) -> None:
         self._field_names.pop()
 
     def before_map_value(self, value: pa.Field) -> None:
-        self._field_names.append(MAP_VALUE_NAME)
+        self._enter_field(MAP_VALUE_NAME, value)
 
     def after_map_value(self, value: pa.Field) -> None:
         self._field_names.pop()
@@ -1959,8 +1969,11 @@ def _task_to_record_batches(
         # For V1 and V2, we only support Timestamp 'us' in Iceberg Schema,
         # therefore it is reasonable to always cast 'ns' timestamp to 'us' on read.
         # For V3 this has to set explicitly to avoid nanosecond timestamp to be down-casted by default
+        # PyArrow reads every ORC timestamp as 'ns', also the ones that hold microseconds: https://iceberg.apache.org/spec/#orc
         downcast_ns_timestamp_to_us = (
-            downcast_ns_timestamp_to_us if downcast_ns_timestamp_to_us is not None else format_version <= 2
+            downcast_ns_timestamp_to_us
+            if downcast_ns_timestamp_to_us is not None
+            else format_version <= 2 or task.file.file_format == FileFormat.ORC
         )
         file_schema = pyarrow_to_schema(
             physical_schema, name_mapping, downcast_ns_timestamp_to_us=downcast_ns_timestamp_to_us, format_version=format_version
