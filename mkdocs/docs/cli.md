@@ -111,10 +111,11 @@ Properties            owner                 root
 write.format.default  parquet
 ```
 
-Or output in JSON for automation:
+For automation, use JSON output and a parser that preserves 64-bit integer values.
+The output below is abbreviated and formatted for readability.
 
 ```sh
-➜  pyiceberg --output json describe nyc.taxis | jq
+➜  pyiceberg --output json describe nyc.taxis
 {
   "identifier": [
     "nyc",
@@ -161,10 +162,10 @@ Or output in JSON for automation:
       "owner": "root",
       "write.format.default": "parquet"
     },
-    "current-snapshot-id": 5937117119577207000,
+    "current-snapshot-id": 5937117119577207079,
     "snapshots": [
       {
-        "snapshot-id": 5937117119577207000,
+        "snapshot-id": 5937117119577207079,
         "timestamp-ms": 1661783158061,
         "manifest-list": "file:/.../nyc.db/taxis/metadata/snap-5937117119577207079-1-94656c4f-4c66-4600-a4ca-f30377300527.avro",
         "summary": {
@@ -200,7 +201,7 @@ Or output in JSON for automation:
     "default-sort-order-id": 0,
     "refs": {
       "main": {
-        "snapshot-id": 5937117119577207000,
+        "snapshot-id": 5937117119577207079,
         "type": "branch"
       }
     },
@@ -302,8 +303,8 @@ To list only live data files, use `table.inspect.data_files()` in the [Python AP
 Expire snapshots from table metadata by snapshot ID, by timestamp, or both (underlying data files are not deleted). `--older-than` skips branch heads and tagged snapshots; passing a protected snapshot ID to `--snapshot-id` raises an error. Timestamps without a timezone offset are interpreted as local time; include an offset or `Z` for UTC.
 
 ```sh
-➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207000
-Snapshot with ID 5937117119577207000 is protected and cannot be expired.
+➜  pyiceberg expire-snapshots nyc.taxis --snapshot-id 5937117119577207079
+Snapshot with ID 5937117119577207079 is protected and cannot be expired.
 ```
 
 To expire older, unprotected snapshots by ID or by timestamp:
