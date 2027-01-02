@@ -100,6 +100,8 @@ Properties = dict[str, Any]
 
 def transform_dict_value_to_str(d: dict[str, Any]) -> dict[str, str]:
     """Transform all values in the dictionary to string. Raise an error if any value is None."""
+    if not isinstance(d, Mapping):
+        raise ValueError(f"Properties must be a map, got {type(d).__name__}")
     result = {}
     for key, value in d.items():
         if value is None:

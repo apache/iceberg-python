@@ -1336,3 +1336,11 @@ def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_meta
 
     with pytest.raises(PydanticValidationError, match="bogus_type"):
         TableMetadataUtil.parse_obj(metadata)
+
+
+def test_non_map_properties_reports_a_validation_error(example_table_metadata_v2: dict[str, Any]) -> None:
+    metadata = deepcopy(example_table_metadata_v2)
+    metadata["properties"] = None
+
+    with pytest.raises(PydanticValidationError, match="Properties must be a map, got NoneType"):
+        TableMetadataUtil.parse_obj(metadata)
