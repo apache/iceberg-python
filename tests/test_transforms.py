@@ -181,6 +181,10 @@ def test_bucket_hash_values(test_input: Any, test_type: PrimitiveType, expected:
     "transform,value,expected",
     [
         (BucketTransform(2).transform(IntegerType()), 0, 0),
+        (BucketTransform(8).transform(IntegerType()), 0, 4),
+        (BucketTransform(8).transform(StringType()), "", 0),
+        (BucketTransform(8).transform(BinaryType()), b"", 0),
+        (BucketTransform(8).transform(DecimalType(9, 2)), Decimal("0.00"), 7),
         (BucketTransform(100).transform(IntegerType()), 34, 79),
         (BucketTransform(100).transform(LongType()), 34, 79),
         (BucketTransform(100).transform(DateType()), 17486, 26),
@@ -207,6 +211,17 @@ def test_buckets(transform: Callable[[Any], int], value: Any, expected: int) -> 
     assert transform(value) == expected
 
 
+def test_bucket_apply_falsy_value() -> None:
+    class IdentityHashBucketTransform(BucketTransform[int]):
+        def hash(self, value: int) -> int:
+            return value
+
+    transform = IdentityHashBucketTransform(8)
+    assert transform.apply(None) is None
+    assert transform.apply(0) == 0
+    assert transform.apply(11) == 3
+
+
 @pytest.mark.parametrize(
     "type_var",
     [
@@ -230,10 +245,6 @@ def test_bucket_method(type_var: PrimitiveType) -> None:
     assert bucket_transform.result_type(type_var) == IntegerType()
     assert bucket_transform.num_buckets == 8
     assert bucket_transform.apply(None) is None
-    for value in (0, Decimal(0), "", b""):
-        with pytest.raises(NotImplementedError):
-            bucket_transform.apply(value)  # type: ignore[arg-type]
-    
     assert bucket_transform.to_human_string(type_var, "test") == "test"
 
 
