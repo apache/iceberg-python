@@ -260,6 +260,25 @@ def test_object_location_provider_sibling_prefix_keeps_path_context() -> None:
     assert exact.new_data_location("file.parquet") == "s3://warehouse/db/tbl/0010/1111/0101/11011101/file.parquet"
 
 
+def test_object_location_provider_windows_table_location() -> None:
+    for table_location in ("C:\\warehouse\\db\\tbl", "\\\\server\\share\\db\\tbl\\"):
+        provider = load_location_provider(
+            table_location=table_location,
+            table_properties={"write.object-storage.enabled": "true", TableProperties.WRITE_DATA_PATH: "s3://shared/data"},
+        )
+
+        assert provider.new_data_location("file.parquet") == "s3://shared/data/0010/1111/0101/11011101/db/tbl/file.parquet"
+
+    within = load_location_provider(
+        table_location="C:\\warehouse\\db\\tbl",
+        table_properties={
+            "write.object-storage.enabled": "true",
+            TableProperties.WRITE_DATA_PATH: "C:\\warehouse\\db\\tbl\\custom",
+        },
+    )
+    assert within.new_data_location("file.parquet") == "C:\\warehouse\\db\\tbl\\custom/0010/1111/0101/11011101/file.parquet"
+
+
 def test_simple_location_provider_write_data_path() -> None:
     provider = load_location_provider(
         table_location="table_location",
