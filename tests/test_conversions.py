@@ -504,6 +504,13 @@ def test_min_value_round_trip_conversion(primitive_type: DecimalType, expected_m
     assert value_from_bytes == expected_min_value
 
 
+def test_to_bytes_decimal_rejects_non_finite() -> None:
+    decimal_type = DecimalType(5, 2)
+    for value in (Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), Decimal("-Infinity")):
+        with pytest.raises(ValueError, match="Cannot serialize value, value is not a valid decimal\\(5, 2\\)"):
+            conversions.to_bytes(decimal_type, value)
+
+
 def test_raise_on_unregistered_type() -> None:
     """Test raising when a conversion is attempted for a type that has no registered method"""
 
