@@ -788,6 +788,14 @@ class GlueCatalog(MetastoreCatalog):
         )
 
     @override
+    def table_exists(self, identifier: str | Identifier) -> bool:
+        try:
+            self.load_table(identifier)
+            return True
+        except (NoSuchTableError, NoSuchPropertyException, NoSuchIcebergTableError):
+            return False
+
+    @override
     def load_table(self, identifier: str | Identifier) -> Table:
         """Load the table's metadata and returns the table instance.
 
