@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=protected-access,unused-argument,redefined-outer-name
 import base64
 import json
 import logging
@@ -104,6 +103,7 @@ from pyiceberg.io.pyarrow import (
     PyArrowFileIO,
     StatsAggregator,
     _check_pyarrow_schema_compatible,
+    _combine_positional_deletes,
     _ConvertToArrowSchema,
     _ConvertViewTypes,
     _create_arrow_read_format,
@@ -429,6 +429,24 @@ def test_deleting_hdfs_file_not_found() -> None:
             PyArrowFileIO().delete("hdfs://foo/bar.txt")
 
         assert "Cannot delete file, does not exist:" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "properties, expected_uri",
+    [
+        ({}, "hdfs://namenode:8020"),
+        ({"hdfs.user": "alice"}, "hdfs://namenode:8020/?user=alice"),
+        (
+            {"hdfs.user": "alice", "hdfs.kerberos_ticket": "/tmp/krb5 cc&1"},
+            "hdfs://namenode:8020/?user=alice&kerb_ticket=/tmp/krb5%20cc%261",
+        ),
+    ],
+)
+def test_hdfs_user_and_kerberos_ticket_with_location_host(properties: Properties, expected_uri: str) -> None:
+    with patch("pyarrow.fs.HadoopFileSystem") as mock_hdfs:
+        PyArrowFileIO(properties).new_input("hdfs://namenode:8020/warehouse/foo.txt")
+
+    mock_hdfs.from_uri.assert_called_once_with(expected_uri)
 
 
 def test_pyarrow_s3_session_properties() -> None:
@@ -1275,11 +1293,53 @@ def test_row_filter_decimal_literal_wider_than_column(catalog: InMemoryCatalog) 
     # 1000.00 needs one more digit than decimal(5, 2) holds, but every value is below it
     for row_filter, expected in [
         ("amt < 1000.00", [1, 2]),
+        ("amt < 1000.0", [1, 2]),
         ("amt > -1000.00", [1, 2]),
         ("amt < 50.00", [1]),
         ("amt IN (1.25, 1000.00)", [1]),
     ]:
         assert sorted(table.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+
+
+def test_row_filter_decimal_literal_with_another_scale(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = Schema(
+        NestedField(1, "item", StringType(), required=False),
+        NestedField(2, "price", DecimalType(10, 2), required=False),
+    )
+    data = pa.table(
+        {
+            "item": ["tea", "cake", "pie"],
+            "price": pa.array([Decimal("9.50"), Decimal("12.25"), Decimal("3.00")], pa.decimal128(10, 2)),
+        }
+    )
+    specs = [
+        PartitionSpec(),
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=BucketTransform(8), name="price_bucket")),
+        PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=TruncateTransform(10), name="price_trunc")),
+    ]
+    for i, spec in enumerate(specs):
+        table = catalog.create_table(f"default.test_decimal_literal_with_another_scale_{i}", schema=schema, partition_spec=spec)
+        table.append(data)
+
+        # 9.5 is the same value as 9.50, and bucket and truncate must see the unscaled value of 9.50 to keep its file
+        for row_filter, expected in [
+            ("price > 9.5", ["cake"]),
+            ("price = 9.5", ["tea"]),
+            ("price in (9.5, 12.25)", ["cake", "tea"]),
+            (GreaterThan("price", Decimal("9.5")), ["cake"]),
+            (EqualTo("price", Decimal("9.5")), ["tea"]),
+            (In("price", [Decimal("9.5"), Decimal("12.250")]), ["cake", "tea"]),
+        ]:
+            assert sorted(table.scan(row_filter=row_filter).to_arrow()["item"].to_pylist()) == expected, (spec, row_filter)
+        # Only the file holding 9.50 is planned, so the partitions are still pruned
+        assert len(list(table.scan(row_filter="price = 9.5").plan_files())) == 1, spec
+        # 9.505 has no exact value in decimal(10, 2)
+        with pytest.raises(ValueError, match="value would be rounded"):
+            table.scan(row_filter="price = 9.505").to_arrow()
+
+        table.delete("price = 9.5")
+        assert sorted(table.scan().to_arrow()["item"].to_pylist()) == ["cake", "pie"], spec
 
 
 def test_row_filter_after_type_promotion(catalog: InMemoryCatalog) -> None:
@@ -2928,6 +2988,46 @@ def test_read_deletes(deletes_file: str, request: pytest.FixtureRequest) -> None
     assert next(iter(deletes.values())) == pa.chunked_array([[1, 3, 5]])
 
 
+@pytest.mark.parametrize(
+    ("positional_deletes", "start_index", "end_index", "expected"),
+    [
+        ([pa.chunked_array([[1, 3, 5]], type=pa.int64())], 0, 6, [0, 2, 4]),
+        ([pa.chunked_array([[11, 14]], type=pa.int64())], 10, 16, [0, 2, 3, 5]),
+        (
+            [
+                pa.chunked_array([[5, 1, 1, -1], [None, 3, 6]], type=pa.int64()),
+                pa.chunked_array([[3, -(1 << 63), (1 << 63) - 1]], type=pa.int64()),
+            ],
+            0,
+            6,
+            [0, 2, 4],
+        ),
+        ([pa.chunked_array([[1, 3]], type=pa.int32())], 0, 5, [0, 2, 4]),
+        ([pa.chunked_array([[0, 1, 2]], type=pa.int64())], 0, 3, []),
+        ([pa.chunked_array([], type=pa.int64())], 4, 7, [0, 1, 2]),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 5, []),
+        ([pa.chunked_array([[1]], type=pa.int64())], 5, 3, []),
+    ],
+)
+def test_combine_positional_deletes(
+    positional_deletes: list[pa.ChunkedArray],
+    start_index: int,
+    end_index: int,
+    expected: list[int],
+) -> None:
+    result = _combine_positional_deletes(positional_deletes, start_index, end_index)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == expected
+
+
+def test_combine_positional_deletes_without_pa_arange(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(pa, "arange", raising=False)
+    deletes = [pa.chunked_array([[11, 13]], type=pa.int64())]
+    result = _combine_positional_deletes(deletes, 10, 15)
+    assert result.type == pa.int64()
+    assert result.to_pylist() == [0, 2, 4]
+
+
 def test_read_deletes_groups_positions_by_file_path(tmp_path: Path) -> None:
     positions_per_file = {f"s3://bucket/data/file-{index}.parquet": [index, index + 1, index + 2] for index in range(100)}
     table = pa.table(
@@ -3321,6 +3421,52 @@ def test_read_all_delete_files_from_external_packed_deletion_vectors(
     assert sorted(result.column("id").to_pylist()) == expected_rows
 
 
+def test_scan_task_iterator(example_task: FileScanTask, table_schema_simple: Schema) -> None:
+    scan = ArrowScan(
+        table_metadata=TableMetadataV2(
+            location="file://a/b/c.json",
+            last_column_id=3,
+            schemas=[table_schema_simple],
+            current_schema_id=table_schema_simple.schema_id,
+            partition_specs=[PartitionSpec()],
+        ),
+        io=PyArrowFileIO(),
+        projected_schema=table_schema_simple,
+        row_filter=AlwaysTrue(),
+    )
+
+    result = scan.to_table(iter([example_task]))
+
+    assert result.to_pydict() == {"foo": ["a", "b", "c"], "bar": [1, 2, 3], "baz": [True, False, None]}
+
+
+def test_scan_task_generator_multiple_files(example_task: FileScanTask, table_schema_simple: Schema, tmp_path: Path) -> None:
+    arrow_schema = schema_to_pyarrow(table_schema_simple)
+    second_file = _write_table_to_data_file(
+        str(tmp_path / "second.parquet"),
+        arrow_schema,
+        pa.table({"foo": ["d", "e", "f"], "bar": [4, 5, 6], "baz": [False, True, None]}, schema=arrow_schema),
+    )
+    second_file.spec_id = 0
+    scan = ArrowScan(
+        table_metadata=TableMetadataV2(
+            location="file://a/b/c.json",
+            last_column_id=3,
+            schemas=[table_schema_simple],
+            current_schema_id=table_schema_simple.schema_id,
+            partition_specs=[PartitionSpec()],
+        ),
+        io=PyArrowFileIO(),
+        projected_schema=table_schema_simple.select("bar"),
+        row_filter=GreaterThan("bar", 1),
+        limit=4,
+    )
+
+    batches = list(scan.to_record_batches(task for task in [example_task, FileScanTask(second_file)]))
+
+    assert pa.Table.from_batches(batches).to_pydict() == {"bar": [2, 3, 4, 5]}
+
+
 def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_simple: Schema) -> None:
     # Determine file format from the file extension
     file_format = FileFormat.PARQUET if deletes_file.endswith(".parquet") else FileFormat.ORC
@@ -3338,7 +3484,7 @@ def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_
             DataFile.from_args(content=DataFileContent.POSITION_DELETES, file_path=deletes_file, file_format=file_format)
         },
     )
-    with_deletes = ArrowScan(
+    scan = ArrowScan(
         table_metadata=TableMetadataV2(
             location=metadata_location,
             last_column_id=1,
@@ -3350,7 +3496,7 @@ def test_delete(deletes_file: str, request: pytest.FixtureRequest, table_schema_
         io=load_file_io(),
         projected_schema=table_schema_simple,
         row_filter=AlwaysTrue(),
-    ).to_table(tasks=[example_task_with_delete])
+    )
 
     # ORC uses 'string' while Parquet uses 'large_string' for string columns
     expected_foo_type = "string" if file_format == FileFormat.ORC else "large_string"
@@ -3363,7 +3509,8 @@ foo: [["a","c"]]
 bar: [[1,3]]
 baz: [[true,null]]"""
 
-    assert str(with_deletes) == expected_str
+    for tasks in ([example_task_with_delete], iter([example_task_with_delete])):
+        assert str(scan.to_table(tasks)) == expected_str
 
 
 def test_delete_duplicates(deletes_file: str, request: pytest.FixtureRequest, table_schema_simple: Schema) -> None:
@@ -4032,6 +4179,18 @@ def test_bin_pack_arrow_table_target_size_smaller_than_row(arrow_table_with_null
     assert sum(batch.num_rows for bin_ in bin_packed for batch in bin_) == arrow_table_with_null.num_rows
 
 
+def test_bin_pack_arrow_table_empty_and_zero_byte() -> None:
+    empty_table = pa.table({"a": pa.array([], type=pa.int64())})
+    assert list(bin_pack_arrow_table(empty_table, target_file_size=1024)) == []
+
+    zero_byte_table = pa.table({"a": pa.array([None, None], type=pa.null())})
+    assert zero_byte_table.num_rows == 2
+    assert zero_byte_table.nbytes == 0
+    bin_packed = list(bin_pack_arrow_table(zero_byte_table, target_file_size=1024))
+    assert len(bin_packed) == 1
+    assert sum(batch.num_rows for batch in bin_packed[0]) == 2
+
+
 def test_bin_pack_record_batches_single_bin(arrow_table_with_null: pa.Table) -> None:
     batches = arrow_table_with_null.to_batches()
     bins = list(bin_pack_record_batches(iter(batches), target_file_size=arrow_table_with_null.nbytes * 10))
@@ -4233,6 +4392,23 @@ def test_schema_mismatch_missing_field(table_schema_simple: Schema) -> None:
 
     with pytest.raises(ValueError, match=expected):
         _check_pyarrow_schema_compatible(table_schema_simple, other_schema)
+
+
+def test_schema_compatible_missing_required_field_with_projected_value(table_schema_simple: Schema) -> None:
+    other_schema = pa.schema((pa.field("foo", pa.string(), nullable=True), pa.field("baz", pa.bool_(), nullable=True)))
+
+    # A projected value that is not null, such as an identity partition value, fills a required field the file lacks
+    for value in (0, 7):
+        file_schema = _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: value})
+        assert file_schema.field_ids == {1, 3}
+
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+Missing"):
+        _check_pyarrow_schema_compatible(table_schema_simple, other_schema, projected_field_values={2: None})
+
+    # A field that the file has is checked as before
+    nullable_bar = other_schema.insert(1, pa.field("bar", pa.int32(), nullable=True))
+    with pytest.raises(ValueError, match=r"2: bar: required int\W+2: bar: optional int"):
+        _check_pyarrow_schema_compatible(table_schema_simple, nullable_bar, projected_field_values={2: 7})
 
 
 def test_schema_compatible_missing_nullable_field_nested(table_schema_nested: Schema) -> None:
@@ -4699,6 +4875,26 @@ def test_append_and_add_files_temporal_values_outside_python_range(catalog: InMe
     assert added_file.upper_bounds == {1: to_bytes(DateType(), days[1]), 2: to_bytes(TimestampType(), millis[1] * 1_000)}
     result = table.scan(row_filter="ts >= '1970-01-01T00:00:00.007'").to_arrow()
     assert sorted(result["ts"].cast(pa.int64()).to_pylist()) == [7_000, micros[1]]
+
+
+def test_add_files_infers_partition_from_backslash_path(catalog: InMemoryCatalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    identifier = "default.add_files_backslash_path"
+    catalog.create_table(
+        identifier,
+        schema=Schema(NestedField(1, "id", LongType(), required=False), NestedField(2, "region", StringType(), required=False)),
+        partition_spec=PartitionSpec(PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region")),
+    )
+    # os.path.join separates the directories with a backslash on Windows
+    file_loc = os.path.join(tmp_path, "region=eu", "data.parquet")
+    os.makedirs(os.path.dirname(file_loc))
+    pq.write_table(pa.table({"id": pa.array([1], pa.int64())}), file_loc)
+
+    catalog.load_table(identifier).add_files([file_loc])
+
+    table = catalog.load_table(identifier)
+    assert [task.file.partition for task in table.scan().plan_files()] == [Record("eu")]
+    assert table.scan().to_arrow().to_pylist() == [{"id": 1, "region": "eu"}]
 
 
 def test_partition_for_demo() -> None:
@@ -5460,6 +5656,77 @@ def test_initial_value() -> None:
         assert val.as_py() == 22
 
 
+def test_write_default_fills_missing_fields_on_write() -> None:
+    data = pa.record_batch([pa.array([1, 2], type=pa.int64())], names=["id"])
+    input_schema = Schema(NestedField(1, "id", LongType(), required=True))
+    cases = [
+        ("new", "new", "new"),
+        ("new", "pending", "pending"),
+        ("new", None, None),
+        (None, "pending", "pending"),
+    ]
+    for initial_default, write_default, expected in cases:
+        schema = Schema(
+            NestedField(1, "id", LongType(), required=True),
+            NestedField(2, "status", StringType(), required=False, initial_default=initial_default, write_default=write_default),
+        )
+        result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+        assert result.column("status").to_pylist() == [expected, expected]
+        # Reads keep using the initial default
+        result = _to_requested_schema(schema, input_schema, data)
+        assert result.column("status").to_pylist() == [initial_default, initial_default]
+
+
+def test_write_default_fills_missing_required_and_nested_fields() -> None:
+    data = pa.record_batch(
+        [pa.array([1], type=pa.int64()), pa.array([{"x": 1}], type=pa.struct([pa.field("x", pa.int64())]))],
+        names=["id", "nested"],
+    )
+    input_schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "nested", StructType(NestedField(3, "x", LongType(), required=True)), required=True),
+    )
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(
+            2,
+            "nested",
+            StructType(
+                NestedField(3, "x", LongType(), required=True),
+                NestedField(4, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+            ),
+            required=True,
+        ),
+        NestedField(5, "status", StringType(), required=True, initial_default=None, write_default="pending"),
+    )
+    result = _to_requested_schema(schema, input_schema, data, use_write_default=True)
+    assert result.column("status").to_pylist() == ["pending"]
+    assert result.column("nested").to_pylist() == [{"x": 1, "status": "pending"}]
+
+
+def test_write_file_fills_write_default(tmp_path: Path) -> None:
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "status", StringType(), required=False, initial_default="new", write_default="pending"),
+    )
+    table_metadata = TableMetadataV3(
+        location=f"file://{tmp_path}",
+        last_column_id=2,
+        format_version=3,
+        schemas=[schema],
+        partition_specs=[PartitionSpec()],
+    )
+    task = WriteTask(
+        write_uuid=uuid.uuid4(),
+        task_id=0,
+        record_batches=pa.table({"id": pa.array([1, 2], type=pa.int64())}).to_batches(),
+        schema=Schema(NestedField(1, "id", LongType(), required=True)),
+    )
+    (data_file,) = write_file(io=PyArrowFileIO(), table_metadata=table_metadata, tasks=iter([task]))
+    result = ds.dataset(data_file.file_path.replace("file://", "")).to_table()
+    assert result.column("status").to_pylist() == ["pending", "pending"]
+
+
 def test__to_requested_schema_timestamp_to_timestamptz_projection() -> None:
     # file is written with timestamp without timezone
     file_schema = Schema(NestedField(1, "ts_field", TimestampType(), required=False))
@@ -5890,6 +6157,160 @@ def test_append_fixed_size_list_of_structs(catalog: InMemoryCatalog) -> None:
     assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
 
 
+def test_append_nested_struct_field_with_sanitized_name(catalog: InMemoryCatalog) -> None:
+    """A struct below a nested list or map keeps the values of a field whose name is sanitized on write."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("first-name", pa.string()), pa.field("age", pa.int64())])
+    value = {"first-name": "Ada", "age": 36}
+    data = pa.table(
+        {
+            "list_of_lists": pa.array([[[value], None], None], type=pa.list_(pa.list_(struct_type))),
+            "map_of_lists": pa.array([[("k", [value]), ("n", None)], None], type=pa.map_(pa.string(), pa.list_(struct_type))),
+            "list_of_maps": pa.array([[[("k", value)], None], None], type=pa.list_(pa.map_(pa.string(), struct_type))),
+            "dictionary_keys": pa.array(
+                [[("k", [value])], None], type=pa.map_(pa.dictionary(pa.int32(), pa.string()), pa.list_(struct_type))
+            ),
+        }
+    )
+    tbl = catalog.create_table("default.nested_sanitized_names", schema=data.schema)
+
+    tbl.append(data)
+
+    assert tbl.scan().to_arrow().to_pylist() == data.to_pylist()
+
+
+def test_scan_renamed_struct_field_in_nested_list_and_map(catalog: InMemoryCatalog) -> None:
+    """A struct below a nested list or map is projected by field ID, also after a rename."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("a", pa.string()), pa.field("b", pa.string())])
+    value = {"a": "A", "b": "B"}
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "items": pa.array([[[value]], [[value]]], type=pa.list_(pa.list_(struct_type))),
+            "props": pa.array([[("k", [value])], [("k", [value])]], type=pa.map_(pa.string(), pa.list_(struct_type))),
+        }
+    )
+    tbl = catalog.create_table("default.nested_rename", schema=data.schema)
+    tbl.append(data)
+
+    with tbl.update_schema() as update:
+        update.rename_column("items.element.element.a", "renamed")
+        update.rename_column("props.value.element.a", "renamed")
+
+    renamed = {"renamed": "A", "b": "B"}
+    expected = {"id": 2, "items": [[renamed]], "props": [("k", [renamed])]}
+    assert tbl.scan(row_filter="id = 2").to_arrow().to_pylist() == [expected]
+
+    # A copy-on-write delete keeps the values of the remaining rows
+    tbl.delete("id = 1")
+    assert tbl.scan().to_arrow().to_pylist() == [expected]
+
+
+def test_append_downcasts_nanoseconds_in_list_and_map(catalog: InMemoryCatalog, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nanosecond values below a list or map are truncated to microseconds, as in a top-level column."""
+    monkeypatch.setenv("PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE", "True")
+    catalog.create_namespace("default")
+    offsets = pa.array([0, 1], pa.int32())
+    for name, arrow_type, expected in [
+        ("time", pa.time64("ns"), time(microsecond=1)),
+        ("timestamp", pa.timestamp("ns"), datetime(1970, 1, 1, microsecond=1)),
+    ]:
+        values = pa.array([1001], type=arrow_type)
+        data = pa.table(
+            {
+                "flat": values,
+                "items": pa.ListArray.from_arrays(offsets, values),
+                "props": pa.MapArray.from_arrays(offsets, pa.array(["k"]), values),
+            }
+        )
+        tbl = catalog.create_table(f"default.nested_nanoseconds_{name}", schema=data.schema)
+
+        tbl.append(data)
+
+        assert tbl.scan().to_arrow().to_pylist() == [{"flat": expected, "items": [expected], "props": [("k", expected)]}]
+
+
+def test_filtered_batch_reader_with_map(catalog: InMemoryCatalog) -> None:
+    """A row filter gives the map keys a validity bitmap, which must not reach the cast of the batch reader."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("x", pa.string())])
+    key, value = {"x": "k"}, {"x": "v"}
+    for name, map_type, entry in [
+        ("string_long", pa.map_(pa.string(), pa.int64()), ("k", 1)),
+        ("string_list", pa.map_(pa.string(), pa.list_(pa.int64())), ("k", [1])),
+        ("string_struct", pa.map_(pa.string(), struct_type), ("k", value)),
+        ("struct_long", pa.map_(struct_type, pa.int64()), (key, 1)),
+        ("struct_struct", pa.map_(struct_type, struct_type), (key, value)),
+    ]:
+        data = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "props": pa.array([[entry], [entry], None], map_type)})
+        tbl = catalog.create_table(f"default.filtered_map_{name}", schema=data.schema)
+        tbl.append(data)
+
+        result = tbl.scan(row_filter="id >= 2").to_arrow_batch_reader().read_all()
+
+        assert result.to_pylist() == data.slice(1).to_pylist()
+
+
+@pytest.mark.parametrize(
+    "file_struct, requested_struct",
+    [
+        pytest.param(StructType(), StructType(), id="no_fields"),
+        pytest.param(StructType(NestedField(10, "a", StringType(), required=False)), StructType(), id="no_projected_fields"),
+        pytest.param(StructType(), StructType(NestedField(10, "a", StringType(), required=False)), id="added_field"),
+    ],
+)
+def test__to_requested_schema_struct_without_fields(file_struct: StructType, requested_struct: StructType) -> None:
+    """A struct without fields keeps its length, also as a list element or map value."""
+
+    file_value = {field.name: "x" for field in file_struct.fields}
+    expected_value = {field.name: None for field in requested_struct.fields}
+
+    def list_of(struct_type: StructType) -> ListType:
+        return ListType(element_id=2, element_type=struct_type, element_required=False)
+
+    def map_of(struct_type: StructType) -> MapType:
+        return MapType(key_id=2, key_type=StringType(), value_id=3, value_type=struct_type, value_required=False)
+
+    for file_type, requested_type, file_rows, expected in [
+        (file_struct, requested_struct, [file_value] * 2, [expected_value] * 2),
+        (list_of(file_struct), list_of(requested_struct), [[file_value] * 2, []], [[expected_value] * 2, []]),
+        (map_of(file_struct), map_of(requested_struct), [[("k", file_value)], []], [[("k", expected_value)], []]),
+    ]:
+        file_schema = Schema(NestedField(1, "col", file_type, required=False))
+        requested_schema = Schema(NestedField(1, "col", requested_type, required=False))
+        arrow_schema = schema_to_pyarrow(file_schema, include_field_ids=False)
+        batch = pa.RecordBatch.from_arrays([pa.array(file_rows, arrow_schema.field(0).type)], schema=arrow_schema)
+
+        result = _to_requested_schema(requested_schema, file_schema, batch)
+
+        assert result.column(0).to_pylist() == expected
+
+
+def test_scan_struct_after_dropping_its_last_field(catalog: InMemoryCatalog) -> None:
+    """A struct whose fields were all dropped keeps its rows."""
+    catalog.create_namespace("default")
+    struct_type = pa.struct([pa.field("a", pa.string())])
+    value = {"a": "A"}
+    data = pa.table(
+        {
+            "flat": pa.array([value, value], struct_type),
+            "props": pa.array([[("k", value)], []], pa.map_(pa.string(), struct_type)),
+        }
+    )
+    tbl = catalog.create_table("default.struct_without_fields", schema=data.schema)
+    tbl.append(data)
+
+    with tbl.update_schema() as update:
+        update.delete_column("flat.a")
+        update.delete_column("props.value.a")
+
+    assert tbl.scan().to_arrow().to_pylist() == [
+        {"flat": {}, "props": [("k", {})]},
+        {"flat": {}, "props": []},
+    ]
+
+
 def test__to_requested_schema_null_map_of_structs() -> None:
     requested_schema = Schema(
         NestedField(
@@ -6218,6 +6639,18 @@ def test_retry_strategy_not_found() -> None:
         io.new_input("s3://bucket/path/to/file")
 
 
+class NotARetryStrategy:
+    def __init__(self) -> None:
+        raise AssertionError("Should not be instantiated")
+
+
+def test_retry_strategy_not_a_retry_strategy() -> None:
+    for impl in (f"{__name__}.NotARetryStrategy", "os.path.join"):
+        io = PyArrowFileIO(properties={S3_RETRY_STRATEGY_IMPL: impl})
+        with pytest.raises(ValueError, match=f"retry-strategy-impl should be a subclass of S3RetryStrategy, got: {impl}"):
+            io.new_input("s3://bucket/path/to/file")
+
+
 @pytest.mark.parametrize("format_version", [1, 2, 3])
 def test_task_to_record_batches_nanos(format_version: TableVersion, tmpdir: str) -> None:
     arrow_table = pa.table(
@@ -6384,6 +6817,37 @@ def test_task_to_record_batches_filters_time_ns_on_downcast_values(tmpdir: str) 
         )
         actual = [v for batch in batches for v in batch.column("t").cast(pa.int64()).to_pylist()]
         assert actual == expected, row_filter
+
+
+def test_downcast_ns_types_and_filter_with_dotted_field_names() -> None:
+    """Dotted column and struct child names must be resolved via parent links, not split on '.'."""
+    from pyiceberg.expressions.visitors import bind
+    from pyiceberg.io.pyarrow import _downcast_ns_types, pyarrow_to_schema
+
+    physical_schema = pa.schema(
+        [
+            pa.field("event.ts", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "1"}),
+            pa.field(
+                "outer",
+                pa.struct([pa.field("a.b", pa.timestamp("ns"), metadata={PYARROW_PARQUET_FIELD_ID_KEY: "3"})]),
+                metadata={PYARROW_PARQUET_FIELD_ID_KEY: "2"},
+            ),
+        ]
+    )
+    file_schema = pyarrow_to_schema(physical_schema, downcast_ns_timestamp_to_us=True, format_version=2)
+    table = pa.table(
+        {
+            "event.ts": pa.array([500, -1], type=pa.timestamp("ns")),
+            "outer": pa.array([{"a.b": 500}, {"a.b": -1}], type=physical_schema.field("outer").type),
+        },
+        schema=physical_schema,
+    )
+
+    downcast = _downcast_ns_types(file_schema, physical_schema)
+    assert downcast == {1: pa.timestamp("us"), 3: pa.timestamp("us")}
+
+    expr = expression_to_pyarrow(bind(file_schema, EqualTo("event.ts", 0), case_sensitive=True), file_schema, downcast)
+    assert table.filter(expr)["event.ts"].cast(pa.int64()).to_pylist() == [500]
 
 
 def test_task_to_record_batches_scanner_filter_not_set_with_positional_deletes(tmpdir: str) -> None:
@@ -8573,11 +9037,53 @@ def test_add_files_infers_partition_from_path_after_removing_partition_field(
     file_path = tmp_path / partition_path / "data.parquet"
     file_path.parent.mkdir(parents=True)
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), file_path)
-    table.add_files([file_path.as_posix()])
+    table.add_files([str(file_path)])
 
     assert table.inspect.files()["partition"].to_pylist() == [{"region": None, "kind": "a"}]
     assert table.scan().to_arrow()["kind"].to_pylist() == ["a", "a"]
     assert table.scan(row_filter="kind = 'a'").to_arrow()["id"].to_pylist() == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "region_path",
+    [pytest.param("", id="void-omitted"), pytest.param("region=null/", id="void-explicit")],
+)
+def test_add_files_infers_v1_date_and_string_partitions_with_void_field(
+    catalog: InMemoryCatalog, tmp_path: Path, region_path: str
+) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table(
+        "default.v1_partition_inference",
+        pa.schema([("id", pa.int64()), ("day", pa.date32()), ("region", pa.string()), ("kind", pa.string())]),
+        properties={TableProperties.FORMAT_VERSION: "1"},
+    )
+    with table.update_spec() as update:
+        for name in ("day", "region", "kind"):
+            update.add_field(name, IdentityTransform())
+    with table.update_spec() as update:
+        update.remove_field("region")
+    with table.update_schema() as update:
+        update.delete_column("region")
+
+    first_day = date(2024, 1, 1)
+    second_day = date(2024, 1, 2)
+    partitions = [(first_day, "a"), (first_day, "b"), (second_day, "a")]
+    file_paths = []
+    for row_id, (day, kind) in enumerate(partitions, start=1):
+        file_path = tmp_path / f"day={day}/{region_path}kind={kind}" / "data.parquet"
+        file_path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": [row_id]}), file_path)
+        file_paths.append(file_path.as_posix())
+
+    table.add_files(file_paths)
+
+    inferred = table.inspect.files()["partition"].to_pylist()
+    assert sorted(inferred, key=lambda partition: (partition["day"], partition["kind"])) == [
+        {"day": day, "region": None, "kind": kind} for day, kind in partitions
+    ]
+    scan = table.scan(row_filter=And(EqualTo("day", first_day.isoformat()), EqualTo("kind", "a")))
+    assert [task.file.file_path for task in scan.plan_files()] == [file_paths[0]]
+    assert scan.to_arrow().to_pylist() == [{"id": 1, "day": first_day, "kind": "a"}]
 
 
 def test_partition_column_projection_with_schema_evolution(catalog: InMemoryCatalog) -> None:
@@ -8833,3 +9339,17 @@ def test_parquet_compression_codec_names(tmp_path: Path, codec: str, expected: s
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
 
     assert pq.ParquetFile(path).metadata.row_group(0).column(0).compression == expected
+
+
+@pytest.mark.parametrize(
+    "codec, expected_level",
+    [("snappy", None), ("uncompressed", None), ("lz4", None), ("zstd", 3), ("ZSTD", 3), ("gzip", 3), ("brotli", 3)],
+)
+def test_parquet_compression_level(tmp_path: Path, codec: str, expected_level: int | None) -> None:
+    """Like Java, write.parquet.compression-level is only used for gzip, brotli and zstd."""
+    kwargs = _get_parquet_writer_kwargs({"write.parquet.compression-codec": codec, "write.parquet.compression-level": "3"})
+    assert kwargs["compression_level"] == expected_level
+
+    path = tmp_path / "data.parquet"
+    pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64())}), path, **kwargs)
+    assert pq.read_table(path).column("id").to_pylist() == [1, 2]

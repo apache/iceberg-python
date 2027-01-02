@@ -14,13 +14,13 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from threading import Event
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import pyarrow as pa
 import pytest
@@ -57,10 +57,12 @@ from pyiceberg.expressions.visitors import (
     _InclusiveMetricsEvaluator,
     _StrictMetricsEvaluator,
 )
+from pyiceberg.io.pyarrow import _dataframe_to_data_files
 from pyiceberg.manifest import DataFile, FileFormat
 from pyiceberg.schema import Schema
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BinaryType,
     DateType,
     DoubleType,
     FloatType,
@@ -71,7 +73,9 @@ from pyiceberg.types import (
     PrimitiveType,
     StringType,
     StructType,
+    TimestampNanoType,
     TimestampType,
+    TimestamptzNanoType,
 )
 
 INT_MIN_VALUE = 30
@@ -947,6 +951,24 @@ def test_inclusive_metrics_evaluator_equals(schema_data_file_nan: Schema, data_f
     assert not should_read, "Should not match: 30 is greater than upper bound"
 
 
+@pytest.mark.parametrize(
+    ("field_type", "timestamp"),
+    [
+        pytest.param(TimestampNanoType(), "2025-01-01T00:00:00.000000001", id="timestamp_ns"),
+        pytest.param(TimestamptzNanoType(), "2025-01-01T00:00:00.000000001+00:00", id="timestamptz_ns"),
+    ],
+)
+def test_inclusive_metrics_evaluator_prunes_nanosecond_timestamp_files(field_type: PrimitiveType, timestamp: str) -> None:
+    schema = Schema(NestedField(1, "ts", field_type, required=False))
+    evaluator = _InclusiveMetricsEvaluator(schema, EqualTo("ts", timestamp))
+
+    # The three file bounds share a microsecond but differ at nanosecond precision.
+    target = 1_735_689_600_000_000_001
+    assert not evaluator.eval(_single_value_metrics_file(target - 1))
+    assert evaluator.eval(_single_value_metrics_file(target))
+    assert not evaluator.eval(_single_value_metrics_file(target + 1))
+
+
 def test_inclusive_metrics_evaluator_not_equals(schema_data_file_nan: Schema, data_file_nan: DataFile) -> None:
     should_read = _InclusiveMetricsEvaluator(schema_data_file_nan, NotEqualTo("all_nan", 1)).eval(data_file_nan)
     assert should_read, "Should match: no visibility"
@@ -1176,6 +1198,191 @@ def test_strict_metrics_evaluator_uses_empty_byte_bounds() -> None:
     # Both-bounds branch: NotEqualTo reads lower_bound and upper_bound.
     should_read = _StrictMetricsEvaluator(schema, NotEqualTo("empty_string", "abc")).eval(data_file)
     assert should_read, "Should match: 'abc' falls outside ['', '']"
+
+
+# A Tokyo address, 7 characters and 21 bytes in UTF-8: a 16-byte cut ends inside its 6th character
+TOKYO = "\u6771\u4eac\u90fd\u5343\u4ee3\u7530\u533a"
+
+
+@pytest.fixture
+def schema_cut_bounds() -> Schema:
+    return Schema(
+        NestedField(1, "lower_cut", StringType(), required=False),
+        NestedField(2, "upper_cut", StringType(), required=False),
+        NestedField(3, "both_cut", StringType(), required=False),
+        NestedField(4, "binary", BinaryType(), required=False),
+        NestedField(5, "not_utf8", StringType(), required=False),
+    )
+
+
+@pytest.fixture
+def data_file_cut_bounds() -> DataFile:
+    # Bounds cut at 16 bytes like binary bounds: the lower bound keeps the first 16 bytes of TOKYO, and the upper bound
+    # increments the 16th byte. Both end inside a character, so they are not valid UTF-8 once the column is a string.
+    cut_lower = TOKYO.encode()[:16]
+    cut_upper = TOKYO.encode()[:15] + b"\xe8"
+    # another Tokyo address, which sorts after TOKYO
+    minato = "\u6771\u4eac\u90fd\u6e2f\u533a"
+    return DataFile.from_args(
+        file_path="file.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2, 2: 2, 3: 2, 4: 2, 5: 2},
+        null_value_counts={1: 0, 2: 0, 3: 0, 4: 0, 5: 0},
+        nan_value_counts=None,
+        # lower_cut holds TOKYO and minato (only the lower bound is cut, as older DuckDB versions wrote), upper_cut
+        # "Paris" and TOKYO, both_cut and binary TOKYO, and not_utf8 bytes that are not text
+        lower_bounds={1: cut_lower, 2: b"Paris", 3: cut_lower, 4: cut_lower, 5: b"Z\xff"},
+        upper_bounds={1: minato.encode(), 2: cut_upper, 3: cut_upper, 4: cut_upper, 5: b"Z\xff"},
+    )
+
+
+def test_inclusive_metrics_evaluator_with_string_bounds_that_are_not_utf8(
+    schema_cut_bounds: Schema, data_file_cut_bounds: DataFile
+) -> None:
+    for predicate, expected in [
+        # a cut lower bound is trimmed to its first 5 characters, which still prune
+        (LessThan("lower_cut", "A"), ROWS_CANNOT_MATCH),
+        (LessThanOrEqual("both_cut", "A"), ROWS_CANNOT_MATCH),
+        (EqualTo("lower_cut", "Paris"), ROWS_CANNOT_MATCH),
+        (EqualTo("both_cut", "Paris"), ROWS_CANNOT_MATCH),
+        (In("both_cut", {"Paris", "Rome"}), ROWS_CANNOT_MATCH),
+        (StartsWith("lower_cut", "Par"), ROWS_CANNOT_MATCH),
+        (NotStartsWith("lower_cut", "\u6771\u4eac\u90fd"), ROWS_CANNOT_MATCH),
+        (EqualTo("lower_cut", TOKYO), ROWS_MIGHT_MATCH),
+        # the valid upper bound next to it still prunes
+        (In("lower_cut", {"\u9f8d", "\u9f8d\u9f8d"}), ROWS_CANNOT_MATCH),
+        # a cut upper bound is ignored
+        (GreaterThan("upper_cut", "\u9f8d"), ROWS_MIGHT_MATCH),
+        (GreaterThanOrEqual("both_cut", "\u9f8d"), ROWS_MIGHT_MATCH),
+        (EqualTo("upper_cut", "Paris"), ROWS_MIGHT_MATCH),
+        (In("upper_cut", {"Paris", "Rome"}), ROWS_MIGHT_MATCH),
+        (StartsWith("upper_cut", "Pa"), ROWS_MIGHT_MATCH),
+        (NotStartsWith("upper_cut", "Pa"), ROWS_MIGHT_MATCH),
+        # a lower bound with other bytes that are not UTF-8 keeps its valid prefix, an upper bound is ignored
+        (LessThan("not_utf8", "A"), ROWS_CANNOT_MATCH),
+        (GreaterThan("not_utf8", "\u9f8d"), ROWS_MIGHT_MATCH),
+        # controls that pass on main: the valid bound decides first, or the column is binary
+        (GreaterThan("lower_cut", "\u9f8d"), ROWS_CANNOT_MATCH),
+        (EqualTo("upper_cut", "Berlin"), ROWS_CANNOT_MATCH),
+        (EqualTo("binary", b"Paris"), ROWS_CANNOT_MATCH),
+        (GreaterThan("binary", b"\xe9"), ROWS_CANNOT_MATCH),
+    ]:
+        assert _InclusiveMetricsEvaluator(schema_cut_bounds, predicate).eval(data_file_cut_bounds) is expected, predicate
+
+
+def test_strict_metrics_evaluator_with_string_bounds_that_are_not_utf8(
+    schema_cut_bounds: Schema, data_file_cut_bounds: DataFile
+) -> None:
+    for predicate, expected in [
+        # a cut lower bound is trimmed to its first 5 characters, which still prove a match
+        (GreaterThan("lower_cut", "Paris"), ROWS_MUST_MATCH),
+        (GreaterThanOrEqual("both_cut", "Paris"), ROWS_MUST_MATCH),
+        (NotEqualTo("lower_cut", "Paris"), ROWS_MUST_MATCH),
+        (NotIn("lower_cut", {"Paris", "Rome"}), ROWS_MUST_MATCH),
+        (EqualTo("both_cut", TOKYO), ROWS_MIGHT_NOT_MATCH),
+        (In("both_cut", {TOKYO, "Osaka"}), ROWS_MIGHT_NOT_MATCH),
+        # a cut upper bound is ignored
+        (LessThan("upper_cut", "\u9f8d"), ROWS_MIGHT_NOT_MATCH),
+        (LessThanOrEqual("both_cut", "\u9f8d"), ROWS_MIGHT_NOT_MATCH),
+        (EqualTo("upper_cut", "Paris"), ROWS_MIGHT_NOT_MATCH),
+        (NotEqualTo("upper_cut", "\u9f8d"), ROWS_MIGHT_NOT_MATCH),
+        (In("upper_cut", {"Paris", TOKYO}), ROWS_MIGHT_NOT_MATCH),
+        (NotIn("upper_cut", {"Rome", "\u9f8d"}), ROWS_MIGHT_NOT_MATCH),
+        # a lower bound with other bytes that are not UTF-8 keeps its valid prefix, an upper bound is ignored
+        (GreaterThan("not_utf8", "A"), ROWS_MUST_MATCH),
+        (LessThan("not_utf8", "\u9f8d"), ROWS_MIGHT_NOT_MATCH),
+        # controls that pass on main: the valid bound decides first, or the column is binary
+        (LessThan("lower_cut", "\u9f8d"), ROWS_MUST_MATCH),
+        (GreaterThan("upper_cut", "Berlin"), ROWS_MUST_MATCH),
+        (LessThan("binary", b"\xff"), ROWS_MUST_MATCH),
+    ]:
+        assert _StrictMetricsEvaluator(schema_cut_bounds, predicate).eval(data_file_cut_bounds) is expected, predicate
+
+
+def test_metrics_evaluators_reuse_with_string_bounds_that_are_not_utf8(
+    schema_cut_bounds: Schema, data_file_cut_bounds: DataFile
+) -> None:
+    lower_bounds, upper_bounds = dict(data_file_cut_bounds.lower_bounds), dict(data_file_cut_bounds.upper_bounds)
+    valid_file = DataFile.from_args(
+        file_path="valid.parquet",
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=2,
+        file_size_in_bytes=1,
+        value_counts={1: 2, 3: 2},
+        null_value_counts={1: 0, 3: 0},
+        nan_value_counts=None,
+        lower_bounds={1: b"Amsterdam", 3: b"Amsterdam"},
+        upper_bounds={1: b"Berlin", 3: b"Berlin"},
+    )
+
+    # two fields with cut bounds in one expression, then a file with valid bounds
+    inclusive = _InclusiveMetricsEvaluator(schema_cut_bounds, Or(EqualTo("lower_cut", "Paris"), EqualTo("both_cut", "Paris")))
+    assert inclusive.eval(data_file_cut_bounds) is ROWS_CANNOT_MATCH
+    assert inclusive.eval(valid_file) is ROWS_CANNOT_MATCH
+    strict = _StrictMetricsEvaluator(schema_cut_bounds, And(GreaterThan("lower_cut", "Paris"), GreaterThan("both_cut", "Paris")))
+    assert strict.eval(data_file_cut_bounds) is ROWS_MUST_MATCH
+    assert strict.eval(valid_file) is ROWS_MIGHT_NOT_MATCH
+
+    # the stored bounds are not changed
+    assert data_file_cut_bounds.lower_bounds == lower_bounds
+    assert data_file_cut_bounds.upper_bounds == upper_bounds
+
+
+def test_scan_and_delete_after_binary_to_string_change_with_cut_bounds(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.binary_to_string", Schema(NestedField(1, "id", LongType()), NestedField(2, "city", BinaryType()))
+    )
+    # The binary bounds are cut at 16 bytes, inside the 6th character of TOKYO: the upper bound of the first file, and
+    # both bounds of the second file
+    tbl.append(pa.table({"id": pa.array([1, 2], pa.int64()), "city": pa.array([b"Paris", TOKYO.encode()])}))
+    tbl.append(pa.table({"id": pa.array([3], pa.int64()), "city": pa.array([TOKYO.encode()])}))
+    # Stands in for a table changed from binary to string by an older PyIceberg version
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.update_column("city", StringType())
+
+    for row_filter, expected in [
+        (EqualTo("city", "Paris"), [1]),
+        (In("city", {TOKYO, "Osaka"}), [2, 3]),
+        (StartsWith("city", "Par"), [1]),
+    ]:
+        assert sorted(tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist()) == expected, row_filter
+        assert tbl.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    # the lower bound of the second file, trimmed to whole characters, still prunes it
+    assert [task.file.record_count for task in tbl.scan(row_filter=EqualTo("city", "Paris")).plan_files()] == [2]
+
+    tbl.delete(EqualTo("city", "Paris"))
+    assert sorted(tbl.scan().to_arrow()["id"].to_pylist()) == [2, 3]
+
+
+def test_scan_and_delete_with_string_lower_bound_cut_by_another_writer(catalog: Catalog) -> None:
+    catalog.create_namespace("default")
+    tbl = catalog.create_table(
+        "default.cut_lower_bound", Schema(NestedField(1, "id", LongType()), NestedField(2, "note", StringType()))
+    )
+    # Older versions of DuckDB's Iceberg extension cut string lower bounds at 16 bytes, also inside a character
+    # (duckdb/duckdb-iceberg#1334): here after 15 ASCII bytes, inside the 3-byte bullet
+    note = "AAAAAAAAAAAAAAA\u2022 bullet"
+    with tbl.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        df = pa.table({"id": pa.array([1], pa.int64()), "note": pa.array([note])})
+        for data_file in _dataframe_to_data_files(table_metadata=tx.table_metadata, io=tbl.io, write_uuid=uuid4(), df=df):
+            data_file.lower_bounds[2] = note.encode()[:16]
+            append.append_data_file(data_file)
+
+    for row_filter, expected in [(EqualTo("note", note), [1]), (StartsWith("note", "AAAA"), [1]), (EqualTo("note", "A"), [])]:
+        assert tbl.scan(row_filter=row_filter).to_arrow()["id"].to_pylist() == expected, row_filter
+        assert tbl.scan(row_filter=row_filter).count() == len(expected), row_filter
+
+    # the lower bound, trimmed to whole characters, still prunes the file
+    assert list(tbl.scan(row_filter=EqualTo("note", "A")).plan_files()) == []
+
+    tbl.delete(EqualTo("note", note))
+    assert tbl.scan().to_arrow().num_rows == 0
 
 
 def test_string_not_starts_with(

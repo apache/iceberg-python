@@ -65,7 +65,7 @@ make test # Run tests against Python 3.12
 
 ### IDE Setup
 
-After running `make install`, configure your IDE to use the Python interpreter at `.venv/bin/python`.
+After running `make install`, configure your IDE to use the Python interpreter at `.venv/bin/python` on macOS or Linux, or `.venv/Scripts/python.exe` on Windows.
 
 **To set up IDEA with uv:**
 
@@ -74,12 +74,12 @@ After running `make install`, configure your IDE to use the Python interpreter a
 - Go to File -> Project Structure (⌘;)
 - Go to Platform Settings -> SDKs
 - Add Python SDK -> Virtualenv Environment -> Existing environment
-- Point to `.venv/bin/python`
+- Select the interpreter for your platform.
 
 **VS Code:**
 
 - Press Cmd/Ctrl+Shift+P -> "Python: Select Interpreter"
-- Choose `.venv/bin/python`
+- Select the interpreter for your platform.
 
 ### Advanced uv Usage
 
@@ -131,11 +131,17 @@ pip install "git+https://github.com/apache/iceberg-python.git#egg=pyiceberg[pyar
 make lint
 ```
 
-`prek` will automatically fix the violations such as import orders, formatting etc. Pylint errors you need to fix yourself.
+`prek` will automatically fix the violations such as import orders, formatting etc. Errors that cannot be fixed automatically need to be fixed manually.
 
 In addition to manually running `make lint`, you can install the pre-commit hooks in your local repo with `prek install`. By doing this, linting is run automatically every time you make a commit.
 
-You can bump the integrations to the latest version using `prek auto-update`. This will check if there is a newer version of `{ruff,mypy,...}` and update the yaml.
+You can bump the integrations to the latest version using `prek auto-update`. This will check if there is a newer version of `{ruff,codespell,...}` and update the yaml.
+
+Type checking is run with `ty`:
+
+```bash
+make typecheck
+```
 
 ## Cleaning
 
@@ -155,7 +161,7 @@ For Python, `pytest` is used a testing framework in combination with `coverage` 
 make test
 ```
 
-By default, S3 and ADLS tests are ignored because that require RustFS and azurite to be running.
+The default unit test command skips the S3, ADLS, and GCS service tests.
 To run the S3 suite:
 
 ```bash
@@ -166,6 +172,19 @@ To run the ADLS suite:
 
 ```bash
 make test-adls
+```
+
+To run the GCS suite with the fake GCS server in Docker:
+
+```bash
+make test-gcs
+```
+
+<!-- markdown-link-check-disable-next-line -->
+To run the [iceberg-verification](https://github.com/apache/iceberg-verification) fixtures, which are fetched at the commit pinned in the `Makefile`:
+
+```bash
+make test-verification
 ```
 
 To pass additional arguments to pytest, you can use `PYTEST_ARGS`.
@@ -223,9 +242,8 @@ catalog:
 ```
 
 ```sh
-export PYICEBERG_CATALOG__TEST_CATALOG__URI=thrift://localhost:9083
-export PYICEBERG_CATALOG__TEST_CATALOG__ACCESS_KEY_ID=username
-export PYICEBERG_CATALOG__TEST_CATALOG__SECRET_ACCESS_KEY=password
+export PYICEBERG_CATALOG__TEST_CATALOG__URI=http://rest-catalog/ws/
+export PYICEBERG_CATALOG__TEST_CATALOG__CREDENTIAL=t-1234:secret
 ```
 
 ## Notebooks for Experimentation

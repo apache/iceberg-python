@@ -487,6 +487,25 @@ def test_upsert_with_duplicate_rows_in_table(catalog: Catalog) -> None:
         _ = tbl.upsert(df)
 
 
+@pytest.mark.parametrize("inhabitants", [45505, 45019])  # differs from both rows, and equal to one of them
+def test_upsert_with_duplicate_rows_in_different_files(catalog: Catalog, inhabitants: int) -> None:
+    schema = pa.schema([pa.field("city", pa.string()), pa.field("inhabitants", pa.int32())])
+    tbl = catalog.create_table("default.test_upsert_with_duplicate_rows_in_different_files", schema)
+    rows = [{"city": "Drachten", "inhabitants": 45019}, {"city": "Drachten", "inhabitants": 44000}]
+    for row in rows:
+        tbl.append(pa.Table.from_pylist([row], schema=schema))
+
+    df = pa.Table.from_pylist([{"city": "Drachten", "inhabitants": inhabitants}], schema=schema)
+    with pytest.raises(ValueError, match="Target table has duplicate rows, aborting upsert"):
+        tbl.upsert(df, join_cols=["city"])
+
+    # Only inserting does not touch the duplicates
+    df = pa.concat_tables([df, pa.Table.from_pylist([{"city": "Berlin", "inhabitants": 3432000}], schema=schema)])
+    result = tbl.upsert(df, join_cols=["city"], when_matched_update_all=False)
+    assert_upsert_result(result, expected_updated=0, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow()["inhabitants"].to_pylist()) == [44000, 45019, 3432000]
+
+
 def test_upsert_without_identifier_fields(catalog: Catalog) -> None:
     identifier = "default.test_upsert_without_identifier_fields"
     _drop_table(catalog, identifier)
@@ -1152,3 +1171,83 @@ def test_upsert_unchanged_frame_with_nan_row(catalog: Catalog) -> None:
 
     assert_upsert_result(res, 0, 0)
     assert len(list(tbl.snapshots())) == 1
+
+
+def _city_table(catalog: Catalog, identifier: str) -> Table:
+    _drop_table(catalog, identifier)
+    schema = Schema(
+        NestedField(1, "city", StringType(), required=True),
+        NestedField(2, "population", IntegerType(), required=True),
+        identifier_field_ids=[1],
+    )
+    tbl = catalog.create_table(identifier, schema=schema)
+    tbl.append(
+        pa.Table.from_pylist(
+            [{"city": "Amsterdam", "population": 921402}],
+            schema=schema_to_pyarrow(tbl.schema()),
+        )
+    )
+    return tbl
+
+
+def test_upsert_after_adding_column(catalog: Catalog) -> None:
+    """A column added without a new data snapshot is null in existing files and must still match."""
+    tbl = _city_table(catalog, "default.test_upsert_after_adding_column")
+
+    with tbl.update_schema() as update:
+        update.add_column("country", StringType())
+
+    df = pa.Table.from_pylist(
+        [
+            {"city": "Amsterdam", "population": 950000, "country": "NL"},
+            {"city": "Berlin", "population": 3432000, "country": "DE"},
+        ],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["city"]) == [
+        {"city": "Amsterdam", "population": 950000, "country": "NL"},
+        {"city": "Berlin", "population": 3432000, "country": "DE"},
+    ]
+
+
+def test_upsert_after_renaming_column(catalog: Catalog) -> None:
+    """Renaming a non-key column must not make an unchanged row look new or changed."""
+    tbl = _city_table(catalog, "default.test_upsert_after_renaming_column")
+
+    with tbl.update_schema() as update:
+        update.rename_column("population", "inhabitants")
+
+    df = pa.Table.from_pylist(
+        [{"city": "Amsterdam", "inhabitants": 921402}],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=0, expected_inserted=0)
+    assert tbl.scan().to_arrow().to_pylist() == [{"city": "Amsterdam", "inhabitants": 921402}]
+
+
+def test_upsert_after_renaming_join_column(catalog: Catalog) -> None:
+    """Join columns are read from the matched rows, so those rows must use the current names."""
+    tbl = _city_table(catalog, "default.test_upsert_after_renaming_join_column")
+
+    with tbl.update_schema() as update:
+        update.rename_column("city", "city_name")
+
+    df = pa.Table.from_pylist(
+        [
+            {"city_name": "Amsterdam", "population": 950000},
+            {"city_name": "Berlin", "population": 3432000},
+        ],
+        schema=schema_to_pyarrow(tbl.schema()),
+    )
+    result = tbl.upsert(df)
+
+    assert_upsert_result(result, expected_updated=1, expected_inserted=1)
+    assert sorted(tbl.scan().to_arrow().to_pylist(), key=lambda row: row["city_name"]) == [
+        {"city_name": "Amsterdam", "population": 950000},
+        {"city_name": "Berlin", "population": 3432000},
+    ]

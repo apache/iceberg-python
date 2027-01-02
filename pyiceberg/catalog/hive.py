@@ -45,6 +45,7 @@ from hive_metastore.ttypes import (
     LockState,
     LockType,
     MetaException,
+    NoSuchLockException,
     NoSuchObjectException,
     PrincipalType,
     SerDeInfo,
@@ -55,6 +56,7 @@ from hive_metastore.ttypes import Database as HiveDatabase
 from hive_metastore.ttypes import Table as HiveTable
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from thrift.protocol import TBinaryProtocol
+from thrift.Thrift import TException
 from thrift.transport import TSocket, TTransport
 from typing_extensions import override
 
@@ -84,7 +86,6 @@ from pyiceberg.schema import Schema, SchemaVisitor, visit
 from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
-    CreateTableTransaction,
     StagedTable,
     Table,
     TableProperties,
@@ -487,17 +488,9 @@ class HiveCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exists: {table_name}") from e
 
     @override
-    def create_table_transaction(
-        self,
-        identifier: str | Identifier,
-        schema: Union[Schema, "pa.Schema"],
-        location: str | None = None,
-        partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
-        sort_order: SortOrder = UNSORTED_SORT_ORDER,
-        properties: Properties = EMPTY_DICT,
-    ) -> CreateTableTransaction:
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
         # Check the metastore for any table with this name: table_exists() is False for a
-        # non-Iceberg table, which would otherwise only fail at commit, after the data files are written.
+        # non-Iceberg table, which would otherwise only fail at commit, after the files are written.
         database_name, table_name = self.identifier_to_database_and_table(identifier)
         with self._client as open_client:
             try:
@@ -506,9 +499,6 @@ class HiveCatalog(MetastoreCatalog):
                 pass
             else:
                 raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def create_table(
@@ -537,6 +527,7 @@ class HiveCatalog(MetastoreCatalog):
             AlreadyExistsError: If a table with the name already exists.
             ValueError: If the identifier is invalid.
         """
+        self._check_table_does_not_exist(identifier)
         properties = {**DEFAULT_PROPERTIES, **properties}
         staged_table = self._create_staged_table(
             identifier=identifier,
@@ -668,6 +659,21 @@ class HiveCatalog(MetastoreCatalog):
 
         return _do_wait_for_lock()
 
+    def _ensure_lock_active(self, database_name: str, table_name: str, lockid: int, open_client: Client) -> None:
+        """Renew the lock, or raise CommitFailedException if the metastore dropped it.
+
+        The metastore drops a lock that has had no heartbeat for hive.txn.timeout (5 minutes by default). Another writer can
+        then have committed, and altering the table would overwrite that commit. Checking a lock also counts as a heartbeat.
+        """
+        try:
+            response: LockResponse = open_client.check_lock(CheckLockRequest(lockid=lockid))
+        except NoSuchLockException as e:
+            raise CommitFailedException(f"Lost the lock for {database_name}.{table_name} during the commit") from e
+        if response.state != LockState.ACQUIRED:
+            raise CommitFailedException(
+                f"Lost the lock for {database_name}.{table_name} during the commit, state: {response.state}"
+            )
+
     @override
     def commit_table(
         self, table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
@@ -754,6 +760,7 @@ class HiveCatalog(MetastoreCatalog):
                         updated_staged_table.location(),
                         self._hive2_compatible,
                     )
+                    self._ensure_lock_active(database_name, table_name, cast(int, lock.lockid), open_client)
                     open_client.alter_table_with_environment_context(
                         dbname=database_name,
                         tbl_name=table_name,
@@ -775,7 +782,11 @@ class HiveCatalog(MetastoreCatalog):
             except WaitingForLockException as e:
                 raise CommitFailedException(f"Failed to acquire lock for {table_identifier}, state: {lock.state}") from e
             finally:
-                open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                if lock.lockid:
+                    try:
+                        open_client.unlock(UnlockRequest(lockid=lock.lockid))
+                    except TException as e:
+                        logger.warning("Failed to unlock Hive lock %s for %s.%s: %s", lock.lockid, database_name, table_name, e)
 
         return CommitTableResponse(
             metadata=updated_staged_table.metadata, metadata_location=updated_staged_table.metadata_location
@@ -813,10 +824,13 @@ class HiveCatalog(MetastoreCatalog):
 
         Raises:
             NoSuchTableError: If a table with the name does not exist, or the identifier is invalid.
+            NoSuchIcebergTableError: When the table's table_type is not Iceberg.
+            NoSuchPropertyException: When the table has no table_type, such as a plain Hive table.
         """
         database_name, table_name = self.identifier_to_database_and_table(identifier, NoSuchTableError)
         try:
             with self._client as open_client:
+                self._validate_iceberg_table(self._fetch_hive_table(open_client, database_name, table_name))
                 open_client.drop_table(dbname=database_name, name=table_name, deleteData=False)
         except NoSuchObjectException as e:
             # When the namespace doesn't exist, it throws the same error
@@ -969,7 +983,7 @@ class HiveCatalog(MetastoreCatalog):
         try:
             with self._client as open_client:
                 database = open_client.get_database(name=database_name)
-                properties = database.parameters
+                properties = dict(database.parameters or {})
                 properties[LOCATION] = database.locationUri
                 if comment := database.description:
                     properties[COMMENT] = comment
@@ -1002,7 +1016,7 @@ class HiveCatalog(MetastoreCatalog):
         with self._client as open_client:
             try:
                 database = open_client.get_database(database_name)
-                parameters = database.parameters
+                parameters = dict(database.parameters or {})
             except NoSuchObjectException as e:
                 raise NoSuchNamespaceError(f"Database does not exists: {database_name}") from e
 

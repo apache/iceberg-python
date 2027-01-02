@@ -38,7 +38,7 @@ from requests import HTTPError
 from typing_extensions import override
 
 from pyiceberg.catalog import TOKEN, URI
-from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _user_agent
+from pyiceberg.catalog.rest import SSL, RemoteSigningConfig, _apply_ssl_config, _RestSession, _user_agent
 from pyiceberg.catalog.rest.auth import AUTH_MANAGER
 from pyiceberg.exceptions import SignError
 from pyiceberg.io import (
@@ -138,7 +138,7 @@ class S3V4RestSigner(S3RequestSigner):
 
     def __init__(self, properties: Properties) -> None:
         super().__init__(properties)
-        self._session = requests.Session()
+        self._session = _RestSession()
         # The signer calls the catalog, so it needs the same TLS settings.
         if ssl_config := self.properties.get(SSL):
             if not isinstance(ssl_config, dict):
@@ -249,7 +249,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     from s3fs import S3FileSystem
 
     client_kwargs = {
-        "endpoint_url": properties.get(S3_ENDPOINT),
+        "endpoint_url": properties.get(S3_ENDPOINT) or None,
         "aws_access_key_id": get_first_property_value(properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
         "aws_secret_access_key": get_first_property_value(properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
         "aws_session_token": get_first_property_value(properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN),
@@ -328,7 +328,7 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     from gcsfs import GCSFileSystem
     from google.oauth2.credentials import Credentials
 
-    token: str | Credentials | None = properties.get(GCS_TOKEN)
+    token: str | Credentials | None = properties.get(GCS_TOKEN) or None
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 

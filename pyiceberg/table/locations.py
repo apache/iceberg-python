@@ -16,6 +16,7 @@
 # under the License.
 import importlib
 import logging
+import re
 import uuid
 from abc import ABC, abstractmethod
 from urllib.parse import urlparse
@@ -27,6 +28,37 @@ from pyiceberg.typedef import Properties
 from pyiceberg.utils.properties import property_as_bool
 
 logger = logging.getLogger(__name__)
+
+# RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+_URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def has_scheme(location: str) -> bool:
+    """Return whether the location starts with a URI scheme such as `s3:`, `hdfs:` or `file:`."""
+    return _URI_SCHEME.match(location) is not None
+
+
+def resolve_location(table_location: str, location: str) -> str:
+    """Resolve a location against the table location, as described in the spec's "Paths in Metadata" section.
+
+    A location with a URI scheme is returned as-is. Otherwise, the table location and the location are joined by `/`.
+    The separator is always added, so a table location ending with `/` or a location starting with `/` yields `//`.
+    """
+    if has_scheme(location):
+        return location
+    return f"{table_location}/{location}"
+
+
+def relativize_location(table_location: str, location: str) -> str:
+    """Relativize a location against the table location.
+
+    If the location starts with the table location followed by `/`, the rest after that separator is returned.
+    Otherwise, the location is returned as-is, including when the table location ends with `/`.
+    """
+    prefix = f"{table_location}/"
+    if location.startswith(prefix):
+        return location[len(prefix) :]
+    return location
 
 
 class LocationProvider(ABC):
@@ -142,7 +174,12 @@ class ObjectStoreLocationProvider(LocationProvider):
         )
         # Like Java, files of a data path outside the table location, which other tables may share,
         # go under the table's parent and table directory names after the hash.
-        self._path_context = None if self.data_path.startswith(table_location) else self._compute_path_context(table_location)
+        base_location = table_location.rstrip("/")
+        self._path_context = (
+            None
+            if self.data_path == base_location or self.data_path.startswith(f"{base_location}/")
+            else self._compute_path_context(table_location)
+        )
 
     def new_data_location(self, data_file_name: str, partition_key: PartitionKey | None = None) -> str:
         if self._include_partition_paths and partition_key:
@@ -197,11 +234,11 @@ class ObjectStoreLocationProvider(LocationProvider):
 def _import_location_provider(
     location_provider_impl: str, table_location: str, table_properties: Properties
 ) -> LocationProvider | None:
+    from pyiceberg.table import TableProperties
+
     try:
         path_parts = location_provider_impl.split(".")
         if len(path_parts) < 2:
-            from pyiceberg.table import TableProperties
-
             raise ValueError(
                 f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be full path "
                 f"(module.CustomLocationProvider), got: {location_provider_impl}"
@@ -209,6 +246,11 @@ def _import_location_provider(
         module_name, class_name = ".".join(path_parts[:-1]), path_parts[-1]
         module = importlib.import_module(module_name)
         class_ = getattr(module, class_name)
+        if not (isinstance(class_, type) and issubclass(class_, LocationProvider)):
+            raise ValueError(
+                f"{TableProperties.WRITE_PY_LOCATION_PROVIDER_IMPL} should be a subclass of LocationProvider, "
+                f"got: {location_provider_impl}"
+            )
         return class_(table_location, table_properties)
     except ModuleNotFoundError:
         logger.warning(
