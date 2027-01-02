@@ -965,6 +965,33 @@ def test_passing_client_profile_name_properties_to_dynamodb() -> None:
 
 
 @mock_aws
+def test_empty_client_profile_name_is_passed_as_none_to_dynamodb() -> None:
+    # An empty profile name must reach boto3 as None; boto3.Session(profile_name="")
+    # raises ProfileNotFound. Simulate a property helper that returns "" instead of skipping it.
+    session_properties: Properties = {
+        "client.profile-name": "",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    def first_non_none(properties: Properties, *names: str) -> Any:
+        for name in names:
+            if (value := properties.get(name)) is not None:
+                return value
+        return None
+
+    with (
+        mock.patch("pyiceberg.catalog.dynamodb.get_first_property_value", side_effect=first_non_none),
+        mock.patch("boto3.Session") as mock_session,
+    ):
+        mock_client = mock.Mock()
+        mock_session.return_value.client.return_value = mock_client
+        mock_client.describe_table.return_value = {"Table": {"TableStatus": "ACTIVE"}}
+        DynamoDbCatalog("dynamodb", **session_properties)
+
+        assert mock_session.call_args.kwargs["profile_name"] is None
+
+
+@mock_aws
 def test_dynamodb_profile_precedence() -> None:
     session_properties: Properties = {
         "dynamodb.profile-name": "dynamodb-profile",
