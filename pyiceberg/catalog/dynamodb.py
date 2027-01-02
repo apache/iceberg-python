@@ -48,6 +48,7 @@ from pyiceberg.io import (
     AWS_ACCESS_KEY_ID,
     AWS_ASSUME_ROLE_ARN,
     AWS_ASSUME_ROLE_SESSION_NAME,
+    AWS_PROFILE_NAME,
     AWS_REGION,
     AWS_ROLE_ARN,
     AWS_ROLE_SESSION_NAME,
@@ -129,7 +130,7 @@ class DynamoDbCatalog(MetastoreCatalog):
         else:
             region_name = get_first_property_value(properties, DYNAMODB_REGION, AWS_REGION)
             session = boto3.Session(
-                profile_name=properties.get(DYNAMODB_PROFILE_NAME),
+                profile_name=get_first_property_value(properties, DYNAMODB_PROFILE_NAME, AWS_PROFILE_NAME) or None,
                 region_name=region_name,
                 botocore_session=properties.get(BOTOCORE_SESSION),
                 aws_access_key_id=get_first_property_value(properties, DYNAMODB_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),

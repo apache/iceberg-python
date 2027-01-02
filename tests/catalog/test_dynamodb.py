@@ -941,6 +941,82 @@ def test_passing_unified_session_properties_to_dynamodb() -> None:
 
 
 @mock_aws
+def test_passing_client_profile_name_properties_to_dynamodb() -> None:
+    session_properties: Properties = {
+        "client.profile-name": "client-profile",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("boto3.Session") as mock_session:
+        mock_client = mock.Mock()
+        mock_session.return_value.client.return_value = mock_client
+        mock_client.describe_table.return_value = {"Table": {"TableStatus": "ACTIVE"}}
+        test_catalog = DynamoDbCatalog("dynamodb", **session_properties)
+
+        mock_session.assert_called_with(
+            aws_access_key_id="client.access-key-id",
+            aws_secret_access_key="client.secret-access-key",
+            aws_session_token="client.session-token",
+            region_name="client.region",
+            profile_name="client-profile",
+            botocore_session=None,
+        )
+        assert test_catalog.dynamodb is mock_session().client()
+
+
+@mock_aws
+def test_empty_client_profile_name_is_passed_as_none_to_dynamodb() -> None:
+    # An empty profile name must reach boto3 as None; boto3.Session(profile_name="")
+    # raises ProfileNotFound. Simulate a property helper that returns "" instead of skipping it.
+    session_properties: Properties = {
+        "client.profile-name": "",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    def first_non_none(properties: Properties, *names: str) -> Any:
+        for name in names:
+            if (value := properties.get(name)) is not None:
+                return value
+        return None
+
+    with (
+        mock.patch("pyiceberg.catalog.dynamodb.get_first_property_value", side_effect=first_non_none),
+        mock.patch("boto3.Session") as mock_session,
+    ):
+        mock_client = mock.Mock()
+        mock_session.return_value.client.return_value = mock_client
+        mock_client.describe_table.return_value = {"Table": {"TableStatus": "ACTIVE"}}
+        DynamoDbCatalog("dynamodb", **session_properties)
+
+        assert mock_session.call_args.kwargs["profile_name"] is None
+
+
+@mock_aws
+def test_dynamodb_profile_precedence() -> None:
+    session_properties: Properties = {
+        "dynamodb.profile-name": "dynamodb-profile",
+        "client.profile-name": "client-profile",
+        **UNIFIED_AWS_SESSION_PROPERTIES,
+    }
+
+    with mock.patch("boto3.Session") as mock_session:
+        mock_client = mock.Mock()
+        mock_session.return_value.client.return_value = mock_client
+        mock_client.describe_table.return_value = {"Table": {"TableStatus": "ACTIVE"}}
+        test_catalog = DynamoDbCatalog("dynamodb", **session_properties)
+
+        mock_session.assert_called_with(
+            aws_access_key_id="client.access-key-id",
+            aws_secret_access_key="client.secret-access-key",
+            aws_session_token="client.session-token",
+            region_name="client.region",
+            profile_name="dynamodb-profile",
+            botocore_session=None,
+        )
+        assert test_catalog.dynamodb is mock_session().client()
+
+
+@mock_aws
 def test_dynamodb_assume_role_with_unified_role_properties() -> None:
     role_arn = "arn:aws:iam::123456789012:role/my-dynamodb-role"
     session_properties: Properties = {
