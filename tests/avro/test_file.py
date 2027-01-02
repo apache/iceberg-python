@@ -194,6 +194,17 @@ def test_read_avro_file_with_object_form_null_union() -> None:
             assert list(avro_reader) == [Record(None), Record(7)]
 
 
+def test_binary_header(tmp_path: Path) -> None:
+    path = tmp_path / "rows.avro"
+    schema = {"name": "t", "type": "record", "fields": [{"name": "id", "type": "int", "field-id": 1}]}
+    with path.open("wb") as f:
+        writer(f, schema, [{"id": 7}], metadata={"custom": "XYZ"})
+    path.write_bytes(path.read_bytes().replace(b"XYZ", b"\xff\xfe\xfd", 1))
+    with avro.AvroFile[Record](PyArrowFileIO().new_input(str(path))) as rows:
+        assert rows.header.meta["custom"].encode("utf-8", errors="surrogateescape") == b"\xff\xfe\xfd"
+        assert list(rows) == [Record(7)]
+
+
 def test_read_avro_file_with_plain_null_fields() -> None:
     # Java writes an optional field of the unknown type as a plain null, without a union branch
     avro_schema = {
