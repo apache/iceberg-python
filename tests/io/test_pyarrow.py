@@ -7388,6 +7388,7 @@ def test_iceberg_read_orc(tmp_path: Path) -> None:
         assert table_read.column(col_name).to_pylist() == data.column(col_name).to_pylist()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="PyArrow needs an IANA time zone database to write ORC timestamps on Windows")
 def test_read_orc_timestamps_in_v3_table(tmp_path: Path) -> None:
     """PyArrow reads every ORC timestamp as nanoseconds, so iceberg.timestamp-unit decides between timestamp and timestamp_ns."""
 
