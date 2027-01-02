@@ -392,6 +392,49 @@ def test_convert_timestamp_nanos_type() -> None:
         assert actual == expected, f"adjust-to-utc={adjust_to_utc}"
 
 
+def test_optional_element_and_value_avro_schema_round_trip() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="numbers", field_type=ListType(2, LongType(), element_required=False), required=True),
+        NestedField(
+            field_id=3, name="scores", field_type=MapType(4, StringType(), 5, LongType(), value_required=False), required=True
+        ),
+        NestedField(
+            field_id=6,
+            name="points",
+            field_type=ListType(7, StructType(NestedField(8, "x", LongType(), required=True)), element_required=False),
+            required=False,
+        ),
+        schema_id=1,
+    )
+    avro_schema = AvroSchemaConversion().iceberg_to_avro(schema)
+    assert isinstance(avro_schema, dict)
+    numbers, scores, points = (field["type"] for field in avro_schema["fields"])
+    assert numbers["items"] == ["null", "long"]
+    assert scores["items"]["fields"] == [
+        {"name": "key", "type": "string", "field-id": 4},
+        {"name": "value", "type": ["null", "long"], "field-id": 5, "default": None},
+    ]
+    assert points[1]["items"][0] == "null"
+    assert points[1]["items"][1]["name"] == "r7"
+    assert AvroSchemaConversion().avro_to_iceberg(avro_schema) == schema
+
+
+def test_optional_unknown_element_and_value_have_a_single_null_type() -> None:
+    schema = Schema(
+        NestedField(field_id=1, name="unknowns", field_type=ListType(2, UnknownType(), element_required=False), required=True),
+        NestedField(
+            field_id=3, name="scores", field_type=MapType(4, StringType(), 5, UnknownType(), value_required=False), required=True
+        ),
+        schema_id=1,
+    )
+    avro_schema = AvroSchemaConversion().iceberg_to_avro(schema)
+    assert isinstance(avro_schema, dict)
+    unknowns, scores = (field["type"] for field in avro_schema["fields"])
+    assert unknowns["items"] == "null"
+    assert scores["items"]["fields"][1] == {"name": "value", "type": "null", "field-id": 5}
+    assert AvroSchemaConversion().avro_to_iceberg(avro_schema) == schema
+
+
 def test_timestamp_nanos_avro_schema_round_trip() -> None:
     schema = Schema(
         NestedField(field_id=1, name="ts_ns", field_type=TimestampNanoType(), required=True),
