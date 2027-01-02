@@ -1182,7 +1182,7 @@ class MetastoreCatalog(Catalog, ABC):
         if property_as_bool(metadata.properties, TableProperties.GC_ENABLED, TableProperties.GC_ENABLED_DEFAULT):
             # Files outside the table location are still deleted, as in Java, but logged: they can belong to
             # another table, for example after add_files on files that live elsewhere
-            table_locations = {metadata.location}
+            table_locations = {metadata.location} if metadata.location else set()
             if data_path := metadata.properties.get(TableProperties.WRITE_DATA_PATH):
                 table_locations.add(data_path)
             delete_data_files(io, manifests_to_delete, table_locations=sorted(table_locations))
@@ -1283,7 +1283,7 @@ class MetastoreCatalog(Catalog, ABC):
             new_metadata_location = current_table.metadata_location
         else:
             new_metadata_version = self._parse_metadata_version(current_table.metadata_location) + 1 if current_table else 0
-            provider = load_location_provider(updated_metadata.location, updated_metadata.properties)
+            provider = load_location_provider(updated_metadata._require_location(), updated_metadata.properties)
             new_metadata_location = provider.new_table_metadata_file_location(new_metadata_version)
 
         return StagedTable(

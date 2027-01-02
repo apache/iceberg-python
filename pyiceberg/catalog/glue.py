@@ -288,7 +288,7 @@ def _construct_table_input(
         ),
         "StorageDescriptor": {
             "Columns": _to_columns(metadata, glue_table),
-            "Location": metadata.location,
+            "Location": metadata._require_location(),
         },
     }
 

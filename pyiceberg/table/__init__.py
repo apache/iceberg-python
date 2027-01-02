@@ -75,6 +75,7 @@ from pyiceberg.table.metadata import (
     TableMetadata,
     TableMetadataV2,
     TableMetadataV3,
+    TableMetadataV4,
 )
 from pyiceberg.table.metadata_columns import project_schema, split_selected_fields
 from pyiceberg.table.name_mapping import NameMapping
@@ -1474,7 +1475,7 @@ class CreateTableTransaction(Transaction):
         self._updates += (SetDefaultSortOrderUpdate(sort_order_id=-1),)
 
         self._updates += (
-            SetLocationUpdate(location=table_metadata.location),
+            SetLocationUpdate(location=table_metadata._require_location()),
             SetPropertiesUpdate(updates=table_metadata.properties),
         )
 
@@ -1812,15 +1813,15 @@ class Table:
 
     def location(self) -> str:
         """Return the table's base location."""
-        return self.metadata.location
+        return self.metadata._require_location()
 
     def location_provider(self) -> LocationProvider:
         """Return the table's location provider."""
-        return load_location_provider(table_location=self.metadata.location, table_properties=self.metadata.properties)
+        return load_location_provider(table_location=self.location(), table_properties=self.metadata.properties)
 
     @property
     def last_sequence_number(self) -> int:
-        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3)):
+        if isinstance(self.metadata, (TableMetadataV2, TableMetadataV3, TableMetadataV4)):
             return self.metadata.last_sequence_number
         return INITIAL_SEQUENCE_NUMBER
 

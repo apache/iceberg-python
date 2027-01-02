@@ -447,7 +447,9 @@ class _SnapshotProducer(UpdateTableMetadata[U], Generic[U]):
     def _location_provider(self) -> LocationProvider:
         # Use the metadata of the transaction, as for data files, in case it changed the location or properties
         table_metadata = self._transaction.table_metadata
-        return load_location_provider(table_location=table_metadata.location, table_properties=table_metadata.properties)
+        return load_location_provider(
+            table_location=table_metadata._require_location(), table_properties=table_metadata.properties
+        )
 
     def fetch_manifest_entry(self, manifest: ManifestFile, discard_deleted: bool = True) -> list[ManifestEntry]:
         return manifest.fetch_manifest_entry(io=self._io, discard_deleted=discard_deleted)

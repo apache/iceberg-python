@@ -829,6 +829,9 @@ def update_table_metadata(
     Returns:
         The metadata with the updates applied.
     """
+    if base_metadata.format_version >= 4:
+        raise NotImplementedError(f"Writing format version {base_metadata.format_version} tables is not supported")
+
     context = _TableMetadataUpdateContext()
     new_metadata = base_metadata
 

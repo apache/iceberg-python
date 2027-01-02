@@ -26,15 +26,18 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
+from pyiceberg.io import load_file_io
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import FromByteStream
+from pyiceberg.table import Table
 from pyiceberg.table.metadata import (
     EncryptedKey,
     TableMetadataUtil,
     TableMetadataV1,
     TableMetadataV2,
     TableMetadataV3,
+    TableMetadataV4,
     new_table_metadata,
 )
 from pyiceberg.table.refs import SnapshotRef, SnapshotRefType
@@ -1336,3 +1339,92 @@ def test_invalid_schema_error_not_masked_by_current_schema_id(example_table_meta
 
     with pytest.raises(PydanticValidationError, match="bogus_type"):
         TableMetadataUtil.parse_obj(metadata)
+
+
+def _example_table_metadata_v4(example_table_metadata_v3: dict[str, Any]) -> dict[str, Any]:
+    metadata = deepcopy(example_table_metadata_v3)
+    metadata["format-version"] = 4
+    for key in ("current-snapshot-id", "snapshots", "snapshot-log", "refs"):
+        metadata.pop(key)
+    return metadata
+
+
+def test_parse_v4(example_table_metadata_v3: dict[str, Any]) -> None:
+    metadata = _example_table_metadata_v4(example_table_metadata_v3)
+
+    for table_metadata in (TableMetadataUtil.parse_obj(metadata), TableMetadataUtil.parse_raw(json.dumps(metadata))):
+        assert isinstance(table_metadata, TableMetadataV4)
+        assert table_metadata.format_version == 4
+        assert table_metadata.last_sequence_number == 34
+        assert table_metadata.next_row_id == 1
+        assert table_metadata.snapshots == []
+        assert table_metadata.current_snapshot() is None
+        assert table_metadata.next_sequence_number() == 35
+        assert TableMetadataUtil.parse_raw(table_metadata.model_dump_json()) == table_metadata
+
+        table = Table(("db", "t"), table_metadata, "s3://bucket/metadata.json", load_file_io(), MagicMock())
+        assert table.last_sequence_number == 34
+
+
+def test_parse_v4_missing_required_fields(example_table_metadata_v3: dict[str, Any]) -> None:
+    for field in ("last-sequence-number", "next-row-id"):
+        metadata = _example_table_metadata_v4(example_table_metadata_v3)
+        metadata.pop(field)
+
+        with pytest.raises(ValidationError, match=field):
+            TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_parse_v4_without_location(example_table_metadata_v3: dict[str, Any]) -> None:
+    null_location = {**_example_table_metadata_v4(example_table_metadata_v3), "location": None}
+    missing_location = _example_table_metadata_v4(example_table_metadata_v3)
+    missing_location.pop("location")
+
+    for metadata in (null_location, missing_location):
+        table_metadata = TableMetadataUtil.parse_raw(json.dumps(metadata))
+        assert table_metadata.location is None
+
+        # location must be omitted, not written as null
+        metadata_json = table_metadata.model_dump_json()
+        assert '"location"' not in metadata_json
+        assert TableMetadataUtil.parse_raw(metadata_json) == table_metadata
+
+        table = Table(("db", "t"), table_metadata, "s3://bucket/metadata.json", load_file_io(), MagicMock())
+        for method in (table.location, table.location_provider):
+            with pytest.raises(NotImplementedError, match="Format version 4 tables without a location are not supported"):
+                method()
+
+
+def test_parse_v4_relative_location(example_table_metadata_v3: dict[str, Any]) -> None:
+    metadata = {**_example_table_metadata_v4(example_table_metadata_v3), "location": "relative/path"}
+
+    with pytest.raises(ValidationError, match="Invalid table location in format v4, must be absolute: relative/path"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_parse_missing_location_before_v4(
+    example_table_metadata_v1: dict[str, Any],
+    example_table_metadata_v2: dict[str, Any],
+    example_table_metadata_v3: dict[str, Any],
+) -> None:
+    for example_table_metadata in (example_table_metadata_v1, example_table_metadata_v2, example_table_metadata_v3):
+        metadata = deepcopy(example_table_metadata)
+        metadata.pop("location")
+
+        with pytest.raises(ValidationError, match="location"):
+            TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_parse_v4_with_snapshots(example_table_metadata_v3: dict[str, Any]) -> None:
+    metadata = _example_table_metadata_v4(example_table_metadata_v3)
+    metadata["snapshots"] = example_table_metadata_v3["snapshots"]
+
+    with pytest.raises(NotImplementedError, match="Reading snapshots of format version 4 tables is not supported"):
+        TableMetadataUtil.parse_raw(json.dumps(metadata))
+
+
+def test_update_v4(example_table_metadata_v3: dict[str, Any]) -> None:
+    table_metadata = TableMetadataUtil.parse_obj(_example_table_metadata_v4(example_table_metadata_v3))
+
+    with pytest.raises(NotImplementedError, match="Writing format version 4 tables is not supported"):
+        update_table_metadata(table_metadata, (SetDefaultSpecUpdate(spec_id=0),))
