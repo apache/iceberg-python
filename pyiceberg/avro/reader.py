@@ -288,22 +288,24 @@ class DecimalReader(Reader):
 class OptionReader(Reader):
     option: Reader = dataclassfield()
 
+    @staticmethod
+    def _has_value(decoder: BinaryDecoder) -> bool:
+        # Iceberg optional fields use the two-branch Avro union [null, value].
+        index = decoder.read_int()
+        if index not in (0, 1):
+            raise ValueError(f"Invalid union index for optional field: {index}")
+        return index == 1
+
     def read(self, decoder: BinaryDecoder) -> Any | None:
-        # For the Iceberg spec it is required to set the default value to null
-        # From https://iceberg.apache.org/spec/#avro
-        # Optional fields must always set the Avro field default value to null.
-        #
-        # This means that null has to come first:
-        # https://avro.apache.org/docs/current/spec.html
-        # type of the default value must match the first element of the union.
-        # This is enforced in the schema conversion, which happens prior
-        # to building the reader tree
-        if decoder.read_int() > 0:
+        index = decoder.read_int()
+        if index == 1:
             return self.option.read(decoder)
-        return None
+        if index == 0:
+            return None
+        raise ValueError(f"Invalid union index for optional field: {index}")
 
     def skip(self, decoder: BinaryDecoder) -> None:
-        if decoder.read_int() > 0:
+        if self._has_value(decoder):
             self.option.skip(decoder)
 
 

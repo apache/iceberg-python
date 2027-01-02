@@ -34,6 +34,7 @@ from pyiceberg.avro.reader import (
     FixedReader,
     FloatReader,
     IntegerReader,
+    OptionReader,
     StringReader,
     StructReader,
     TimeReader,
@@ -302,6 +303,17 @@ def test_skip_projected_out_fixed_decimal(decoder_class: Callable[[bytes], Binar
 
     assert result[1] == 5
     assert decoder.tell() == 3
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_invalid_option_index(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    reader = OptionReader(IntegerReader())
+    for index in (b"\x01", b"\x04"):  # zigzag-encoded -1 and 2
+        for operation in (reader.read, reader.skip):
+            decoder = decoder_class(index + b"\x0e")
+            with pytest.raises(ValueError, match="Invalid union index"):
+                operation(decoder)
+            assert decoder.tell() == 1
 
 
 def test_boolean_reader() -> None:
