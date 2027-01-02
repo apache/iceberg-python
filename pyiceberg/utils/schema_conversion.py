@@ -245,7 +245,7 @@ class AvroSchemaConversion:
 
         return NestedField(
             field_id=field[FIELD_ID_PROP],
-            name=field["name"],
+            name=field.get(ICEBERG_FIELD_NAME_PROP, field["name"]),
             field_type=field_type,
             required=required,
             doc=field.get("doc"),
