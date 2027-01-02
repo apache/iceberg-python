@@ -545,6 +545,8 @@ class NestedField(IcebergType):
             f"field_type={self.field_type!r}",
             f"required={self.required}",
         ]
+        if self.doc is not None:
+            parts.append(f"doc={self.doc!r}")
         if self.initial_default is not None:
             parts.append(f"initial_default={self.initial_default!r}")
         if self.write_default is not None:
