@@ -34,6 +34,7 @@ from pyiceberg.types import (
     DateType,
     DecimalType,
     DoubleType,
+    FileType,
     FixedType,
     FloatType,
     GeographyType,
@@ -127,6 +128,13 @@ class Schema(IcebergBaseModel):
 
     @model_validator(mode="after")
     def check_schema(self) -> Schema:
+        for field in self._lazy_id_to_field.values():
+            if isinstance(field.field_type, FileType) and field.field_type.base_id != field.field_id:
+                raise ValueError(
+                    f"Invalid file column {field.name}: file base ID {field.field_type.base_id} "
+                    f"does not match field ID {field.field_id}"
+                )
+
         if self.identifier_field_ids:
             for field_id in self.identifier_field_ids:
                 self._validate_identifier_field(field_id)
@@ -469,6 +477,10 @@ class SchemaVisitor(ABC, Generic[T]):
     @abstractmethod
     def primitive(self, primitive: PrimitiveType, /) -> T:
         """Visit a PrimitiveType."""
+
+    def file(self, file_type: FileType, field_results: builtins.list[T], /) -> T:
+        """Visit a FileType."""
+        raise NotImplementedError(f"Unsupported type: {file_type}")
 
 
 class PreOrderSchemaVisitor(ABC, Generic[T]):
@@ -937,15 +949,23 @@ def _(obj: Schema, visitor: SchemaVisitor[T]) -> T:
 @visit.register(StructType)
 def _(obj: StructType, visitor: SchemaVisitor[T]) -> T:
     """Visit a StructType with a concrete SchemaVisitor."""
-    results = []
+    return visitor.struct(obj, _visit_fields(obj.fields, visitor))
 
-    for field in obj.fields:
+
+@visit.register(FileType)
+def _(obj: FileType, visitor: SchemaVisitor[T]) -> T:
+    """Visit a FileType with a concrete SchemaVisitor."""
+    return visitor.file(obj, _visit_fields(obj.fields, visitor))
+
+
+def _visit_fields(fields: tuple[NestedField, ...], visitor: SchemaVisitor[T]) -> list[T]:
+    results = []
+    for field in fields:
         visitor.before_field(field)
         result = visit(field.field_type, visitor)
         visitor.after_field(field)
         results.append(visitor.field(field, result))
-
-    return visitor.struct(obj, results)
+    return results
 
 
 @visit.register(ListType)
@@ -1068,6 +1088,9 @@ class _IndexById(SchemaVisitor[dict[int, NestedField]]):
     def primitive(self, primitive: PrimitiveType) -> dict[int, NestedField]:
         return self._index
 
+    def file(self, file_type: FileType, field_results: builtins.list[dict[int, NestedField]]) -> dict[int, NestedField]:
+        return self._index
+
 
 def index_by_id(schema_or_type: Schema | IcebergType) -> dict[int, NestedField]:
     """Generate an index of field IDs to NestedField instances.
@@ -1118,6 +1141,9 @@ class _IndexParents(SchemaVisitor[dict[int, int]]):
 
     def primitive(self, primitive: PrimitiveType) -> dict[int, int]:
         return self.id_to_parent
+
+    def file(self, file_type: FileType, field_results: builtins.list[dict[int, int]]) -> dict[int, int]:
+        return self.struct(StructType(*file_type.fields), field_results)
 
 
 def _index_parents(schema_or_type: Schema | IcebergType) -> dict[int, int]:
@@ -1237,6 +1263,9 @@ class _IndexByName(SchemaVisitor[dict[str, int]]):
     def primitive(self, primitive: PrimitiveType) -> dict[str, int]:
         return self._index
 
+    def file(self, file_type: FileType, field_results: builtins.list[dict[str, int]]) -> dict[str, int]:
+        return self._index
+
     def by_name(self) -> dict[str, int]:
         """Return an index of combined full and short names.
 
@@ -1349,6 +1378,9 @@ class _BuildPositionAccessors(SchemaVisitor[dict[Position, Accessor]]):
 
     def primitive(self, primitive: PrimitiveType) -> dict[Position, Accessor]:
         return {}
+
+    def file(self, file_type: FileType, field_results: builtins.list[dict[Position, Accessor]]) -> dict[Position, Accessor]:
+        return self.struct(StructType(*file_type.fields), field_results)
 
 
 def build_position_accessors(schema_or_type: Schema | IcebergType) -> dict[int, Accessor]:
