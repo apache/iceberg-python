@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from functools import singledispatch
 from types import TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeVar
 
 from pydantic import Field, computed_field, model_serializer
 
@@ -83,9 +83,9 @@ class UpdateTableMetadata(ABC, Generic[U]):
         if exctype is None and excinst is None and exctb is None:
             self.commit()
 
-    def __enter__(self) -> U:
+    def __enter__(self) -> Self:
         """Update the table."""
-        return self  # type: ignore
+        return self
 
 
 class AssignUUIDUpdate(IcebergBaseModel):
@@ -178,7 +178,7 @@ class SetStatisticsUpdate(IcebergBaseModel):
     action: Literal["set-statistics"] = Field(default="set-statistics")
     statistics: StatisticsFile
 
-    @computed_field(  # type: ignore[prop-decorator]
+    @computed_field(
         alias="snapshot-id",
         description="snapshot-id is **DEPRECATED for REMOVAL** since it contains redundant information. "
         "Use `statistics.snapshot-id` field instead.",
@@ -514,7 +514,8 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         and update.snapshot.sequence_number <= base_metadata.last_sequence_number
         and update.snapshot.parent_snapshot_id is not None
     ):
-        raise ValueError(
+        # Like Java's RetryableValidationException: a commit to another branch can take the sequence number
+        raise CommitFailedException(
             f"Cannot add snapshot with sequence number {update.snapshot.sequence_number} "
             f"older than last sequence number {base_metadata.last_sequence_number}"
         )
@@ -538,7 +539,7 @@ def _(update: AddSnapshotUpdate, base_metadata: TableMetadata, context: _TableMe
         and update.snapshot.first_row_id is not None
         and update.snapshot.first_row_id < base_metadata.next_row_id
     ):
-        raise ValueError(
+        raise CommitFailedException(
             f"Cannot add a snapshot with first row id smaller than the table's next-row-id "
             f"{update.snapshot.first_row_id} < {base_metadata.next_row_id}"
         )
@@ -606,31 +607,33 @@ def _(update: RemoveSnapshotsUpdate, base_metadata: TableMetadata, context: _Tab
         # new metadata version that changes nothing.
         return base_metadata
 
+    remove_snapshot_ids = set(update.snapshot_ids)
+    existing_snapshot_ids = {snapshot.snapshot_id for snapshot in base_metadata.snapshots}
     for remove_snapshot_id in update.snapshot_ids:
-        if not any(snapshot.snapshot_id == remove_snapshot_id for snapshot in base_metadata.snapshots):
+        if remove_snapshot_id not in existing_snapshot_ids:
             raise ValueError(f"Snapshot with snapshot id {remove_snapshot_id} does not exist: {base_metadata.snapshots}")
 
-    snapshots = [snapshot for snapshot in base_metadata.snapshots if snapshot.snapshot_id not in update.snapshot_ids]
+    snapshots = [snapshot for snapshot in base_metadata.snapshots if snapshot.snapshot_id not in remove_snapshot_ids]
     snapshot_log = [
         snapshot_log_entry
         for snapshot_log_entry in base_metadata.snapshot_log
-        if snapshot_log_entry.snapshot_id not in update.snapshot_ids
+        if snapshot_log_entry.snapshot_id not in remove_snapshot_ids
     ]
 
     remove_ref_updates = (
         RemoveSnapshotRefUpdate(ref_name=ref_name)
         for ref_name, ref in base_metadata.refs.items()
-        if ref.snapshot_id in update.snapshot_ids
+        if ref.snapshot_id in remove_snapshot_ids
     )
     remove_statistics_updates = (
         RemoveStatisticsUpdate(snapshot_id=statistics_file.snapshot_id)
         for statistics_file in base_metadata.statistics
-        if statistics_file.snapshot_id in update.snapshot_ids
+        if statistics_file.snapshot_id in remove_snapshot_ids
     )
     remove_partition_statistics_updates = (
         RemovePartitionStatisticsUpdate(snapshot_id=partition_statistics_file.snapshot_id)
         for partition_statistics_file in base_metadata.partition_statistics
-        if partition_statistics_file.snapshot_id in update.snapshot_ids
+        if partition_statistics_file.snapshot_id in remove_snapshot_ids
     )
     updates = itertools.chain(remove_ref_updates, remove_statistics_updates, remove_partition_statistics_updates)
     new_metadata = base_metadata

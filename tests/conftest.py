@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint:disable=redefined-outer-name
 """This contains global pytest configurations.
 
 Fixtures contained in this file will be automatically used if provided as an argument
@@ -1242,6 +1241,115 @@ def example_view_metadata_v1_multiple_versions() -> dict[str, Any]:
             {"timestamp-ms": 1602638573875, "version-id": 2},
         ],
         "properties": {},
+    }
+
+
+@pytest.fixture
+def example_udf_metadata_scalar() -> dict[str, Any]:
+    # Appendix A of the UDF spec
+    return {
+        "function-uuid": "42fd3f91-bc10-41c1-8a52-92b57dd0a9b2",
+        "format-version": 1,
+        "definitions": [
+            {
+                "definition-id": "int",
+                "parameters": [{"name": "x", "type": "int", "doc": "Input integer"}],
+                "return-type": "int",
+                "function-type": "udf",
+                "doc": "Add one to the input integer",
+                "versions": [
+                    {
+                        "version-id": 1,
+                        "deterministic": True,
+                        "representations": [{"type": "sql", "dialect": "trino", "sql": "x + 2"}],
+                        "timestamp-ms": 1734507000123,
+                    },
+                    {
+                        "version-id": 2,
+                        "deterministic": True,
+                        "representations": [
+                            {"type": "sql", "dialect": "trino", "sql": "x + 1"},
+                            {"type": "sql", "dialect": "spark", "sql": "x + 1"},
+                        ],
+                        "timestamp-ms": 1735507000124,
+                    },
+                ],
+                "current-version-id": 2,
+            },
+            {
+                "definition-id": "float",
+                "parameters": [{"name": "x", "type": "float", "doc": "Input float"}],
+                "return-type": "float",
+                "function-type": "udf",
+                "doc": "Add one to the input float",
+                "versions": [
+                    {
+                        "version-id": 1,
+                        "deterministic": True,
+                        "representations": [{"type": "sql", "dialect": "trino", "sql": "x + 1.0"}],
+                        "timestamp-ms": 1734507001123,
+                    }
+                ],
+                "current-version-id": 1,
+            },
+        ],
+        "definition-log": [
+            {"timestamp-ms": 1734507000123, "definition-versions": [{"definition-id": "int", "version-id": 1}]},
+            {
+                "timestamp-ms": 1734507001123,
+                "definition-versions": [
+                    {"definition-id": "int", "version-id": 1},
+                    {"definition-id": "float", "version-id": 1},
+                ],
+            },
+            {
+                "timestamp-ms": 1735507000124,
+                "definition-versions": [
+                    {"definition-id": "int", "version-id": 2},
+                    {"definition-id": "float", "version-id": 1},
+                ],
+            },
+        ],
+        "doc": "Overloaded scalar UDF for integer and float inputs",
+        "secure": False,
+    }
+
+
+@pytest.fixture
+def example_udf_metadata_table() -> dict[str, Any]:
+    # Appendix B of the UDF spec
+    return {
+        "function-uuid": "8a7fa39a-6d8f-4a2f-9d8d-3f3a8f3c2a10",
+        "format-version": 1,
+        "definitions": [
+            {
+                "definition-id": "string",
+                "parameters": [{"name": "c", "type": "string", "doc": "Color of fruits"}],
+                "return-type": {
+                    "type": "struct",
+                    "fields": [{"name": "name", "type": "string"}, {"name": "color", "type": "string"}],
+                },
+                "function-type": "udtf",
+                "doc": "Return fruits of a specific color from the fruits table",
+                "versions": [
+                    {
+                        "version-id": 1,
+                        "deterministic": True,
+                        "representations": [
+                            {"type": "sql", "dialect": "trino", "sql": "SELECT name, color FROM fruits WHERE color = c"},
+                            {"type": "sql", "dialect": "spark", "sql": "SELECT name, color FROM fruits WHERE color = c"},
+                        ],
+                        "timestamp-ms": 1734508000123,
+                    }
+                ],
+                "current-version-id": 1,
+            }
+        ],
+        "definition-log": [
+            {"timestamp-ms": 1734508000123, "definition-versions": [{"definition-id": "string", "version-id": 1}]}
+        ],
+        "doc": "UDTF returning (name, color) rows filtered by the given color",
+        "secure": False,
     }
 
 

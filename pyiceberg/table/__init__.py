@@ -35,6 +35,7 @@ from cachetools import LRUCache
 from pydantic import Field
 
 from pyiceberg.encryption.kms import KeyManagementClient
+from pyiceberg.environment_context import EnvironmentContext
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, BooleanExpression, EqualTo, IsNaN, IsNull, Or, Reference
 from pyiceberg.expressions.visitors import (
@@ -55,6 +56,12 @@ from pyiceberg.manifest import (
     ManifestEntry,
     ManifestEntryStatus,
     ManifestFile,
+)
+from pyiceberg.metrics import (
+    CommitMetricsResult,
+    CommitReport,
+    LoggingMetricsReporter,
+    MetricsReporter,
 )
 from pyiceberg.partitioning import PARTITION_FIELD_ID_START, UNPARTITIONED_PARTITION_SPEC, PartitionKey, PartitionSpec
 from pyiceberg.schema import Schema
@@ -1071,11 +1078,13 @@ class Transaction:
         batches_to_overwrite = []
         overwrite_predicates = []
         rows_to_insert = df
+        matched_keys = []
 
         for batch in matched_iceberg_record_batches:
             rows = pa.Table.from_batches([batch])
 
             if when_matched_update_all:
+                matched_keys.append(rows.select(join_cols))
                 # function get_rows_to_update is doing a check on non-key columns to see if any of the
                 # values have actually changed. We don't want to do just a blanket overwrite for matched
                 # rows if the actual non-key column data hasn't changed.
@@ -1097,6 +1106,10 @@ class Transaction:
                 # Filter rows per batch.
                 # a null match result means no match
                 rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
+
+        # get_rows_to_update only finds the duplicates within one batch
+        if len(matched_keys) > 1 and upsert_util.has_duplicate_rows(pa.concat_tables(matched_keys), join_cols):
+            raise ValueError("Target table has duplicate rows, aborting upsert")
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1297,7 +1310,7 @@ class Transaction:
                 try:
                     for attempt in range(num_retries + 1):
                         try:
-                            self._table._do_commit(  # pylint: disable=W0212
+                            self._table._do_commit(
                                 updates=self._updates,
                                 requirements=self._requirements,
                             )
@@ -1471,7 +1484,7 @@ class CreateTableTransaction(Transaction):
             The table with the updates applied.
         """
         if len(self._updates) > 0:
-            self._table._do_commit(  # pylint: disable=W0212
+            self._table._do_commit(
                 updates=self._updates,
                 requirements=(AssertCreate(),),
             )
@@ -1532,6 +1545,7 @@ class Table:
     # Catalog-provided labels, set when the catalog loads the table. They are not table state, so refresh() and commits keep them.
     labels: Labels
     _referenced_by: tuple[Identifier, ...] | None
+    _metrics_reporter: MetricsReporter
 
     def __init__(
         self,
@@ -1544,6 +1558,7 @@ class Table:
         kms_client: KeyManagementClient | None = None,
         labels: Labels | None = None,
         referenced_by: Sequence[Identifier] | None = None,
+        metrics_reporter: MetricsReporter | None = None,
     ) -> None:
         self._identifier = identifier
         self.metadata = metadata
@@ -1555,6 +1570,12 @@ class Table:
         self.labels = labels if labels is not None else Labels()
         self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
+        if metrics_reporter is not None:
+            self._metrics_reporter = metrics_reporter
+        else:
+            from pyiceberg.catalog import Catalog as BaseCatalog
+
+            self._metrics_reporter = catalog.metrics_reporter() if isinstance(catalog, BaseCatalog) else LoggingMetricsReporter()
 
     @property
     def encryption_manager(self) -> EncryptionManager | None:
@@ -1573,6 +1594,11 @@ class Table:
                 self.metadata, EncryptionManager.from_table_metadata(self._kms_client, self.metadata)
             )
         return cached.manager
+
+    @property
+    def metrics_reporter(self) -> MetricsReporter:
+        """Return the MetricsReporter associated with this table."""
+        return self._metrics_reporter
 
     def transaction(self) -> Transaction:
         """Create a new transaction object to first stage the changes, and then commit them to the catalog.
@@ -2124,8 +2150,42 @@ class Table:
         if current != refreshed:
             raise ValueError(f"Table UUID does not match: current={current} != refreshed={refreshed}")
 
+    def _full_table_name(self) -> str:
+        # Mirrors CatalogUtil.fullTableName in Java, URI-like catalog names use / as separator
+        ident_str = ".".join(self._identifier)
+        catalog_name = self.catalog.name
+        if "/" in catalog_name or ":" in catalog_name:
+            separator = "" if catalog_name.endswith("/") else "/"
+            return f"{catalog_name}{separator}{ident_str}"
+        return f"{catalog_name}.{ident_str}"
+
+    def _report_commit_metrics(self, updates: tuple[TableUpdate, ...], total_duration_ns: int, attempts: int) -> None:
+        for update in updates:
+            if isinstance(update, AddSnapshotUpdate):
+                committed_snapshot = self.metadata.snapshot_by_id(update.snapshot.snapshot_id) or update.snapshot
+                if committed_snapshot.summary is None:
+                    continue
+                try:
+                    report = CommitReport(
+                        table_name=self._full_table_name(),
+                        snapshot_id=committed_snapshot.snapshot_id,
+                        sequence_number=committed_snapshot.sequence_number or INITIAL_SEQUENCE_NUMBER,
+                        operation=committed_snapshot.summary.operation.value,
+                        commit_metrics=CommitMetricsResult.from_snapshot_summary(
+                            committed_snapshot.summary.additional_properties,
+                            total_duration_ns=total_duration_ns,
+                            attempts=attempts,
+                        ),
+                        metadata=EnvironmentContext.get(),
+                    )
+                    self._metrics_reporter.report(report)
+                except Exception:
+                    logger.warning("Failed to report commit metrics for table %s", self._full_table_name(), exc_info=True)
+
     def _do_commit(self, updates: tuple[TableUpdate, ...], requirements: tuple[TableRequirement, ...]) -> None:
+        start_ns = time.perf_counter_ns()
         response = self.catalog.commit_table(self, requirements, updates)
+        total_duration_ns = time.perf_counter_ns() - start_ns
 
         # Ensure table uuid has not changed
         self._check_uuid(self.metadata, response.metadata)
@@ -2141,6 +2201,7 @@ class Table:
 
         self.metadata = response.metadata
         self.metadata_location = response.metadata_location
+        self._report_commit_metrics(updates, total_duration_ns=total_duration_ns, attempts=1)
 
     def __eq__(self, other: object) -> bool:
         """Return the equality of two instances of the Table class."""

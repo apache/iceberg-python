@@ -45,6 +45,7 @@ from hive_metastore.ttypes import (
     LockState,
     LockType,
     MetaException,
+    NoSuchLockException,
     NoSuchObjectException,
     PrincipalType,
     SerDeInfo,
@@ -85,7 +86,6 @@ from pyiceberg.schema import Schema, SchemaVisitor, visit
 from pyiceberg.serializers import FromInputFile
 from pyiceberg.table import (
     CommitTableResponse,
-    CreateTableTransaction,
     StagedTable,
     Table,
     TableProperties,
@@ -488,17 +488,9 @@ class HiveCatalog(MetastoreCatalog):
             raise NoSuchTableError(f"Table does not exists: {table_name}") from e
 
     @override
-    def create_table_transaction(
-        self,
-        identifier: str | Identifier,
-        schema: Union[Schema, "pa.Schema"],
-        location: str | None = None,
-        partition_spec: PartitionSpec = UNPARTITIONED_PARTITION_SPEC,
-        sort_order: SortOrder = UNSORTED_SORT_ORDER,
-        properties: Properties = EMPTY_DICT,
-    ) -> CreateTableTransaction:
+    def _check_table_does_not_exist(self, identifier: str | Identifier) -> None:
         # Check the metastore for any table with this name: table_exists() is False for a
-        # non-Iceberg table, which would otherwise only fail at commit, after the data files are written.
+        # non-Iceberg table, which would otherwise only fail at commit, after the files are written.
         database_name, table_name = self.identifier_to_database_and_table(identifier)
         with self._client as open_client:
             try:
@@ -507,9 +499,6 @@ class HiveCatalog(MetastoreCatalog):
                 pass
             else:
                 raise TableAlreadyExistsError(f"Table {database_name}.{table_name} already exists")
-        return CreateTableTransaction(
-            self._create_staged_table(identifier, schema, location, partition_spec, sort_order, properties)
-        )
 
     @override
     def create_table(
@@ -538,6 +527,7 @@ class HiveCatalog(MetastoreCatalog):
             AlreadyExistsError: If a table with the name already exists.
             ValueError: If the identifier is invalid.
         """
+        self._check_table_does_not_exist(identifier)
         properties = {**DEFAULT_PROPERTIES, **properties}
         staged_table = self._create_staged_table(
             identifier=identifier,
@@ -669,6 +659,21 @@ class HiveCatalog(MetastoreCatalog):
 
         return _do_wait_for_lock()
 
+    def _ensure_lock_active(self, database_name: str, table_name: str, lockid: int, open_client: Client) -> None:
+        """Renew the lock, or raise CommitFailedException if the metastore dropped it.
+
+        The metastore drops a lock that has had no heartbeat for hive.txn.timeout (5 minutes by default). Another writer can
+        then have committed, and altering the table would overwrite that commit. Checking a lock also counts as a heartbeat.
+        """
+        try:
+            response: LockResponse = open_client.check_lock(CheckLockRequest(lockid=lockid))
+        except NoSuchLockException as e:
+            raise CommitFailedException(f"Lost the lock for {database_name}.{table_name} during the commit") from e
+        if response.state != LockState.ACQUIRED:
+            raise CommitFailedException(
+                f"Lost the lock for {database_name}.{table_name} during the commit, state: {response.state}"
+            )
+
     @override
     def commit_table(
         self, table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
@@ -755,6 +760,7 @@ class HiveCatalog(MetastoreCatalog):
                         updated_staged_table.location(),
                         self._hive2_compatible,
                     )
+                    self._ensure_lock_active(database_name, table_name, cast(int, lock.lockid), open_client)
                     open_client.alter_table_with_environment_context(
                         dbname=database_name,
                         tbl_name=table_name,

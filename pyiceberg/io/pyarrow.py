@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# pylint: disable=redefined-outer-name,arguments-renamed,fixme
 """FileIO implementation for reading and writing table files that uses pyarrow.fs.
 
 This file contains a FileIO implementation that relies on the filesystem interface provided
@@ -69,6 +68,7 @@ from pyarrow.fs import (
     FileInfo,
     FileSystem,
     FileType,
+    LocalFileSystem,
 )
 from typing_extensions import override
 
@@ -274,7 +274,7 @@ class UnsupportedPyArrowTypeException(Exception):
         super().__init__(*args)
 
 
-class PyArrowLocalFileSystem(pyarrow.fs.LocalFileSystem):
+class PyArrowLocalFileSystem(LocalFileSystem):
     def open_output_stream(self, path: str, *args: Any, **kwargs: Any) -> pyarrow.NativeFile:
         # In LocalFileSystem, parent directories must be first created before opening an output stream
         self.create_dir(os.path.dirname(path), recursive=True)
@@ -1143,11 +1143,10 @@ def _downcast_ns_types(file_schema: Schema, physical_schema: pa.Schema) -> dict[
     for field_id, field in index_by_id(file_schema).items():
         if not isinstance(field.field_type, (TimestampType, TimestamptzType, TimeType)):
             continue
-        name = file_schema.find_column_name(field_id)
-        if name is None:
+        if field_id not in file_schema._lazy_id_to_field:
             continue
         arrow_type: pa.DataType = pa.struct(list(physical_schema))
-        for part in name.split("."):
+        for part in _field_path(file_schema, field_id):
             if not pa.types.is_struct(arrow_type) or arrow_type.get_field_index(part) < 0:
                 break
             arrow_type = arrow_type.field(part).type
@@ -1252,16 +1251,22 @@ def _read_deletes(io: FileIO, data_file: DataFile) -> dict[str, pa.ChunkedArray]
     }
 
 
+def _range_array(start: int, stop: int) -> pa.Array:
+    """Create a contiguous int64 range array [start, stop) using pa.arange when available (PyArrow >= 21)."""
+    # Keep range() fallback while pyproject.toml supports pyarrow>=18.0.0.
+    arange = getattr(pa, "arange", None)
+    if arange is not None:
+        return arange(start, stop)
+    return pa.array(range(start, stop), type=pa.int64())
+
+
 def _combine_positional_deletes(positional_deletes: list[pa.ChunkedArray], start_index: int, end_index: int) -> pa.Array:
     if len(positional_deletes) == 1:
         all_chunks = positional_deletes[0]
     else:
         all_chunks = pa.chunked_array(itertools.chain(*[arr.chunks for arr in positional_deletes]))
 
-    # Create the full range array with pyarrow
-    full_range = pa.array(range(start_index, end_index))
-    # When available, replace with Arrow generator to improve performance
-    # See https://github.com/apache/iceberg-python/issues/1271 for details
+    full_range = _range_array(start_index, end_index)
 
     # Filter out values in all_chunks from full_range
     result = pc.filter(full_range, pc.invert(pc.is_in(full_range, value_set=all_chunks)))
@@ -2026,7 +2031,7 @@ def _task_to_record_batches(
             next_index = next_index + len(batch)
             current_index = next_index - len(batch)
             current_batch = batch
-            positions = pa.array(range(current_index, next_index), type=pa.int64()) if row_id_index is not None else None
+            positions = _range_array(current_index, next_index) if row_id_index is not None else None
 
             if positional_deletes:
                 # Create the mask of indices that we're interested in
@@ -2352,6 +2357,7 @@ def _to_requested_schema(
     allow_timestamp_tz_mismatch: bool = False,
     format_model: FileFormatModel | None = None,
     allow_binary_as_geospatial: bool = False,
+    use_write_default: bool = False,
 ) -> pa.RecordBatch:
     if not requested_schema.fields:
         # A struct array without fields has length 0, so keep the rows of the batch instead
@@ -2369,6 +2375,7 @@ def _to_requested_schema(
             allow_timestamp_tz_mismatch=allow_timestamp_tz_mismatch,
             format_model=format_model,
             allow_binary_as_geospatial=allow_binary_as_geospatial,
+            use_write_default=use_write_default,
         ),
         ArrowAccessor(file_schema),
     )
@@ -2410,6 +2417,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
     _allow_timestamp_tz_mismatch: bool
     _format_model: FileFormatModel | None
     _allow_binary_as_geospatial: bool
+    _use_write_default: bool
 
     def __init__(
         self,
@@ -2420,6 +2428,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         allow_timestamp_tz_mismatch: bool = False,
         format_model: FileFormatModel | None = None,
         allow_binary_as_geospatial: bool = False,
+        use_write_default: bool = False,
     ) -> None:
         if include_field_ids and format_model is None:
             raise ValueError("format_model is required when include_field_ids=True")
@@ -2435,6 +2444,8 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         # PyArrow reads these columns as plain binary when it cannot decode the Parquet logical type, e.g. without
         # geoarrow-types. Allowed for reading (aligns with Java); disallowed for writing, and not a promotion in the spec.
         self._allow_binary_as_geospatial = allow_binary_as_geospatial
+        # Writes fill omitted fields with the write default, reads with the initial default
+        self._use_write_default = use_write_default
 
     def _cast_if_needed(self, field: NestedField, values: pa.Array) -> pa.Array:
         file_field = self._file_schema.find_field(field.field_id)
@@ -2553,6 +2564,7 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
         field_arrays: list[pa.Array] = []
         fields: list[pa.Field] = []
         for field, field_array in zip(struct.fields, field_results, strict=True):
+            default = field.write_default if self._use_write_default else field.initial_default
             if field_array is not None:
                 array = self._cast_if_needed(field, field_array)
                 field_arrays.append(array)
@@ -2570,14 +2582,14 @@ class ArrowProjectionVisitor(SchemaWithPartnerVisitor[pa.Array, pa.Array | None]
                     pa.repeat(pa.scalar(projected_value, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
                 )
                 fields.append(self._construct_field(field, arrow_type))
-            elif field.optional or field.initial_default is not None:
-                # When an optional field is added, or when a required field with a non-null initial default is added
+            elif field.optional or default is not None:
+                # When an optional field is added, or when a required field with a non-null default is added
                 arrow_type = schema_to_pyarrow(field.field_type, include_field_ids=self._include_field_ids)
-                if field.initial_default is None:
+                if default is None:
                     field_arrays.append(pa.nulls(len(struct_array), type=arrow_type))  # ty: ignore[no-matching-overload]
                 else:
                     field_arrays.append(
-                        pa.repeat(pa.scalar(field.initial_default, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
+                        pa.repeat(pa.scalar(default, type=arrow_type), len(struct_array))  # ty: ignore[no-matching-overload]
                     )
                 fields.append(self._construct_field(field, arrow_type))
             else:
@@ -3106,8 +3118,9 @@ def compute_statistics_plan(
     The resulting list is assumed to have the same length and same order as the columns in the pyarrow table.
     This allows the list to map from the column index to the Iceberg column ID.
     For each element, the desired metrics collection that was provided by the user in the configuration
-    is computed and then adjusted according to the data type of the column. For nested columns the minimum
-    and maximum values are not computed. And truncation is only applied to text of binary strings.
+    is computed and then adjusted according to the data type of the column. For fields inside
+    lists and maps the minimum and maximum values are not computed. And truncation is only applied to text
+    or binary strings.
 
     Following Java's MetricsConfig, source columns of order-preserving sort fields are promoted
     to a mode that includes bounds (unless a mode is configured for the column), and source
@@ -3705,6 +3718,7 @@ class _DataFileWriter:
                         downcast_ns_timestamp_to_us=self._downcast_ns_timestamp_to_us,
                         include_field_ids=True,
                         format_model=self._format_model,
+                        use_write_default=True,
                     )
                     for batch in batches
                 ]
@@ -3885,13 +3899,16 @@ def _check_pyarrow_schema_compatible(
     downcast_ns_timestamp_to_us: bool = False,
     format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION,
     name_mapping: NameMapping | None = None,
+    projected_field_values: dict[int, Any] = EMPTY_DICT,
 ) -> Schema:
     """
     Check if the `requested_schema` is compatible with `provided_schema`.
 
     Two schemas are considered compatible when they are equal in terms of the Iceberg Schema type.
     If `provided_schema` lacks field IDs, its columns get them from `name_mapping`, which defaults to the names of
-    `requested_schema`.
+    `requested_schema`. A required field that is not inside an optional field can be missing from `provided_schema` when
+    `projected_field_values` holds a non-null value for it, as the scan reads an identity partition value for a column
+    missing from a data file.
 
     Returns:
         The Iceberg schema of `provided_schema`, with the field IDs of its columns.
@@ -3924,7 +3941,7 @@ def _check_pyarrow_schema_compatible(
             f"PyArrow table contains more columns: {', '.join(sorted(additional_names))}. "
             "Update the schema first (hint, use union_by_name)."
         ) from e
-    _check_schema_compatible(requested_schema, iceberg_schema)
+    _check_schema_compatible(requested_schema, iceberg_schema, projected_field_values)
     return iceberg_schema
 
 
@@ -3943,10 +3960,30 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
     arrow_schema = parquet_metadata.schema.to_arrow_schema()
 
     schema = table_metadata.schema()
+    partition_spec = table_metadata.spec()
+    # Local paths on Windows separate directories with a backslash
+    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
+    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
+    path_partition = partition_spec._partition_from_path(hive_path, schema)
+    # The scan reads a column missing from the file as its identity partition value, so a path value can fill a required one.
+    # A column in an optional struct is null in the rows where the struct is null, so its path value cannot fill a required one.
+    path_values = (
+        {
+            field.source_id: path_partition[pos]
+            for pos, field in enumerate(partition_spec.fields)
+            if isinstance(field.transform, IdentityTransform)
+        }
+        if path_partition is not None
+        else EMPTY_DICT
+    )
     # Like the scan, use the table's name mapping, which keeps the old names of renamed columns.
     try:
         file_schema = _check_pyarrow_schema_compatible(
-            schema, arrow_schema, format_version=table_metadata.format_version, name_mapping=table_metadata.name_mapping()
+            schema,
+            arrow_schema,
+            format_version=table_metadata.format_version,
+            name_mapping=table_metadata.name_mapping(),
+            projected_field_values=path_values,
         )
     except _DuplicateFieldIdError as e:
         # Two file columns resolve to one field ID, for example the old and the new name of a renamed column.
@@ -3970,12 +4007,8 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
         stats_columns=stats_columns,
         parquet_column_mapping=parquet_column_mapping,
     )
-    partition_spec = table_metadata.spec()
     partition = statistics.partition(partition_spec, schema)
-    # Local paths on Windows separate directories with a backslash
-    is_local_path = _is_local_path(file_path) or not urlparse(file_path).scheme
-    hive_path = file_path.replace(os.sep, "/") if is_local_path else file_path
-    if (path_partition := partition_spec._partition_from_path(hive_path, schema)) is not None:
+    if path_partition is not None:
         # Identity values are constants in Java, so the path only supplies columns missing from the file
         file_field_ids = set(parquet_column_mapping.values())
         partition = Record(
@@ -4000,6 +4033,7 @@ def parquet_file_to_data_file(io: FileIO, table_metadata: TableMetadata, file_pa
 
 ICEBERG_UNCOMPRESSED_CODEC = "uncompressed"
 PYARROW_UNCOMPRESSED_CODEC = "none"
+PYARROW_CODECS_WITH_LEVEL = {"gzip", "brotli", "zstd"}
 
 
 def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
@@ -4021,6 +4055,9 @@ def _get_parquet_writer_kwargs(table_properties: Properties) -> dict[str, Any]:
     # Like Java, the codec name is matched case-insensitively. PyArrow already does that for its other codec names.
     if compression_codec.lower() == ICEBERG_UNCOMPRESSED_CODEC:
         compression_codec = PYARROW_UNCOMPRESSED_CODEC
+    # Like Java, only these codecs use the level. PyArrow raises an error if a codec does not support one.
+    if compression_codec.lower() not in PYARROW_CODECS_WITH_LEVEL:
+        compression_level = None
 
     kwargs: dict[str, Any] = {
         "compression": compression_codec,
