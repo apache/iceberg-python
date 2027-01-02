@@ -784,6 +784,16 @@ class _DeleteFiles(_SnapshotProducer["_DeleteFiles"]):
 
 
 class _FastAppendFiles(_SnapshotProducer["_FastAppendFiles"]):
+    # Produce no snapshot when a retry leaves no files to add
+    _skip_if_empty: bool = False
+
+    def _commit(self) -> UpdatesAndRequirements:
+        if self._skip_if_empty and not self._added_data_files:
+            # The regular cleanup keeps the last manifest list as committed, so delete the files of earlier attempts here
+            self._clean_all_uncommitted()
+            return (), ()
+        return super()._commit()
+
     def _validate_concurrent_changes(self) -> None:
         """Skip validation; appends do not conflict with other operations."""
 

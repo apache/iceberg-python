@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 from pytest_mock import MockerFixture
 
+import pyiceberg.table as table_module
 from pyiceberg.catalog import Catalog
 from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException, ValidationException
 from pyiceberg.expressions import EqualTo
@@ -126,6 +127,330 @@ def test_concurrent_add_files_retry_rechecks_duplicate_paths(catalog: Catalog, t
 
     refreshed = catalog.load_table("default.add_files_retry_test")
     assert refreshed.scan().to_arrow()["x"].to_pylist() == [1, 2]
+
+
+# The add_files tests use table_module.AddFilesResult and table_module.DuplicateFileMode, since
+# tests/expressions/test_pyparsing_warning.py reloads pyiceberg.table, and instances of the old classes do not
+# equal those of the new ones.
+def _write_parquet(tmp_path: Path, name: str, values: list[int]) -> str:
+    import pyarrow as pa
+
+    path = tmp_path / name
+    pq.write_table(pa.table({"x": pa.array(values, type=pa.int64())}), path)
+    return str(path)
+
+
+def test_add_files_returns_added_paths(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+
+    for mode in table_module.DuplicateFileMode:
+        table = catalog.create_table(f"default.add_files_result_{mode.value}", schema=_test_schema())
+        result = table.add_files([a, b], duplicate_file_mode=mode)
+        assert result == table_module.AddFilesResult(added_file_paths=[a, b], skipped_file_paths=[])
+        assert _data_file_paths(table) == {a, b}
+
+
+def test_add_files_skips_referenced_files(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_skip", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    c = _write_parquet(tmp_path, "c.parquet", [3])
+
+    table.add_files([b])
+    result = table.add_files([a, b, c], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[b])
+    assert sorted(table.scan().to_arrow()["x"].to_pylist()) == [1, 2, 3]
+
+
+def test_add_files_skip_without_remaining_files_does_not_commit(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_all"
+    catalog.create_namespace("default")
+    table = catalog.create_table(identifier, schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+
+    metadata_location = table.metadata_location
+    assert table.add_files([], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
+    assert catalog.load_table(identifier).metadata_location == metadata_location
+
+    table.add_files([a, b])
+    metadata_location = table.metadata_location
+
+    assert table.add_files([b, a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult(
+        [], [b, a]
+    )
+    assert table.add_files([], duplicate_file_mode=table_module.DuplicateFileMode.SKIP) == table_module.AddFilesResult([], [])
+
+    refreshed = catalog.load_table(identifier)
+    assert refreshed.metadata_location == metadata_location
+    assert len(refreshed.snapshots()) == 1
+
+
+def test_add_files_skip_rejects_repeated_paths(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_skip_invalid", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+
+    with pytest.raises(ValueError, match="File paths must be unique"):
+        table.add_files([a, a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert len(table.snapshots()) == 0
+
+
+def test_add_files_ignore_adds_referenced_files_again(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_ignore", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+
+    table.add_files([a])
+    result = table.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.IGNORE)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
+    assert table.scan().to_arrow()["x"].to_pylist() == [1, 1]
+
+
+def test_add_files_ignore_adds_files_referenced_during_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_ignore_retry"
+    _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a])
+    result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.IGNORE)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
+    assert sorted(catalog.load_table(identifier).scan().to_arrow()["x"].to_pylist()) == [0, 1, 1]
+
+
+def test_add_files_check_duplicate_files_is_deprecated(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_check_deprecated", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    table.add_files([a])
+
+    with (
+        pytest.warns(DeprecationWarning, match="check_duplicate_files") as warned,
+        pytest.raises(ValueError, match="Cannot add files that are already referenced by table"),
+    ):
+        table.add_files([a], check_duplicate_files=True)
+    assert len(warned) == 1
+
+    # Positional, as the released signature allows
+    with pytest.warns(DeprecationWarning, match="check_duplicate_files"):
+        table.add_files([a], {}, False, "main")
+    assert table.scan().to_arrow()["x"].to_pylist() == [1, 1]
+
+
+@pytest.mark.parametrize("check", [True, False])
+def test_add_files_rejects_both_duplicate_parameters(catalog: Catalog, tmp_path: Path, check: bool) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_both", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+
+    for mode in table_module.DuplicateFileMode:
+        with pytest.raises(ValueError, match="Cannot set both check_duplicate_files and duplicate_file_mode"):
+            table.add_files([a], check_duplicate_files=check, duplicate_file_mode=mode)
+
+    assert len(table.snapshots()) == 0
+
+
+def test_add_files_raises_on_referenced_files_by_default(catalog: Catalog, tmp_path: Path) -> None:
+    catalog.create_namespace("default")
+    table = catalog.create_table("default.add_files_default_raises", schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+
+    table.add_files([a])
+    with pytest.raises(ValueError, match="Cannot add files that are already referenced by table"):
+        table.add_files([a, b])
+
+    assert _data_file_paths(table) == {a}
+
+
+def _create_seeded_table(catalog: Catalog, identifier: str, tmp_path: Path) -> str:
+    """Create a table with one added file, so that it has a snapshot and a name mapping, and return the file path."""
+    catalog.create_namespace("default")
+    seed = _write_parquet(tmp_path, "seed.parquet", [0])
+    catalog.create_table(identifier, schema=_test_schema()).add_files([seed])
+    return seed
+
+
+def test_add_files_skip_drops_files_referenced_during_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_retry"
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    c = _write_parquet(tmp_path, "c.parquet", [3])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([b])
+    result = tbl2.add_files([seed, a, b, c], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a, c], skipped_file_paths=[seed, b])
+    refreshed = catalog.load_table(identifier)
+    assert sorted(refreshed.scan().to_arrow()["x"].to_pylist()) == [0, 1, 2, 3]
+    snapshot = refreshed.current_snapshot()
+    assert snapshot is not None and snapshot.summary is not None
+    assert snapshot.summary["added-data-files"] == "2"
+
+
+def test_add_files_skip_checks_the_target_branch_during_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_branch_retry"
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    tbl1 = catalog.load_table(identifier)
+    snapshot = tbl1.current_snapshot()
+    assert snapshot is not None
+    tbl1.manage_snapshots().create_branch(snapshot.snapshot_id, "b1").commit()
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a], branch="b1")
+    result = tbl2.add_files([a, b], branch="b1", duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[b], skipped_file_paths=[a])
+    refreshed = catalog.load_table(identifier)
+    assert sorted(refreshed.scan().use_ref("b1").to_arrow()["x"].to_pylist()) == [0, 1, 2]
+    assert _data_file_paths(refreshed) == {seed}
+
+
+def test_add_files_skip_without_remaining_files_during_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_all_retry"
+    _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a])
+    metadata_location = catalog.load_table(identifier).metadata_location
+
+    deleted_paths: list[str] = []
+    original_delete = tbl2.io.delete
+
+    def tracking_delete(path: str) -> None:
+        deleted_paths.append(path)
+        original_delete(path)
+
+    with (
+        patch.object(tbl2.io, "delete", side_effect=tracking_delete),
+        patch.object(catalog, "commit_table", side_effect=catalog.commit_table) as commit,
+    ):
+        result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
+    assert commit.call_count == 1
+    refreshed = catalog.load_table(identifier)
+    assert refreshed.metadata_location == metadata_location
+    assert len(refreshed.snapshots()) == 2  # seed and tbl1
+    # The manifest list and the manifest of the failed attempt
+    assert len([p for p in deleted_paths if "snap-" in p]) == 1
+    assert len([p for p in deleted_paths if "snap-" not in p]) == 1
+
+
+def test_add_files_skip_without_remaining_files_during_retry_with_other_updates(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_all_retry_other_updates"
+    catalog.create_namespace("default")
+    catalog.create_table(identifier, schema=_test_schema())
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tbl1.add_files([a])
+
+    deleted_paths: list[str] = []
+    original_delete = tbl2.io.delete
+
+    def tracking_delete(path: str) -> None:
+        deleted_paths.append(path)
+        original_delete(path)
+
+    # The name mapping staged by tbl2 keeps the retry from being empty
+    with (
+        patch.object(tbl2.io, "delete", side_effect=tracking_delete),
+        patch.object(catalog, "commit_table", side_effect=catalog.commit_table) as commit,
+    ):
+        result = tbl2.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
+    assert commit.call_count == 2
+    assert len(catalog.load_table(identifier).snapshots()) == 1
+    assert len([p for p in deleted_paths if "snap-" in p]) == 1
+
+
+def test_add_files_skip_updates_transaction_result_on_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_tx_retry"
+    _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tx = tbl2.transaction()
+    result = tx.add_files([a, b], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+    assert result == table_module.AddFilesResult(added_file_paths=[a, b], skipped_file_paths=[])
+
+    tbl1.add_files([b])
+    tx.commit_transaction()
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[b])
+
+
+def test_add_files_skip_reconsiders_files_on_every_retry(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_every_retry"
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+    tbl2 = catalog.load_table(identifier)
+
+    tx = tbl2.transaction()
+    result = tx.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    tbl1.add_files([a])
+    tbl2.refresh()
+    tx._rebuild_snapshot_updates()
+    assert result == table_module.AddFilesResult(added_file_paths=[], skipped_file_paths=[a])
+
+    tbl1.delete_files([a])
+    tbl2.refresh()
+    tx._rebuild_snapshot_updates()
+    tx.commit_transaction()
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
+    assert _data_file_paths(catalog.load_table(identifier)) == {seed, a}
+
+
+def test_add_files_skip_reports_landed_files_as_added(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_landed"
+    _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    tbl1 = catalog.load_table(identifier)
+
+    with _commit_outcomes(catalog, "lost"):
+        result = tbl1.add_files([a], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[a], skipped_file_paths=[])
+    assert len(catalog.load_table(identifier).snapshots()) == 2  # seed and a
+
+
+def test_add_files_skip_sees_files_staged_in_the_same_transaction(catalog: Catalog, tmp_path: Path) -> None:
+    identifier = "default.add_files_skip_same_tx"
+    seed = _create_seeded_table(catalog, identifier, tmp_path)
+    a = _write_parquet(tmp_path, "a.parquet", [1])
+    b = _write_parquet(tmp_path, "b.parquet", [2])
+    tbl1 = catalog.load_table(identifier)
+
+    with tbl1.transaction() as tx:
+        tx.add_files([a])
+        result = tx.add_files([a, b], duplicate_file_mode=table_module.DuplicateFileMode.SKIP)
+
+    assert result == table_module.AddFilesResult(added_file_paths=[b], skipped_file_paths=[a])
+    assert _data_file_paths(tbl1) == {seed, a, b}
 
 
 def test_no_retry_without_snapshot_producers(catalog: Catalog) -> None:

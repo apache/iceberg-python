@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Memory benchmark for `add_files(check_duplicate_files=True)`.
+"""Memory benchmark for the duplicate check in `add_files`.
 
 Reproduces the per-call cost of the duplicate-files check on a growing
 table. Before fix: each call materializes every DataFile in the snapshot
@@ -83,7 +83,7 @@ def _write_files(work_dir: Path, batch_idx: int, n_files: int, arrow_schema: pa.
 
 @pytest.mark.benchmark
 def test_add_files_dup_check_memory_growth(memory_catalog: InMemoryCatalog) -> None:
-    """Peak memory per `add_files(check_duplicate_files=True)` call should stay
+    """Peak memory per `add_files` call should stay
     flat across consecutive calls on a growing table.
 
     With the materialize-then-filter implementation, peak grows roughly linearly
@@ -111,7 +111,7 @@ def test_add_files_dup_check_memory_growth(memory_catalog: InMemoryCatalog) -> N
         for b in range(num_batches):
             paths = _write_files(data_dir, b, files_per_batch, arrow_schema)
             tracemalloc.reset_peak()
-            table.add_files(file_paths=paths, check_duplicate_files=True)
+            table.add_files(file_paths=paths)
             _, peak = tracemalloc.get_traced_memory()
             peak_mb = peak / (1024 * 1024)
             peaks_mb.append(peak_mb)

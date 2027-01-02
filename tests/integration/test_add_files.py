@@ -37,7 +37,7 @@ from pyiceberg.io.pyarrow import UnsupportedPyArrowTypeException, schema_to_pyar
 from pyiceberg.manifest import DataFile
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
-from pyiceberg.table import Table
+from pyiceberg.table import DuplicateFileMode, Table
 from pyiceberg.table.metadata import TableMetadata
 from pyiceberg.transforms import BucketTransform, HourTransform, IdentityTransform, MonthTransform
 from pyiceberg.types import (
@@ -800,7 +800,7 @@ def test_add_files_with_valid_upcast(
     with fo.create(overwrite=True) as fos, pq.ParquetWriter(fos, schema=pyarrow_schema_with_promoted_types) as writer:
         writer.write_table(pyarrow_table_with_promoted_types)
 
-    tbl.add_files(file_paths=[file_path], check_duplicate_files=False)
+    tbl.add_files(file_paths=[file_path], duplicate_file_mode=DuplicateFileMode.IGNORE)
     # table's long field should cast to long on read
     written_arrow_table = tbl.scan().to_arrow()
     assert written_arrow_table == pyarrow_table_with_promoted_types.cast(
@@ -909,7 +909,7 @@ def test_add_files_that_referenced_by_current_snapshot(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("format_version", [1, 2])
-def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_files_false(
+def test_add_files_that_referenced_by_current_snapshot_with_ignore_mode(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = f"default.test_table_add_referenced_file_v{format_version}"
@@ -925,7 +925,7 @@ def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_file
     # add the parquet files as data files
     tbl.add_files(file_paths=file_paths)
     existing_files_in_table = tbl.inspect.files().to_pylist().pop()["file_path"]
-    tbl.add_files(file_paths=[existing_files_in_table], check_duplicate_files=False)
+    tbl.add_files(file_paths=[existing_files_in_table], duplicate_file_mode=DuplicateFileMode.IGNORE)
     rows = spark.sql(
         f"""
         SELECT added_data_files_count, existing_data_files_count, deleted_data_files_count
@@ -939,7 +939,7 @@ def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_file
 
 @pytest.mark.integration
 @pytest.mark.parametrize("format_version", [1, 2])
-def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_files_true(
+def test_add_files_that_referenced_by_current_snapshot_with_error_mode(
     spark: SparkSession, session_catalog: Catalog, format_version: int
 ) -> None:
     identifier = f"default.test_table_add_referenced_file_v{format_version}"
@@ -956,7 +956,7 @@ def test_add_files_that_referenced_by_current_snapshot_with_check_duplicate_file
     tbl.add_files(file_paths=file_paths)
     existing_files_in_table = tbl.inspect.files().to_pylist().pop()["file_path"]
     with pytest.raises(ValueError) as exc_info:
-        tbl.add_files(file_paths=[existing_files_in_table], check_duplicate_files=True)
+        tbl.add_files(file_paths=[existing_files_in_table], duplicate_file_mode=DuplicateFileMode.ERROR)
     assert f"Cannot add files that are already referenced by table, files: {existing_files_in_table}" in str(exc_info.value)
 
 
