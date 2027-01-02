@@ -711,3 +711,135 @@ def test_inspect_manifests_historical_snapshot_after_schema_and_spec_evolution(c
     assert summaries_by_snapshot[s2.snapshot_id] == [
         {"contains_null": False, "contains_nan": False, "lower_bound": "c", "upper_bound": "c"}
     ]
+
+
+def test_inspect_partitions_includes_empty_files(catalog: InMemoryCatalog, tmp_path: PosixPath) -> None:
+    from unittest.mock import patch
+
+    from pyiceberg.manifest import ManifestContent, ManifestWriter, ManifestWriterV2
+    from pyiceberg.table.update.snapshot import _OverwriteFiles
+
+    class DeleteManifestWriter(ManifestWriterV2):
+        def content(self) -> ManifestContent:
+            return ManifestContent.DELETES
+
+        @property
+        def _meta(self) -> dict[str, str]:
+            return {**super()._meta, "content": "deletes"}
+
+    def new_delete_manifest_writer(producer: _OverwriteFiles, spec: PartitionSpec) -> ManifestWriter:
+        return DeleteManifestWriter(
+            spec, producer.schema(), producer.new_manifest_output(), producer._snapshot_id, producer._compression
+        )
+
+    schema = Schema(
+        NestedField(1, "p", StringType(), required=False),
+        NestedField(2, "v", IntegerType(), required=False),
+        NestedField(3, "d", DoubleType(), required=False),
+    )
+
+    # 1. Unpartitioned table with an empty Parquet file
+    empty_path = tmp_path / "empty.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "p": pa.array([], type=pa.string()),
+                "v": pa.array([], type=pa.int32()),
+                "d": pa.array([], type=pa.float64()),
+            }
+        ),
+        empty_path,
+    )
+    unpart_tbl = catalog.create_table("default.partitions_empty_unpartitioned", schema)
+    unpart_tbl.add_files([str(empty_path)])
+    unpart_data_files = unpart_tbl.inspect.data_files().to_pydict()
+    unpart_partitions = unpart_tbl.inspect.partitions().to_pydict()
+    assert len(unpart_partitions["record_count"]) == 1
+    assert unpart_partitions["record_count"] == [0]
+    assert unpart_partitions["file_count"] == [1]
+    assert unpart_partitions["total_data_file_size_in_bytes"] == unpart_data_files["file_size_in_bytes"]
+
+    # 2. Partitioned table: empty file via add_files (missing null counts) + mixed partition + empty delete files
+    spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "p"))
+    tbl = catalog.create_table("default.partitions_empty_partitioned", schema, partition_spec=spec)
+    tbl.add_files([str(empty_path)])
+    added_empty_size = tbl.inspect.data_files().to_pydict()["file_size_in_bytes"][0]
+
+    tbl.append(pa.table({"p": ["a"], "v": pa.array([1], pa.int32()), "d": pa.array([1.5], pa.float64())}))
+    non_empty_size = next(
+        row["file_size_in_bytes"] for row in tbl.inspect.data_files().to_pylist() if row["partition"] == {"p": "a"}
+    )
+
+    empty_a_data = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=(tmp_path / "empty_a.parquet").as_uri(),
+        file_format=FileFormat.PARQUET,
+        partition=Record("a"),
+        record_count=0,
+        file_size_in_bytes=123,
+        value_counts={1: 0, 2: 0, 3: 0},
+        null_value_counts={1: 0, 2: 0, 3: 0},
+        nan_value_counts={3: 0},
+        spec_id=tbl.spec().spec_id,
+    )
+    with tbl.transaction() as transaction, transaction.update_snapshot().fast_append() as append:
+        append.append_data_file(empty_a_data)
+
+    empty_pos_delete = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path=(tmp_path / "empty_pos_del.parquet").as_uri(),
+        file_format=FileFormat.PARQUET,
+        partition=Record("a"),
+        record_count=0,
+        file_size_in_bytes=45,
+        spec_id=tbl.spec().spec_id,
+    )
+    empty_eq_delete = DataFile.from_args(
+        content=DataFileContent.EQUALITY_DELETES,
+        file_path=(tmp_path / "empty_eq_del.parquet").as_uri(),
+        file_format=FileFormat.PARQUET,
+        partition=Record("a"),
+        record_count=0,
+        file_size_in_bytes=67,
+        equality_ids=[2],
+        spec_id=tbl.spec().spec_id,
+    )
+    with (
+        patch.object(_OverwriteFiles, "new_manifest_writer", new_delete_manifest_writer),
+        tbl.transaction() as transaction,
+        transaction.update_snapshot().overwrite() as overwrite,
+    ):
+        overwrite.append_data_file(empty_pos_delete)
+        overwrite.append_data_file(empty_eq_delete)
+
+    rows_by_p = {row["partition"]["p"]: row for row in tbl.inspect.partitions().to_pylist()}
+    assert set(rows_by_p) == {None, "a"}
+    assert rows_by_p[None]["record_count"] == 0
+    assert rows_by_p[None]["file_count"] == 1
+    assert rows_by_p[None]["total_data_file_size_in_bytes"] == added_empty_size
+
+    assert rows_by_p["a"]["record_count"] == 1
+    assert rows_by_p["a"]["file_count"] == 2
+    assert rows_by_p["a"]["total_data_file_size_in_bytes"] == non_empty_size + 123
+    assert rows_by_p["a"]["position_delete_file_count"] == 1
+    assert rows_by_p["a"]["position_delete_record_count"] == 0
+    assert rows_by_p["a"]["equality_delete_file_count"] == 1
+    assert rows_by_p["a"]["equality_delete_record_count"] == 0
+
+    assert sum(row["file_count"] for row in rows_by_p.values()) == tbl.inspect.data_files().num_rows
+    assert (
+        sum(row["position_delete_file_count"] + row["equality_delete_file_count"] for row in rows_by_p.values())
+        == tbl.inspect.delete_files().num_rows
+    )
+
+    filtered_p = {row["partition"]["p"]: row for row in tbl.inspect.partitions(row_filter="p = 'a'").to_pylist()}
+    assert set(filtered_p) == {"a"}
+    assert filtered_p["a"]["file_count"] == 2
+    assert filtered_p["a"]["position_delete_file_count"] == 1
+    assert filtered_p["a"]["equality_delete_file_count"] == 1
+
+    # Empty files have no bounds, so metrics evaluation conservatively retains them
+    filtered_v = {row["partition"]["p"]: row for row in tbl.inspect.partitions(row_filter="v > 10").to_pylist()}
+    assert filtered_v[None]["file_count"] == 1
+    assert filtered_v["a"]["file_count"] == 1
+    assert filtered_v["a"]["record_count"] == 0
