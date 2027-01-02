@@ -243,12 +243,43 @@ class IcebergRootModel(RootModel[T], Generic[T]):
     model_config = ConfigDict(serialize_by_alias=True, frozen=True)
 
 
-def _is_nan(value: Any) -> bool:
-    return isinstance(value, float) and math.isnan(value)
+_NAN_SENTINEL = object()
+_NEG_ZERO_SENTINEL = object()
+
+
+class _HashableDict(dict[Any, Any]):
+    """A map that compares like a dict, and only hashes its values when it is hashed itself."""
+
+    def __hash__(self) -> int:
+        """Return a hash of the entries, regardless of their order."""
+        return hash(frozenset(self.items()))
 
 
 def _same_value(a: Any, b: Any) -> bool:
-    return a is b or a == b or (_is_nan(a) and _is_nan(b))
+    return a is b or _normalize_value(a) == _normalize_value(b)
+
+
+def _normalize_value(value: Any) -> Any:
+    """Return a hashable form of the value that compares floats like Java, also when nested: NaN == NaN and -0.0 != 0.0."""
+    # Primitives other than floats compare as they are, so they can skip the slower Mapping check
+    if value is None or isinstance(value, (str, int, bytes, Decimal, UUID)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return _NAN_SENTINEL
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            return _NEG_ZERO_SENTINEL
+        return value
+    # Lists and tuples include their type, because [1] != (1,)
+    if isinstance(value, list):
+        return list, tuple(_normalize_value(v) for v in value)
+    if isinstance(value, tuple):
+        return tuple, tuple(_normalize_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_normalize_value(v) for v in value)
+    if isinstance(value, Mapping):
+        return _HashableDict((_normalize_value(k), _normalize_value(v)) for k, v in value.items())
+    return value
 
 
 class Record(StructProtocol):
@@ -274,7 +305,7 @@ class Record(StructProtocol):
         return self._data[pos]
 
     def __eq__(self, other: object) -> bool:
-        """Compare records, treating NaN floats at the same position as equal."""
+        """Compare records, where NaN equals NaN and -0.0 differs from 0.0, also inside nested values."""
         if not isinstance(other, Record) or len(self._data) != len(other._data):
             return False
         return all(_same_value(a, b) for a, b in zip(self._data, other._data, strict=True))
@@ -289,7 +320,7 @@ class Record(StructProtocol):
 
     def __hash__(self) -> int:
         """Return hash value of the Record class."""
-        return hash(str(self))
+        return hash(tuple(_normalize_value(v) for v in self._data))
 
 
 TableVersion: TypeAlias = Literal[1, 2, 3]

@@ -22,8 +22,10 @@ from pydantic import Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from pyiceberg.exceptions import ValidationError
+from pyiceberg.manifest import DataFile
 from pyiceberg.typedef import FrozenDict, IcebergBaseModel, IdIn, KeyDefaultDict, Record, StringProperties
 from pyiceberg.types import DateType, IntegerType, NestedField, StructType
+from pyiceberg.utils.lazydict import LazyDict
 
 
 def test_setitem_frozendict() -> None:
@@ -173,3 +175,73 @@ def test_serialize_by_alias_default_and_override() -> None:
     m = Model(field_id=7)
     assert m.model_dump() == {"field-id": 7}
     assert m.model_dump(by_alias=False) == {"field_id": 7}
+
+
+def test_record_signed_zero_and_hash_equality() -> None:
+    from decimal import Decimal
+
+    assert Record(0.0) != Record(-0.0)
+    assert Record(0) != Record(-0.0)
+    assert Record(-0.0) == Record(-0.0)
+    assert hash(Record(-0.0)) == hash(Record(-0.0))
+    assert len({Record(0.0), Record(-0.0)}) == 2
+    assert Record(-1.0) != Record(-0.0)
+    assert Record(float("nan")) != Record(-0.0)
+
+    assert Record(1) == Record(1.0)
+    assert hash(Record(1)) == hash(Record(1.0))
+    assert len({Record(1), Record(1.0)}) == 1
+    assert Record(1.0) in {Record(1)}
+
+    assert Record(Decimal("1.0")) == Record(Decimal("1.00"))
+    assert hash(Record(Decimal("1.0"))) == hash(Record(Decimal("1.00")))
+    assert len({Record(Decimal("1.0")), Record(Decimal("1.00"))}) == 1
+    assert Record(Decimal("1.00")) in {Record(Decimal("1.0"))}
+
+    assert Record(Record(1), float("nan")) == Record(Record(1.0), float("nan"))
+    assert hash(Record(Record(1), float("nan"))) == hash(Record(Record(1.0), float("nan")))
+
+
+def test_record_signed_zero_in_containers() -> None:
+    def containers(value: float) -> list[object]:
+        return [[value], (value,), {value}, {"k": value}, {value: "v"}, {"k": [value]}, [{value: "v"}]]
+
+    for zero, negative_zero in zip(containers(0.0), containers(-0.0), strict=True):
+        assert Record(zero) != Record(negative_zero), zero
+        assert len({Record(zero), Record(negative_zero)}) == 2, zero
+
+    for number in ("0.0", "-0.0", "nan"):
+        # Parse the number twice, because containers compare the same NaN object by identity
+        for left, right in zip(containers(float(number)), containers(float(number)), strict=True):
+            assert Record(left) == Record(right), left
+            assert hash(Record(left)) == hash(Record(right)), left
+
+    assert Record([1, {2: 3}]) == Record([1.0, {2.0: 3.0}])
+    assert hash(Record([1, {2: 3}])) == hash(Record([1.0, {2.0: 3.0}]))
+    assert Record([1]) != Record((1,))
+    assert Record([1, 2]) != Record([2, 1])
+    # Only hashing a record needs hashable values
+    assert Record({"k": bytearray(b"v")}) == Record({"k": bytearray(b"v")})
+
+
+def test_record_hash_with_lazy_dict() -> None:
+    # Avro maps of ints are read as a LazyDict, which is a Mapping but not a dict
+    left, right = Record(LazyDict([[1, 2, 3, 4]])), Record({3: 4, 1: 2})
+    assert left == right
+    assert hash(left) == hash(right)
+    assert left != Record(LazyDict([[1, 2, 3, 5]]))
+
+    # A nested DataFile is compared and hashed by its file path, whatever its statistics are
+    left, right = (Record(DataFile.from_args(file_path="a", value_counts=LazyDict([[1, n]]))) for n in (1, 2))
+    assert left == right
+    assert hash(left) == hash(right)
+
+
+def test_record_hash_with_unorderable_map_keys() -> None:
+    for left, right in [
+        (Record({-0.0: 1, 1.0: 2}), Record({1.0: 2, -0.0: 1})),
+        (Record({float("nan"): 1, 1.0: 2}), Record({1.0: 2, float("nan"): 1})),
+        (Record({"a": 1, 1: 2}), Record({1: 2, "a": 1})),
+    ]:
+        assert left == right
+        assert hash(left) == hash(right)
