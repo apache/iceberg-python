@@ -90,8 +90,11 @@ cdef class CythonBinaryDecoder:
         whose value is either 0 (false) or 1 (true).
         """
         self._ensure_available(1)
-        self._current += 1;
-        return self._current[-1] != 0
+        cdef unsigned char value = self._current[0]
+        self._current += 1
+        if value > 1:
+            raise ValueError(f"Invalid boolean byte: {value}")
+        return value == 1
 
     cpdef inline int64_t read_int(self):
         """Reads a value from the stream as an integer.

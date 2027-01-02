@@ -36,6 +36,15 @@ AVAILABLE_DECODERS = [StreamingBinaryDecoder, CythonBinaryDecoder]
 
 
 @pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_invalid_boolean_byte(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    for invalid in (2, 255):
+        decoder = decoder_class(bytes([invalid, 1]))
+        with pytest.raises(ValueError, match=f"Invalid boolean byte: {invalid}"):
+            decoder.read_boolean()
+        assert decoder.read_boolean() is True
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
 def test_read_boolean_true(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
     decoder = decoder_class(b"\x01")
     assert decoder.read_boolean() is True
