@@ -48,6 +48,8 @@ lives under `pyiceberg/`, organized by concern rather than by engine:
 
 - Formatting and linting are enforced by `ruff` via `prek` (pre-commit): line length **130**, double-quoted strings, isort with `pyiceberg`/`tests` as first-party. Run `make lint` — ruff autofixes most issues.
 - Full type annotations are required (`ty` checks types via `make typecheck`, and Ruff's `ANN0`/`ANN2` rules enforce annotations). Avoid Any types.
+- Avoid boolean arguments in new public APIs; prefer an enum or separate methods. If a boolean is clearest, make it keyword-only.
+- Config names: `-` links words in one concept, `.` separates groups (e.g. `s3.access-key-id`).
 - Docstrings follow the project's pydocstyle config; one-line summaries on public functions. No personal pronouns in comments.
 - Use domain-specific exceptions from pyiceberg/exceptions.py for Iceberg-specific error conditions. For invalid arguments/values, ValueError is acceptable. Don't raise bare Exception.
 - Comments should be succinct and follow the same style of comments found in the rest of the codebase.

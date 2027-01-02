@@ -328,6 +328,39 @@ Which will warn:
 Deprecated in 0.1.0, will be removed in 0.2.0. The old_property is deprecated. Please use the something_else property instead.
 ```
 
+### Boolean arguments
+
+Avoid boolean arguments in new public functions and methods, to avoid confusing calls like `send_message(False)`. Prefer an enum, or separate methods with descriptive names, even if they share one internal method. If a boolean is clearest, make it keyword-only.
+
+```python
+# prefer exposing suppress_failure in method names
+def send_message_ignore_failure(self) -> None:
+    self._send_message(suppress_failure=True)
+
+def send_message(self) -> None:
+    self._send_message(suppress_failure=False)
+
+def _send_message(self, *, suppress_failure: bool) -> None:
+    ...
+```
+
+When passing boolean arguments to existing or external functions, use keyword arguments to help the reader understand actions without an IDE.
+
+```python
+# BAD: it is not clear what False controls
+tbl.add_files(file_paths, EMPTY_DICT, False)
+
+# GOOD: this use of add_files is clear to the reader
+tbl.add_files(file_paths, check_duplicate_files=False)
+```
+
+### Config naming
+
+1. Use `-` to link words in one concept
+    - For example, preferred convention `access-key-id` rather than `access.key.id`
+2. Use `.` to create a hierarchy of config groups
+    - For example, `s3` in `s3.access-key-id`, `s3.secret-access-key`
+
 ### Logging
 
 PyIceberg uses Python's standard logging module. You can control the logging level using either:
