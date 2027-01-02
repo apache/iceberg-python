@@ -16,6 +16,7 @@
 # under the License.
 import gc
 import re
+import time
 import uuid
 import weakref
 from collections import Counter
@@ -1264,3 +1265,54 @@ def test_manifest_list_has_no_first_row_id_for_v2(table_v2: Table) -> None:
 
     assert writer.call_args.kwargs["format_version"] == 2
     assert writer.call_args.kwargs["first_row_id"] is None
+
+
+def test_snapshot_timestamp_after_parent(table_v2: Table) -> None:
+    from unittest import mock
+
+    from pyiceberg.table.update import AddSnapshotUpdate
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    parent = table_v2.current_snapshot()
+    assert parent is not None
+    future_ms = int(time.time() * 1000) + 3_600_000
+    table_v2.metadata = table_v2.metadata.model_copy(
+        update={
+            "snapshots": [
+                snapshot.model_copy(update={"timestamp_ms": future_ms})
+                if snapshot.snapshot_id == parent.snapshot_id
+                else snapshot
+                for snapshot in table_v2.metadata.snapshots
+            ]
+        }
+    )
+    append = _FastAppendFiles(operation=Operation.APPEND, transaction=table_v2.transaction(), io=table_v2.io)
+
+    with (
+        mock.patch("pyiceberg.table.update.snapshot.write_manifest_list"),
+        mock.patch.object(_FastAppendFiles, "_manifests", return_value=[]),
+    ):
+        (add_snapshot, *_), _ = append._commit()
+
+    assert isinstance(add_snapshot, AddSnapshotUpdate)
+    assert add_snapshot.snapshot.parent_snapshot_id == parent.snapshot_id
+    assert add_snapshot.snapshot.timestamp_ms == future_ms + 1
+
+
+def test_snapshot_timestamp_uses_current_time(table_v2: Table) -> None:
+    from unittest import mock
+
+    from pyiceberg.table.update import AddSnapshotUpdate
+    from pyiceberg.table.update.snapshot import _FastAppendFiles
+
+    append = _FastAppendFiles(operation=Operation.APPEND, transaction=table_v2.transaction(), io=table_v2.io)
+    before_ms = int(time.time() * 1000)
+
+    with (
+        mock.patch("pyiceberg.table.update.snapshot.write_manifest_list"),
+        mock.patch.object(_FastAppendFiles, "_manifests", return_value=[]),
+    ):
+        (add_snapshot, *_), _ = append._commit()
+
+    assert isinstance(add_snapshot, AddSnapshotUpdate)
+    assert add_snapshot.snapshot.timestamp_ms >= before_ms
