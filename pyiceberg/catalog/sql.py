@@ -1194,3 +1194,4 @@ class SqlCatalog(MetastoreCatalog):
         """
         if hasattr(self, "engine"):
             self.engine.dispose()
+        super().close()

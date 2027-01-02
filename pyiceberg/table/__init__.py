@@ -1084,11 +1084,13 @@ class Transaction:
         batches_to_overwrite = []
         overwrite_predicates = []
         rows_to_insert = df
+        matched_keys = []
 
         for batch in matched_iceberg_record_batches:
             rows = pa.Table.from_batches([batch])
 
             if when_matched_update_all:
+                matched_keys.append(rows.select(join_cols))
                 # function get_rows_to_update is doing a check on non-key columns to see if any of the
                 # values have actually changed. We don't want to do just a blanket overwrite for matched
                 # rows if the actual non-key column data hasn't changed.
@@ -1110,6 +1112,10 @@ class Transaction:
                 # Filter rows per batch.
                 # a null match result means no match
                 rows_to_insert = rows_to_insert.filter(~pc.coalesce(cast(Any, expr_match_arrow), cast(Any, False)))
+
+        # get_rows_to_update only finds the duplicates within one batch
+        if len(matched_keys) > 1 and upsert_util.has_duplicate_rows(pa.concat_tables(matched_keys), join_cols):
+            raise ValueError("Target table has duplicate rows, aborting upsert")
 
         update_row_cnt = 0
         insert_row_cnt = 0
@@ -1570,7 +1576,12 @@ class Table:
         self.labels = labels if labels is not None else Labels()
         self._referenced_by = tuple(referenced_by) if referenced_by else None
         self._encryption_manager: _CachedEncryptionManager | None = None
-        self._metrics_reporter = metrics_reporter if metrics_reporter is not None else LoggingMetricsReporter()
+        if metrics_reporter is not None:
+            self._metrics_reporter = metrics_reporter
+        else:
+            from pyiceberg.catalog import Catalog as BaseCatalog
+
+            self._metrics_reporter = catalog.metrics_reporter() if isinstance(catalog, BaseCatalog) else LoggingMetricsReporter()
 
     @property
     def encryption_manager(self) -> EncryptionManager | None:

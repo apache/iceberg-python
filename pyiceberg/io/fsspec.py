@@ -249,7 +249,7 @@ def _s3(properties: Properties) -> AbstractFileSystem:
     from s3fs import S3FileSystem
 
     client_kwargs = {
-        "endpoint_url": properties.get(S3_ENDPOINT),
+        "endpoint_url": properties.get(S3_ENDPOINT) or None,
         "aws_access_key_id": get_first_property_value(properties, S3_ACCESS_KEY_ID, AWS_ACCESS_KEY_ID),
         "aws_secret_access_key": get_first_property_value(properties, S3_SECRET_ACCESS_KEY, AWS_SECRET_ACCESS_KEY),
         "aws_session_token": get_first_property_value(properties, S3_SESSION_TOKEN, AWS_SESSION_TOKEN),
@@ -328,7 +328,7 @@ def _gs(properties: Properties) -> AbstractFileSystem:
     from gcsfs import GCSFileSystem
     from google.oauth2.credentials import Credentials
 
-    token: str | Credentials | None = properties.get(GCS_TOKEN)
+    token: str | Credentials | None = properties.get(GCS_TOKEN) or None
     if token and (expires_at := properties.get(GCS_TOKEN_EXPIRES_AT_MS)):
         token = Credentials(token, expiry=millis_to_datetime(int(expires_at)))
 

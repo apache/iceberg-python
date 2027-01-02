@@ -266,7 +266,8 @@ def test_year_projection_at_date_limits(schema: Schema) -> None:
     project = inclusive_projection(schema, year_spec)
     assert project(LessThanOrEqual("event_date", max_date)) == LessThanOrEqual("event_year", 8029)
     assert project(GreaterThan("event_date", max_date)) == GreaterThanOrEqual("event_year", 8030)
-    assert project(LessThan("event_date", min_date)) == LessThanOrEqual("event_year", -1970)
+    # Like Java, also match the next year, to which Iceberg Java 0.10.0 and earlier wrote dates before 1970
+    assert project(LessThan("event_date", min_date)) == LessThanOrEqual("event_year", -1969)
     assert project(GreaterThanOrEqual("event_date", min_date)) == GreaterThanOrEqual("event_year", -1969)
 
 

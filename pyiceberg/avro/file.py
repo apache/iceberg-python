@@ -177,11 +177,12 @@ class AvroFile(Generic[D]):
         Return:
             A generator returning the AvroStructs.
         """
+        self.block = None
         with self.input_file.open() as f:
             self.decoder = new_decoder(f.read())
         self.header = self._read_header()
         self.schema = self.header.get_schema()
-        if not self.read_schema:
+        if self.read_schema is None:
             self.read_schema = self.schema
 
         null_field_ids = _avro_schema_string_to_iceberg(self.header.meta[_SCHEMA_KEY])[1]
@@ -313,7 +314,13 @@ class AvroOutputFile(Generic[D]):
 
     def write_block(self, objects: list[D]) -> None:
         for obj in objects:
-            self.writer.write(self._block_encoder, obj)
+            start = self._block.tell()
+            try:
+                self.writer.write(self._block_encoder, obj)
+            except Exception:
+                self._block.seek(start)
+                self._block.truncate()
+                raise
             self._block_records += 1
             if self._block.tell() >= self.sync_interval:
                 self._flush_block()

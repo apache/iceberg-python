@@ -212,11 +212,15 @@ def describe(ctx: Context, entity: Literal["any", "namespace", "table", "view"],
 
 @run.command()
 @click.argument("identifier")
-@click.option("--history", is_flag=True)
+@click.option("--history", is_flag=True, help="Include all snapshots still in the table metadata.")
 @click.pass_context
 @catch_exception()
 def files(ctx: Context, identifier: str, history: bool) -> None:
-    """List all the files of the table."""
+    """Show file paths in the current snapshot's manifests.
+
+    Paths include entries marked as deleted. With --history, the same path
+    can appear in multiple snapshots.
+    """
     catalog, output = _catalog_and_output(ctx)
 
     catalog_table = catalog.load_table(identifier)

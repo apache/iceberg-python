@@ -46,6 +46,7 @@ from pyiceberg.exceptions import (
 )
 from pyiceberg.io import FileIO, load_file_io
 from pyiceberg.manifest import ManifestFile
+from pyiceberg.metrics import MetricsReporter, load_metrics_reporter
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.serializers import ToOutputFile
@@ -486,10 +487,12 @@ class Catalog(ABC):
 
     name: str
     properties: Properties
+    _metrics_reporter: MetricsReporter | None
 
     def __init__(self, name: str, **properties: str):
         self.name = name
         self.properties = properties
+        self._metrics_reporter = None
 
     @abstractmethod
     def create_table(
@@ -1009,6 +1012,12 @@ class Catalog(ABC):
         # be able to redirect its readers.
         return load_file_io({**table_properties, **self.properties, **properties}, location)
 
+    def metrics_reporter(self) -> MetricsReporter:
+        """Return the catalog's MetricsReporter, lazily loaded from catalog properties."""
+        if self._metrics_reporter is None:
+            self._metrics_reporter = load_metrics_reporter(self.properties)
+        return self._metrics_reporter
+
     @staticmethod
     def _convert_schema_if_needed(
         schema: Schema | pa.Schema, format_version: TableVersion = TableProperties.DEFAULT_FORMAT_VERSION
@@ -1048,14 +1057,23 @@ class Catalog(ABC):
             removed_previous_metadata_files.difference_update(current_metadata_files)
             delete_files(io, removed_previous_metadata_files, METADATA)
 
-    def close(self) -> None:  # noqa: B027
+    def close(self) -> None:
         """Close the catalog and release any resources.
 
         This method should be called when the catalog is no longer needed to ensure
         proper cleanup of resources like database connections, file handles, etc.
 
-        Default implementation does nothing. Override in subclasses that need cleanup.
+        Default implementation closes the configured metrics reporter if initialized.
         """
+        if self._metrics_reporter is not None:
+            try:
+                self._metrics_reporter.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close metrics reporter %s",
+                    type(self._metrics_reporter).__name__,
+                    exc_info=True,
+                )
 
     def __enter__(self) -> Self:
         """Enter the context manager.

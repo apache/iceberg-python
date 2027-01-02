@@ -23,6 +23,7 @@ from fastavro import schemaless_writer
 
 from pyiceberg.avro.decoder import BinaryDecoder, StreamingBinaryDecoder
 from pyiceberg.avro.decoder_fast import CythonBinaryDecoder
+from pyiceberg.avro.encoder import BinaryEncoder
 from pyiceberg.avro.file import AvroFile
 from pyiceberg.avro.reader import (
     BinaryReader,
@@ -57,6 +58,7 @@ from pyiceberg.types import (
     FixedType,
     FloatType,
     IntegerType,
+    ListType,
     LongType,
     MapType,
     NestedField,
@@ -350,6 +352,15 @@ def test_string_reader() -> None:
     assert construct_reader(StringType()) == StringReader()
 
 
+def test_empty_integer_map() -> None:
+    reader = construct_reader(MapType(1, IntegerType(), 2, IntegerType(), value_required=True))
+    decoder = StreamingBinaryDecoder(b"\x00\x00")
+    first = reader.read(decoder)
+    second = reader.read(decoder)
+    assert first == second == {}
+    assert first is not second
+
+
 def test_binary_reader() -> None:
     assert construct_reader(BinaryType()) == BinaryReader()
 
@@ -446,3 +457,89 @@ def test_read_plain_null_field_with_converted_schema(decoder_class: Callable[[by
     # The converted schema cannot tell a plain null from a null union, so the reader takes the conversion's ids
     reader = resolve_reader(schema, schema, null_field_ids=conversion.null_field_ids)
     assert reader.read(decoder_class(output.getvalue())) == Record(None, "abc", 42)
+
+
+@pytest.mark.parametrize("decoder_class", AVAILABLE_DECODERS)
+def test_read_signed_int_lists_and_maps(decoder_class: Callable[[bytes], BinaryDecoder]) -> None:
+    int_values = [-(2**31), -100, -1, 0, 1, 2**31 - 1]
+    long_values = [-(2**63), -1000, -1, 0, 1, 2**63 - 1]
+    list_cases = (
+        (IntegerType(), "int", int_values),
+        (LongType(), "long", long_values),
+        (DateType(), {"type": "int", "logicalType": "date"}, int_values),
+        (TimeType(), {"type": "long", "logicalType": "time-micros"}, long_values),
+        (TimestampType(), {"type": "long", "logicalType": "timestamp-micros"}, long_values),
+        (TimestamptzType(), {"type": "long", "logicalType": "timestamp-micros"}, long_values),
+        (TimestampNanoType(), {"type": "long", "logicalType": "timestamp-nanos"}, long_values),
+        (TimestamptzNanoType(), {"type": "long", "logicalType": "timestamp-nanos"}, long_values),
+    )
+
+    for element_type, avro_element_type, values in list_cases:
+        reader = construct_reader(ListType(1, element_type, element_required=True))
+
+        # Fastavro-encoded array
+        avro_buf = BytesIO()
+        schemaless_writer(avro_buf, {"type": "array", "items": avro_element_type}, values)
+        assert reader.read(decoder_class(avro_buf.getvalue())) == values
+
+        # Positive and negative block counts (negative count carries block byte size)
+        for use_negative_count in (False, True):
+            body = BytesIO()
+            body_enc = BinaryEncoder(body)
+            for value in values:
+                body_enc.write_int(value)
+            body_bytes = body.getvalue()
+
+            buf = BytesIO()
+            enc = BinaryEncoder(buf)
+            if use_negative_count:
+                enc.write_int(-len(values))
+                enc.write_int(len(body_bytes))
+            else:
+                enc.write_int(len(values))
+            buf.write(body_bytes)
+            enc.write_int(0)
+            assert reader.read(decoder_class(buf.getvalue())) == values
+
+    map_entries = [(-10, -1000), (-1, -1), (0, 0), (2, -200)]
+    expected_map = dict(map_entries)
+    for key_type in (IntegerType(), LongType()):
+        for value_type in (IntegerType(), LongType(), DateType(), TimestampType(), TimestamptzType()):
+            reader = construct_reader(MapType(1, key_type, 2, value_type, value_required=True))
+            avro_schema = {
+                "type": "array",
+                "items": {
+                    "type": "record",
+                    "name": "entry",
+                    "fields": [
+                        {"name": "key", "type": str(key_type)},
+                        {"name": "value", "type": "int" if isinstance(value_type, (IntegerType, DateType)) else "long"},
+                    ],
+                },
+            }
+            avro_buf = BytesIO()
+            schemaless_writer(avro_buf, avro_schema, [{"key": k, "value": v} for k, v in map_entries])
+            result = reader.read(decoder_class(avro_buf.getvalue()))
+            assert dict(result) == expected_map
+            assert all(k in result and result[k] == v for k, v in map_entries)
+
+            for use_negative_count in (False, True):
+                body = BytesIO()
+                body_enc = BinaryEncoder(body)
+                for k, v in map_entries:
+                    body_enc.write_int(k)
+                    body_enc.write_int(v)
+                body_bytes = body.getvalue()
+
+                buf = BytesIO()
+                enc = BinaryEncoder(buf)
+                if use_negative_count:
+                    enc.write_int(-len(map_entries))
+                    enc.write_int(len(body_bytes))
+                else:
+                    enc.write_int(len(map_entries))
+                buf.write(body_bytes)
+                enc.write_int(0)
+                result = reader.read(decoder_class(buf.getvalue()))
+                assert dict(result) == expected_map
+                assert all(k in result and result[k] == v for k, v in map_entries)

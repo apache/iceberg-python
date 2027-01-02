@@ -889,6 +889,50 @@ def test_update_namespace_properties(_bucket_initialize: None, database_name: st
 
 
 @mock_aws
+def test_update_namespace_properties_detects_concurrent_update(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    other_catalog = DynamoDbCatalog("other_ddb_catalog")
+    test_catalog.create_namespace(database_name, {"owner": "me"})
+    put_dynamo_item = test_catalog._put_dynamo_item
+
+    def update_from_another_writer(**kwargs: Any) -> None:
+        # Another writer updates the namespace after this one has read it
+        other_catalog.update_namespace_properties(database_name, updates={"theirs": "1"})
+        put_dynamo_item(**kwargs)
+
+    with (
+        mock.patch.object(test_catalog, "_put_dynamo_item", side_effect=update_from_another_writer),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        test_catalog.update_namespace_properties(database_name, updates={"ours": "1"})
+
+    assert test_catalog.load_namespace_properties(database_name) == {"owner": "me", "theirs": "1"}
+
+    # It works again once the namespace is read again
+    test_catalog.update_namespace_properties(database_name, updates={"ours": "1"})
+    assert test_catalog.load_namespace_properties(database_name) == {"owner": "me", "theirs": "1", "ours": "1"}
+
+
+@mock_aws
+def test_update_namespace_properties_detects_concurrent_drop(_bucket_initialize: None, database_name: str) -> None:
+    test_catalog = DynamoDbCatalog("test_ddb_catalog")
+    test_catalog.create_namespace(database_name)
+    put_dynamo_item = test_catalog._put_dynamo_item
+
+    def drop_from_another_writer(**kwargs: Any) -> None:
+        test_catalog.drop_namespace(database_name)
+        put_dynamo_item(**kwargs)
+
+    with (
+        mock.patch.object(test_catalog, "_put_dynamo_item", side_effect=drop_from_another_writer),
+        pytest.raises(CommitFailedException, match="concurrent update detected"),
+    ):
+        test_catalog.update_namespace_properties(database_name, updates={"ours": "1"})
+
+    assert (database_name,) not in test_catalog.list_namespaces()
+
+
+@mock_aws
 def test_load_empty_namespace_properties(_bucket_initialize: None, database_name: str) -> None:
     test_catalog = DynamoDbCatalog("test_ddb_catalog")
     test_catalog.create_namespace(database_name)

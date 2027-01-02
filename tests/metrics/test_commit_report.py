@@ -22,14 +22,40 @@ import logging
 import pytest
 
 from pyiceberg.metrics import (
+    PY_METRICS_REPORTER_IMPL,
     CommitMetricsResult,
     CommitReport,
     CounterResult,
     LoggingMetricsReporter,
+    MetricsReport,
+    MetricsReporter,
     TimerResult,
     TimeUnit,
     Unit,
+    load_metrics_reporter,
 )
+from pyiceberg.typedef import Properties
+
+
+class _CustomMetricsReporter(MetricsReporter):
+    def __init__(self) -> None:
+        self.initialized_with: Properties | None = None
+        self.reports: list[MetricsReport] = []
+        self.closed = False
+
+    def initialize(self, properties: Properties) -> None:
+        self.initialized_with = dict(properties)
+
+    def report(self, report: MetricsReport) -> None:
+        self.reports.append(report)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _NotAMetricsReporter:
+    def __init__(self) -> None:
+        raise AssertionError("Non-MetricsReporter classes must not be instantiated")
 
 
 def test_counter_and_timer_result_serialization() -> None:
@@ -75,7 +101,7 @@ def test_commit_metrics_result_from_snapshot_summary() -> None:
         "manifests-created": "2",
         "manifests-replaced": "1",
         "manifests-kept": "4",
-        "manifest-entries-processed": "25",
+        "entries-processed": "25",
     }
 
     result = CommitMetricsResult.from_snapshot_summary(summary, total_duration_ns=500_000_000, attempts=2)
@@ -171,3 +197,34 @@ def test_logging_metrics_reporter_and_metadata(caplog: pytest.LogCaptureFixture)
         logging_reporter.report(report)
     assert "Received metrics report:" in caplog.text
     assert "catalog.db.tbl" in caplog.text
+
+
+def test_load_metrics_reporter_default() -> None:
+    reporter = load_metrics_reporter()
+    assert isinstance(reporter, LoggingMetricsReporter)
+
+
+def test_load_metrics_reporter_custom_and_context_manager() -> None:
+    props = {
+        PY_METRICS_REPORTER_IMPL: f"{_CustomMetricsReporter.__module__}.{_CustomMetricsReporter.__name__}",
+        "custom-option": "value",
+    }
+    reporter = load_metrics_reporter(props)
+    assert isinstance(reporter, _CustomMetricsReporter)
+    assert reporter.initialized_with == props
+    assert not reporter.closed
+
+    with reporter as entered:
+        assert entered is reporter
+    assert reporter.closed
+
+
+def test_load_metrics_reporter_errors() -> None:
+    with pytest.raises(ValueError, match="full path"):
+        load_metrics_reporter({PY_METRICS_REPORTER_IMPL: "NotQualified"})
+
+    with pytest.raises(ValueError, match="Could not initialize MetricsReporter"):
+        load_metrics_reporter({PY_METRICS_REPORTER_IMPL: "nonexistent.module.Reporter"})
+
+    with pytest.raises(ValueError, match="subclass of MetricsReporter"):
+        load_metrics_reporter({PY_METRICS_REPORTER_IMPL: f"{_NotAMetricsReporter.__module__}.{_NotAMetricsReporter.__name__}"})

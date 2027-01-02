@@ -1519,6 +1519,8 @@ class _SanitizeColumnsVisitor(SchemaVisitor[IcebergType | None]):
             field_type=field_result,
             doc=field.doc,
             required=field.required,
+            initial_default=field.initial_default,
+            write_default=field.write_default,
         )
 
     def struct(self, struct: StructType, field_results: builtins.list[IcebergType | None]) -> IcebergType | None:
@@ -1755,31 +1757,37 @@ def _(file_type: UnknownType, read_type: IcebergType) -> IcebergType:
     raise ResolveError(f"Cannot promote {file_type} to {read_type}")
 
 
-def _check_schema_compatible(requested_schema: Schema, provided_schema: Schema) -> None:
+def _check_schema_compatible(
+    requested_schema: Schema, provided_schema: Schema, projected_field_values: dict[int, Any] = EMPTY_DICT
+) -> None:
     """
     Check if the `provided_schema` is compatible with `requested_schema`.
 
     Both Schemas must have valid IDs and share the same ID for the same field names.
 
     Two schemas are considered compatible when:
-    1. All `required` fields in `requested_schema` are present and are also `required` in the `provided_schema`
+    1. All `required` fields in `requested_schema` are present and are also `required` in the `provided_schema`,
+       or are missing, are not inside an optional field, and have a non-null value in `projected_field_values`,
+       such as an identity partition value
     2. Field Types are consistent for fields that are present in both schemas. I.e. the field type
        in the `provided_schema` can be promoted to the field type of the same field ID in `requested_schema`
 
     Raises:
         ValueError: If the schemas are not compatible.
     """
-    pre_order_visit(requested_schema, _SchemaCompatibilityVisitor(provided_schema))
+    pre_order_visit(requested_schema, _SchemaCompatibilityVisitor(provided_schema, projected_field_values))
 
 
 class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
     provided_schema: Schema
+    projected_field_values: dict[int, Any]
 
-    def __init__(self, provided_schema: Schema):
+    def __init__(self, provided_schema: Schema, projected_field_values: dict[int, Any]):
         from rich.console import Console
         from rich.table import Table as RichTable
 
         self.provided_schema = provided_schema
+        self.projected_field_values = projected_field_values
         self.rich_table = RichTable(show_header=True, header_style="bold")
         self.rich_table.add_column("")
         self.rich_table.add_column("Table field")
@@ -1789,11 +1797,11 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
     def _is_field_compatible(self, lhs: NestedField) -> bool:
         # Validate nullability first.
         # An optional field can be missing in the provided schema
-        # But a required field must exist as a required field
+        # But a required field must exist as a required field, or be filled by a non-null projected value
         try:
             rhs = self.provided_schema.find_field(lhs.field_id)
         except ValueError:
-            if lhs.required:
+            if lhs.required and self.projected_field_values.get(lhs.field_id) is None:
                 self.rich_table.add_row("❌", str(lhs), "Missing")
                 return False
             self.rich_table.add_row("✅", str(lhs), "Missing")
@@ -1853,7 +1861,14 @@ class _SchemaCompatibilityVisitor(PreOrderSchemaVisitor[bool]):
         is_compatible = self._is_field_compatible(field)
         if field.field_id not in self.provided_schema._lazy_id_to_field:
             return is_compatible
-        return is_compatible and field_result()
+        # The children of an optional field are null where it is null, so a projected value cannot fill them
+        projected_field_values = self.projected_field_values
+        if field.optional:
+            self.projected_field_values = EMPTY_DICT
+        try:
+            return is_compatible and field_result()
+        finally:
+            self.projected_field_values = projected_field_values
 
     def list(self, list_type: ListType, element_result: Callable[[], bool]) -> bool:
         return self._is_field_compatible(list_type.element_field) and element_result()
