@@ -87,6 +87,7 @@ class AvroSchemaConversion:
     def __init__(self) -> None:
         # Fields written as a plain "null": optional, but without a union branch in the file
         self.null_field_ids: frozenset[int] = frozenset()
+        self._named_types: dict[str, IcebergType] = {}
 
     def avro_to_iceberg(self, avro_schema: dict[str, Any]) -> Schema:
         """Convert an Apache Avro into an Apache Iceberg schema equivalent.
@@ -134,6 +135,7 @@ class AvroSchemaConversion:
             Equivalent Iceberg schema.
         """
         self.null_field_ids = frozenset()
+        self._named_types = {}
         return Schema(*[self._convert_field(field) for field in avro_schema["fields"]], schema_id=1)
 
     def iceberg_to_avro(self, schema: Schema, schema_name: str | None = None) -> AvroType:
@@ -189,6 +191,20 @@ class AvroSchemaConversion:
 
         return avro_types[1], False
 
+    def _register_named_type(self, avro_type: dict[str, Any], iceberg_type: IcebergType) -> None:
+        name = avro_type.get("name")
+        if not isinstance(name, str) or not name:
+            return
+        self._named_types[name] = iceberg_type
+        namespace = avro_type.get("namespace")
+        if isinstance(namespace, str) and namespace and "." not in name:
+            self._named_types[f"{namespace}.{name}"] = iceberg_type
+        aliases = avro_type.get("aliases")
+        if isinstance(aliases, list):
+            for alias in aliases:
+                if isinstance(alias, str) and alias:
+                    self._named_types[alias] = iceberg_type
+
     def _convert_schema(self, avro_type: str | dict[str, Any]) -> IcebergType:
         """
         Resolve the Avro type.
@@ -202,25 +218,40 @@ class AvroSchemaConversion:
         Raises:
             ValueError: When there are unknown types
         """
-        if isinstance(avro_type, str) and avro_type in PRIMITIVE_FIELD_TYPE_MAPPING:
-            return PRIMITIVE_FIELD_TYPE_MAPPING[avro_type]
+        if isinstance(avro_type, str):
+            if avro_type in PRIMITIVE_FIELD_TYPE_MAPPING:
+                return PRIMITIVE_FIELD_TYPE_MAPPING[avro_type]
+            if avro_type in self._named_types:
+                return self._named_types[avro_type]
         if isinstance(avro_type, dict):
             if "logicalType" in avro_type:
-                return self._convert_logical_type(avro_type)
+                converted = self._convert_logical_type(avro_type)
+                self._register_named_type(avro_type, converted)
+                return converted
             # Resolve potential nested types
             while "type" in avro_type and isinstance(avro_type["type"], dict):
                 avro_type = avro_type["type"]
             type_identifier = avro_type["type"]
             if type_identifier == "record":
-                return self._convert_record_type(avro_type)
+                converted = self._convert_record_type(avro_type)
+                self._register_named_type(avro_type, converted)
+                return converted
             if type_identifier == "array":
                 return self._convert_array_type(avro_type)
             if type_identifier == "map":
                 return self._convert_map_type(avro_type)
             if type_identifier == "fixed":
-                return self._convert_fixed_type(avro_type)
-            if isinstance(type_identifier, str) and type_identifier in PRIMITIVE_FIELD_TYPE_MAPPING:
-                return PRIMITIVE_FIELD_TYPE_MAPPING[type_identifier]
+                converted = self._convert_fixed_type(avro_type)
+                self._register_named_type(avro_type, converted)
+                return converted
+            if isinstance(type_identifier, str):
+                if type_identifier in PRIMITIVE_FIELD_TYPE_MAPPING:
+                    converted = PRIMITIVE_FIELD_TYPE_MAPPING[type_identifier]
+                    if type_identifier == "enum":
+                        self._register_named_type(avro_type, converted)
+                    return converted
+                if type_identifier in self._named_types:
+                    return self._named_types[type_identifier]
             raise TypeError(f"Type not recognized: {avro_type}")
         raise TypeError(f"Type not recognized: {avro_type}")
 
@@ -516,6 +547,13 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
             schema_name: The name of the root record.
         """
         self.schema_name = schema_name
+        self._defined_names: set[str] = set()
+
+    def _named_type(self, name: str, definition: dict[str, Any]) -> AvroType:
+        if name in self._defined_names:
+            return name
+        self._defined_names.add(name)
+        return definition
 
     def schema(self, schema: Schema, struct_result: AvroType) -> AvroType:
         if isinstance(struct_result, dict) and self.schema_name is not None:
@@ -592,17 +630,22 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
         }
 
     def visit_fixed(self, fixed_type: FixedType) -> AvroType:
-        return {"type": "fixed", "size": len(fixed_type), "name": f"fixed_{len(fixed_type)}"}
+        name = f"fixed_{len(fixed_type)}"
+        return self._named_type(name, {"type": "fixed", "size": len(fixed_type), "name": name})
 
     def visit_decimal(self, decimal_type: DecimalType) -> AvroType:
-        return {
-            "type": "fixed",
-            "size": decimal_required_bytes(decimal_type.precision),
-            "logicalType": "decimal",
-            "precision": decimal_type.precision,
-            "scale": decimal_type.scale,
-            "name": f"decimal_{decimal_type.precision}_{decimal_type.scale}",
-        }
+        name = f"decimal_{decimal_type.precision}_{decimal_type.scale}"
+        return self._named_type(
+            name,
+            {
+                "type": "fixed",
+                "size": decimal_required_bytes(decimal_type.precision),
+                "logicalType": "decimal",
+                "precision": decimal_type.precision,
+                "scale": decimal_type.scale,
+                "name": name,
+            },
+        )
 
     def visit_boolean(self, boolean_type: BooleanType) -> AvroType:
         return "boolean"
@@ -641,7 +684,10 @@ class ConvertSchemaToAvro(SchemaVisitorPerPrimitiveType[AvroType]):
         return "string"
 
     def visit_uuid(self, uuid_type: UUIDType) -> AvroType:
-        return {"type": "fixed", "size": 16, "logicalType": "uuid", "name": "uuid_fixed"}
+        return self._named_type(
+            "uuid_fixed",
+            {"type": "fixed", "size": 16, "logicalType": "uuid", "name": "uuid_fixed"},
+        )
 
     def visit_binary(self, binary_type: BinaryType) -> AvroType:
         return "bytes"
