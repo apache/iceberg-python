@@ -1209,6 +1209,75 @@ def test_row_filter_starts_with_on_dictionary_encoded_strings(catalog: InMemoryC
     assert encoded.scan().to_arrow()["id"].to_pylist() == [2]
 
 
+def test_row_filter_is_null_on_dictionary_encoded_columns(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema(
+        [
+            ("id", pa.int64()),
+            ("reason", pa.large_string()),
+            ("payload", pa.large_binary()),
+            ("addr", pa.struct([("city", pa.large_string())])),
+        ]
+    )
+    ids = pa.array([1, 2, 3, 4, 5, 6], pa.int64())
+    # With two rows per row group, the second row group is all null and the third is partly null
+    reason = pa.array(["late", "lost", None, None, "late", None], pa.large_string())
+    payload = reason.cast(pa.large_binary())
+    properties = {"write.parquet.row-group-limit": "2"}
+
+    # dictionary_columns reads the plain strings as dictionary arrays
+    plain = catalog.create_table("default.is_null_plain", schema=schema, properties=properties)
+    addr = pa.StructArray.from_arrays([reason], names=["city"])
+    plain.append(pa.Table.from_arrays([ids, reason, payload, addr], schema=schema))
+    scan = plain.scan(row_filter="reason IS NULL")
+    for result in [
+        scan.to_arrow(dictionary_columns=("reason",)),
+        scan.to_arrow_batch_reader(dictionary_columns=("reason",)).read_all(),
+    ]:
+        assert pa.types.is_dictionary(result.schema.field("reason").type)
+        assert result["id"].to_pylist() == [3, 4, 6]
+
+    # A file written from dictionary-encoded input, such as a pandas categorical, keeps the dictionary type
+    encoded = catalog.create_table("default.is_null_encoded", schema=schema, properties=properties)
+    encoded.append(
+        pa.table(
+            {
+                "id": ids,
+                "reason": reason.dictionary_encode(),
+                "payload": payload.dictionary_encode(),
+                "addr": pa.StructArray.from_arrays([reason.dictionary_encode()], names=["city"]),
+            }
+        )
+    )
+    for row_filter, expected in [
+        ("reason IS NULL", [3, 4, 6]),
+        ("payload IS NULL", [3, 4, 6]),
+        ("addr.city IS NULL", [3, 4, 6]),
+        ("NOT (reason IS NOT NULL)", [3, 4, 6]),
+        ("reason IS NULL AND id < 4", [3]),
+        ("reason IS NULL OR id = 1", [1, 3, 4, 6]),
+        ("reason IS NOT NULL", [1, 2, 5]),
+    ]:
+        for table in [plain, encoded]:
+            scan = table.scan(row_filter=row_filter)
+            assert scan.to_arrow()["id"].to_pylist() == expected, row_filter
+            assert scan.count() == len(expected), row_filter
+
+
+def test_upsert_null_key_on_dictionary_encoded_column(catalog: InMemoryCatalog) -> None:
+    catalog.create_namespace("default")
+    schema = pa.schema([("id", pa.int64()), ("reason", pa.large_string())])
+    reason = pa.array([None, None], pa.large_string())
+    table = catalog.create_table("default.upsert_null_key", schema=schema)
+    table.append(pa.table({"id": pa.array([1, 2], pa.int64()), "reason": reason.dictionary_encode()}))
+
+    # The row is already in the table, so it must not be inserted again
+    result = table.upsert(pa.table({"id": [1], "reason": reason[:1]}, schema=schema), join_cols=["id", "reason"])
+
+    assert (result.rows_updated, result.rows_inserted) == (0, 0)
+    assert table.scan().to_arrow()["id"].to_pylist() == [1, 2]
+
+
 def test_uuid_expressions_to_pyarrow() -> None:
     schema = Schema(NestedField(1, "u", UUIDType(), required=False))
     ref = BoundReference(schema.find_field(1), schema.accessor_for_field(1))
